@@ -72,11 +72,35 @@ test('every event the host advertises is subscribable from the page', async () =
   await assert.rejects(silent.window.reaper.events.on('message', () => {}), { code: 'SCHEMA_MISMATCH' });
 });
 
-test('The public SDK excludes the former 730 mirror methods and exposes seventeen frozen Runtime namespaces', async () => {
+test('Native run sends source and optional input to the host', async () => {
+  const t = await connected();
+  const native = t.window.reaper.native;
+  const direct = native.run('return CountTracks(0);');
+  await flush();
+  assert.equal(t.messages.at(-1).method, 'ReaWeb_Native');
+  assert.deepEqual(t.messages.at(-1).args, ['run', 'return CountTracks(0);', null]);
+  t.reply(t.messages.length - 1, { result: 4 });
+  assert.equal(await direct, 4);
+
+  const scripted = native.run('return CountTracks(0) + input', 2);
+  await flush();
+  assert.equal(t.messages.at(-1).method, 'ReaWeb_Native');
+  assert.deepEqual(t.messages.at(-1).args, ['run', 'return CountTracks(0) + input', 2]);
+  t.reply(t.messages.length - 1, { result: 6 });
+  assert.equal(await scripted, 6);
+
+  const sent = t.messages.length;
+  await assert.rejects(native.run({ api: 'CountTracks', args: [0] }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(native.run('x'.repeat(32769)), { code: 'INVALID_ARGUMENT' });
+  assert.equal(t.messages.length, sent);
+});
+
+test('The public SDK excludes the former 730 mirror methods and exposes eighteen frozen Runtime namespaces', async () => {
   const t = await connected();
   const api = t.window.reaper;
   const expected = {
   "host": ["send", "service"],
+  "native": ["run", "has", "describe", "read", "release"],
   "stream": ["open", "getDiagnostics"],
   "video": ["getCapabilities", "getSourceInfo", "openStream", "openWorkerStream", "openSurface", "getState", "getDiagnostics"],
   "realtime": ["subscribe", "getCapabilities", "getDiagnostics"],

@@ -771,13 +771,12 @@ public:
       }).Get(), &token), "add_NavigationStarting");
     check(webview_->add_FrameNavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
       [weak](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
-        args->put_Cancel(TRUE);
-        if (auto self = weak.lock(); self && !self->closed_) {
-          LPWSTR uri = nullptr; args->get_Uri(&uri);
-          const auto target = utf8(uri); CoTaskMemFree(uri);
-          blocked_navigation(target, self->uri_, open_external,
-            [self](const std::string& script) { self->evaluate(script); });
-        }
+        const auto self = weak.lock();
+        LPWSTR uri = nullptr; args->get_Uri(&uri);
+        const bool allowed = self && !self->closed_ && self->options_.resources &&
+          embedded_navigation(utf8(uri), self->options_.resources->origin());
+        CoTaskMemFree(uri);
+        if (!allowed) args->put_Cancel(TRUE);
         return S_OK;
       }).Get(), &token), "add_FrameNavigationStarting");
     check(webview_->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
@@ -804,10 +803,10 @@ public:
         }
         return S_OK;
       }).Get(), &token), "add_NavigationCompleted");
-    check(webview_->AddScriptToExecuteOnDocumentCreated(wide(options_.script +
+    check(webview_->AddScriptToExecuteOnDocumentCreated(wide("(() => { if (window !== window.top) return;\n" + options_.script +
       (options_.transparent ? transparent_page_script("chrome.webview.postMessage('__reawebPresent');") :
         page_background_script("chrome.webview.postMessage(message);")) + WinCursor::script +
-      drag_regions_script("", true)).c_str(),
+      drag_regions_script("", true) + "\n})();").c_str(),
       Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
         [weak](HRESULT result, LPCWSTR) -> HRESULT {
           if (auto self = weak.lock(); self && !self->closed_) {

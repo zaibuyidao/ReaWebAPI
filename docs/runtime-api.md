@@ -8,7 +8,9 @@ Web pages access the host through the runtime namespaces on `window.reaper`. Dis
 
 Await `reaper.lifecycle.ready` to observe the handshake.
 
-All seventeen namespaces provide implemented members: the methods and readiness Promise in the inventory, plus `invoke/send/on/off` on Host Service proxies. `capabilities.runtime.reservedNamespaces` is empty. See the [API inventory](runtime-api-inventory.md).
+For direct SDK calls and synchronous control flow, see the [Native API Bridge](native-api.md).
+
+All eighteen namespaces provide implemented members: the methods and readiness Promise in the inventory, plus `invoke/send/on/off` on Host Service proxies. `capabilities.runtime.reservedNamespaces` is empty. See the [API inventory](runtime-api-inventory.md).
 
 `reaper.host` retains the Lua Backend route. `reaper.host.service(name)` routes to named native services. `reaper.events` adds native selection, track, transport, project and timeline sources. See [Native Services](native-services.md) for payloads, thread boundaries and lifecycle rules. Existing Clipboard, Drag & Drop, Window/Dock/Focus and System interfaces remain unchanged.
 

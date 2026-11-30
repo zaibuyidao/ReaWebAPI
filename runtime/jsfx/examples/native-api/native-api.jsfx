@@ -1,0 +1,8 @@
+desc:ReaWebAPI Native FX Inspector
+in_pin:left
+in_pin:right
+out_pin:left
+out_pin:right
+@sample
+spl0 = spl0;
+spl1 = spl1;

@@ -1,5 +1,9 @@
 # Host API reference
 
+`ReaWeb_Open` and `ReaWeb_OpenEx` give local HTML windows full Native access by default. The same default applies when REAPER opens a local JSFX WebUI.
+
+`ReaWeb_GrantNative(path, access)` optionally restricts a canonical local entry until REAPER exits. Pass 0 to disable Native access or 32767 to restore defaults. [Native API Bridge](native-api.md)
+
 Named C/C++ services use `reaper.host.service(name)` through the [Native Service registry](native-services.md). `reaper.host.send(message)` keeps its Lua Backend route. Native services have separate execution timeouts and lifecycle cancellation.
 
 [Runtime API 完整清单 / Complete inventory](runtime-api-inventory.md) · [TypeScript](../runtime/runtime-api.d.ts)

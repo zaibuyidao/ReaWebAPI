@@ -49,10 +49,11 @@ class ReleaseTests(unittest.TestCase):
             demo_files = {f'web/{name}': (demo / name).read_bytes() for name in
                           ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css')}
             demo_files['web/api-reference/' + release.api_reference.NAME] = self.page
+            demo_files['web/api-reference/native-api.json'] = release.manifest_bytes(release.inventory(release.api_reference.SDK_HEADER))
             launcher = release.HELP_LAUNCHER
             demo_files['web/api-reference/' + launcher] = (release.api_reference.TEMPLATES / launcher).read_bytes()
             files = {entry.filename for entry in bundle.infolist() if not entry.is_dir()}
-            self.assertEqual(files, {'ReaWebAPI.ext'} | demo_files.keys() |
+            self.assertEqual(files, {'ReaWebAPI.ext', 'licenses/quickjs-ng.txt'} | demo_files.keys() |
                              {f'extension/{name}' for _, name in release.native_files()})
             self.assertEqual({name for name in files if '/' not in name}, {'ReaWebAPI.ext'})
             for name, data in demo_files.items():
@@ -118,7 +119,7 @@ class ReleaseTests(unittest.TestCase):
         descriptor = release.descriptor(self.version, demo)
         self.assertNotIn('web/.config', descriptor)
         self.assertNotIn('web/assets/', descriptor)
-        self.assertEqual(descriptor.count('[script nomain]'), 6)
+        self.assertEqual(descriptor.count('[script nomain]'), 7)
         self.assertEqual(descriptor.count('[script main]'), 2)
     def test_missing_demo_launcher_blocks_descriptor(self):
         demo = self.directory / 'demo'

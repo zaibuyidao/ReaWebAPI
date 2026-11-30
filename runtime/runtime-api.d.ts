@@ -198,7 +198,7 @@ interface ReaWebLogEntry {
 }
 interface ReaWebCleanupEvent { reason: 'close' | 'reload' | 'unload'; timeoutMs: number; }
 type ReaWebRuntimeNamespace = 'window' | 'theme' | 'dialog' | 'events' | 'lifecycle' | 'debug' | 'fs' | 'audio'
-  | 'clipboard' | 'dragDrop' | 'app' | 'system' | 'transaction' | 'host' | 'stream' | 'realtime' | 'video';
+  | 'clipboard' | 'dragDrop' | 'app' | 'system' | 'transaction' | 'host' | 'stream' | 'realtime' | 'video' | 'native';
 interface ReaWebRuntimeCapabilities {
   contract: 2; namespaces: ReaWebRuntimeNamespace[]; cleanupTimeoutMs: number;
   /** JSFX-specific service protocol, when the optional module is registered. */
@@ -264,6 +264,7 @@ interface ReaWebDevToolsState {
   lastError?: string;
 }
 interface ReaWebDiagnostics {
+  nativeBridge?: { requests: number; responses: number; calls: number; queueMs: number; mainMs: number; initMs: number };
   system: { processCpuSeconds: number; logicalProcessors: number };
   streams: { allocatedBytes: number; consumers: number; streams: { name: string; published: number; dropped: number }[]; transport?: { connections: number; handshakeFailures: number; expiredTickets: number; lastHandshakeError: string } };
   audioCapture: { callbacks: number; users: number; sampleRate: number; published: number; dropped: number; unavailable: number; blockFrames: number; channels: number; bufferAvailable: boolean }[];
@@ -334,7 +335,34 @@ interface ReaWebTrackRef {
 }
 type ReaWebFxTarget = ({chain: 'take'; take: string} | {chain?: 'main' | 'input' | 'monitoring'; take?: never}) & {track: string; fx: string};
 type ReaWebFxRef = Readonly<ReaWebFxTarget & {projectEpoch: number; chain: 'main' | 'input' | 'monitoring' | 'take'}>;
+interface ReaWebNativeDescription {
+  name: string;
+  available: boolean;
+  runAvailable: boolean;
+  reason: string | null;
+  constraint?: string;
+  extraGrant?: number;
+  hostInteraction?: boolean;
+  sdkLine?: number;
+  returnEncoding?: string;
+  exclusionCode?: string;
+  exclusionDetail?: string;
+  signature?: string;
+  returnType?: string;
+  parameters?: { name: string; type: string; direction: 'in' | 'out' | 'inout'; capacity?: string; fixedCapacity?: number; bounds?: [number, number]; values?: (string | number)[]; encoding?: string; constant?: boolean; nullOnly?: boolean }[];
+  write?: boolean;
+  writeWhen?: number;
+  ranges?: Record<string, [number, number]>;
+}
+
 interface ReaWebAPI {
+  readonly native: {
+    read<T = unknown>(handle: {handle: string}): Promise<T>;
+    release(handle: {handle: string}): Promise<null>;
+    has(name: string): Promise<boolean>;
+    describe(name: string): Promise<ReaWebNativeDescription>;
+    run<T = unknown>(source: string, input?: unknown): Promise<T>;
+  };
   readonly video: {
     getSourceInfo(): Promise<ReaWebVideoSourceInfo>;
     getCapabilities(): Promise<ReaWebVideoCapabilities>;

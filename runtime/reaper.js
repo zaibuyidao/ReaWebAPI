@@ -2,6 +2,7 @@
   'use strict';
   if (window !== window.top || window.reaper) return;
   const pending = new Map();
+  const nativeMetrics = { requests: 0, responses: 0, calls: 0, queueMs: 0, mainMs: 0, initMs: 0 };
   const subscriptions = new Map();
   const serviceSubscriptions = new Map();
   const streamConsumers = new Set();
@@ -24,7 +25,7 @@
   let cleanupToken = null;
   const documentId = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join('-');
   let sequence = 0, eventSequence = 0, frameSequence = 0, projectEpoch = 0, waiting = 0, closed = false;
-  const post = window.chrome?.webview
+  const post = typeof reawebPostMessage === 'function' ? reawebPostMessage : window.chrome?.webview
     ? message => window.chrome.webview.postMessage(message)
     : window.webkit?.messageHandlers?.reaweb
       ? message => window.webkit.messageHandlers.reaweb.postMessage(message)
@@ -198,7 +199,8 @@
         if (message.sequence <= eventSequence) return;
         eventSequence = message.sequence;
       }
-      if (message.event === 'projectchange' || message.event === 'project-changed') projectEpoch = message.data.projectEpoch;
+      if (message.event === 'projectchange' || message.event === 'project-changed')
+        projectEpoch = Math.max(projectEpoch, message.data.projectEpoch);
       const entry = subscriptions.get(message.event);
       if (entry) {
         if (!discreteEvents.has(message.event)) entry.last = message.data;
@@ -208,13 +210,19 @@
     }
     const item = pending.get(message?.id);
     if (!item) return;
+    if (item.native) {
+      ++nativeMetrics.responses;
+      for (const key of ['calls', 'queueMs', 'mainMs', 'initMs']) nativeMetrics[key] += message.nativeMetrics?.[key] || 0;
+    }
     // Native dialogs and renders can legitimately outlive the queue timeout.
     if (message.started === true) { clearTimeout(item.timer); item.timer = null; return; }
     pending.delete(message.id);
     clearTimeout(item.timer);
+    if (item.native && Number.isSafeInteger(message.projectEpoch))
+      projectEpoch = Math.max(projectEpoch, message.projectEpoch);
     if (message.error) {
       if (message.error.code === 'PROJECT_CHANGED' && message.error.details?.projectEpoch)
-        projectEpoch = message.error.details.projectEpoch;
+        projectEpoch = Math.max(projectEpoch, message.error.details.projectEpoch);
       item.reject(failure(message.error.code, message.error.message, message.error.details));
     } else item.resolve(item.service ? message.result : decodeValue(message.result));
   };
@@ -229,14 +237,16 @@
       if (diagnosticEnabled) { ++health.timeouts; timeoutMethod = method; }
       reject(failure('TIMEOUT', `${method} timed out; check the tool state before repeating a write`));
     }, 30000);
-    const item = { resolve, reject, timer, service: method === 'ReaWeb_ServiceInvoke' };
+    const item = { resolve, reject, timer, native: method === 'ReaWeb_Native', service: method === 'ReaWeb_ServiceInvoke' || method === 'ReaWeb_Native' };
     if (diagnosticEnabled) { item.method = method; item.at = Date.now(); }
     pending.set(id, item);
     try {
       const message = JSON.stringify({ id, document: documentId, project, expiresAt: Date.now() + 25000, method, args,
+        ...(method === 'ReaWeb_Native' && typeof reawebNativeKey === 'string' ? { nativeKey: reawebNativeKey } : {}),
         ...(method === '__reawebHello' ? { browser: initialBrowser } : {}) }, encodeValue);
       if (new TextEncoder().encode(message).length > 64 * 1024 * 1024) throw failure('MESSAGE_LIMIT', 'Bridge message exceeds 64 MiB');
       post(message);
+      if (item.native) ++nativeMetrics.requests;
     } catch (error) {
       if (diagnosticEnabled) ++health.sendFailures;
       clearTimeout(timer);
@@ -1184,6 +1194,48 @@
     getCapabilities: async () => { await ready; await probeBrowser(); return call('ReaWeb_GetCapabilities', []); }, openExternal: host('ReaWeb_OpenExternal'),
     getPlatform: host('ReaWeb_GetPlatform'), getArchitecture: host('ReaWeb_GetArchitecture'), revealInFileManager: host('ReaWeb_RevealPath')
   });
+  function nativeData(value, path = new Set(), budget = { bytes: 262144 }) {
+    const fail = () => { throw failure('NATIVE_DATA', 'Expected bounded JSON data'); };
+    if (--budget.bytes < 0 || path.size > 32) fail();
+    if (value === null || typeof value === 'boolean') return value;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) fail();
+      return value;
+    }
+    if (typeof value === 'string') {
+      if (value.length > budget.bytes || (budget.bytes -= new TextEncoder().encode(value).length) < 0) fail();
+      return value;
+    }
+    if (typeof value !== 'object' || path.has(value)) fail();
+    const array = Array.isArray(value);
+    const proto = Object.getPrototypeOf(value);
+    if (!array && proto !== null && proto !== Object.prototype) fail();
+    path.add(value);
+    const result = array ? [] : Object.create(null);
+    const keys = Reflect.ownKeys(value);
+    if (array && keys.length !== value.length + 1) fail();
+    for (const key of keys) {
+      if (array && key === 'length') continue;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (typeof key !== 'string' || !desc.enumerable || !('value' in desc) ||
+          (array && key !== String(result.length))) fail();
+      budget.bytes -= key.length;
+      result[key] = nativeData(desc.value, path, budget);
+    }
+    path.delete(value);
+    return result;
+  }
+  api.native = Object.freeze({
+    read: handle => call('ReaWeb_Native', ['call', 'read', nativeData([handle])], projectEpoch || undefined),
+    release: handle => call('ReaWeb_Native', ['call', 'release', nativeData([handle])], projectEpoch || undefined),
+    has: name => call('ReaWeb_Native', ['has', name], projectEpoch || undefined),
+    describe: name => call('ReaWeb_Native', ['describe', name], projectEpoch || undefined),
+    run: async (source, input) => {
+      if (typeof source !== 'string' || source.length > 32768 || new TextEncoder().encode(source).length > 32768)
+        throw failure('INVALID_ARGUMENT', 'Expected a JavaScript function body of at most 32 KiB');
+      return call('ReaWeb_Native', ['run', source, nativeData(input === undefined ? null : input)], projectEpoch || undefined);
+    }
+  });
   api.transaction = Object.freeze({
     beginUndo: host('ReaWeb_BeginUndo'), endUndo: host('ReaWeb_EndUndo'), withUndo
   });
@@ -1243,7 +1295,7 @@
     log: (...values) => log('info', values),
     warn: (...values) => log('warn', values), error: (...values) => log('error', values),
     inspect: value => log('debug', [value]), getLogs: () => call('ReaWeb_GetLogs', []),
-    getDiagnostics: async () => { await ready; await probeBrowser(); return call('ReaWeb_GetDiagnostics', []); }, openDevTools: host('ReaWeb_DevTools')
+    getDiagnostics: async () => { await ready; await probeBrowser(); return { ...await call('ReaWeb_GetDiagnostics', []), nativeBridge: { ...nativeMetrics } }; }, openDevTools: host('ReaWeb_DevTools')
 
   });
   window.addEventListener('error', event => {

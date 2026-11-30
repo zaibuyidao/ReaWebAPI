@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selected track FX</title>
+<form id="filter">
+  <label>Minimum linear track volume <input name="volume" type="number" min="0" max="16" step="any" value="0.5" required></label>
+  <button>Read selected tracks</button>
+</form>
+<pre id="result" aria-live="polite"></pre>
+<script type="module">
+const list = `
+  const tracks = [];
+  const count = CountSelectedTracks(0);
+  for (let i = 0; i < count; ++i) {
+    const track = GetSelectedTrack(0, i);
+    const volume = GetMediaTrackInfo_Value(track, "D_VOL");
+    if (volume < input.threshold) continue;
+    const fx = [];
+    const n = TrackFX_GetCount(track);
+    for (let j = 0; j < n; ++j) fx.push(TrackFX_GetEnabled(track, j));
+    tracks.push({ volume, fx });
+  }
+  return { count, tracks };
+`;
+const form = document.querySelector("#filter");
+const result = document.querySelector("#result");
+async function refresh() {
+  const threshold = form.elements.volume.valueAsNumber;
+  try { result.textContent = JSON.stringify(await reaper.native.run(list, {threshold}), null, 2); }
+  catch (error) { result.textContent = error.code + " · " + error.message; }
+}
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  refresh();
+});
+refresh();
+</script>

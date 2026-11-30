@@ -1,14 +1,21 @@
 #include "runtime/runtime.hpp"
+class ReaProject;
 
 namespace reaweb {
-void Runtime::finish_undo() {
+void Runtime::finish_undo(int flags) {
   if (!undo_owner_) return;
   const auto project = undo_project_;
   const auto label = undo_label_;
   undo_owner_ = 0; undo_project_ = nullptr; undo_token_.clear(); undo_label_.clear();
+  native_bridge_.undo_finished();
   using Validate = bool (*)(void*, void*, const char*);
   auto validate = host_.native_function ? reinterpret_cast<Validate>(host_.native_function("ValidatePtr2")) : nullptr;
-  if ((!validate || validate(nullptr, project, "ReaProject*")) && host_.end_undo) host_.end_undo(project, label);
+  if (!validate || validate(nullptr, project, "ReaProject*")) {
+    using End = void (*)(ReaProject*, const char*, int);
+    auto end = flags != -1 && host_.native_function ? reinterpret_cast<End>(host_.native_function("Undo_EndBlock2")) : nullptr;
+    if (end) end(static_cast<ReaProject*>(project),label.c_str(),flags);
+    else if (host_.end_undo) host_.end_undo(project,label);
+  }
   if (host_.update_arrange) host_.update_arrange();
 }
 

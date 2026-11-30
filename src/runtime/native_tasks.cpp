@@ -90,6 +90,15 @@ void NativeTasks::cancel_window(int window) {
 void NativeTasks::cancel_owner(uint64_t owner) {
   for (auto it = timers_.begin(); it != timers_.end();) if (it->second.owner == owner) it = timers_.erase(it); else ++it;
 }
+bool NativeTasks::submit_file(std::function<void()> work) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || file_jobs_.size()>=16) return false;
+    file_jobs_.push_back(std::move(work));
+  }
+  wake_.notify_one();
+  return true;
+}
 std::vector<NativeTasks::Event> NativeTasks::tick(Clock::time_point deadline) {
   std::vector<Event> output;
   std::vector<uint64_t> due; const auto now = Clock::now();
@@ -112,9 +121,15 @@ std::vector<NativeTasks::Event> NativeTasks::tick(Clock::time_point deadline) {
 void NativeTasks::run() {
   std::unique_lock<std::mutex> lock(mutex_);
   while (!stopping_) {
+    std::function<void()> file;
+    if (!file_jobs_.empty()) {
+      file=std::move(file_jobs_.front());
+      file_jobs_.pop_front();
+    }
     std::vector<std::shared_ptr<Watch>> watches;
     for (const auto& item : watches_) watches.push_back(item.second);
     lock.unlock();
+    if (file) {try {file();} catch (...) {}}
     for (const auto& watch : watches) {
       std::vector<Json> changes;
       try {
@@ -159,7 +174,8 @@ void NativeTasks::run() {
       }
       lock.unlock();
     }
-    lock.lock(); wake_.wait_for(lock, std::chrono::milliseconds(250));
+    lock.lock();
+    if (file_jobs_.empty() && !stopping_) wake_.wait_for(lock,std::chrono::milliseconds(250));
   }
 }
 }

@@ -14,6 +14,7 @@ import zipfile
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import api_reference
+from tools.native_registry import inventory, manifest_bytes
 from tools.clean_retired_mirror import RETIRED
 from tools.package_sdk import build_sdk
 from tools.version import source_version
@@ -82,8 +83,10 @@ def demo_entries(directory):
 HELP_LAUNCHER = 'ReaWebAPI - API Reference.lua'
 
 
-def web_entries(demo_directory, reference):
+def web_entries(demo_directory, reference, sdk_manifest=None):
     files = {path.name: path.read_bytes() for path in demo_entries(demo_directory)}
+    files['api-reference/native-api.json'] = (manifest_bytes(inventory(api_reference.SDK_HEADER))
+                                              if sdk_manifest is None else sdk_manifest)
     files['api-reference/' + HELP_LAUNCHER] = (api_reference.TEMPLATES / HELP_LAUNCHER).read_bytes()
     files['api-reference/' + api_reference.NAME] = reference
     return files
@@ -93,7 +96,7 @@ def descriptor(version, demo_directory=None, entries=None):
     if demo_directory is None:
         demo_directory = Path(__file__).resolve().parents[1] / 'examples/main-demo'
     if entries is None:
-        entries = web_entries(demo_directory, b"")
+        entries = web_entries(demo_directory, b"", b"")
     lines = ['@description ReaWebAPI: Web Runtime for REAPER', f'@version {version}', '@author zaibuyidao',
              '@link https://github.com/zaibuyidao/ReaWebAPI', '@provides']
     for platform, name in native_files():
@@ -108,6 +111,24 @@ def descriptor(version, demo_directory=None, entries=None):
     changes = re.split(r'^## (?:更新|简体中文)\s*$', version_notes(version), maxsplit=1, flags=re.MULTILINE)[0]
     lines += ['@changelog'] + ['  ' + line for line in re.findall(r'^- (.+)$', changes, re.MULTILINE)]
     return '\n'.join(lines) + '\n'
+
+
+def build_reapack(directory, version, reference):
+    reapack = directory / f'ReaWebAPI-ReaPack-v{version}.zip'
+    with zipfile.ZipFile(reapack, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+        archive.write(api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt', 'licenses/quickjs-ng.txt')
+        entries = web_entries(api_reference.ROOT / 'examples/main-demo', reference)
+        archive.writestr('ReaWebAPI.ext', descriptor(version, entries=entries).encode('utf-8'))
+        for name, contents in entries.items():
+            archive.writestr('web/' + name, contents)
+        for _, name in native_files():
+            # Preserve executable permission even when Actions normalized downloaded files to 0644.
+            info = zipfile.ZipInfo(f'extension/{name}')
+            info.create_system = 3
+            info.external_attr = 0o100755 << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, (directory / Path(name).name).read_bytes())
+    return reapack
 
 
 def assemble(directory, version, revision, reference=None):
@@ -137,19 +158,7 @@ def assemble(directory, version, revision, reference=None):
                     raise ValueError(f'Missing or mismatched native asset: {name}')
                 assets.append(file)
         assets.append(bundle)
-    reapack = directory / f'ReaWebAPI-ReaPack-v{version}.zip'
-    with zipfile.ZipFile(reapack, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        entries = web_entries(api_reference.ROOT / 'examples/main-demo', reference)
-        archive.writestr('ReaWebAPI.ext', descriptor(version, entries=entries).encode('utf-8'))
-        for name, contents in entries.items():
-            archive.writestr('web/' + name, contents)
-        for _, name in native_files():
-            # Preserve executable permission even when Actions normalized downloaded files to 0644.
-            info = zipfile.ZipInfo(f'extension/{name}')
-            info.create_system = 3
-            info.external_attr = 0o100755 << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, (directory / Path(name).name).read_bytes())
+    reapack = build_reapack(directory, version, reference)
     assets += [reapack, build_sdk(directory, version, revision, reference=reference)]
     checksums = directory / 'SHA256SUMS.txt'
     checksums.write_text(''.join(f'{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n'

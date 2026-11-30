@@ -2029,6 +2029,43 @@ int main() {
       for (const auto* event : {"webview.create.begin", "webview.create.end", "webview.load.end", "lua.channel.begin",
           "javascript.log", "webview.load.fail", "instance.unbind", "webview.release.end"}) CHECK(events.count(event));
     }
+    {
+      Runtime runtime(host, root, [](const std::string&) {});
+      runtime.grant_native(entry.u8string(), 5);
+      const int id = runtime.open(entry.u8string());
+      auto window = windows.back().lock();
+      auto hello = result(runtime, *window, window->send("__reawebHello", {1}));
+      auto epoch = hello.at("result").at("projectEpoch");
+      const std::string prefix = "const reawebNativeKey = \"";
+      const auto start = window->options.script.find(prefix);
+      CHECK(start != std::string::npos);
+      const auto key = window->options.script.substr(start + prefix.size(), 64);
+      const auto submit = [&](Json args, const std::string& credential) {
+        const int seq = ++window->sequence;
+        window->options.on_message(Json{{"id", seq}, {"method", "ReaWeb_Native"}, {"document", window->document},
+          {"project", epoch}, {"nativeKey", credential}, {"args", std::move(args)}}.dump());
+        return seq;
+      };
+      Json run{"run", "return input", 42};
+      CHECK(result(runtime, *window, submit(run, ""))["error"]["code"] == "PERMISSION_DENIED");
+      CHECK(result(runtime, *window, submit(run, key))["result"] == 42);
+      runtime.grant_native(entry.u8string(), 1);
+      CHECK(result(runtime, *window, submit(run, key))["error"]["code"] == "PERMISSION_DENIED");
+      runtime.grant_native(entry.u8string(), 5);
+      auto first = submit(run, key);
+      auto second = submit(run, key);
+      CHECK(result(runtime, *window, first)["result"] == 42);
+      CHECK(result(runtime, *window, second)["result"] == 42);
+      auto pending = submit(run, key);
+      runtime.grant_native(entry.u8string(), 0);
+      CHECK(result(runtime, *window, pending)["error"]["code"] == "PERMISSION_DENIED");
+      runtime.grant_native(entry.u8string(), 5);
+      CHECK(result(runtime, *window, submit(run, key))["result"] == 42);
+      const auto closing = submit(run, key);
+      runtime.close(id);
+      runtime.tick();
+      CHECK(window->response(closing).is_null());
+    }
     test_bridge_health(root, entry);
     fs::remove_all(root);
     std::cout << "Runtime: handshake, worker dispatch, project/reload isolation, subscriptions, keyboard capture, queue limits and persistent docking passed\n";

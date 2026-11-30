@@ -94,7 +94,7 @@ Bridge::Bridge(Host& host, Controls controls)
     return Json{{"version", REAWEB_VERSION}, {"protocol", 1}, {"methods", names}, {"projectScope", "all"},
       {"events", runtime_events()},
       {"runtime", {{"contract", 2}, {"namespaces", {"window", "theme", "dialog", "events", "lifecycle", "debug", "fs", "audio",
-                                                  "clipboard", "dragDrop", "app", "system", "transaction", "host", "stream", "realtime", "video"}},
+                                                  "clipboard", "dragDrop", "app", "system", "transaction", "host", "stream", "realtime", "video", "native"}},
         {"host", {{"maxMessageBytes", host_message_limit}, {"maxPendingMessages", host_queue_limit}, {"maxQueuedBytes", host_queue_bytes},
           {"serviceABI", 1}, {"serviceTimeoutMs", 30000}, {"builtinServices", {"runtime"}}}},
         {"window", {{"hiddenStart", true}}},
@@ -181,6 +181,8 @@ Json parse_request(const std::string& message) {
     if (!request.contains("method") || !request["method"].is_string() ||
         !request.contains("args") || !request["args"].is_array())
       throw Error("INVALID_REQUEST", "Expected method and args");
+    if (request["method"] == "ReaWeb_Native" && message.size() > 2 * 1024 * 1024)
+      throw Error("NATIVE_DATA_LIMIT", "Native request exceeds the wire size limit");
     return request;
 }
 Json error_response(const Json& request, const std::string& code, const std::string& message, Json details) {

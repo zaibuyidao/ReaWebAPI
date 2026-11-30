@@ -21,6 +21,7 @@ void Runtime::observe(Clock::time_point deadline) {
     project_ = project;
     host_generation_ = generation;
     ++project_epoch_;
+    native_bridge_.project_changed(*this);
     project_changes_ = -1;
     selection_index_ = 0; selection_count_ = -1; last_selection_hash_ = 0;
     selection_event_ = nullptr;

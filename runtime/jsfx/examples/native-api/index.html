@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native FX Inspector</title>
+<button id="read">Read first selected track</button>
+<button id="toggle">Toggle its first FX</button>
+<pre id="state" aria-live="polite"></pre>
+<script type="module">
+import { connectJSFX } from './jsfx-webui.mjs';
+const inspect = `
+  const projectTracks = CountTracks(0);
+  if (!CountSelectedTracks(0)) return {projectTracks, fx: []};
+  const track = GetSelectedTrack(0, 0);
+  const count = TrackFX_GetCount(track);
+  if (input.toggle && count) TrackFX_SetEnabled(track, 0, !TrackFX_GetEnabled(track, 0));
+  const fx = [];
+  for (let i = 0; i < count; i++) {
+    const name = TrackFX_GetFXName(track, i, null, 512).out.bufOut;
+    fx.push({name, enabled: TrackFX_GetEnabled(track, i)});
+  }
+  return {projectTracks, fx};
+`;
+const state = document.querySelector('#state');
+async function show(read) {
+  try { state.textContent = JSON.stringify(await read(), null, 2); }
+  catch (error) { state.textContent = error.code + ' · ' + error.message; }
+}
+await connectJSFX();
+document.querySelector('#read').onclick = () => show(() => reaper.native.run(inspect, {toggle: false}));
+document.querySelector('#toggle').onclick = () => show(() => reaper.native.run(inspect, {toggle: true}));
+show(async () => ({projectTracks: await reaper.native.run('return CountTracks(0);')}));
+</script>

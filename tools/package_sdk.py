@@ -12,6 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.clean_retired_mirror import clean_stage
 from tools import api_reference
+from tools.native_registry import inventory, manifest_bytes
 from tools.version import source_version
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +35,7 @@ def payload(root, version, revision, reference=None):
     paths['ReaWebAPI/docs/jsfx-webui.zh-CN.md'] = root / 'docs/jsfx-webui.zh-CN.md'
     paths['ReaWebAPI/docs/jsfx-native-channel.zh-CN.md'] = root / 'docs/jsfx-native-channel.zh-CN.md'
     paths['ReaWebAPI/SDK/jsfx/reaweb_jsfx.inc'] = root / 'runtime/jsfx/reaweb_jsfx.inc'
-    for demo in ('analyzer', 'curve', 'resource'):
+    for demo in ('analyzer', 'curve', 'resource', 'native-api'):
         directory = root / 'runtime/jsfx/examples' / demo
         for path in directory.iterdir():
             if path.is_file():
@@ -44,10 +45,12 @@ def payload(root, version, revision, reference=None):
         paths[f'ReaWebAPI/SDK/jsfx/examples/{demo}/reaweb_jsfx.inc'] = root / 'runtime/jsfx/reaweb_jsfx.inc'
     paths['ReaWebAPI/SDK/tools/validate_app.py'] = root / 'tools/validate_app.py'
     paths['ReaWebAPI/docs/browser-media.md'] = root / 'docs/browser-media.md'
-    for name in ('file-export.md', 'file-export.zh-CN.md'):
+    for path in (root / 'examples/integrations/native-api').iterdir():
+        if path.is_file(): paths[f'ReaWebAPI/SDK/native-api/{path.name}'] = path
+    for name in ('file-export.md', 'file-export.zh-CN.md', 'native-api.md', 'native-api.zh-CN.md'):
         paths[f'ReaWebAPI/docs/{name}'] = root / 'docs' / name
     paths['ReaWebAPI/SDK/native/reaweb_service.h'] = root / 'src/public/reaweb_service.h'
-    for name in ('reaweb_stream.h', 'reaweb_tasks.h'):
+    for name in ('reaweb_stream.h', 'reaweb_tasks.h', 'reaweb_pcm_sink.h', 'reaweb_pcm_source.h', 'reaweb_midi_endpoint.h'):
         paths[f'ReaWebAPI/SDK/native/{name}'] = root / 'src/public' / name
     paths['ReaWebAPI/SDK/native/stream_extension.cpp'] = root / 'tests/native_stream_extension.cpp'
     for name in ('native-streams.md', 'native-streams.zh-CN.md'):
@@ -100,7 +103,7 @@ def payload(root, version, revision, reference=None):
     installed_paths = {}
     for name, path in paths.items():
         installed_paths.setdefault(path.resolve(), name)
-    files = {}
+    files = {"ReaWebAPI/native-api.json": manifest_bytes(inventory(api_reference.SDK_HEADER))}
     for name, path in paths.items():
         content = path.read_bytes()
         if path.suffix == '.md':

@@ -56,12 +56,14 @@ def run(helper):
         try:
             until(lambda: any(e['op'] == 'ready' for e in events))
             url = f'http://127.0.0.1:{server.server_port}/index.html'
-            for window, uri in enumerate((entry.as_uri(), url, url + '?dev=1'), 1):
+            app_origin = 'reaweb://navigation-test'
+            for window, uri in enumerate((entry.as_uri(), url, url + '?dev=1', app_origin + '/index.html'), 1):
                 script = '''window.retained=42;window.warnings=[];
                     console.warn=text=>warnings.push(text);
-                    window.report=()=>webkit.messageHandlers.reaweb.postMessage(JSON.stringify({url:location.href,retained,warnings}));
+                    window.report=()=>reawebPostMessage(JSON.stringify({url:location.href,retained,warnings}));
                     addEventListener('DOMContentLoaded',report);'''
-                send(id=window, op='open', uri=uri, script=script, lifecycleReload=True)
+                options = dict(appOrigin=app_origin, resourceRoot=str(root)) if uri.startswith(app_origin) else {}
+                send(id=window, op='open', uri=uri, script=script, lifecycleReload=True, **options)
                 reports = lambda: [e['message'] for e in events if e.get('id') == window and e['op'] == 'message']
                 until(lambda: reports())
                 navigations = sum(e['op'] == 'navigating' for e in events)

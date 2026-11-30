@@ -1,6 +1,7 @@
 #include <reaper_plugin.h>
 #include "plugin/preferences.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/native_api.hpp"
 #include "core/file_time.hpp"
 #include <cstring>
 #include <atomic>
@@ -85,6 +86,9 @@ int ReaWeb_Open(const char* path, const char* instance_key, const char* name, co
 }
 int ReaWeb_OpenEx(const char* path, const char* options_json) {
   return guarded([&] { return runtime->open_ex(path ? path : "", options_json ? options_json : ""); }, 0);
+}
+bool ReaWeb_GrantNative(const char* path, int access) {
+  return guarded([&] { return runtime->grant_native(path ? path : "", access); }, false);
 }
 bool ReaWeb_SetShortcutRouting(int id, bool enabled) {
   return guarded([&] { return runtime->set_shortcut_routing(id, enabled); }, false);
@@ -256,6 +260,10 @@ accelerator_register_t webview_keys{[](MSG* message, accelerator_register_t*) ->
 #endif
 }, true, nullptr};
 #endif
+void* grant_native_vararg(void** args, int count) {
+  return reinterpret_cast<void*>(static_cast<intptr_t>(count == 2 && ReaWeb_GrantNative(
+    static_cast<const char*>(args[0]), static_cast<int>(reinterpret_cast<intptr_t>(args[1])))));
+}
 void* shortcut_vararg(void** args, int count) {
   return reinterpret_cast<void*>(static_cast<intptr_t>(count >= 2 && ReaWeb_SetShortcutRouting(
     static_cast<int>(reinterpret_cast<intptr_t>(args[0])), args[1] != nullptr)));
@@ -322,6 +330,48 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     auto prevent_refresh = load<void (*)(int)>(rec, "PreventUIRefresh");
     Host host;
     host.native_function = rec->GetFunc;
+    host.create_popup=[]() -> void* { return CreatePopupMenu(); };
+    host.destroy_popup=[](void* menu) { DestroyMenu(static_cast<HMENU>(menu)); };
+    host.own_encoder_dialog = [](void* ptr,std::function<Json()>& read,std::function<void()>& close) {
+      auto window=static_cast<HWND>(ptr);
+      auto token=std::make_shared<char>(0);
+#ifdef _WIN32
+      constexpr auto owner=TEXT("ReaWebAPI.EncoderDialog");
+#else
+      constexpr auto owner="ReaWebAPI.EncoderDialog";
+#endif
+      auto live=[token,window,owner]{return IsWindow(window) && GetProp(window,owner)==token.get();};
+      if (!SetProp(window,owner,token.get())) { DestroyWindow(window); throw Error("WINDOW_UNAVAILABLE","Cannot bind encoder window"); }
+      close=[live,window,owner]{ if (live()) {RemoveProp(window,owner); DestroyWindow(window);} };
+      read=[live,window]() -> Json {
+        if (!live()) throw Error("INVALID_HANDLE","Encoder window closed");
+        int size=0;
+        SendMessage(window,WM_USER+1024,reinterpret_cast<WPARAM>(&size),0);
+        if (size<=0 || size>8192) throw Error("NATIVE_BUFFER_SIZE","Invalid encoder configuration size");
+        std::array<unsigned char,8192> buffer{};
+        SendMessage(window,WM_USER+1024,0,reinterpret_cast<LPARAM>(buffer.data()));
+        return std::vector<unsigned char>(buffer.begin(),buffer.begin()+size);
+      };
+      ShowWindow(window,SW_SHOW);
+    };
+    host.native_font = [](const std::string& family,int height,int weight,bool italic) -> void* {
+#ifdef _WIN32
+      LOGFONTW font{};
+      if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,family.c_str(),-1,font.lfFaceName,LF_FACESIZE)) return nullptr;
+#else
+      LOGFONT font{};
+      if (family.size()>=sizeof(font.lfFaceName)) return nullptr;
+      std::memcpy(font.lfFaceName,family.c_str(),family.size()+1);
+#endif
+      font.lfHeight=-height;
+      font.lfWeight=weight;
+      font.lfItalic=italic;
+#ifdef _WIN32
+      return CreateFontIndirectW(&font);
+#else
+      return CreateFontIndirect(&font);
+#endif
+    };
     host.current_project = [enum_projects] { return enum_projects(-1, nullptr, 0); };
     host.count_selected_tracks = [count_selected](void* p) { return count_selected(static_cast<ReaProject*>(p)); };
     host.get_selected_track = [get_selected](void* p, int i) { return get_selected(static_cast<ReaProject*>(p), i); };
@@ -553,13 +603,31 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     for (const auto& api : stream_api) add_registration(std::string("API_ReaWeb_") + api.first, api.second);
     add_registration("API_ReaWeb_CreateTimer", reinterpret_cast<void*>(ReaWeb_CreateTimer));
     add_registration("API_ReaWeb_CancelTimer", reinterpret_cast<void*>(ReaWeb_CancelTimer));
+    add_registration("API_ReaWeb_DeclareSinkTrackHint", reinterpret_cast<void*>(reaweb::declare_sink_track_hint));
+    add_registration("API_ReaWeb_DeclareSourceItemContext", reinterpret_cast<void*>(reaweb::declare_source_item_context));
+    reaweb::init_managed_midi_endpoints(reinterpret_cast<bool(*)(int,char*,int)>(rec->GetFunc("GetMIDIOutputNameNoAlias")));
+    add_registration("API_ReaWeb_SetManagedMidiEndpoint", reinterpret_cast<void*>(reaweb::set_managed_midi_endpoint));
+    add_registration("API_ReaWeb_SetManagedMidiEndpointBatch", reinterpret_cast<void*>(reaweb::set_managed_midi_endpoint_batch));
+    add_registration("API_ReaWeb_ReplaceManagedMidiEndpointBatch", reinterpret_cast<void*>(reaweb::replace_managed_midi_endpoint_batch));
+    add_registration("API_ReaWeb_ApplyManagedMidiEndpointTopology", reinterpret_cast<void*>(reaweb::apply_managed_midi_endpoint_topology));
+    add_registration("API_ReaWeb_PrepareManagedMidiEndpointTopology", reinterpret_cast<void*>(reaweb::prepare_managed_midi_endpoint_topology));
+    add_registration("API_ReaWeb_ConfirmManagedMidiEndpointTopology", reinterpret_cast<void*>(reaweb::confirm_managed_midi_endpoint_topology));
+    add_registration("API_ReaWeb_FinishManagedMidiEndpointTopology", reinterpret_cast<void*>(reaweb::finish_managed_midi_endpoint_topology));
+    add_registration("API_ReaWeb_SetManagedMidiEndpointInstance", reinterpret_cast<void*>(reaweb::set_managed_midi_endpoint_instance));
+    add_registration("API_ReaWeb_PrepareManagedMidiEndpointTopologyForInstance", reinterpret_cast<void*>(reaweb::prepare_managed_midi_endpoint_topology_for_instance));
+    add_registration("API_ReaWeb_ReplaceManagedMidiEndpointBatchForInstance", reinterpret_cast<void*>(reaweb::replace_managed_midi_endpoint_batch_for_instance));
+    add_registration("API_ReaWeb_ApplyManagedMidiEndpointTopologyForInstance", reinterpret_cast<void*>(reaweb::apply_managed_midi_endpoint_topology_for_instance));
+    add_registration("API_ReaWeb_DeclareSourceSlices", reinterpret_cast<void*>(reaweb::declare_source_slices));
+    add_registration("API_ReaWeb_DeclareSourceMidiPreview", reinterpret_cast<void*>(reaweb::declare_source_midi_preview));
     // ReaScript marshals optional bool* inputs; const bool* is treated as an opaque pointer.
     add_api("ReaWeb_Open", reinterpret_cast<void*>(ReaWeb_Open), reinterpret_cast<void*>(open_vararg),
-      "int\0const char*,const char*,const char*,bool*\0path,instanceKeyInOptional,idInOptional,multipleInOptional\0Open local HTML. Relative paths resolve under resource/Scripts. An instanceKey reuses and focuses its window, optionally scoped by id. Omit the key or set multiple=true to create a new window. Returns a window id, or 0 on failure.\0");
+      "int\0const char*,const char*,const char*,bool*\0path,instanceKeyInOptional,idInOptional,multipleInOptional\0Open local HTML with full Native access by default. Relative paths resolve under resource/Scripts. An instanceKey reuses and focuses its window, optionally scoped by id. Omit the key or set multiple=true to create a new window. Returns a window id, or 0 on failure.\0");
     add_api("ReaWeb_Close", reinterpret_cast<void*>(ReaWeb_Close), reinterpret_cast<void*>(id_vararg<ReaWeb_Close>),
       "bool\0int\0windowId\0Close a ReaWebAPI window.\0");
     add_api("ReaWeb_OpenEx", reinterpret_cast<void*>(ReaWeb_OpenEx), reinterpret_cast<void*>(open_ex_vararg),
       "int\0const char*,const char*\0path,optionsJson\0Open local HTML with JSON options: instanceKey, id, multiple, hidden, frameless, resizable, transparent, layer, mouseMode, mouseRegions. Creation options do not reconfigure reused windows. Returns a window id, or 0 on failure.\0");
+    add_api("ReaWeb_GrantNative", reinterpret_cast<void*>(ReaWeb_GrantNative), reinterpret_cast<void*>(grant_native_vararg),
+      "bool\0const char*,int\0path,access\0Override the default Native access for a local HTML entry until REAPER exits. Access bits: read 1, write 2, run 4, project-state read 8, host UI 16, joystick 32, local media snapshots 64, hardware MIDI notes 128, host actions 256, shared devices and settings 512, project file I/O 1024, shared script and render diagnostics 2048, host file paths and decoders 4096, full MIDI messages 8192, shared extension namespaces and configuration strings 16384. Zero disables Native access. Use 32767 to restore defaults.\0");
     add_api("ReaWeb_SetShortcutRouting", reinterpret_cast<void*>(ReaWeb_SetShortcutRouting), reinterpret_cast<void*>(shortcut_vararg),
       "bool\0int,bool\0windowId,enabled\0Route non-editing keyboard input to REAPER Main shortcuts. Defaults off. Returns the enabled state, false on disable or error.\0");
     add_api("ReaWeb_SetMouseMode", reinterpret_cast<void*>(ReaWeb_SetMouseMode), reinterpret_cast<void*>(mouse_vararg<ReaWeb_SetMouseMode>),
@@ -597,6 +665,11 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     add_registration("accelerator", &webview_keys);
 #endif
     add_registration("projectconfig", &project_events);
+    add_registration("hookcommand", reinterpret_cast<void*>(+[](int command,int) -> bool {
+      if ((command!=40026 && command!=40022) || !runtime) return false;
+      try { return runtime->handle_project_save_action(command); }
+      catch (const std::exception& error) { log_error(error.what()); return true; }
+    }));
     add_registration("csurf_inst", &event_surface);
     add_registration("timer", reinterpret_cast<void*>(timer));
     return 1;

@@ -1,0 +1,650 @@
+"""Semantic constraints that the SDK's C++ types alone cannot express."""
+import re
+
+IDENTITY = {
+    "MediaTrack*": "GetTrackGUID", "MediaItem*": "GetSetMediaItemInfo_String",
+    "MediaItem_Take*": "GetSetMediaItemTakeInfo_String", "TrackEnvelope*": "GetSetEnvelopeInfo_String",
+    "ProjectMarker*": "GetSetRegionOrMarkerInfo_String",
+}
+OWNERS = {"AudioAccessor*": "DestroyAudioAccessor", "LICE_IBitmap*": "LICE__Destroy", "LICE_IFont*": "LICE__DestroyFont",
+          "MIDI_eventlist*": "MIDI_eventlist_Destroy", "PCM_source*": "PCM_Source_Destroy", "joystick_device*": "joystick_destroy"}
+OBJECTS = {*IDENTITY, *OWNERS, "ReaProject*", "KbdSectionInfo*"}
+NUMBERS = {"int", "unsigned int", "double", "float", "bool", "INT64", "LICE_pixel", "char", "UINT"}
+# New signatures in these families require an explicit host or resource contract.
+RESTRICTIONS = [
+    (r"kbd_formatKeyName", "UNBOUNDED_BUFFER", "The writable key-name string has neither a byte capacity nor a documented maximum length."),
+    (r"GetItemEditingTime2", "UNOWNED_EDIT_SOURCE", "which_itemOut returns a transient media source without its owning take or a stable identity across edit gestures."),
+    (r"__mergesort|.*RegHardwareHook|screenset_register.*", "NATIVE_CALLBACK", "Requires a native callback and caller-owned storage that can outlive the call."),
+    (r"ExecProcess|.*OnCommand.*|kbd_(?:OnMainActionEx|OnMidi.*|ProcessActionsMenu|processMidiEventActionEx|RunCommandThroughHooks)|OscLocalMessageToHost|CSurf_OnOscControlMessage2?|AddRemoveReaScript|StuffMIDIMessage|ArmCommand|SetMouseModifier", "ACTION_DISPATCH", "Can execute actions, scripts or external commands outside the document grant."),
+    (r"(?:Main_(?:openProject|SaveProject.*)|InsertMedia(?:Section)?|OpenColorThemeFile|OpenMediaExplorer|file_exists|EnumerateFiles|EnumerateSubdirectories|RecursiveCreateDirectory|RenderFileSection|PCM_Sink_Create.*|PCM_Source_CreateFromFile.*|LICE_LoadPNG|PeakBuild_Create.*|GetSetTrackMIDISupportFile|.*FX_SetPreset|image_resolve_fn|resolve_fn2?|relative_fn|GetPeakFileName.*)", "FILESYSTEM_ACCESS", "Accepts a host filesystem path or changes files outside the document's resource scope."),
+    (r".*StateChunk|GetSet(?:Track|Item|Envelope|Object)State2?|GetSetProjectInfo_String|.*config_var.*|SetRenderLastError", "UNSCOPED_STATE", "Provides unscoped access to serialized state, extension namespaces or host configuration."),
+    (r"Audio_(?:Init|Quit)|midi_(?:init|reinit)|.*SendMIDIMessageToHardware|CreateMIDI(?:Input|Output)|SendLocalOscMessage|CreateLocalOscHandler|DestroyLocalOscHandler|reduce_open_files|update_disk_counters", "DEVICE_OR_PROCESS_STATE", "Operates on process-wide devices, external I/O or host-managed file handles."),
+    (r"Undo_(?:BeginBlock2?|EndBlock2?)|PreventUIRefresh|MIDI_DisableSort", "UNBALANCED_STATE", "Requires a matching host operation across calls, including after cancellation."),
+    (r"(?:Undo_Do(?:Undo|Redo)2|Undo_SetCurPos|SelectProjectInstance|GetCurrentProjectInLoadSave|GetSubProjectFromSource)", "PROJECT_SCOPE", "Can replace the active object graph or access another project outside this epoch."),
+    (r"ShowMessageBox|MB|APITest|GetUser(?:Inputs|FileName.*)|GR_SelectColor|PromptForAction|.*ShortcutDialog|EditTempoTimeSigMarker|ShowPopupMenu|PCM_Sink_ShowConfig|ViewPrefs|ShowActionList", "MODAL_UI", "Enters host UI with an unbounded wait for user input on the main thread."),
+    (r"screenset_unregister(?:ByParam)?", "FOREIGN_REGISTRATION", "Can unregister host screensets owned by another extension."),
+    (r"AddCustomizableMenu|AddExtensionsMainMenu|DuplicateCustomizableMenu|DeleteActionShortcut|ThemeLayout_Set.*|SetThemeColor|Dock_UpdateDockID|ReaScriptError", "APPLICATION_STATE", "Changes host UI configuration or another extension's execution context."),
+    (r"plugin_.*|FreeHeapPtr|realloc_cmd_.*|ValidatePtr2?|projectconfig_var_.*|GetIconThemePointer.*|GetColorThemeStruct|GetIconThemeStruct|GetColorTheme|GetSet(?:MediaItemTake|MediaItem|MediaTrack|TrackSend)Info", "NATIVE_MEMORY", "Exposes native addresses, host memory layouts or caller-supplied storage."),
+    (r"CalcMediaSrcLoudness", "MODAL_RENDER", "Starts a dry-run render and opens the host statistics interface."),
+    (r"CalculateNormalization", "UNBOUNDED_AUDIO_SCAN", "Scans a caller-selected source interval synchronously with no cancellation callback."),
+    (r"SetMediaItemTake_Source", "OWNERSHIP_TRANSFER", "Transfers a possibly shared source into a take. The SDK leaves disposal of its previous source to the caller."),
+    (r"PCM_Source_BuildPeaks", "FILESYSTEM_ACCESS", "Builds peak files and retains intermediate state across multiple calls."),
+    (r"PCM_Sink_GetExtension", "PLUGIN_BINARY_STATE", "Passes an opaque sink-specific configuration blob to a plug-in decoder."),
+]
+TYPE_RISKS = {
+    "void*": "The SDK erases the pointee type and lifetime.",
+    "HWND": "Native windows can be destroyed and recycled outside the document.",
+    "HMENU": "A native menu has an independent UI lifetime.",
+    "KbdSectionInfo*": "An extension may unregister the action section and reuse its address.",
+    "IReaperControlSurface*": "The SDK expects a registered native control-surface instance.",
+    "PCM_source*": "Sources can be shared, replaced, nested or owned by a decoder without a stable SDK identity.",
+    "PCM_sink*": "A sink owns output I/O and requires a native writer and finalization contract.",
+    "LICE_IBitmap*": "Bitmap storage may alias a native surface and the drawing ABI requires trusted dimensions and coordinates.",
+    "LICE_IFont*": "The font interface retains native font and drawing-context resources.",
+    "joystick_device*": "This interface owns a system input device outside the document grant.",
+    "preview_register_t*": "The audio engine retains this structure and its synchronization objects across calls.",
+    "MIDI_eventlist*": "The event list exposes mutable variable-length native records.",
+    "PCM_source_peaktransfer_t*": "The structure embeds caller-owned sample and peak buffers.",
+    "PCM_source_transfer_t*": "The transfer structure embeds audio and MIDI pointers.",
+    "HDC": "The drawing context exposes a native device surface without document ownership.",
+    "HFONT": "A platform font handle can be deleted and reused by its OS owner.",
+    "HINSTANCE": "The module handle designates executable code and its native resource table.",
+    "REAPER_PeakGet_Interface*": "The peak reader retains decoder and disk I/O state and exposes results through native transfer buffers.",
+    "IReaperPitchShift*": "Its virtual methods expose raw writable sample storage and require a native client to commit each block.",
+    "REAPER_Resample_Interface*": "Its virtual interface returns writable sample pointers with a separate commit/resample protocol.",
+    "WDL_VirtualWnd_BGCfg*": "The background descriptor embeds a native bitmap and toolkit-owned layout state.",
+    "INT_PTR": "This integer can also designate a native pointer.",
+    "ISimpleMediaDecoder*": "Requires a caller-supplied native decoder implementation.",
+}
+READ = re.compile(r"(?:Get(?!Set)|Count|Enum|Is|Has|Any|Find|TimeMap|Scale(?:To|From)|(?:Track|Take)FX_(?:Get|Format)|MIDI_(?:Get|Enum|Count)|Envelope_(?:Get|Evaluate|Format)|Master_(?:Get|Normalize)|Undo_(?:Get|Is|Can)|Audio_(?:Is)|CSurf_(?:Get|Num|Track)|(?:DB2SLIDER|SLIDER2DB)|Track_GetPeakInfo|format_|parse|Color(?:To|From)|mk(?:vol|pan)|guidToString|stringToGuid|genGuid|APIExists|TakeIsMIDI|MediaItemDescendsFromTrack|NamedCommandLookup|ReverseNamedCommandLookup|SnapToGrid|time_precise|LocalizeString|Menu_GetHash|ThemeLayout_Get|ResolveWildcards|LICE_(?:ClipLine|CombinePixels)|PCM_Sink_Enum|Resample_Enum|Create(?:Track|Take)AudioAccessor|DestroyAudioAccessor|AudioAccessor)")
+MUTATING_GET = {"GetFXEnvelope", "TakeFX_GetEnvelope", "TrackFX_GetEnvelope", "TrackFX_GetEQ", "TrackFX_GetByName", "Track_GetPeakHoldDB"}
+
+def constrained_contract(e):
+    """Narrow a polymorphic SDK contract before checking its ABI."""
+    name, ps = e["name"], e["parameters"]
+    def limit(detail, *, read=True, grant=0):
+        e.update(constraint=detail, extraGrant=grant, restrictedRead=read)
+        return True
+    dialogs = {"ShowMessageBox", "MB", "GetUserInputs", "GetUserFileName", "GetUserFileNameForRead",
+               "GR_SelectColor", "APITest", "EditTempoTimeSigMarker", "ViewPrefs", "ShowActionList",
+               "PitchShiftSubModeMenu", "DoActionShortcutDialog"}
+    actions = {"Main_OnCommand", "Main_OnCommandEx", "KBD_OnMainActionEx", "CrossfadeEditor_OnCommand",
+               "MIDIEditor_OnCommand", "MIDIEditor_LastFocused_OnCommand", "kbd_RunCommandThroughHooks",
+               "kbd_ProcessActionsMenu", "CSurf_OnOscControlMessage", "CSurf_OnOscControlMessage2",
+               "OscLocalMessageToHost", "ArmCommand", "SetMouseModifier", "DeleteActionShortcut",
+               "ShowPopupMenu", "Undo_DoUndo2", "Undo_DoRedo2", "Undo_SetCurPos",
+               "kbd_OnMidiEvent", "kbd_OnMidiList", "kbd_processMidiEventActionEx","kbd_translateAccelerator"}
+    if name in dialogs | actions:
+        for p in ps:
+            if p["type"] == "HWND":
+                p["windowRole"] = "MIDIEditor_GetActive" if name == "MIDIEditor_OnCommand" else "any"
+                p["nullable"] = p["windowRole"] == "any"
+            if p["type"] == "HMENU":
+                p["encoding"] = "menu-role"
+            if p["type"] == "MIDI_event_t*":
+                p["encoding"] = "midi-event"
+            if p["type"]=="MSG*": p["encoding"]="keyboard-message"
+        if name in {"ShowMessageBox","MB"}:
+            ps[2]["bounds"] = [0,5]
+        if name == "GetUserInputs":
+            ps[1]["bounds"] = [1,16]
+        if name == "GetUserFileName":
+            ps[0]["bounds"] = [0,3]
+        if name == "GetUserFileNameForRead":
+            ps[0].update(fixedCapacity=4096, direction="inout", encoding="utf8")
+        if name == "ShowPopupMenu":
+            ps[4].update(encoding="object-handle", nullable=True, allowedTypes=["MediaTrack*", "MediaItem*"])
+            e["adapterRequires"]=["ValidatePtr2","GetTrackGUID","GetSetMediaItemInfo_String"]
+        if name == "SetMouseModifier":
+            ps[1]["values"] = [-1, *range(16), *range(1024,1040)]
+        e["hostInteraction"] = True
+        if name in actions:
+            return limit("Dispatches in the authorized host action context. Actions may open dialogs, run installed scripts or change projects.", grant=256, read=False)
+        return limit("Opens REAPER's native UI on the main thread and returns its SDK result. User interaction is outside the JavaScript execution budget.", grant=16, read=name not in {"EditTempoTimeSigMarker","DoActionShortcutDialog","ViewPrefs"})
+    if name == "plugin_getapi":
+        e["returnEncoding"] = "sdk-function"
+        return limit("Returns the official SDK function name for call() or r[name] when the resolved export matches. Invocation checks the current grant.")
+    if name == "Undo_GetEntryTime":
+        e["adapterRequires"]=["GetAppVersion"]
+        return limit("Converts the REAPER 7.86 native time_t result to SDK seconds. Other host versions use the declared double ABI.")
+    if name == "SetRegionOrMarkerInfo_Value":
+        e["adapterRequires"]=["GetAppVersion"]
+        return limit("Converts the REAPER 7.86 native boolean result to SDK numeric success. Other host versions use the declared double ABI.",read=False)
+    if name == "GetSetRegionOrMarkerInfo":
+        ps[3]["encoding"]="property-value"
+        e.update(returnEncoding="marker-value",adapterRequires=["GetRegionOrMarkerInfo_Value","SetRegionOrMarkerInfo_Value","GetSetRegionOrMarkerInfo_String"])
+        return limit("Uses typed marker properties. Null reads the current value. A supplied value requires write access.")
+    if name == "RecursiveCreateDirectory":
+        ps[0]["encoding"] = "app-path"
+        ps[1].update(constant=0, encoding="zero-size")
+        return limit("Creates an entry-relative directory. Pass zero for the SDK's reserved argument.", grant=1024, read=False)
+    if name in {"Undo_BeginBlock", "Undo_BeginBlock2", "Undo_EndBlock", "Undo_EndBlock2"}:
+        e["undoMode"] = "begin" if "Begin" in name else "end"
+        e["adapterRequires"] = ["Undo_BeginBlock2","Undo_EndBlock2","ValidatePtr2"]
+        if e["undoMode"] == "end":
+            e["hostInteraction"] = True
+        return limit("Uses the current document's managed undo block. The host closes it on cancellation, revocation, timeout or teardown.", read=False)
+    if name in {"Undo_OnStateChange", "Undo_OnStateChange2", "Undo_OnStateChange_Item",
+                "Undo_OnStateChangeEx", "Undo_OnStateChangeEx2"}:
+        e["hostInteraction"] = True
+        return limit("Forwards SDK state flags and object arguments. The host time spent capturing undo state is accounted for separately.", read=False)
+    if name in {"OnPlayButton", "OnPlayButtonEx", "OnStopButton", "OnStopButtonEx",
+                "OnPauseButton", "OnPauseButtonEx", "CSurf_OnPlay", "CSurf_OnStop", "CSurf_OnPause",
+                "CSurf_OnSoloChange", "CSurf_OnSoloChangeEx", "TrackFX_CopyToTrack", "TrackFX_CopyToTake",
+                "TakeFX_CopyToTrack", "TakeFX_CopyToTake", "TrackFX_Show", "TrackFX_SetOpen",
+                "TakeFX_Show", "TakeFX_SetOpen", "TrackFX_GetEQ", "CrossfadeEditor_Show"}:
+        e["hostInteraction"] = True
+        return limit("Forwards SDK arguments on the main thread. Time spent synchronizing the host is accounted for separately.", read=False)
+    if name == "PreventUIRefresh":
+        ps[0]["bounds"] = [-16,16]
+        return limit("Balances this document's UI refresh counter. Teardown releases the outstanding count.", grant=16, read=False)
+    if name == "projectconfig_var_getoffs":
+        return limit("Returns the SDK project setting index and size under the host configuration grant.", grant=512)
+    if name == "get_config_var":
+        ps[0]["values"] = ["__numcpu","__fx_loadstate_ctx","__langpack_filename","__reascript_runcnt","__linux_rt_prio"]
+        e["returnEncoding"] = "config-scalar"
+        return limit("Copies documented CPU count, FX load context, language-pack filename, ReaScript slice count and Linux realtime priority. Arbitrary INI keys use get_config_var_string.",grant=512)
+    if name == "update_disk_counters":
+        return limit("Reports I/O for a document-owned PCM source or sink. Accepts byte counts and the SDK write-error sentinels.",grant=512,read=False)
+    if name == "set_config_var_string":
+        ps[2]["bounds"]=[0,3]
+        e["adapterRequires"]=["get_config_var_string"]
+        return limit("Shared state access allows SDK configuration strings. Other callers can update existing non-internal numeric settings.",grant=512,read=False)
+    if name == "projectconfig_var_addr":
+        e.update(returnEncoding="metronome-source",adapterRequires=["projectconfig_var_getoffs","GetProjectStateChangeCount"])
+        return limit("Accepts the current project's SDK offset for __metronome_ptr and returns its revalidated borrowed PCM source.",grant=512)
+    if name == "WDL_VirtualWnd_ScaledBlitBG":
+        ps[1]["encoding"]="bitmap-background"
+        e["adapterRequires"]=["LICE__GetWidth","LICE__GetHeight"]
+        for p in ps[2:10]: p["bounds"]=[-512,512] if p["name"].endswith(("x","y")) else [1,512]
+        ps[10]["bounds"]=[0,1]
+        ps[11]["values"]=[(skip<<28)|flags|mode for skip in range(8) for mode in range(6)
+                          for flags in (0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100)]
+        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags.")
+    if name == "PCM_Source_BuildPeaks":
+        ps[1]["bounds"] = [0,2]
+        return limit("Builds peaks for a document-owned WAV snapshot or a document-owned source opened with host file access. Finish or source destruction releases an active build.", grant=64)
+    if name == "PCM_Source_CreateFromSimple":
+        ps[0]["encoding"]="pcm-decoder"
+        ps[1]["encoding"]="pcm-decoder-filename"
+        return limit("Creates an owned decoder from ({channels,rate,samples},null) or an entry-relative integer PCM or IEEE float WAV snapshot, including WAVE_FORMAT_EXTENSIBLE.",grant=64)
+    if name == "MIDI_DisableSort":
+        e["adapterRequires"] = ["MIDI_Sort"]
+        return limit("Defers sorting on the validated take until MIDI_Sort or document teardown.",read=False)
+    if name == "FreeHeapPtr":
+        ps[0].update(encoding="object-handle",allowedTypes=["SDK heap allocation"])
+        e["destroy"]=True
+        return limit("Releases only this document's allocation returned by GetSetObjectState or GetSetObjectState2.")
+    if name in {"SetTrackStateChunk","SetItemStateChunk","SetEnvelopeStateChunk"}:
+        return limit("Replaces the validated object's serialized project state under the project I/O and write grants. State may reference media and plug-ins.",grant=1024,read=False)
+    if name in {"CreateMIDIInput","CreateMIDIOutput"}:
+        output = name == "CreateMIDIOutput"
+        e.update(virtualDestructor=True,hostInteraction=True,
+                 adapterRequires=["GetNumMIDIOutputs" if output else "GetNumMIDIInputs"])
+        if output:
+            ps[2].update(encoding="midi-delay",nullable=True)
+        detail=("Streaming output retains the supplied timing value until release." if output else
+                "GetReadBuf copies the current MIDI input buffer, optionally by byte cursor and event count.")
+        return limit("Opens an enumerated device. "+detail,grant=512,read=False)
+    if name == "MarkTrackItemsDirty":
+        ps[0]["nullable"] = ps[1]["nullable"] = True
+        return limit("Accepts a track or item. When a track is supplied, the host ignores the item.", read=False)
+    if name in {"PeakBuild_Create","PeakBuild_CreateEx","PeakGet_Create"}:
+        e["virtualDestructor"] = True
+        for p in ps:
+            if p["name"] == "src": p["nullable"] = True
+            if p["name"] == "fn": p["encoding"] = "app-path"
+            if p["name"] == "srate": p["bounds"] = [1000,768000]
+            if p["name"] == "nch": p["bounds"] = [1,64]
+            if p["name"] == "flags": p["bounds"] = [0,1]
+        if name == "PeakGet_Create":
+            return limit("Opens a peak cache. The host-files grant permits a host path.",grant=1024,read=False)
+        return limit("On success, consumes an idle owned source, or accepts sample planes when created with a null source. The host-files grant permits a host path.",grant=1024,read=False)
+    if name in {"PCM_Sink_Create","PCM_Sink_CreateEx","PCM_Sink_CreateMIDIFile","PCM_Sink_CreateMIDIFileEx","PCM_Sink_GetExtension"}:
+        e["adapterRequires"] = ["PCM_Sink_Enum"]
+        if name != "PCM_Sink_GetExtension": e["virtualDestructor"] = True
+        for p in ps:
+            if p["name"] == "filename": p["encoding"] = "app-path"
+            if p["name"] in {"cfg","data"}: p["codecTag"] = True
+            if p["name"] == "nch": p["bounds"] = [1,64]
+            if p["name"] == "srate": p["bounds"] = [1000,768000]
+            if p["name"] == "bpm": p["bounds"] = [1,2400]
+            if p["name"] == "div": p.update(bounds=[-7679,32767],encoding="midi-division")
+        detail="Accepts an installed encoder tag or a configuration read from its host dialog."
+        if name in {"PCM_Sink_CreateMIDIFile","PCM_Sink_CreateMIDIFileEx"}:
+            detail+=" Accepts positive PPQ or a sign-extended SMPTE division word."
+        if name!="PCM_Sink_GetExtension": detail+=" The owned sink supports typed format, cue and source operations, DONE and SETQUANT. GIVE_TRACK_HINT requires a synchronous contract declared by the encoder for this exact sink instance. Release derived sources before DONE."
+        return limit(detail,grant=1024,read=name=="PCM_Sink_GetExtension")
+    if name == "SelectProjectInstance":
+        e["adapterRequires"] = ["EnumProjects"]
+        e["hostInteraction"] = True
+        return limit("Accepts the current project, a live subproject handle, or {projectIndex:n} for an open project tab. A successful switch returns normally and invalidates prior project handles. A switch must be the last SDK call of a run.",grant=1024,read=False)
+    if name == "GetSubProjectFromSource":
+        e["sourceProject"] = True
+        return limit("The returned project token is bound to the originating media source and can be passed to SelectProjectInstance.",grant=1024)
+    if name in {"Audio_Init","Audio_Quit","midi_init","midi_reinit","reduce_open_files","get_config_var_string"}:
+        if name in {"Audio_Init","Audio_Quit","midi_init","midi_reinit"}:
+            e["hostInteraction"] = True
+        if name == "reduce_open_files":
+            ps[0]["bounds"] = [0,3]
+        return limit("Requires explicit access to shared host configuration and devices.", grant=512, read=name=="get_config_var_string")
+    if name in {"InsertMedia", "InsertMediaSection", "Main_openProject", "Main_SaveProject", "Main_SaveProjectEx",
+                "OpenColorThemeFile", "RenderFileSection", "CalcMediaSrcLoudness"}:
+        for p in ps:
+            if p["type"] == "const char*":
+                p["encoding"] = "app-path"
+        if name == "InsertMediaSection":
+            ps[2]["bounds"] = ps[3]["bounds"] = [0,1]
+        if name == "RenderFileSection":
+            ps[2]["bounds"] = ps[3]["bounds"] = [0,1]
+            ps[4]["bounds"] = [0.0025,128]
+        e["hostInteraction"] = True
+        if name == "Main_SaveProjectEx":
+            return limit("Uses project I/O access. An optional fourth argument releases managed MIDI attachments with host UI access and can relocate WAVE, AIFF, FLAC, MP3 or Ogg Vorbis media, including single SECTION wrappers, with host file access. Moves can return a document-owned retry handle. Windows moves can opt in to releasing shared cached files with grant 512.", grant=1024, read=False)
+        return limit("Uses project I/O access. Host file access also permits SDK paths and project prefixes. Project media references persist after the document closes.", grant=1024, read=False)
+    if name.startswith("plugin_get") and name.endswith("FilterList"):
+        e["returnEncoding"] = "filter-list"
+        return limit("Copies the SDK double-NUL-terminated filter list into an array of strings.")
+    if name in {"ValidatePtr", "ValidatePtr2"}:
+        allowed = ["MediaTrack*", "MediaItem*", "MediaItem_Take*", "ReaProject*", "TrackEnvelope*", "PCM_source*"]
+        ps[-2].update(encoding="typed-handle", typeArg=len(ps)-1)
+        ps[-1]["values"] = allowed
+        return limit("Only live document handles of the supplied SDK type are accepted.")
+    if name in {"GetSetMediaItemInfo", "GetSetMediaItemTakeInfo", "GetSetMediaTrackInfo", "GetSetTrackSendInfo"}:
+        ps[-1]["encoding"]="property-value"
+        e.update(returnEncoding="property-value", adapterRequires=["guidToString","stringToGuid","ValidatePtr2",
+                 "GetTrackGUID","GetSetMediaItemInfo_String","GetSetEnvelopeInfo_String"])
+        return limit("SDK property declarations determine the value type. Pass null to read and a typed value with write access to set.")
+    if name in {"GetTrackStateChunk", "GetItemStateChunk", "GetEnvelopeStateChunk"}:
+        return limit("Reads a bounded project-state chunk for a validated object under the project-state grant.", grant=8)
+    if name in {"GetSetTrackState", "GetSetTrackState2", "GetSetItemState", "GetSetItemState2", "GetSetEnvelopeState", "GetSetEnvelopeState2"}:
+        ps[1].update(encoding="state-chunk",direction="inout",capacity=ps[2]["name"])
+        ps[2]["capacityFor"]=1
+        return limit("Pass empty text or null to read. A nonempty state chunk requires write and project I/O access.", grant=8)
+    if name == "GetSetObjectState" or name == "GetSetObjectState2":
+        ps[0].update(encoding="object-handle", allowedTypes=["MediaTrack*", "MediaItem*", "TrackEnvelope*"])
+        ps[1]["encoding"] = "heap-query"
+        e.update(returnEncoding="owned-text", adapterRequires=["FreeHeapPtr"])
+        return limit("Empty text reads a chunk. Nonempty text writes with project I/O access. {owned:true} retains the returned allocation for FreeHeapPtr.", grant=8)
+    if name.startswith("GetSet") and name.endswith("Info_String"):
+        ps[-2].update(encoding="sdk-string", direction="inout")
+        e.update(writeWhen=len(ps)-1, adapterRequires=["realloc_cmd_register_buf","realloc_cmd_clear"])
+        return limit("The last argument selects read or write. Reads use a host-registered NeedBig buffer.", read=False)
+    if name == "GetSetTrackMIDISupportFile":
+        ps[-1].update(encoding="optional-path", nullable=True)
+        return limit("Pass null to query, or a filename with write and host file access to set it.")
+    if name in {"file_exists", "EnumerateFiles", "EnumerateSubdirectories", "GetPeakFileName", "GetPeakFileNameEx", "GetPeakFileNameEx2", "relative_fn"}:
+        ps[0]["encoding"] = "app-path"
+        return limit("Supports entry-relative paths and, with host file access, native SDK paths.")
+    if name in {"TrackFX_SetPreset", "TakeFX_SetPreset"}:
+        ps[-1]["encoding"] = "preset-name"
+        return limit("Selects an installed preset by name. Host file access also permits SDK preset paths.", read=False)
+    if name == "LICE_LoadPNGFromResource":
+        ps[0].update(encoding="null",nullOnly=True)
+        ps[1]["encoding"]="module-resource"
+        ps[2]["nullable"]=True
+        e["reuseBitmap"]=2
+        return limit("Pass null for the host executable module, a resource name or numeric ID and an optional destination bitmap. The WDL resource loader returns null on non-Windows hosts.",grant=64)
+    if name in {"ReaScriptError","SetRenderLastError"}:
+        return limit("Writes the host's shared diagnostic text. ReaScriptError appends to the host script output and SetRenderLastError replaces the render error. Display and consumption depend on the host script or render context.",grant=2048,read=False)
+    if name == "OpenMediaExplorer":
+        ps[0]["encoding"] = "existing-app-file"
+        e.update(returnEncoding="opened-window", hostInteraction=True)
+        return limit("Selects or plays an entry-local file or an authorized host path. Returns true when the host supplies a Media Explorer window.", grant=1040, read=False)
+    if name == "LICE__GetBits":
+        e.update(returnEncoding="pixels", adapterRequires=["LICE__GetWidth", "LICE__GetHeight", "LICE__GetRowSpan", "LICE__IsFlipped"])
+        return limit("Copies up to 8192 pixels from a document-owned bitmap. Use ReadPixels and WritePixels on owned bitmaps for rectangular regions.")
+    if name in {"CalculatePeaks", "CalculatePeaksFloatSrcPtr", "HiresPeaksFromSource"}:
+        for p in ps:
+            if p["type"] == "PCM_source_transfer_t*": p["encoding"] = "audio-block"
+            if p["type"] == "PCM_source_peaktransfer_t*": p.update(encoding="peak-block", direction="inout")
+        detail = ("Reads a bounded peak block from a short WAV snapshot or an authorized host decoder source."
+                  if name == "HiresPeaksFromSource"
+                  else "Interleaved PCM and peak buffers use matching channels and time spans.")
+        return limit(detail+" Peak blocks accept a sample-rate hint, optional minima and up to two managed peak extras.")
+    if name in {"ReaperGetPitchShiftAPI", "Resampler_Create"}:
+        if ps: ps[0]["constant"] = 20
+        e["virtualDestructor"] = True
+        detail=("Extended accepts channel-limit and output tempo operations." if ps else
+                "Extended accepts mode selection, feed direction, preallocation and fractional reset.")
+        return limit("Returns an owned DSP interface with array or document buffer block processing and release on teardown. " + detail)
+    if name == "joystick_enum":
+        e["hostInteraction"] = True
+    if name.startswith("joystick_") and name != "joystick_enum":
+        if name in {"joystick_getaxis", "joystick_getpov"}:
+            e["adapterRequires"] = ["joystick_getinfo"]
+        if name == "joystick_getpov":
+            return limit("Returns the SDK sentinel 655.35 for an unavailable POV index on a live document-owned device.", grant=32)
+        return limit("Access requires the input-device grant and a document-owned joystick. Axis and POV indices are checked against the device.", grant=32)
+    if name == "GetCurrentProjectInLoadSave":
+        return limit("Returns a validated project handle when the host reports an active load or save context.")
+    if name in {"SetThemeColor", "ThemeLayout_SetParameter", "ThemeLayout_SetLayout", "Dock_UpdateDockID"}:
+        if name == "Dock_UpdateDockID":
+            ps[0]["scope"] = "entry"
+            ps[1]["bounds"] = [0, 15]
+        return limit("Requires explicit host UI settings and write grants. Docker identifiers are entry-scoped.", grant=16, read=False)
+    if name == "GetConfigWantsDock":
+        ps[0]["scope"] = "entry"
+        return limit("Reads the entry-scoped preference used by Dock_UpdateDockID and DockWindowAddEx.")
+    if name in {"DockWindowActivate", "DockWindowRefreshForHWND", "screenset_updateLastFocus"}:
+        ps[0]["windowRole"] = "any"
+        if name != "screenset_updateLastFocus":
+            ps[0]["documentWindow"] = True
+        if name == "DockWindowActivate":
+            e["hostInteraction"] = True
+        return limit("Accepts a live role-checked host window or 'self' for the standalone document window."
+                     if name != "screenset_updateLastFocus" else "Accepts a live role-checked host window.", grant=16, read=False)
+    if name in {"TrackFX_GetFloatingWindow", "TakeFX_GetFloatingWindow"}:
+        e.update(windowRole=name, adapterRequires=[name, name.replace("FloatingWindow","FXGUID"), "guidToString"])
+        return limit("Window validity is tied to its track or take, FX GUID, slot and current host window.")
+    if name in {"resolve_fn", "resolve_fn2", "image_resolve_fn"}:
+        ps[0]["encoding"] = "existing-app-file"
+        if name == "resolve_fn2": ps[-1].update(encoding="search-subdir", nullable=True)
+        return limit("Without host file access the resolved file must remain inside the entry directory.")
+    if name in {"PCM_Source_CreateFromFile", "PCM_Source_CreateFromFileEx", "LICE_LoadPNG"}:
+        ps[0]["encoding"] = "png-snapshot" if name == "LICE_LoadPNG" else "wav-snapshot"
+        if name == "LICE_LoadPNG":
+            ps[1]["nullable"]=True
+            e["reuseBitmap"]=1
+        detail = "Loads a validated entry-local snapshot, or a file through the host decoder with host file access. The document owns the result."
+        if name!="LICE_LoadPNG": detail+=" The source supports typed metadata, cue and peak queries through method on supporting decoders."
+        return limit(detail, grant=64)
+    if name == "CalculateNormalization":
+        ps[1]["bounds"] = [0,5]
+        return limit("Snapshot mode accepts WAV sources of at most 250 ms. Host file access also accepts validated host decoder sources.")
+    if name == "SetMediaItemTake_Source":
+        e["adapterRequires"] = ["GetMediaItemTake_Source", "PCM_Source_Destroy","EnumProjects","CountMediaItems","GetMediaItem","CountTakes","GetTake"]
+        return limit("Transfers an exclusive owned source. Host file access also allows replacement and copying of borrowed sources. Shared project sources remain live.", read=False)
+    if name == "GetItemEditingTime2":
+        ps[0].update(encoding="edit-source", direction="out")
+        e["adapterRequires"] = ["GetProjectStateChangeCount","ValidatePtr2"]
+        return limit("A returned source is bound to the current live edit and project revision.")
+    if name in {"GetContextMenu","kbd_reprocessMenu"}:
+        if name == "GetContextMenu":
+            e["returnEncoding"] = "menu-role"
+            ps[0]["bounds"] = [0,3]
+        else: ps[0]["encoding"] = "menu-role"
+        e["adapterRequires"] = ["GetContextMenu"]
+        return limit("Only the four documented host menu roles can be retained and are re-resolved before use.", read=name == "GetContextMenu", grant=0 if name == "GetContextMenu" else 16)
+    if name == "GetColorTheme":
+        ps[0]["values"] = [0,1,2,4,5,6,24,25,28,29,35,36,37,38,40,61,100,*range(66,80)]
+        e["returnEncoding"] = "theme-color"
+        return limit("Only documented integer color indices are accepted. LOGFONT pointer indices are excluded.")
+    if name == "AddExtensionsMainMenu":
+        return limit("Requests the host's Extensions menu under the explicit UI and write grants.", grant=16, read=False)
+    if name == "SendMIDIMessageToHardware":
+        e["adapterRequires"] = ["GetNumMIDIOutputs"]
+        return limit("Sends notes to an enumerated hardware output. Full MIDI packets additionally require the MIDI message grant.", grant=128, read=False)
+    if name == "StuffMIDIMessage":
+        return limit("Virtual keyboard notes use write access. Full messages require the MIDI message grant, control dispatch requires actions, and hardware ports require device output access.", read=False)
+    return False
+
+
+
+def classify(e):
+    name, args, ret = e["name"], e["parameters"], e["returnType"]
+    registrations = {
+        "Audio_RegHardwareHook": (512,"Pass true and 'stats' to install a native block counter, or false and its handle to remove it. read(handle) returns audio-thread statistics."),
+        "CreateLocalOscHandler": (256,"Pass null and 'queue' to collect up to 16 incoming OSC packets. read(handle) drains the queue."),
+        "SendLocalOscMessage": (256,"Sends a validated OSC message or bundle through a document-owned local handler."),
+        "DestroyLocalOscHandler": (256,"Closes a locally owned OSC registration."),
+        "screenset_registerNew": (16,"Registers an entry-scoped screenset name with the 'state' callback and up to 4096 initial bytes. read(handle) returns the last loaded state."),
+        "screenset_unregister": (16,"Removes this document's screenset registration by its local name."),
+        "screenset_unregisterByParam": (16,"Removes this document's screenset registration by its opaque registration handle."),
+        "PromptForAction": (16,"Opens, polls and closes a document-owned action-selection session. Teardown closes the session."),
+        "plugin_register": (256,"Supports command_id_lookup for existing action names and command_id for entry-scoped action IDs. Native pointer and code registrations require a compiled extension."),
+    }
+    for key in ("DockWindowAdd", "DockWindowAddEx", "DockWindowRemove"):
+        registrations[key] = (16,"Pass 'self' for the standalone document window. Docker ownership, visibility and restoration are managed by the host. Custom identifiers are entry-scoped.")
+    registrations.update({
+        "LICE__SetFromHFont": (0,"Pass an owned LICE font and {family,height,weight?,italic?}. The LICE font owns the platform font until replacement or destruction."),
+        "kbd_getCommandName": (0,"Returns the first assigned shortcut in out.s, or an empty string. Uses GetActionShortcutDesc with an explicit capacity."),
+        "AddCustomizableMenu": (16,"Installs an entry-scoped menu in the main or a named host action section. At most 64 successful bridge menu registrations persist for the host session.")
+    })
+    for key in ("realloc_cmd_register_buf","realloc_cmd_ptr","realloc_cmd_clear"):
+        registrations[key] = (0,"Document buffers hold up to 1 MiB, with up to 64 KiB of initial bytes and bounded ReadBytes, WriteBytes, ReadDoubles and WriteDoubles methods. Buffer handles are accepted by supported text, sorting, audio and packed MIDI operations. Native realloc registrations are scoped to a single synchronous operation.")
+    registrations["GetColorThemeStruct"] = (0,"Returns a snapshot of all enumerable integer theme colors in returnValue and the SDK structure size in out.szOut. Font objects and process addresses stay in REAPER.")
+    for key in ("GetIconThemeStruct","GetIconThemePointer","GetIconThemePointerForDPI"):
+        registrations[key] = (0,"Queries the live theme per call. Named entries return null or a presence descriptor. The published toolbar prefix also exposes bitmap dimensions and a sampled pixel preview for named entries. The structure query returns toolbar metadata and its SDK byte size.")
+    registrations["screenset_register"] = (16,"Registers the document's state callback through the typed screenset_registerNew ABI. The returned registration uses the same read and unregister contracts.")
+    registrations["LICE__GetDC"] = (0,"Returns a borrowed drawing target for a system bitmap with a device context. Use it with LICE bitmap operations. The context and bitmap are revalidated on every use.")
+    registrations["PCM_Sink_ShowConfig"] = (80,"Pass an installed encoder's four-byte tag or configuration read from its host dialog, the exact byte count and 'self' or a verified host window handle. read(handle) copies the configuration and release(handle) closes the owned child dialog.")
+    registrations.update({
+        "ExecProcess": (272,"Confirms the supplied SDK command line in REAPER and forwards the timeout unchanged."),
+        "AddRemoveReaScript": (272,"Confirms the script path in REAPER and forwards the SDK add, section and commit arguments."),
+        "DuplicateCustomizableMenu": (16,"Copies a live source menu into a new or document-owned popup. Pass null to create the destination and use out.destmenu. release(handle) destroys the owned popup."),
+        "get_midi_config_var": (512,"The deprecated 7.86 host returns null and size zero. Future nonempty untyped results are rejected without dereferencing host memory."),
+        "GetPeaksBitmap": (0,"Renders peaks, waveforms or mono MIDI note and drum data with optional minima. MIDI accepts arrays or a live source queried immediately before drawing. The owned bitmap is up to 1024 by 1024 with width at most the peak point count."),
+        "kbd_formatKeyName": (0,"Formats a validated ACCEL {fVirt,key} into a local SDK key-name buffer and returns out.s.")
+    })
+    previews = {"PlayPreview","PlayPreviewEx","PlayTrackPreview","PlayTrackPreview2","PlayTrackPreview2Ex",
+                "StartPreviewFade","StopPreview","StopTrackPreview","StopTrackPreview2"}
+    if name in previews:
+        e.update(reason=None,write=True,run=True,registration=True,extraGrant=64,
+                 constraint="Play accepts {source,track?,volume?,loop?,position?,outputChannel?} with an owned PCM source or an authorized copy of a file-backed WAVE, AIFF, FLAC, MP3 or Ogg Vorbis source. Output previews accept the SDK channel and mono flag. Track previews accept a track index or -1 with a validated track handle. Use out.preview for read, synchronized Update, fade or stop.",
+                 requires=["StopPreview","StopTrackPreview2","ValidatePtr2"])
+        if name == "PlayTrackPreview2Ex":
+            e["constraint"] += " For a project MIDI take source and a track handle, midiTempo sets a fixed BPM on an independent preview copy."
+        if name.startswith("Play"):
+            next(p for p in args if p["name"]=="preview")["direction"]="inout"
+        return
+    if name in registrations:
+        grant,detail=registrations[name]
+        deps = (["DestroyLocalOscHandler"] if name=="CreateLocalOscHandler" else
+                ["screenset_unregisterByParam"] if name=="screenset_registerNew" else [])
+        e.update(reason=None,write=True,run=True,registration=True,extraGrant=grant,constraint=detail,requires=deps)
+        if name in {"AddRemoveReaScript","ExecProcess"}:
+            e.update(hostInteraction=True,requires=["ShowMessageBox"])
+        if name=="DuplicateCustomizableMenu":
+            e["requires"]=["GetContextMenu"]
+            args[1]["direction"]="inout"
+        if name=="get_midi_config_var":
+            e.update(write=False)
+            args[1]["direction"]="out"
+        if name=="GetPeaksBitmap":
+            e.update(write=False,requires=["LICE_CreateBitmap","LICE__Destroy","LICE__GetWidth","LICE__GetHeight"])
+        if name=="kbd_formatKeyName":
+            e.update(write=False)
+            args[1]["direction"]="out"
+        if name=="PCM_Sink_ShowConfig": e.update(requires=["PCM_Sink_Enum"],hostInteraction=True)
+        if name in {"DockWindowAdd","DockWindowAddEx","DockWindowRemove","PromptForAction"}: e["hostInteraction"]=True
+        if name=="LICE__GetDC": e.update(write=False)
+        if name=="screenset_register": e["requires"]=["screenset_registerNew","screenset_unregisterByParam"]
+        if name.startswith("realloc_cmd_"):
+            e.update(write=False,requires=["realloc_cmd_register_buf","realloc_cmd_clear","realloc_cmd_ptr"])
+        if name.startswith("GetIconTheme"):
+            e.update(write=False,requires=["GetIconThemeStruct","LICE__GetWidth","LICE__GetHeight","LICE_GetPixel"])
+            if name=="GetIconThemeStruct": args[0]["direction"]="out"
+        if name=="GetColorThemeStruct":
+            e.update(write=False,requires=["EnumThemeColors","GetThemeColor"])
+            args[0]["direction"]="out"
+        if name=="kbd_getCommandName":
+            e.update(write=False,requires=["GetActionShortcutDesc","SectionFromUniqueID"])
+            args[1]["direction"]="out"
+        if name in {"Audio_RegHardwareHook","screenset_registerNew","screenset_register"}: args[-1]["direction"]="inout"
+        return
+    def exclude(code, detail):
+        e.update(reason=code, exclusionDetail=f"{name}: {detail}")
+    constrained = constrained_contract(e)
+    for pattern, code, detail in RESTRICTIONS:
+        if not constrained and re.fullmatch(pattern, name, re.I):
+            return exclude(code, detail)
+    types = [ret, *(p["type"] for p in args)]
+    deps = {IDENTITY[t] for t in types if t in IDENTITY}
+    if deps:
+        deps.add("ValidatePtr2")
+    if "ProjectMarker*" in types:
+        deps.add("GetRegionOrMarker")
+    deps.update(OWNERS[t] for t in types if t in OWNERS)
+    if "GUID*" in types or "const GUID*" in types:
+        deps.update({"stringToGuid", "guidToString"})
+    if "PCM_source*" in types:
+        deps.update({"GetProjectStateChangeCount", "GetMediaItemTake_Source", "GetMediaSourceParent"})
+    if "KbdSectionInfo*" in types:
+        deps.add("SectionFromUniqueID")
+    if ret == "PCM_source*" and name in {"GetMediaItemTake_Source", "GetMediaSourceParent"}:
+        e["borrowedFrom"] = 0
+    elif ret in OWNERS:
+        e["release"] = OWNERS[ret]
+    if name in OWNERS.values():
+        e["destroy"] = True
+    windows = {"GetMainHwnd", "MIDIEditor_GetActive", "GetTooltipWindow", "Splash_GetWnd"}
+    if name in windows:
+        e["windowRole"] = name
+        deps.add(name)
+        if name == "MIDIEditor_GetActive":
+            deps.update({"MIDIEditor_GetTake", "ValidatePtr2", IDENTITY["MediaItem_Take*"]})
+    returns = NUMBERS | OBJECTS | {"void", "const char*", "GUID*"}
+    if name in windows:
+        returns.add("HWND")
+    if "windowRole" in e: returns.add("HWND")
+    if not (e.get("returnEncoding") or e.get("virtualDestructor")) and ret not in returns:
+        return exclude("NATIVE_RETURN", f"Return {ret}. " + type_risk(ret))
+    for i, p in enumerate(args):
+        typ, key = p["type"], p["name"]
+        nxt = args[i + 1] if i + 1 < len(args) else {}
+        if "capacityFor" in p or "fixedCapacity" in p or p.get("encoding") in {"typed-handle", "object-handle", "null", "input-text", "sdk-string", "midi-delay", "state-chunk", "property-value", "peak-block", "audio-block", "edit-source", "menu-role", "midi-event", "zero-size", "bitmap-background", "keyboard-message", "pcm-decoder", "pcm-decoder-filename"} or "windowRole" in p:
+            continue
+        if typ == "IReaperControlSurface*" and key == "ignoresurf":
+            p["nullOnly"] = True
+            continue
+        if typ == "INT_PTR" and name == "GetTrackInfo":
+            p["encoding"] = "track-or-index"
+            deps.update({"GetTrack", "GetMasterTrack", "ValidatePtr2", "GetTrackGUID"})
+            continue
+        if key == "fxname" and name.endswith(("FX_AddByName", "FX_GetByName")):
+            p["encoding"] = "installed-fx"
+        if typ == "HWND" and (name.startswith("MIDIEditor_") or name in {"IsWindowTextField", "DockIsChildOfDock"}):
+            p["windowRole"] = "MIDIEditor_GetActive" if name.startswith("MIDIEditor_") else "any"
+            continue
+        if name.endswith("ExtState") and key in {"section", "extname"}:
+            p["scope"] = "entry"
+        if name.endswith("ExtState") and key == "key":
+            p["encoding"] = "key"
+        if name == "AdvancePlaybackPosition":
+            if key in {"npos", "loopcnt", "max_spls", "sflags"}:
+                p["direction"] = "inout"
+                continue
+            if key == "srate":
+                p["bounds"] = [1, 768000]
+        if typ in {"RECT*", "const RECT*"}:
+            direction = ("out" if typ == "RECT*" else "in") if name == "my_getViewport" else "inout"
+            p.update(direction=direction, encoding="rect")
+            continue
+        if name.startswith("LICE_"):
+            if name == "LICE_FillConvexPolygon" and key in {"x", "y"}:
+                p.update(encoding="coordinates", count=3)
+                continue
+            if typ == "LICE_pixel_chan*":
+                p["encoding"] = "glyph"
+                continue
+            if key == "mode" and name != "LICE_CreateBitmap":
+                # WDL uses the low byte for the operation and higher bits for blit flags.
+                modes = range(6) if name != "LICE_Blit" else (*range(6), *range(0xf0,0x100))
+                p["values"] = sorted(mode | flags for mode in modes for flags in
+                                     (0, 0x100, 0x10000, 0x10100, 0x20000, 0x20100, 0x30000, 0x30100))
+                continue
+            if typ in {"int", "float", "double"}:
+                wide_geometry = name in {
+                    "LICE_CreateBitmap", "LICE__resize", "LICE_GetPixel", "LICE_PutPixel", "LICE_FillRect", "LICE_Blit",
+                    "LICE_DrawRect", "LICE_Line", "LICE_LineInt", "LICE_ScaledBlit", "LICE_RotatedBlit", "LICE_ClipLine",
+                    "LICE_DrawChar", "LICE_FillCircle", "LICE_RoundRect", "LICE_Circle", "LICE_Arc", "LICE_DrawGlyph",
+                    "LICE_DrawCBezier", "LICE_FillCBezier", "LICE_FillTriangle", "LICE_FillTrapezoid", "LICE_DrawText", "LICE_Blur",
+                }
+                extent = 1024 if wide_geometry and key not in {"angle", "minAngle", "maxAngle"} else 512
+                if name=="LICE_GradRect" and key in {"dstx", "dsty", "dstw", "dsth"}:
+                    extent = 1024
+                p["bounds"] = ([1, extent]
+                               if key in {"w", "h", "srcw", "srch", "dstw", "dsth", "glyph_w", "glyph_h", "wid"}
+                               else [3, 64] if key == "npoints" else [0.1, 16] if key == "tol"
+                               else [0, 1] if key == "alpha" else [0, 1] if name == "LICE_CreateBitmap" and key == "mode"
+                               else [0, extent] if key in {"r", "cornerradius"} else [-extent, extent])
+        if typ in OBJECTS | NUMBERS:
+            continue
+        if typ in {"const char*", "char*"}:
+            sized = nxt.get("name") == key + "_sz" and nxt["type"] in {"int", "int*"}
+            binary = name.startswith("MIDI_") and ("msg" in key.lower() or "bytestr" in key or key.startswith("buf"))
+            if typ == "const char*" and not sized:
+                continue
+            p["direction"] = "in" if typ.startswith("const") else "out"
+            p["encoding"] = "bytes" if binary or typ.startswith("const") else "utf8"
+            if sized:
+                p["capacity"] = nxt["name"]
+                nxt["capacityFor"] = i
+                if nxt["type"] == "int*":
+                    nxt["direction"] = "inout"
+            elif name in {"GetSetMediaItemInfo_String", "GetSetMediaItemTakeInfo_String", "GetSetMediaTrackInfo_String",
+                          "GetSetEnvelopeInfo_String", "GetSetRegionOrMarkerInfo_String"}:
+                args[i-1]["values"] = ["GUID"]
+                args[i+1]["constant"] = False
+                p["fixedCapacity"] = 64
+            elif fixed := re.search(r"Need(64|128)$", key):
+                p["fixedCapacity"] = int(fixed[1])
+            else:
+                return exclude("UNBOUNDED_BUFFER", f"{key} ({typ}) has no byte capacity in the SDK contract.")
+            if name in {"GetSetProjectNotes", "GetSetProjectAuthor", "TimeMap_GetMetronomePattern", "GetUserInputs"}:
+                p["direction"] = "inout"
+            continue
+        if typ == "const char**" and "out" in key.lower():
+            p["direction"] = "out"
+            continue
+        if typ in {"GUID*", "const GUID*"}:
+            p["direction"] = "out" if name in {"genGuid", "stringToGuid"} else "in"
+            continue
+        if typ == "MediaItem_Take**" and "Out" in key:
+            p["direction"] = "out"
+            deps.update({"ValidatePtr2", IDENTITY["MediaItem_Take*"]})
+            continue
+        if typ.rstrip("*").removeprefix("const ") not in NUMBERS or not typ.endswith("*"):
+            return exclude("NATIVE_PARAMETER", f"{key} ({typ}). " + type_risk(typ))
+        if name in {"GetAudioAccessorSamples", "GetMediaItemTake_Peaks", "PCM_Source_GetPeaks"} and typ == "double*":
+            p.update(direction="out", encoding="samples")
+        elif "InOut" in key or name in {"LICE_ClipLine", "GetSet_LoopTimeRange", "GetSet_LoopTimeRange2"}:
+            p["direction"] = "inout"
+        elif "InOptional" in key or typ.startswith("const "):
+            p["direction"] = "in"
+        elif "out" in key.lower() or name.startswith("GetPreferredDisk") or name in {"GetPlayLoopCnt", "GetTrackInfo", "LICE_MeasureText"}:
+            p["direction"] = "out"
+        else:
+            return exclude("POINTER_EXTENT", f"{key} ({typ}) has no scalar direction or bounded array extent in the declaration.")
+    if name == "TimeMap_GetMetronomePattern":
+        args[2]["writePrefix"] = "SET:"
+        deps.add("TimeMap_GetTimeSigAtTime")
+    if name == "ResolveRenderPattern":
+        args[1]["nullable"] = True
+        args[3].update(encoding="string-list", nullable=True)
+    if name == "EnumProjects":
+        args[1]["nullable"] = True
+        deps.update({"GetMasterTrack","GetTrackGUID","ValidatePtr2"})
+    if name == "GetRegionOrMarker":
+        args[2]["nullable"] = True
+    if name.endswith("Info_Value") and ("Media" in name or "TrackSend" in name):
+        # The SDK numeric accessor can reinterpret a P_ property as a pointer.
+        for p in args:
+            if p["type"] == "const char*": p["encoding"] = "numeric-property"
+    for p in args:
+        if p["type"] in OBJECTS and p["name"].endswith("InOptional"):
+            p["nullable"] = True
+    if name == "MIDI_SetAllEvts":
+        args[1]["encoding"] = "bytes-or-document-buffer"
+        e["constraint"] = "Accepts a validated packed MIDI byte array (up to 64 KiB) or a complete record prefix in a document buffer (up to 1 MiB)."
+    if name == "MIDI_eventlist_Create":
+        e["constraint"] = "Creates an owned MIDI event list. ReadRange copies bounded pages from an SDK byte cursor."
+    if name in {"GetAudioAccessorSamples", "GetMediaItemTake_Peaks", "PCM_Source_GetPeaks"}:
+        e["constraint"] = "Pass null for up to 8192 inline output values or a document buffer for up to 131072 native double values. Read the buffer in ranges with ReadDoubles."
+    if name == "AdvancePlaybackPosition":
+        e["constraint"] = "Accepts a positive SDK int for max_spls and returns the updated transport block state."
+    e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
+
+    if constrained:
+        e["write"] = not e.pop("restrictedRead")
+        e["requires"] = sorted(set(e["requires"]) | set(e.pop("adapterRequires", [])))
+        return
+    mode = next((i for i,p in enumerate(args) if p["type"] == "bool" and p["name"] in
+                 {"is_set", "isSet", "set", "create", "instantiate", "clear"}), None)
+    if e["write"] and mode is not None and (name.startswith("GetSet") or name in MUTATING_GET or name == "MIDIEditorFlagsForTrack"):
+        e["writeWhen"] = mode
+
+def type_risk(typ):
+    return TYPE_RISKS.get(typ, f"The SDK requires a native {typ} with externally managed storage or platform-specific lifetime.")
+

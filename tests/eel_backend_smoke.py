@@ -18,13 +18,15 @@ PROBE = r'''
   const expected = '鼓组 "A" \\ <b>🎛</b>\n\tend';
   const pause = () => new Promise(resolve => setTimeout(resolve, 50));
   const wait = async predicate => { for (let i = 0; i < 300; i++) { if (await predicate()) return; await pause(); } throw new Error('page timeout'); };
-  const mark = text => reaper.SetExtState('EEL.Validation', 'stage', text, false);
+  const writeProbe = (key, text) => reaper.fs.writeText('qa-' + key, text, {overwrite:true});
+  const nextStage = async () => (await reaper.fs.stat('qa-next')).exists ? reaper.fs.readText('qa-next') : '';
+  const mark = text => writeProbe('stage', text);
   let framesSeen=0, messageStates=0, supersededSeen=false;
   try {
     const diagnostic = setInterval(() => {
-      void reaper.SetExtState('EEL.Validation', 'progress', JSON.stringify({framesSeen,
+      void writeProbe('progress', JSON.stringify({framesSeen,
         name: document.querySelector('#name').textContent, status: document.querySelector('#status').textContent,
-        error: document.querySelector('#error').textContent, volume: document.querySelector('#volume').value}), false);
+        error: document.querySelector('#error').textContent, volume: document.querySelector('#volume').value}));
     }, 1000);
     window.addEventListener('pagehide', () => clearInterval(diagnostic));
     await reaper.events.on('frame', frame => { if(frame.lua?.startsWith('state ')) framesSeen++; });
@@ -33,18 +35,18 @@ PROBE = r'''
     document.querySelector('#refresh').click();
     await wait(() => document.querySelector('#name').textContent === expected);
     if (document.querySelector('#name').children.length) throw new Error('track name interpreted as HTML');
-    if (await reaper.GetExtState('EEL.Validation', 'next') === 'reopen') { await mark('reopened'); return; }
+    if (await nextStage() === 'reopen') { await mark('reopened'); return; }
     if (sessionStorage.reloading) { await mark('reloaded'); return; }
     const volume = document.querySelector('#volume');
-    const track = await reaper.GetSelectedTrack(0,0);
+    const track = await reaper.audio.getSelectedTrackRef();
     const set = value => { volume.value=value; volume.dispatchEvent(new Event('input')); volume.dispatchEvent(new Event('change')); };
     await wait(() => !document.querySelector('#controls').disabled && framesSeen > 0);
     set(0); await drainSlider('volume');
-    if(await reaper.GetMediaTrackInfo_Value(track,'D_VOL')!==0) throw Error('Zero gain failed');
+    if((await reaper.audio.getTrackMix(track)).volume!==0) throw Error('Zero gain failed');
     for(const value of [-.1,4.1]) {
       let invalid=false;
       try { await request('volume',value); } catch(error) { invalid=error.message.includes('invalid'); }
-      if(!invalid || await reaper.GetMediaTrackInfo_Value(track,'D_VOL')!==0) throw Error('Out-of-range gain accepted');
+      if(!invalid || (await reaper.audio.getTrackMix(track)).volume!==0) throw Error('Out-of-range gain accepted');
     }
     const old = `state ${session} ${state.revision} ${state.context} ${state.guid} 0\nold snapshot`;
     for(let i=0;i<500;i++) set(i/125);
@@ -54,16 +56,16 @@ PROBE = r'''
     if(volume.value!=='4') throw Error('Old frame overwrote pending value');
     await drainSlider('volume');
     onFrame({lua:old}); await new Promise(requestAnimationFrame);
-    if(volume.value!=='4' || await reaper.GetMediaTrackInfo_Value(track,'D_VOL')!==4) throw Error('Final value not confirmed');
+    if(volume.value!=='4' || (await reaper.audio.getTrackMix(track)).volume!==4) throw Error('Final value not confirmed');
     if(!supersededSeen || !framesSeen || messageStates) throw Error('Incorrect acknowledgement or state channel');
     await mark('volume');
     await wait(() => volume.value==='3.5');
     await mark('selected');
-    await wait(async () => await reaper.GetExtState('EEL.Validation', 'next') === 'none');
+    await wait(async () => await nextStage() === 'none');
     document.querySelector('#refresh').click();
     await wait(() => document.querySelector('#name').textContent === 'No track selected');
     await mark('none');
-    await wait(async () => await reaper.GetExtState('EEL.Validation', 'next') === 'reload');
+    await wait(async () => await nextStage() === 'reload');
     sessionStorage.reloading = 'yes';
     await reaper.window.reload();
   } catch (error) { await mark('FAIL: ' + error.message); }

@@ -8,6 +8,24 @@ From the repository root, run `npm ci --prefix examples/templates/modern` once (
 
 Select GitHub Actions under Settings → Pages and allow the release workflow to deploy to the `github-pages` environment. The [online reference](https://zaibuyidao.github.io/ReaWebAPI/reawebapihelp.html) becomes available after the first deployment. Retry a failed deployment from the same released commit. To update ReaPack, sync `ReaWebAPI.ext`, `extension/` and `web/` from the ReaPack ZIP to `ReaWebAPI/` in `zaibuyidao/ReaScripts`, then rebuild the index.
 
+## Update the Cockos SDK
+
+From the repository root, use Git and Python to check the current commit on Cockos's default branch.
+
+```sh
+python tools/update_reaper_sdk.py --check-latest
+```
+
+This check writes `build/sdk-check/sdk-changes.json` with the current and candidate SHAs, changed SDK files, and added, removed, or changed API declarations. For signature changes, it includes both signatures. After reviewing the report, install the API reference dependencies and pass its full `to` SHA to apply that exact revision.
+
+```sh
+python tools/update_reaper_sdk.py FULL_COMMIT_SHA
+```
+
+Applying a SHA syncs the vendored headers and license, records the source and hashes in `src/vendor/reaper-sdk/source.json`, and writes the registry, coverage, manual, and diff to `build/sdk-update/`. Add `--dry-run` to generate those artifacts for a specific SHA without replacing the SDK. Use `--output` to choose a separate report or artifact directory.
+
+Review changed declarations, contracts, and headers for ABI changes. Build and exercise affected APIs on the supported hosts. Use `tools/native_coverage.py` with the resulting host reports for execution evidence. The update command records declaration coverage only.
+
 ## Start a tool
 
 Install the extension for your REAPER architecture, then copy the SDK directory to a writable development location. Load its `starter/reawebapi-starter.lua` in the Action List. This opens `index.html` next to the Lua file. The starter reads the selected track. Right-click the page and toggle **Dock <App> in Docker**. The checked state indicates docking.

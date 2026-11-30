@@ -560,8 +560,8 @@ ResourceResponse WebResources::request(const std::string& uri, const std::string
     const std::map<std::string, std::string>& request_headers) const {
   ResourceResponse response;
   response.headers = {{"Cache-Control", "no-cache"}, {"X-Content-Type-Options", "nosniff"},
-    {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "frame-ancestors 'none'"},
-    {"X-Frame-Options", "DENY"}};
+    {"Cross-Origin-Resource-Policy", "same-origin"}, {"Content-Security-Policy", "frame-ancestors 'self'"},
+    {"X-Frame-Options", "SAMEORIGIN"}};
   if (isolation_required_) {
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin";
     response.headers["Cross-Origin-Embedder-Policy"] = "require-corp";

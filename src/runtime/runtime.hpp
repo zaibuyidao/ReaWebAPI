@@ -23,6 +23,8 @@
 #include <thread>
 
 namespace reaweb {
+struct NativeHandles;
+struct NativeMidiAttachment;
 // A frame is pushed on this cadence, independent of how often the timer runs and
 // of how often Lua updates its content. Lua owns what a frame contains; the
 // extension owns when the page sees it. Diagnostics report this same value.
@@ -42,13 +44,15 @@ public:
   void schedule_webview_warmup() { check_thread(); platform_warmup_pending_ = true; }
   void configure_webviews(unsigned idle_count);
   int open(const std::string& path, const fs::path& base = {});
+  bool grant_native(const std::string& path, int access);
+  bool handle_project_save_action(int command);
   int open_instance(const std::string& path, const std::string& instance_key, const std::string& name = {}, bool multiple = false, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, OverlayOptions overlay = {});
   int open_ex(const std::string& path, const std::string& options);
   int open_dev(const std::string& url, const fs::path& base = {});
   bool is_open(int id) const;
   bool close(int id);
   bool devtools(int id);
-  bool set_docked(int id, bool docked);
+  bool set_docked(int id, bool docked, const std::function<void(void*)>& add = {}, bool allow_show = true);
   bool set_mouse_mode(int id, const Json& mode);
   bool set_shortcut_routing(int id, bool enabled);
   bool routes_shortcuts(void* handle, const std::function<bool(void*, void*)>& is_child) const;
@@ -106,6 +110,36 @@ private:
     std::shared_ptr<class LoopbackOrigin> loopback;
     std::shared_ptr<Platform> platform;
   };
+  struct Session;
+  class NativeBridge {
+  public:
+    static constexpr int all_access = 32767;
+    static constexpr const char* method = "ReaWeb_Native";
+    struct State {
+      std::string key;
+      std::shared_ptr<NativeHandles> handles;
+      int limit = 0;
+    };
+    bool grant(Runtime& runtime, const std::string& path, int access);
+    void open_session(Session& session, int limit);
+    int access(const Session& session) const;
+    std::string script_prefix(const Session& session) const;
+    void clear_handles(Session& session);
+    void project_changed(Runtime& runtime);
+    void tick(Runtime& runtime);
+    void retry_midi_cleanup();
+    bool save_action(Runtime& runtime, int command);
+    void undo_finished() { owns_undo_ = false; }
+    Json dispatch(Runtime& runtime, Session& session, const Work& work);
+  private:
+    std::map<fs::path, int> grants_;
+    std::deque<std::shared_ptr<NativeMidiAttachment>> midi_cleanup_;
+    Clock::time_point next_midi_cleanup_{};
+    bool owns_undo_ = false;
+    bool handling_save_action_ = false;
+    void release_midi_for_save(Runtime& runtime, void* project, const std::function<void()>& check);
+    Json request(Runtime& runtime, Session& session, const Work& work, Json& metrics);
+  };
   struct JsfxInstance {
     std::unique_ptr<JsfxBinding> binding;
     std::string session_id = external_token();
@@ -119,6 +153,7 @@ private:
     fs::path entry;
     fs::path state_path;
     std::string ident, document, title, default_title, last_error;
+    NativeBridge::State native;
     bool title_explicit = false;
     std::optional<std::pair<std::string, std::string>> instance;
     std::shared_ptr<App> app;
@@ -225,6 +260,7 @@ private:
   std::shared_ptr<Platform> prepare_platform(const std::string& app = {});
   std::map<std::string, std::weak_ptr<App>> apps_;
   std::map<int, std::shared_ptr<Session>> sessions_;
+  NativeBridge native_bridge_;
   std::map<std::string, Json> state_cache_;
   std::map<int, Json> closed_diagnostics_;
   int next_id_ = 0;
@@ -300,12 +336,12 @@ private:
   void enqueue_message(Session& session, const std::string& message, bool to_web);
   void clear_messages(Session& session);
   void flush_messages(Session& session, Clock::time_point deadline);
-  int open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source = {}, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, std::shared_ptr<Session::Jsfx> jsfx = {}, OverlayOptions overlay = {});
+  int open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source = {}, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, std::shared_ptr<Session::Jsfx> jsfx = {}, OverlayOptions overlay = {}, int native_limit = NativeBridge::all_access);
   void attach_pending_dock(Session& session);
   bool start_async(Session& session, const Work& request);
   void refresh_icon(Session& session);
   void set_title(Session& session, const std::string& title);
-  void finish_undo();
+  void finish_undo(int flags = -1);
   Json transaction_call(int id, const std::string& method, const Json& args);
   void detach(const Session& session);
   Json window_state(const Session& session) const;

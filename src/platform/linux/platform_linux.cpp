@@ -334,6 +334,7 @@ public:
       {"appName", options.app_name ? options.app_name() : options.title},
       {"frameless", frameless_}, {"resizable", resizable_}, {"transparent", transparent_}, {"hosted", options.hosted}, {"overlay",options.overlay.layer == "overlay"},
       {"resourceRoot", options.resources ? options.resources->root().u8string() : ""},
+      {"appOrigin", options.resources ? options.resources->origin() : ""},
       {"authorization", options.resources ? options.resources->authorization() : ""},
       {"isolationRequired", options.resources && options.resources->isolation_required()}});
     process_->listeners.emplace(id_, std::move(options));

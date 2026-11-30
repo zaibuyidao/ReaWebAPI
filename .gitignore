@@ -2,6 +2,7 @@
 # Build outputs, local validation artifacts and dependency caches remain excluded.
 /*
 !/.gitignore
+!/.gitattributes
 !/CMakeLists.txt
 !/README.md
 !/README.zh-CN.md
@@ -32,6 +33,11 @@
 !/tools/package_sdk.py
 !/tools/release.py
 !/tools/version.py
+!/tools/native_registry.py
+!/tools/native_policy.py
+!/tools/native_coverage.py
+!/tools/update_reaper_sdk.py
+!/tools/quickjs_limits.py
 !/tools/clean_retired_mirror.py
 !/tools/bridge_script.py
 !/tools/validate_app.py
@@ -88,6 +94,11 @@ Thumbs.db
 !/tests/fixtures/retired-mirror-names.json
 !/tests/fixtures/realtime_tracks.js
 !/tests/fixtures/realtime_tracks.lua
+!/tests/fixtures/native_dialog_mac.mm
+!/tests/fixtures/native_bridge.lua
+!/tests/fixtures/native_bridge.js
+!/tests/fixtures/native_sdk_cases.js
+!/tests/fixtures/native_sdk_remaining.js
 !/tests/fixtures/realtime_fx.js
 !/tests/fixtures/realtime_fx.lua
 node_modules/

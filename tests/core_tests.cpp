@@ -48,7 +48,7 @@ int main() {
     CHECK(f.call("ReaWeb_GetCapabilities")["result"]["runtime"]["contract"] == 2);
     CHECK(f.call("ReaWeb_GetCapabilities")["result"]["runtime"]["namespaces"] ==
       Json({"window", "theme", "dialog", "events", "lifecycle", "debug", "fs", "audio",
-            "clipboard", "dragDrop", "app", "system", "transaction", "host", "stream", "realtime", "video"}));
+            "clipboard", "dragDrop", "app", "system", "transaction", "host", "stream", "realtime", "video", "native"}));
     CHECK(f.call("ReaWeb_GetCapabilities")["result"]["runtime"]["reservedNamespaces"] == Json::array());
     CHECK(f.call("ReaWeb_GetCapabilities")["result"]["version"] == REAWEB_VERSION);
     CHECK(same_document("file:///a/index.html#x", "file:///a/index.html"));

@@ -3,6 +3,14 @@ local source = root .. '示例 空格/eel-backend/reawebapi-eel-backend.eel'
 if reaper.GetOS():match('Win') then source = source:gsub('/', '\\') end
 local started = reaper.time_precise()
 local stage = 'start'
+local function probe(key, value)
+  local path = root .. '示例 空格/eel-backend/qa-' .. key
+  local f = io.open(path, value and 'wb' or 'rb')
+  if not f then return '' end
+  if value then f:write(value) else value = f:read('*a') end
+  f:close()
+  return value
+end
 local function log(text)
   local f = assert(io.open(root .. 'result.txt', 'a')); f:write(text .. '\n'); f:close()
 end
@@ -20,13 +28,13 @@ reaper.Main_OnCommand(action, 0)
 local window
 local function step()
   if reaper.time_precise() - started > 40 then
-    log('FAIL: timeout at ' .. stage .. ' ' .. reaper.GetExtState('EEL.Validation', 'progress'))
+    log('FAIL: timeout at ' .. stage .. ' ' .. probe('progress'))
     if window then log(reaper.ReaWeb_GetDiagnostics(window)) end
     return
   end
   local owner = reaper.GetExtState('ReaWebAPI.EELBackends', source)
   if owner ~= '' then window = tonumber(owner) end
-  local report = reaper.GetExtState('EEL.Validation', 'stage')
+  local report = probe('stage')
   if report:find('FAIL', 1, true) then log(report); return end
   if report == 'volume' and stage == 'start' then
     assert(reaper.GetMediaTrackInfo_Value(track, 'D_VOL') == 4)
@@ -40,12 +48,12 @@ local function step()
     f:write(reaper.ReaWeb_GetDiagnostics(window)); f:close()
     log('PASS: EEL Open/IsOpen/IsReady/Receive/Send and button selected Unicode track')
     reaper.SetTrackSelected(track, false)
-    reaper.SetExtState('EEL.Validation', 'next', 'none', false)
+    probe('next', 'none')
     stage = 'none'
   elseif report == 'none' and stage == 'none' then
     log('PASS: no selection')
     reaper.SetOnlyTrackSelected(track)
-    reaper.SetExtState('EEL.Validation', 'next', 'reload', false)
+    probe('next', 'reload')
     stage = 'reload'
   elseif report == 'reloaded' and stage == 'reload' then
     log('PASS: reload handshake and repeated button request')
@@ -54,8 +62,8 @@ local function step()
   elseif stage == 'closed' and owner == '' then
     assert(not reaper.ReaWeb_IsOpen(window))
     log('PASS: window close exited EEL defer loop and ran atexit (owner removed)')
-    reaper.SetExtState('EEL.Validation', 'next', 'reopen', false)
-    reaper.SetExtState('EEL.Validation', 'stage', '', false)
+    probe('next', 'reopen')
+    probe('stage', '')
     reaper.Main_OnCommand(action, 0)
     stage = 'reopen'
   elseif stage == 'reopen' and report == 'reopened' then

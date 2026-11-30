@@ -82,10 +82,12 @@ Runtime::~Runtime() {
     services_.cancel_window(item.first);
     trace(*item.second, "webview.release.begin");
     try { persist(*item.second, true); detach(*item.second); } catch (...) {}
+    native_bridge_.clear_handles(*item.second);
     if (item.second->diagnostic_host_connected) trace(*item.second, "lua.channel.end", Diagnostics::Level::Info);
     trace(*item.second, "instance.unbind", Diagnostics::Level::Info);
   }
   sessions_.clear();
+  native_bridge_.retry_midi_cleanup();
   jsfx_instances_.clear();
   jsfx_native_.reset();
   apps_.clear();
@@ -368,7 +370,7 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
   }
   if (method == "ReaWeb_OpenDev") return open_dev(args[0].get<std::string>(), s.entry.parent_path());
   if (method == "ReaWeb_OpenEx") return open_impl(args[0].get<std::string>(), s.entry.parent_path(), "", s.app->launcher_source,
-    args[1].value("hidden", false), args[1].value("frameless", false), args[1].value("resizable", true), args[1].value("transparent", false), {}, OverlayOptions::parse(args[1]));
+    args[1].value("hidden", false), args[1].value("frameless", false), args[1].value("resizable", true), args[1].value("transparent", false), {}, OverlayOptions::parse(args[1]), native_bridge_.access(s));
   if (method == "ReaWeb_BeginUndo" || method == "ReaWeb_EndUndo") return transaction_call(id, method, args);
   if (is_file_method(method) || FileWriters::handles(method) || method == "ReaWeb_SetIcon" || method == "ReaWeb_ClipboardReadText" ||
       method == "ReaWeb_ClipboardWriteText" || method == "ReaWeb_OpenExternal")
@@ -597,6 +599,7 @@ void Runtime::tick() {
   ticking_ = true;
   struct Reset { bool& value; ~Reset() { value = false; } } reset{ticking_};
   realtime_.housekeeping();
+  native_bridge_.tick(*this);
   const bool diagnostic_active = std::any_of(sessions_.begin(), sessions_.end(), [](const auto& item) {
     return item.second->diagnostic_enabled && !item.second->closing;
   });
@@ -776,6 +779,7 @@ void Runtime::tick() {
         if (drag_owner_ == s.id) drag_owner_ = 0;
         trace(s, "webview.release.begin");
         detach(s);
+        native_bridge_.clear_handles(s);
         if (s.diagnostic_host_connected) trace(s, "lua.channel.end", Diagnostics::Level::Info);
         trace(s, "instance.unbind", Diagnostics::Level::Info);
         // Keep only diagnostic metadata across destruction, never extend the WebView lifetime.
@@ -892,6 +896,12 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
         response["result"]["projectEpoch"] = project_epoch_;
       } else {
         if (!s->ready || s->document != document) throw Error("DOCUMENT_STALE", "The bridge document is no longer active");
+        if (method == NativeBridge::method) {
+          response = native_bridge_.dispatch(*this, *s, request);
+          ++s->processed;
+          if (request.generation == s->generation && !s->closing) reply(*s, std::move(request), std::move(response));
+          continue;
+        }
         const bool project_call = method == "ReaWeb_BeginUndo" || method == "ReaWeb_GetTrackMeter" ||
           method == "ReaWeb_GetFxRef" || method == "ReaWeb_SetFxParameter" ||
           method == "ReaWeb_SetTrackValue" || method == "ReaWeb_GetSelectedTrackRef" || method == "ReaWeb_FileDialog" ||
@@ -920,6 +930,8 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
       }
     } catch (const Error& e) { response = error_response(data, e.code, e.what(), e.details); }
     catch (const std::exception& e) { response = error_response(data, "INVALID_REQUEST", e.what()); }
+    if (data.contains("method") && data["method"] == NativeBridge::method && request.project != project_epoch_)
+      response["projectEpoch"] = project_epoch_;
     ++s->processed;
     reply(*s, std::move(request), std::move(response));
   }

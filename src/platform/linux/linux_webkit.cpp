@@ -3,6 +3,7 @@
 #include "platform/shared/page_background.hpp"
 #include "platform/shared/drag_regions.hpp"
 #include "platform/shared/idle_pool.hpp"
+#include "runtime/external_settings.hpp"
 #include <gtk/gtk.h>
 #include <sys/utsname.h>
 #include <gtk/gtkx.h>
@@ -67,6 +68,7 @@ class Page {
   LinuxChannel& channel_;
   int id_;
   std::string uri_;
+  std::string app_origin_, bridge_token_;
   GtkWidget* plug_ = nullptr;
   GtkWidget* fullscreen_window_ = nullptr;
   GtkWidget* fullscreen_parent_ = nullptr;
@@ -106,6 +108,7 @@ class Page {
   bool failed_ = false;
   bool hosted_ = false, allocating_host_ = false;
   bool loaded_ = false, allow_reload_ = false, intercept_reload_ = false;
+  bool main_loading_ = false;
   std::string navigation_uri_;
   std::unique_ptr<GtkNativeDrag> drag_;
   std::unique_ptr<GtkDevTools> devtools_;
@@ -304,8 +307,38 @@ public:
     XFlush(display);
     return true;
   }
+  void reject_navigation(const std::string& uri) {
+    if (!failed_) blocked_navigation(uri, uri_, open_external, [this](const std::string& script) {
+      webkit_web_view_evaluate_javascript(view_, script.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+    });
+  }
+  void begin_navigation() {
+    page_ready_ = false;
+    main_loading_ = true;
+    if (resources_) resources_->clear_media();
+    loaded_ = true;
+    drag_regions_.clear();
+    try { channel_.send({{"id", id_}, {"op", "navigating"}}); }
+    catch (const std::exception& error) { fail(error.what()); }
+  }
+  void main_resource_started(const std::string& uri) {
+    if (!same_document(uri, uri_)) {
+      webkit_web_view_stop_loading(view_);
+      reject_navigation(uri);
+    } else if (intercept_reload_ && loaded_ && !allow_reload_) {
+      webkit_web_view_stop_loading(view_);
+      try { channel_.send({{"id", id_}, {"op", "reload-request"}}); }
+      catch (const std::exception& error) { fail(error.what()); }
+    } else {
+      allow_reload_ = false;
+      begin_navigation();
+    }
+  }
+
   Page(LinuxChannel& channel, WebKitWebContext* context, const Json& request, std::shared_ptr<GtkIdleView> prepared = {})
-    : channel_(channel), id_(request.at("id").get<int>()), uri_(request.at("uri").get<std::string>()) {
+    : channel_(channel), id_(request.at("id").get<int>()), uri_(request.at("uri").get<std::string>()),
+      app_origin_(request.value("appOrigin", std::string())),
+      bridge_token_(app_origin_.empty() ? std::string() : external_token()) {
     frameless_ = request.value("frameless", false); resizable_ = request.value("resizable", true);
     overlay_ = request.value("overlay", false);
     transparent_ = request.value("transparent", false);
@@ -322,28 +355,34 @@ public:
       view_ = prepared->take();
       manager_ = webkit_web_view_get_user_content_manager(view_); g_object_ref(manager_);
     } else manager_ = webkit_user_content_manager_new();
-    g_signal_connect(manager_, "script-message-received::reaweb", G_CALLBACK(+[](WebKitUserContentManager*, WebKitJavascriptResult* result, gpointer data) {
+    g_signal_connect(manager_, "script-message-received::reaweb", G_CALLBACK((+[](WebKitUserContentManager*, WebKitJavascriptResult* result, gpointer data) {
       auto self = static_cast<Page*>(data);
       const auto uri = webkit_web_view_get_uri(self->view_);
       if (self->failed_ || !uri || !same_document(uri, self->uri_)) return;
       auto value = webkit_javascript_result_get_js_value(result);
       if (!jsc_value_is_string(value)) return;
-      auto message = jsc_value_to_string(value);
+      std::unique_ptr<char, decltype(&g_free)> message(jsc_value_to_string(value), g_free);
+      if (!message || std::strncmp(message.get(), self->bridge_token_.c_str(), self->bridge_token_.size()) != 0) return;
+      const auto* text = message.get() + self->bridge_token_.size();
       try {
-        if (strlen(message) > message_limit) self->fail("JavaScript message limit exceeded");
-        else if (self->drag_regions_.message(message)) {}
-        else if (!page_background_message(message, [self](unsigned color) { self->set_background(color); }))
-          self->channel_.send({{"id", self->id_}, {"op", "message"}, {"message", message}});
+        if (strlen(text) > message_limit) self->fail("JavaScript message limit exceeded");
+        else if (self->drag_regions_.message(text)) {}
+        else if (!page_background_message(text, [self](unsigned color) { self->set_background(color); }))
+          self->channel_.send({{"id", self->id_}, {"op", "message"}, {"message", text}});
       } catch (const std::exception& error) { self->fail(error.what()); }
-      g_free(message);
-    }), this);
+    })), this);
     if (!webkit_user_content_manager_register_script_message_handler(manager_, "reaweb")) {
       g_object_unref(manager_);
       throw std::runtime_error("Could not register WebKitGTK bridge");
     }
-    const auto source = request.at("script").get<std::string>() +
-      (transparent_ ? "" : page_background_script("webkit.messageHandlers.reaweb.postMessage(message);")) +
-      drag_regions_script("webkit.messageHandlers.reaweb.postMessage(message);");
+    const auto source = "(() => {\n"
+      "if (location.href.split('#', 1)[0] !== " + Json(uri_.substr(0, uri_.find('#'))).dump() + ") return;\n"
+      "const port = window.webkit.messageHandlers.reaweb;\n"
+      "const send = port.postMessage.bind(port);\n"
+      "const reawebPostMessage = message => send(" + Json(bridge_token_).dump() + " + message);\n" +
+      request.at("script").get<std::string>() +
+      (transparent_ ? "" : page_background_script("reawebPostMessage(message);")) +
+      drag_regions_script("reawebPostMessage(message);") + "\n})();";
     auto script = webkit_user_script_new(source.c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
       WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
     webkit_user_content_manager_add_script(manager_, script);
@@ -378,15 +417,25 @@ public:
     g_signal_connect(view_, "decide-policy", G_CALLBACK(+[](WebKitWebView*, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer data) -> gboolean {
       auto self = static_cast<Page*>(data);
       if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) { webkit_policy_decision_ignore(decision); return TRUE; }
+      if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE && !self->app_origin_.empty()) {
+        auto response = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        const auto uri = webkit_uri_request_get_uri(webkit_response_policy_decision_get_request(response));
+        if (webkit_response_policy_decision_is_main_frame_main_resource(response) && (!uri || !same_document(uri, self->uri_))) {
+          webkit_policy_decision_ignore(decision);
+          return TRUE;
+        }
+      }
       if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
         auto action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
         auto uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+        // WebKitGTK 2.40 cannot identify the target frame at the navigation-action stage.
+        if (uri && !self->app_origin_.empty() &&
+            (same_document(uri, self->uri_) || (std::strncmp(uri, "about:", 6) != 0 && embedded_navigation(uri, self->app_origin_))))
+          return FALSE;
         if (!uri || !same_document(uri, self->uri_)) {
           const std::string target = uri ? uri : "";
           webkit_policy_decision_ignore(decision);
-          if (!self->failed_) blocked_navigation(target, self->uri_, open_external, [self](const std::string& script) {
-            webkit_web_view_evaluate_javascript(self->view_, script.c_str(), static_cast<gssize>(script.size()), nullptr, nullptr, nullptr, nullptr, nullptr);
-          });
+          self->reject_navigation(target);
           return TRUE;
         }
         // WebKit sends navigation policy callbacks for in-document hash links.
@@ -407,6 +456,12 @@ public:
       }
       return FALSE;
     }), this);
+    if (!app_origin_.empty())
+      g_signal_connect(view_, "resource-load-started", G_CALLBACK(+[](WebKitWebView* view, WebKitWebResource* resource, WebKitURIRequest* request, gpointer data) {
+        if (resource != webkit_web_view_get_main_resource(view)) return;
+        const auto uri = webkit_uri_request_get_uri(request);
+        static_cast<Page*>(data)->main_resource_started(uri ? uri : "");
+      }), this);
     g_signal_connect(view_, "user-message-received", G_CALLBACK(+[](WebKitWebView*, WebKitUserMessage* message, gpointer data) -> gboolean {
       if (std::strcmp(webkit_user_message_get_name(message), "reaweb-video-ready")) return FALSE;
       auto self = static_cast<Page*>(data);
@@ -429,18 +484,11 @@ public:
     }), this);
     g_signal_connect(view_, "load-changed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent event, gpointer data) {
       auto page = static_cast<Page*>(data);
-      if (event == WEBKIT_LOAD_STARTED) page->page_ready_ = false;
-      if (event == WEBKIT_LOAD_FINISHED) {
+      if (event == WEBKIT_LOAD_STARTED && page->app_origin_.empty()) page->begin_navigation();
+      if (event == WEBKIT_LOAD_FINISHED && page->main_loading_) {
+        page->main_loading_ = false;
         page->page_ready_ = true; page->prepare_alpha();
         try { page->channel_.send({{"id", page->id_}, {"op", "loaded"}}); } catch (...) {}
-      }
-      if (event == WEBKIT_LOAD_STARTED) {
-        auto self = static_cast<Page*>(data);
-        if (self->resources_) self->resources_->clear_media();
-        self->loaded_ = true;
-        self->drag_regions_.clear();
-        try { self->channel_.send({{"id", self->id_}, {"op", "navigating"}}); }
-        catch (const std::exception& error) { self->fail(error.what()); }
       }
     }), this);
     drag_ = std::make_unique<GtkNativeDrag>(GTK_WIDGET(view_), [this](Json payload) {

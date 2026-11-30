@@ -1,5 +1,9 @@
 # 宿主 API 参考
 
+`ReaWeb_Open` 和 `ReaWeb_OpenEx` 打开本地 HTML 时，窗口默认获得全部 Native 权限。REAPER 打开的本地 JSFX WebUI 使用相同规则。
+
+`ReaWeb_GrantNative(path, access)` 可限制规范路径对应的本地入口，设置持续至 REAPER 退出。传 0 禁用 Native，传 32767 恢复默认权限。[Native API Bridge](native-api.zh-CN.md)
+
 具名 C/C++ 服务通过 `reaper.host.service(name)` 访问 [Native Service 注册机制](native-services.zh-CN.md)。`reaper.host.send(message)` 保留 Lua Backend 路由。原生服务另有执行超时和生命周期取消机制。
 
 [Runtime API 完整清单 / Complete inventory](runtime-api-inventory.md) · [TypeScript](../runtime/runtime-api.d.ts)

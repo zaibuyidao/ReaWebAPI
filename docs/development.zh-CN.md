@@ -10,6 +10,24 @@
 
 在仓库 Settings → Pages 中选择 GitHub Actions，并允许发布工作流部署到 `github-pages` 环境。首次正式发布后即可访问[在线手册](https://zaibuyidao.github.io/ReaWebAPI/reawebapihelp.html)。部署失败时，可对同一发布提交重新运行工作流。将 ReaPack ZIP 内的 `ReaWebAPI.ext`、`extension/`、`web/` 同步到 `zaibuyidao/ReaScripts` 的 `ReaWebAPI/` 目录，再更新索引。
 
+## 更新 Cockos SDK
+
+在仓库根目录使用 Git 和 Python 查询 Cockos 官方默认分支的最新提交。
+
+```sh
+python tools/update_reaper_sdk.py --check-latest
+```
+
+检查只写入 `build/sdk-check/sdk-changes.json`，记录当前及候选提交 SHA、SDK 文件变化和 API 增删。签名变更会同时列出前后的签名。确认报告后，安装生成手册所需的依赖，并用报告中完整的 `to` SHA 应用该提交。
+
+```sh
+python tools/update_reaper_sdk.py FULL_COMMIT_SHA
+```
+
+应用 SHA 时会同步头文件和许可证，在 `src/vendor/reaper-sdk/source.json` 记录来源与哈希，并在 `build/sdk-update/` 生成注册表、覆盖清单、手册和差异报告。指定 SHA 时加 `--dry-run` 可先生成这些产物。两种模式均可用 `--output` 指定输出目录。
+
+审核声明、调用约束和头文件改动中涉及的 ABI 变化。在受支持的宿主上构建并验证受影响的 API，再用 `tools/native_coverage.py` 汇总实测报告。更新命令生成的是声明覆盖清单。
+
 ## 开始一个工具
 
 安装与 REAPER 架构对应的扩展，将整个 SDK 复制到可写的开发目录。在 Action List 加载并运行其中的 `starter/reawebapi-starter.lua`，它会打开同目录的 `index.html`。模板展示当前选中轨道，在页面右键菜单中切换 **Dock <App> in Docker** 的勾选状态以停靠或取消停靠。

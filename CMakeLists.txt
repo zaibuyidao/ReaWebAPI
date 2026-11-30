@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(ReaWebAPI VERSION 0.3.9.69 LANGUAGES C CXX)
+project(ReaWebAPI VERSION 0.3.10.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,22 +52,49 @@ set(LUNASVG_DISABLE_LOAD_SYSTEM_FONTS ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(lunasvg)
 set_property(DIRECTORY "${lunasvg_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 
-FetchContent_Declare(reaper_sdk
-  GIT_REPOSITORY https://github.com/justinfrankel/reaper-sdk.git
-  GIT_TAG 08e885d14c87c2973ec301d220ff9fe6b6a7cbeb)
+# The vendored REAPER SDK revision and file hashes are recorded in src/vendor/reaper-sdk/source.json.
+set(reaper_sdk_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/sdk-layout")
+set(sdk_headers "${CMAKE_CURRENT_SOURCE_DIR}/src/vendor/reaper-sdk/sdk")
+file(GLOB sdk_files CONFIGURE_DEPENDS "${sdk_headers}/*.h")
+foreach(header IN LISTS sdk_files)
+  get_filename_component(name "${header}" NAME)
+  configure_file("${header}" "${reaper_sdk_SOURCE_DIR}/sdk/${name}" COPYONLY)
+endforeach()
+
+set(js_archive "${CMAKE_CURRENT_SOURCE_DIR}/src/vendor/quickjs-ng-0.15.1.tar.gz")
+file(SHA256 "${js_archive}" js_hash)
+if(NOT js_hash STREQUAL "c4e813951b7c46845096a948e978c620b11ab4cf5fd622ca09c727ec31f42623")
+  message(FATAL_ERROR "QuickJS-NG archive checksum mismatch")
+endif()
+set(native_js_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps/quickjs-0.15.1")
+if(NOT EXISTS "${native_js_SOURCE_DIR}/.extracted")
+  file(ARCHIVE_EXTRACT INPUT "${js_archive}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/_deps")
+  file(TOUCH "${native_js_SOURCE_DIR}/.extracted")
+endif()
+find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+set(engine_source "${CMAKE_CURRENT_BINARY_DIR}/generated/quickjs.c")
+add_custom_command(OUTPUT "${engine_source}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/quickjs_limits.py"
+    "${native_js_SOURCE_DIR}/quickjs.c" "${engine_source}"
+  DEPENDS tools/quickjs_limits.py "${native_js_SOURCE_DIR}/quickjs.c" VERBATIM)
+add_library(reaweb_quickjs STATIC
+  "${engine_source}" "${native_js_SOURCE_DIR}/dtoa.c"
+  "${native_js_SOURCE_DIR}/libunicode.c" "${native_js_SOURCE_DIR}/libregexp.c")
+set_target_properties(reaweb_quickjs PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_VISIBILITY_PRESET hidden)
+target_include_directories(reaweb_quickjs SYSTEM PUBLIC "${native_js_SOURCE_DIR}")
+target_compile_definitions(reaweb_quickjs PRIVATE _GNU_SOURCE)
+if(MSVC)
+  target_compile_options(reaweb_quickjs PRIVATE /utf-8)
+  target_compile_definitions(reaweb_quickjs PRIVATE __STDC_NO_ATOMICS__=1 _CRT_SECURE_NO_WARNINGS)
+endif()
 FetchContent_Declare(wdl
   GIT_REPOSITORY https://github.com/justinfrankel/WDL.git
   GIT_TAG 8f4d783de745126ac8c201455dc30818c8613324)
-FetchContent_MakeAvailable(reaper_sdk wdl)
+FetchContent_MakeAvailable(wdl)
 # The official SDK uses a sibling ../WDL include.
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdk-layout/sdk")
-configure_file("${reaper_sdk_SOURCE_DIR}/sdk/reaper_plugin.h"
-  "${CMAKE_CURRENT_BINARY_DIR}/sdk-layout/sdk/reaper_plugin.h" COPYONLY)
-configure_file("${reaper_sdk_SOURCE_DIR}/sdk/reaper_plugin_functions.h"
-  "${CMAKE_CURRENT_BINARY_DIR}/sdk-layout/sdk/reaper_plugin_functions.h" COPYONLY)
 file(COPY "${wdl_SOURCE_DIR}/WDL/" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/sdk-layout/WDL")
 
-find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
 set(REAWEB_REFERENCE_DIR "" CACHE PATH "Directory containing a prebuilt API reference and its manifest")
 if(REAWEB_REFERENCE_DIR)
   get_filename_component(REAWEB_REFERENCE_DIR "${REAWEB_REFERENCE_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -129,7 +156,19 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS runtime/jsfx/bridge.jsfx)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/runtime/jsfx/bridge.jsfx" REAWEB_JSFX_BRIDGE_SOURCE)
 configure_file(src/runtime/jsfx_channel_source.hpp.in generated/jsfx_channel_source.hpp @ONLY)
+set(native_registry "${CMAKE_CURRENT_BINARY_DIR}/generated/native_registry.inc")
+add_custom_command(OUTPUT "${native_registry}" "${CMAKE_CURRENT_BINARY_DIR}/generated/native-api.json"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/native_registry.py"
+          "${sdk_headers}/reaper_plugin_functions.h" "${CMAKE_CURRENT_BINARY_DIR}/generated"
+  DEPENDS tools/native_registry.py tools/native_policy.py "${sdk_headers}/reaper_plugin_functions.h" VERBATIM)
 add_library(reaweb_runtime STATIC
+  "${native_registry}"
+  src/runtime/native_api.cpp
+  src/runtime/native_bridge.cpp
+  src/runtime/native_media_save.cpp
+  src/runtime/native_registration.cpp
+  src/runtime/native_menu_adapter.cpp src/runtime/native_peak_adapter.cpp
+  src/runtime/native_run.cpp
   src/runtime/external_transport.cpp
   src/runtime/external_client.cpp
   src/runtime/native_stream.cpp
@@ -167,7 +206,7 @@ add_library(reaweb_runtime STATIC
   src/runtime/lifecycle.cpp
   src/runtime/debug.cpp
   src/runtime/transaction.cpp)
-target_link_libraries(reaweb_runtime PUBLIC reaweb_core PRIVATE reaweb_loudness)
+target_link_libraries(reaweb_runtime PUBLIC reaweb_core PRIVATE reaweb_loudness reaweb_quickjs)
 if(APPLE)
   target_sources(reaweb_runtime PRIVATE src/runtime/native_track_mixer_mac.cpp src/video/layout_mac.cpp)
   target_link_libraries(reaweb_runtime PRIVATE "-framework CoreFoundation")
@@ -177,6 +216,9 @@ if(UNIX AND NOT APPLE)
     target_sources(reaweb_runtime PRIVATE src/runtime/native_track_mixer_linux.cpp src/video/layout_linux.cpp)
   endif()
   target_link_libraries(reaweb_runtime PRIVATE dl)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT MSVC)
+  set_source_files_properties(src/runtime/native_api.cpp src/runtime/native_registration.cpp src/runtime/native_peak_adapter.cpp src/runtime/native_menu_adapter.cpp PROPERTIES COMPILE_OPTIONS "-fsigned-char")
 endif()
 target_include_directories(reaweb_runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(reaweb_runtime SYSTEM PRIVATE "${wdl_SOURCE_DIR}/WDL")
@@ -289,6 +331,8 @@ if(REAWEB_BUILD_EXTENSION)
   install(FILES src/runtime/licenses/loudness_meter.txt DESTINATION ReaWebAPI/licenses)
   install(FILES src/runtime/jsfx_engine_api.hpp DESTINATION ReaWebAPI/licenses)
   install(FILES "${reaper_sdk_SOURCE_DIR}/sdk/reaper_plugin.h" DESTINATION ReaWebAPI/licenses)
+  install(FILES "${native_js_SOURCE_DIR}/LICENSE" DESTINATION ReaWebAPI/licenses RENAME quickjs-ng.txt)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/native-api.json" DESTINATION ReaWebAPI)
   install(FILES "${wdl_SOURCE_DIR}/WDL/swell/swell.h" DESTINATION ReaWebAPI/licenses)
   if(WIN32)
     install(FILES "${webview2_SOURCE_DIR}/LICENSE.txt" DESTINATION ReaWebAPI/licenses RENAME WebView2.txt OPTIONAL)

@@ -1,0 +1,2227 @@
+"""Run targeted Native SDK contracts without rerunning the baseline host suite."""
+import argparse
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+
+ASIO_SIGNED_CASES = {"source-slice-asio-128-signed-seek-controls", "source-slice-asio-128-fixed-restart-trace",
+                     "source-slice-asio-128-marker-restart-trace", "source-slice-asio-128-sdk-restart-replay",
+                     "source-slice-asio-128-landmark-replay", "source-slice-asio-128-landmark-aligned", "source-slice-asio-128-project-clock",
+                     "source-slice-asio-128-landmark-distinct", "source-slice-wasapi-landmark-coded", "source-slice-wasapi-landmark-wide",
+                     "source-slice-wasapi-paired-restart",
+                     "source-slice-asio-128-project-clock-reference", "source-slice-asio-128-project-clock-live"}
+ASIO_STEREO_CASES = ASIO_SIGNED_CASES | {"source-slice-asio-128-track-audio-controls",
+                                       "source-slice-asio-128-calibrated-audio-controls",
+                                       "source-slice-asio-128-short-seek-matrix", "source-slice-asio-128-cursor-timing",
+                                       "source-slice-asio-128-cursor-audible-timing", "source-slice-asio-128-managed-zero",
+                                       "source-slice-asio-128-short-forward-confirmation", "source-slice-asio-128-short-forward-step",
+                                       "source-slice-wasapi-short-forward", "source-slice-wasapi-zero-ramp", "source-slice-wasapi-auto-ramp",
+                                       "source-slice-asio-128-stop-liveness", "source-midi-native-voice-receiver"}
+PEAK_SNAPSHOT_FILE_CASES = {"peak-bitmap-source-background-snapshot", "peak-bitmap-source-expanded-snapshot",
+                            "peak-bitmap-source-disk-fault", "peak-bitmap-source-disk-full"}
+PEAK_DISK_FULL_SIZE = 240 * 1024 * 1024 - 4
+
+
+def fill_snapshot_volume(app, scratch, stop):
+    request = app / "sdk-peak-disk-request.txt"
+    release = app / "sdk-peak-disk-release.txt"
+    receipt = app / "sdk-peak-disk-receipt.json"
+    reserve = scratch / "reserve.bin"
+    cluster = 4096
+    try:
+        with reserve.open("x+b", buffering=0) as filler:
+            free = shutil.disk_usage(scratch).free
+            reserve_bytes = (free - PEAK_DISK_FULL_SIZE - 8 * 1024 * 1024) // cluster * cluster
+            if reserve_bytes <= 0:
+                raise RuntimeError("Fixture volume needs enough space for the initial snapshot preflight")
+            filler.truncate(reserve_bytes)
+            (app / "sdk-peak-disk-armed.txt").write_text("1", encoding="ascii")
+            while not stop.is_set():
+                if request.is_file():
+                    for candidate in scratch.glob("reaweb-peak-*/*"):
+                        try:
+                            partial = candidate.stat().st_size
+                        except FileNotFoundError:
+                            continue
+                        if partial >= PEAK_DISK_FULL_SIZE:
+                            raise RuntimeError("Copy completed before the volume was filled")
+                        if partial >= 128 * 1024:
+                            break
+                    else:
+                        stop.wait(.001)
+                        continue
+                    break
+                stop.wait(.005)
+            else:
+                return
+            initial_free = shutil.disk_usage(scratch).free
+            # Allocate NTFS clusters in larger steps, then confirm the precise OS failure.
+            while True:
+                free = shutil.disk_usage(scratch).free
+                reserve_bytes = filler.seek(0, os.SEEK_END)
+                extra = max(cluster, (free - cluster) // cluster * cluster)
+                try:
+                    filler.truncate(reserve_bytes + extra)
+                except OSError as exc:
+                    if exc.errno != errno.ENOSPC and getattr(exc, "winerror", None) not in (39, 112):
+                        raise
+                    remaining = shutil.disk_usage(scratch).free
+                    if remaining < cluster:
+                        receipt.write_text(json.dumps({"partial":partial,"freeBefore":initial_free,"freeAfter":remaining,
+                                                       "errno":exc.errno,"winerror":getattr(exc,"winerror",None)}),encoding="ascii")
+                        break
+                if stop.is_set():
+                    return
+            while not release.is_file() and not stop.wait(.01):
+                pass
+    except Exception as exc:
+        receipt.write_text(json.dumps({"error":str(exc)},ensure_ascii=True),encoding="ascii")
+    finally:
+        reserve.unlink(missing_ok=True)
+        (app / "sdk-peak-disk-released.txt").write_text("1", encoding="ascii")
+
+MODAL_TESTS = {
+    "APITest": (r"api|^REAPER$", "ok"),
+    "DoActionShortcutDialog": (r"keyboard|shortcut|midi.*osc", "close"),
+    "EditTempoTimeSigMarker": (r"tempo|time signature", "close"),
+    "GR_SelectColor": (r"colou?r", "close"),
+    "ViewPrefs": (r"preferences", "close"),
+    "PitchShiftSubModeMenu": (r"", "menu"),
+    "ShowPopupMenu": (r"", "menu"),
+    "CalcMediaSrcLoudness": (r"^finished in", "close"),
+    "CSurf_OnRecord": (r"^select files to save or delete$", "save"),
+    "StuffMIDIMessage": (r"^select files to save or delete$", "save"),
+    "MIDI_GetRecentInputEvent": (r"^select files to save or delete$", "save"),
+    "CrossfadeEditor_OnCommand": (r"^actions\b", "close"),
+    "screenset_updateLastFocus": (r"^save windows screenset #1$", "save-screenset"),
+    "custom-menu-named-section": (r"customiz.*(?:menu|toolbar)|menu.*toolbar", "close"),
+}
+DIRTY_CACHE_CASES = {"track-item-dirty-native-cache", "track-item-dirty-native-cache-item"}
+OSC_LEARN_CASES = {"osc-action-shortcut", "osc-action-shortcut2", "osc-track-mute-shortcut", "osc-track-mute-shortcut2"}
+CACHE_STATE_CASES = {"ClearPeakCache-generation", "screenset-registered-focus", "mac-live-cursor-context",
+                     "DockWindowRefresh-cocoa"} | DIRTY_CACHE_CASES
+# The state readbacks are valid for these REAPER 7.86 binaries.
+CACHE_STATE_HOST_SHA256 = {
+    "win32": "1d3befc95395b722d16647dc92b9fc6ba35b8f67037227fe1f6dbb12e35a7c1d",
+    "darwin": "9bb04baf6b8468eebe97d5c27d58ef37aefbeec9af4db89e2e5bad5680b946b0",
+    "linux": "5a3e7719e21f1f29c18aabae13ea683108e1ffdfbbbbbe70f39590b340d44482",
+}
+
+
+def observe_windows(pid, path, step, events):
+    import ctypes
+    from ctypes import wintypes
+
+    user = ctypes.windll.user32
+    user.GetMenu.argtypes = [wintypes.HWND]
+    user.GetMenu.restype = wintypes.HMENU
+    user.GetWindow.argtypes = [wintypes.HWND,wintypes.UINT]
+    user.GetWindow.restype = wintypes.HWND
+    user.GetDlgItem.argtypes = [wintypes.HWND,ctypes.c_int]
+    user.GetDlgItem.restype = wintypes.HWND
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    windows = []
+    editor_visible = False
+
+    @callback
+    def editor_child(hwnd, _):
+        nonlocal editor_visible
+        if user.IsWindowVisible(hwnd):
+            name = ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd,name,len(name))
+            editor_visible |= "midieditor" in name.value.lower()
+        return True
+
+    def contents(hwnd):
+        result = ctypes.c_size_t()
+        caption = ctypes.create_unicode_buffer(4096)
+        if user.SendMessageTimeoutW(wintypes.HWND(hwnd), 0x000d, wintypes.WPARAM(len(caption)),
+                                    wintypes.LPARAM(ctypes.addressof(caption)), 2, 60, ctypes.byref(result)):
+            return caption.value
+        return ""
+
+    @callback
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid or not user.IsWindowVisible(hwnd):
+            return True
+        caption, cls = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(128)
+        user.GetWindowTextW(hwnd, caption, len(caption))
+        user.GetClassNameW(hwnd, cls, len(cls))
+        rect = wintypes.RECT()
+        user.GetWindowRect(hwnd, ctypes.byref(rect))
+        if step.startswith(("DockWindowActivate ","dock-own-window ")):
+            editor_child(hwnd,0)
+            user.EnumChildWindows(wintypes.HWND(hwnd),editor_child,0)
+        row = {"title": caption.value, "class": cls.value,
+               "rect": [rect.left, rect.top, rect.right, rect.bottom]}
+        if cls.value == "REAPERwnd":
+            row["title"] = "REAPER"
+            menu = user.GetMenu(wintypes.HWND(hwnd))
+            labels = []
+            if menu:
+                for index in range(user.GetMenuItemCount(wintypes.HMENU(menu))):
+                    label = ctypes.create_unicode_buffer(256)
+                    user.GetMenuStringW(wintypes.HMENU(menu), index, label, len(label), 0x0400)
+                    labels.append(label.value)
+            row["menu"] = labels
+            if step.startswith("Help_Set "):
+                help_text = []
+
+                @callback
+                def help_control(child, _):
+                    kind = ctypes.create_unicode_buffer(64)
+                    user.GetClassNameW(child,kind,len(kind))
+                    if kind.value in ("Static","msctls_statusbar32"):
+                        message = contents(child)
+                        if message.startswith("SDK native help"):
+                            help_text.append(message)
+                    return True
+
+                user.EnumChildWindows(wintypes.HWND(hwnd),help_control,0)
+                row["help"] = help_text
+        if caption.value == "ReaScript console output":
+            controls = []
+
+            @callback
+            def edit(child, _):
+                kind = ctypes.create_unicode_buffer(64)
+                user.GetClassNameW(child, kind, len(kind))
+                if "edit" in kind.value.lower():
+                    controls.append(contents(child))
+                return True
+
+            user.EnumChildWindows(wintypes.HWND(hwnd), edit, 0)
+            row["console"] = "\n".join(controls)
+        if cls.value=="#32770" and "Visual C++ Runtime Library" in caption.value and step.startswith("midi-source-"):
+            lines=[]
+            @callback
+            def runtime_child(child,_):
+                text=contents(child)
+                if text and len(text)<4096:
+                    lines.append(text)
+                return True
+            user.EnumChildWindows(wintypes.HWND(hwnd),runtime_child,0)
+            owner=user.GetWindow(wintypes.HWND(hwnd),4)
+            evidence={"title":caption.value,"pid":pid,"tid":user.GetWindowThreadProcessId(hwnd,None),
+                      "owner":int(owner or 0),"controls":lines}
+            records=events.setdefault("runtime-dialogs",[])
+            if evidence not in records:
+                records.append(evidence)
+        if step.startswith("update_disk_counters ") and "performance meter" in caption.value.lower():
+            disk = []
+
+            @callback
+            def read_counters(child, _):
+                text = contents(child)
+                disk.extend(line for line in text.splitlines() if re.search(r"disk|(?:read|write)\s*:",line,re.I))
+                return True
+
+            user.EnumChildWindows(wintypes.HWND(hwnd),read_counters,0)
+            row["disk"] = disk
+        windows.append(row)
+        name = step.split(" ",1)[0]
+        if name=="custom-menu-named-section" and cls.value=="#32770" and re.search(MODAL_TESTS[name][0],caption.value,re.I):
+            menu_choices = []
+
+            def control_message(handle,message,param=0,buffer=None):
+                result = ctypes.c_size_t()
+                target = ctypes.addressof(buffer) if buffer is not None else 0
+                if user.SendMessageTimeoutW(wintypes.HWND(handle),message,wintypes.WPARAM(param),
+                                            wintypes.LPARAM(target),2,60,ctypes.byref(result)):
+                    return ctypes.c_ssize_t(result.value).value
+                return -1
+
+            @callback
+            def read_choices(child, _):
+                kind = ctypes.create_unicode_buffer(32)
+                user.GetClassNameW(child,kind,len(kind))
+                if kind.value in ("ComboBox","ListBox"):
+                    count, length, read = (0x146,0x149,0x148) if kind.value=="ComboBox" else (0x18b,0x18a,0x189)
+                    total = control_message(child,count)
+                    for index in range(min(total,256)):
+                        size = control_message(child,length,index)
+                        if 0<size<2048:
+                            label = ctypes.create_unicode_buffer(size+1)
+                            if control_message(child,read,index,label)>=0:
+                                menu_choices.append(label.value)
+                return True
+            user.EnumChildWindows(wintypes.HWND(hwnd),read_choices,0)
+            row["menuChoices"] = menu_choices
+        if name in OSC_LEARN_CASES and caption.value == "Keyboard/MIDI/OSC Input":
+            learned = []
+
+            @callback
+            def read_binding(child, _):
+                if "/reaweb-sdk/test-action" in contents(child):
+                    learned.append(child)
+                    return False
+                return True
+
+            user.EnumChildWindows(wintypes.HWND(hwnd),read_binding,0)
+            button = user.GetDlgItem(wintypes.HWND(hwnd),1)
+            if learned and button and user.IsWindowEnabled(button):
+                user.PostMessageW(button,0x00f5,0,0)
+        if name=="CalcMediaSrcLoudness" and cls.value=="#32770" and caption.value=="REAPER Error":
+            details = []
+
+            @callback
+            def render_error(child, _):
+                kind = ctypes.create_unicode_buffer(32)
+                user.GetClassNameW(child,kind,len(kind))
+                if kind.value=="Static":
+                    text = contents(child)
+                    if text:
+                        details.append(text)
+                return True
+
+            user.EnumChildWindows(wintypes.HWND(hwnd),render_error,0)
+            row["error"] = details
+            if any(text.startswith("Render statistics are not available because the preference") for text in details):
+                yes = user.GetDlgItem(wintypes.HWND(hwnd),6)
+                if yes:
+                    user.PostMessageW(yes,0x00f5,0,0)
+        if name in MODAL_TESTS and step not in events:
+            title, operation = MODAL_TESTS[name]
+            is_target = cls.value == "#32768" if operation == "menu" else \
+                cls.value == "#32770" and re.search(title, caption.value, re.I)
+            if is_target:
+                if name=="custom-menu-named-section":
+                    mode=step.split()[1]
+                    choices=row.get("menuChoices",[])
+                    ready=all(any(label in choice for choice in choices) for label in
+                              (f"SDK Bridge Named {mode}",f"SDK C++ Named {mode}"))
+                    if not ready and time.monotonic()-events.setdefault("wait:"+step,time.monotonic())<1.5:
+                        return True
+                if operation == "menu":
+                    popup_owner = user.GetWindow(wintypes.HWND(hwnd),4)
+                    if popup_owner:
+                        user.PostMessageW(popup_owner,0x001f,0,0)
+                    user.PostMessageW(wintypes.HWND(hwnd),0x0100,0x1b,0)
+                elif operation in ("ok","save","save-screenset"):
+                    buttons = []
+                    expected = {"ok":{"ok"},"save":{"save all"},"save-screenset":{"ok","save"}}[operation]
+
+                    @callback
+                    def close_button(child, _):
+                        label = contents(child).replace("&","").strip().lower()
+                        if user.IsWindowEnabled(child) and user.IsWindowVisible(child) and label in expected:
+                            buttons.append(child)
+                        return True
+
+                    user.EnumChildWindows(wintypes.HWND(hwnd),close_button,0)
+                    if not buttons:
+                        if operation=="ok":
+                            user.PostMessageW(wintypes.HWND(hwnd),0x0010,0,0)
+                        else:
+                            return True
+                    else:
+                        user.PostMessageW(wintypes.HWND(buttons[0]),0x00f5,0,0)
+                else:
+                    user.PostMessageW(wintypes.HWND(hwnd),0x0010,0,0)
+                events[step] = row
+        return True
+
+    user.EnumWindows(visit, 0)
+    if step.startswith("screenset_updateLastFocus ") and not any(
+        re.fullmatch(r"save windows screenset #1", row["title"], re.I) for row in windows
+    ):
+        events.pop(step, None)
+    cursor = wintypes.POINT()
+    user.GetCursorPos(ctypes.byref(cursor))
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"windows":windows,"cursor":[cursor.x,cursor.y],"events":events,
+                                     "windowColor":user.GetSysColor(5),"midiEditorVisible":editor_visible}))
+    try:
+        temporary.replace(path)
+    except PermissionError:
+        # WebView may hold the prior snapshot open on Windows.
+        pass
+
+
+def replace_fixture_wave(app, step):
+    request = app/"sdk-wave-replace.txt"
+    response = app/"sdk-wave-replaced.txt"
+    try:
+        name = request.read_text().strip()
+        completed = response.read_text().splitlines()[0:1] if response.is_file() else []
+    except (FileNotFoundError, PermissionError):
+        return
+    allowed = {
+        case+" "+mode:f"wave-{case}-{mode}.wav"
+        for case in ("ClearPeakCache","ClearPeakCache-atomic","MarkTrackItemsDirty") for mode in ("call","run")
+    }
+    if allowed.get(step) != name:
+        return
+    if completed == [name]:
+        return
+    file = app/name
+    try:
+        stamp = file.stat()
+        pcm = file.read_bytes()
+        if pcm[:4]!=b"RIFF" or pcm[36:40]!=b"data" or int.from_bytes(pcm[40:44],"little")!=48000:
+            raise ValueError("Unexpected synthetic PCM fixture layout")
+        updated = b"\x00\x10"*24000
+        if step.startswith("ClearPeakCache-atomic ") or (sys.platform!="win32" and step.startswith("ClearPeakCache ")):
+            pending = file.with_suffix(".replacement")
+            pending.write_bytes(pcm[:44]+updated+pcm[48044:])
+            os.utime(pending,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+            pending.replace(file)
+        else:
+            with file.open("r+b") as wave_file:
+                wave_file.seek(44)
+                wave_file.write(updated)
+            os.utime(file,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+        response.write_text(f"{name}\nchanged\n")
+    except (OSError,ValueError) as error:
+        response.write_text(f"{name}\n{type(error).__name__}: {error}\n")
+
+
+def replace_fixture_peak(app, step):
+    case, _, mode = step.partition(" ")
+    if case != "ClearPeakCache-peak-reader" or mode not in {"call","run"}:
+        return
+    request = app / "sdk-peak-swap.txt"
+    reply = app / "sdk-peak-swap-result.txt"
+    try:
+        if request.read_text().strip() != mode:
+            return
+        if reply.is_file() and reply.read_text().splitlines()[:1] == [mode]:
+            return
+    except (FileNotFoundError, PermissionError):
+        return
+    cache = app / "peaks" / f"peak-oracle-{mode}.wav.reapeaks"
+    replacement = app / f"peak-oracle-{mode}.replacement"
+    try:
+        stamp = cache.stat()
+        if replacement.read_bytes() == cache.read_bytes():
+            raise ValueError("Both generated .reapeaks files have the same bytes")
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        replacement.replace(cache)
+        reply.write_text(f"{mode}\nreplaced\n")
+    except (OSError, ValueError) as error:
+        reply.write_text(f"{mode}\n{type(error).__name__}: {error}\n")
+
+
+def observe_swell(app, step, events, prompts):
+    snapshot = app / "sdk-swell-ui.json"
+    try:
+        state = json.loads(snapshot.read_bytes().decode("utf-8", errors="replace"))
+    except FileNotFoundError:
+        return
+    name = step.split(" ", 1)[0]
+    dialogs = [row for row in state["windows"] if row["class"] != "REAPERwnd"]
+
+    def press(row, command):
+        action = app / "sdk-swell-action.txt"
+        pending = action.with_suffix(".tmp")
+        pending.write_text(f"{row['token']} {command} {time.monotonic_ns()}\n")
+        pending.replace(action)
+
+    if prompts and dialogs:
+        title, body, command = prompts[0]
+        current = next((row for row in dialogs if (row["title"] == title or title in row["texts"]) and
+                        (body is None or body in [s.replace("\r\n","\n") for s in row["texts"]])), None)
+        if current and events.get("lastPrompt") != (current["token"], title, body):
+            press(current, command)
+            events["lastPrompt"] = (current["token"], title, body)
+            prompts.pop(0)
+        elif not current:
+            events.pop("lastPrompt", None)
+    if name == "CalcMediaSrcLoudness" and not events.get("renderPreference"):
+        preference = next((row for row in dialogs if
+            (row["title"]=="REAPER Error" or "REAPER Error" in row["texts"]) and any(
+            s.startswith("Render statistics are not available because the preference") for s in row["texts"])), None)
+        if preference:
+            press(preference, 6)
+            events["renderPreference"] = True
+    if name in OSC_LEARN_CASES and step not in events:
+        shortcut = next((row for row in dialogs if row["title"]=="Keyboard/MIDI/OSC Input" and
+                         any("/reaweb-sdk/test-action" in text for text in row["texts"])),None)
+        if shortcut:
+            press(shortcut,1)
+            events[step] = shortcut
+    if name in MODAL_TESTS:
+        pattern, operation = MODAL_TESTS[name]
+        menu_labels = {"PitchShiftSubModeMenu":"Default settings","ShowPopupMenu":"Pin tracks to top of arrange view"}
+        dialog = next((row for row in dialogs if
+                       (operation=="menu" and (row["class"]=="__SWELL_MENU" or
+                            not row["title"] and menu_labels[name] in row["texts"])) or
+                        (name=="APITest" and (row["title"]=="API test" or "API test" in row["texts"]) and
+                            "Hello, world!" in row["texts"]) or
+                        (name!="APITest" and operation!="menu" and re.search(pattern,row["title"],re.I))), None)
+        if dialog and events.get(step,{}).get("token") != dialog["token"]:
+            command = {"ok":1,"close":0,"save":1,"save-screenset":1,"menu":27}[operation]
+            if name in ("DoActionShortcutDialog","EditTempoTimeSigMarker","GR_SelectColor"):
+                command = 2
+            press(dialog,command)
+            events[step] = dict(dialog)
+            if name=="APITest" and not dialog["title"]:
+                events[step]["title"]="API test"
+            if operation=="menu" and not dialog["class"]:
+                events[step]["class"]="Cocoa menu"
+    state["events"] = {key:value for key,value in events.items() if key!="lastPrompt"}
+    pending = app / "sdk-ui.tmp"
+    pending.write_text(json.dumps(state))
+    pending.replace(app / "sdk-ui.json")
+
+
+def observe_midi_output(app, step):
+    import ctypes
+    from ctypes import wintypes
+
+    if step.split(" ",1)[0] not in ("midi_init","midi_reinit"):
+        return
+    request = app/"sdk-midi-query.txt"
+    response = app/"sdk-midi-reply.txt"
+    if not request.is_file():
+        return
+    token = request.read_text().strip()
+    if token not in (step+" before",step+" after"):
+        return
+    if response.is_file() and response.read_text().splitlines()[0:1]==[token]:
+        return
+
+    class OutputCaps(ctypes.Structure):
+        _fields_ = [("mid",wintypes.WORD),("pid",wintypes.WORD),("version",wintypes.DWORD),
+                    ("name",wintypes.WCHAR*32),("technology",wintypes.WORD),("voices",wintypes.WORD),
+                    ("notes",wintypes.WORD),("channels",wintypes.WORD),("support",wintypes.DWORD)]
+
+    midi = ctypes.windll.winmm
+    caps = OutputCaps()
+    if midi.midiOutGetDevCapsW(0,ctypes.byref(caps),ctypes.sizeof(caps)) or caps.name!="Microsoft GS Wavetable Synth":
+        response.write_text(token+"\nsynth-unavailable\n")
+        return
+    handle = ctypes.c_void_p()
+    status = midi.midiOutOpen(ctypes.byref(handle),0,0,0,0)
+    if status==0:
+        midi.midiOutClose(handle)
+    response.write_text(f"{token}\n{status}\n")
+
+
+LAUNCH = r"""
+local function save(name, text)
+  local f=assert(io.open(root.."/"..name,"w"))
+  f:write(text)
+  f:close()
+end
+local function launch()
+  save("App/sdk-host.txt",reaper.GetAppVersion())
+  local function openSdkEntry()
+    local entry=root.."/App/index.html"
+    assert(reaper.ReaWeb_GrantNative(entry,32767),reaper.ReaWeb_GetLastError())
+    assert(reaper.ReaWeb_Open(entry)>0,reaper.ReaWeb_GetLastError())
+  end
+  local function startPreviewMonitor()
+    reaper.gmem_attach("ReaWebSDKPreviewMidi")
+    local nextRead,envelopeSaved,waveSaved=0,false,{}
+    local function watchPreview()
+      local now=reaper.time_precise()
+      if now>=nextRead then
+        nextRead=now+.035
+        local rows={reaper.gmem_read(1),reaper.gmem_read(2)}
+        for i=0,math.min(reaper.gmem_read(0),probeCcBoundary and 1024 or 128)-1 do
+          for j=0,3 do rows[#rows+1]=reaper.gmem_read(8+i*4+j) end
+        end
+        save("App/sdk-midi-preview.txt",table.concat(rows," "))
+        save("App/sdk-midi-preview-audio.txt",string.format("%.0f",reaper.gmem_read(3)))
+        if probeSliceClock then
+          save("App/sdk-slice-audio.txt",string.format("%.0f %.0f",reaper.gmem_read(4),reaper.gmem_read(5)))
+          local pulses={}
+          for i=0,math.min(reaper.gmem_read(6),512)-1 do pulses[#pulses+1]=reaper.gmem_read(1024+i) end
+          save("App/sdk-slice-pulses.txt",table.concat(pulses," "))
+          if probeSliceEnvelope and not envelopeSaved and reaper.file_exists(root.."/App/sdk-slice-envelope-request.txt") then
+            local bins={}
+            for i=0,math.min(reaper.gmem_read(7),18000)-1 do bins[#bins+1]=reaper.gmem_read(8000+i) end
+            save("App/sdk-slice-envelope.txt",table.concat(bins," "))
+            envelopeSaved=true
+          end
+          if probeSliceWave then
+            local r=io.open(root.."/App/sdk-slice-wave-request.txt","r")
+            if r then
+              local slot,first,mark=r:read("*n","*n","*n")
+              r:close()
+              local anchor,position=nil,nil
+              if slot and first and mark and not waveSaved[slot] then
+                local count=math.floor(reaper.gmem_read(570000))
+                local previous=nil
+                for block=math.max(0,count-2048),count-1 do
+                  local index=570001+(block%2048)*2
+                  local frame,now=reaper.gmem_read(index),reaper.gmem_read(index+1)
+                  if frame>=first then
+                    if previous and previous<mark and now>=mark then
+                      anchor,position=frame,now
+                      break
+                    end
+                    previous=now
+                  end
+                end
+                first=anchor and anchor-4096 or nil
+              end
+              local n=reaper.gmem_read(5)
+              if slot and first and first>=0 and not waveSaved[slot] and n>=first+8192 and n-first<524288 then
+                local samples={}
+                for i=0,8191 do samples[#samples+1]=math.floor(reaper.gmem_read(40000+(first+i)%524288)) end
+                save("App/sdk-slice-wave-"..slot..".txt",table.concat(samples," "))
+                if anchor then
+                  save("App/sdk-slice-wave-"..slot.."-anchor.txt",string.format("%.0f %.12f",anchor,position))
+                end
+                waveSaved[slot]=true
+              end
+            end
+          end
+        end
+      end
+      reaper.defer(watchPreview)
+    end
+    reaper.defer(watchPreview)
+  end
+  if reopenMidiSource then
+    reaper.Main_openProject("noprompt:"..root.."/App/sdk-mutations.rpp")
+    if probePreviewMidi then startPreviewMonitor() end
+    openSdkEntry()
+    return
+  end
+  if discoverMidi then
+    reaper.Audio_Init()
+    local result={}
+    for _,direction in ipairs({"Input","Output"}) do
+      local count=reaper["GetNumMIDI"..direction.."s"]()
+      result[#result+1]=direction.." count "..count
+      for index=0,count-1 do
+        local ok,name=reaper["GetMIDI"..direction.."Name"](index,"")
+        if ok and name=="ReaWeb SDK Loopback" then result[#result+1]=direction.." "..index end
+        if discoverJack and name~="" and name:sub(1,3)~="N/A" then
+          result[#result+1]=direction.." slot "..index.." "..tostring(ok).." "..name
+        end
+      end
+    end
+    local open,device=reaper.GetAudioDeviceInfo("MODE","")
+    result[#result+1]="Driver "..(open and device or "closed")
+    save("App/sdk-midi-discovery.txt",table.concat(result,"\n").."\n")
+    return
+  end
+  reaper.GetSetProjectInfo_String(0,"RECORD_PATH",root.."/App",true)
+  for i=0,2 do
+    reaper.InsertTrackAtIndex(i,false)
+    reaper.GetSetMediaTrackInfo_String(reaper.GetTrack(0,i),"P_NAME",({"Source","Target","Reference"})[i+1],true)
+  end
+  local first=reaper.GetTrack(0,0)
+  local second=reaper.GetTrack(0,1)
+  local midi=reaper.CreateNewMIDIItemInProj(first,0,4,false)
+  if dirtyCacheCase then reaper.CreateNewMIDIItemInProj(second,0,4,false) end
+  local take=reaper.GetActiveTake(midi)
+  reaper.GetSetMediaItemTakeInfo_String(take,"P_NAME","GUID and MIDI fixture",true)
+  reaper.SetMediaItemSelected(midi,true)
+  reaper.SetOnlyTrackSelected(first)
+  assert(reaper.TrackFX_AddByName(first,"SDKFocus/tone.jsfx",false,-1)>=0)
+  assert(reaper.TakeFX_AddByName(take,"SDKFocus/tone.jsfx",-1)>=0)
+  assert(reaper.CreateTrackSend(first,second)==0)
+  if probeRunFx then
+    reaper.gmem_attach("ReaWebSDKFxAcceptance")
+    reaper.gmem_write(0,0)
+    assert(reaper.TrackFX_AddByName(reaper.GetTrack(0,2),"SDKFocus/idle_counter.jsfx",false,-1)>=0)
+    local nextRead=0
+    local function watchFx()
+      local now=reaper.time_precise()
+      if now>=nextRead then
+        nextRead=now+.08
+        save("App/sdk-fx-heartbeat.txt",string.format("%d %.6f",reaper.gmem_read(0),now))
+      end
+      reaper.defer(watchFx)
+    end
+    reaper.defer(watchFx)
+  end
+  if probePreviewMidi then
+    assert(reaper.TrackFX_AddByName(second,"SDKFocus/midi_preview.jsfx",false,-1)>=0)
+    startPreviewMonitor()
+  end
+  if probeAsioStereoTrack then
+    assert(reaper.TrackFX_AddByName(probePairedRex and reaper.GetMasterTrack(0) or second,"SDKFocus/asio_stereo.jsfx",false,-1)>=0)
+    reaper.gmem_attach("ReaWebSDKAsioStereo")
+    local nextRead=0
+    local signedSaved={}
+    local function watchStereo()
+      local now=reaper.time_precise()
+      if nextRead<=now then
+        nextRead=now+.06
+        local latest=math.floor(reaper.gmem_read(0))
+        local rows={}
+        for i=math.max(0,latest-256),latest-1 do
+          local base=1+(i%256)*7
+          rows[#rows+1]=string.format("%.9f %d %d %.9f %.9f %.9f",reaper.gmem_read(base),i,
+              reaper.gmem_read(base+1),reaper.gmem_read(base+2),reaper.gmem_read(base+3),reaper.gmem_read(base+4))
+        end
+        save("App/sdk-asio-track-audio.txt",table.concat(rows,"\n"))
+        if probeAsioSigned then
+          local req=io.open(root.."/App/sdk-asio-signed-request.txt","r")
+          if req then
+            local slot,minimum,marker,aperture=req:read("*n","*n","*n","*n")
+            req:close()
+            if slot and minimum and marker and not signedSaved[slot] then
+              aperture=math.max(1536,math.min(24576,math.floor(aperture or 1536)))
+              local before=nil
+              for i=math.max(minimum+1,latest-256),latest-1 do
+                local base=1+(i%256)*7
+                local position=reaper.gmem_read(base)
+                if before and before<marker and position>=marker then
+                  local anchor=math.floor(reaper.gmem_read(base+5))
+                  local frames=math.floor(reaper.gmem_read(1800))
+                  if frames>=anchor+aperture and anchor>=aperture and frames-anchor<65536-aperture then
+                    local wav={string.format("%d %.9f",anchor,position)}
+                    for j=anchor-aperture,anchor+aperture-1 do
+                      local offset=4096+(j%65536)*2
+                      wav[#wav+1]=string.format("%d %d",reaper.gmem_read(offset),reaper.gmem_read(offset+1))
+                    end
+                    save("App/sdk-asio-signed-"..slot..".txt",table.concat(wav,"\n"))
+                    signedSaved[slot]=true
+                  end
+                  break
+                end
+                before=position
+              end
+            end
+          end
+        end
+      end
+      reaper.defer(watchStereo)
+    end
+    reaper.defer(watchStereo)
+  end
+  reaper.AddProjectMarker2(0,false,3,0,"SDK fixture marker",37,0)
+  reaper.AddProjectMarker2(0,true,5,7,"SDK fixture region",38,0)
+  local toggleScript=root.."/App/sdk-toggle.lua"
+  save("App/sdk-toggle.lua", "return true\n")
+  save("App/sdk-toggle-id.txt", tostring(assert(reaper.AddRemoveReaScript(true,0,toggleScript,true))))
+  if seedTheme then assert(reaper.OpenColorThemeFile(root.."/App/sdk-default.ReaperThemeZip")) end
+  if probeHash then
+    local item=reaper.AddMediaItemToTrack(second)
+    local take=reaper.AddTakeToMediaItem(item)
+    local source=assert(reaper.PCM_Source_CreateFromFile(root.."/App/source.wav"))
+    assert(reaper.SetMediaItemTake_Source(take,source))
+    reaper.SetMediaItemLength(item,.5,false)
+    local accessor=assert(reaper.CreateTakeAudioAccessor(take))
+    local pcm=reaper.new_array(16)
+    local samples=reaper.GetAudioAccessorSamples(accessor,48000,1,.125,16,pcm)
+    local hash=reaper.GetAudioAccessorHash(accessor,"")
+    save("App/hash-oracle.json",('{"samples":%d,"hashBytes":%d}'):format(samples,#(hash or "")))
+    reaper.DestroyAudioAccessor(accessor)
+    reaper.DeleteTrackMediaItem(second,item)
+  end
+  if renderFixture then
+    assert(reaper.TrackFX_AddByName(first,"SDKFocus/render-probe.jsfx",false,-1)>=0)
+    local lastMode
+    local function render()
+      local f=io.open(root.."/App/sdk-render-request.txt","r")
+      local mode=f and f:read("*a")
+      if f then f:close() end
+      if (mode=="call" or mode=="run") and mode~=lastMode then
+        lastMode=mode
+        local function set(key, value) reaper.GetSetProjectInfo(0,key,value,true) end
+        local function text(key, value) reaper.GetSetProjectInfo_String(0,key,value,true) end
+        set("RENDER_SETTINGS", 0)
+        set("RENDER_BOUNDSFLAG", 0)
+        set("RENDER_STARTPOS", 0)
+        set("RENDER_ENDPOS", 4)
+        set("RENDER_CHANNELS", 2)
+        set("RENDER_ADDTOPROJ", 0)
+        text("RENDER_FILE",root.."/App")
+        text("RENDER_PATTERN","render-"..mode)
+        text("RENDER_FORMAT","ZXZhdw==")
+        reaper.Main_OnCommand(42230,0)
+        save("App/sdk-render-done.txt", mode)
+      end
+      reaper.defer(render)
+    end
+    reaper.defer(render)
+  end
+  if probeConfig then
+    local function heartbeat() reaper.defer(heartbeat) end
+    reaper.defer(heartbeat)
+  end
+  local function open()
+    if pointCases then
+      for y=24,1600,11 do
+        for x=32,3000,29 do
+          if reaper.GetItemFromPoint(x,y,true)==midi then
+            save("App/sdk-arrange-point.txt",x.." "..y)
+            break
+          end
+        end
+        if reaper.file_exists(root.."/App/sdk-arrange-point.txt") then break end
+      end
+    end
+    openSdkEntry()
+  end
+  if midiEditorLifetime then
+    reaper.defer(function()
+      local original=reaper.EnumProjects(-1,"")
+      reaper.Main_OnCommand(40859,0)
+      assert(reaper.EnumProjects(-1,"")~=original,"new project tab for MIDI editor lifetime")
+      reaper.SelectProjectInstance(original)
+      reaper.defer(open)
+    end)
+    return
+  end
+  if previewProjectBinding then
+    reaper.defer(function()
+      local original=reaper.EnumProjects(-1,"")
+      if not probeChaseLifecycle then
+        assert(reaper.SetTempoTimeSigMarker(original,-1,0,-1,-1,120,4,4,false))
+        assert(reaper.SetTempoTimeSigMarker(original,-1,1.5,-1,-1,60,0,0,false))
+      end
+      reaper.Main_OnCommand(40859,0)
+      local other=reaper.EnumProjects(-1,"")
+      assert(other~=original,"new project tab for tempo binding")
+      assert(reaper.SetTempoTimeSigMarker(other,-1,0,-1,-1,90,4,4,false))
+      assert(reaper.SetTempoTimeSigMarker(other,-1,1.25,-1,-1,150,0,0,false))
+      for i=0,1 do reaper.InsertTrackAtIndex(i,false) end
+      if not probeSliceClock and not probeChaseLifecycle then
+        assert(reaper.TrackFX_AddByName(reaper.GetTrack(other,1),"SDKFocus/midi_preview.jsfx",false,-1)>=0)
+      end
+      reaper.SelectProjectInstance(original)
+      reaper.defer(open)
+    end)
+    return
+  end
+  if not projectTabs then
+    if dirtyPointCase then
+      reaper.GetSet_ArrangeView2(0,true,0,0,0,6)
+      reaper.TrackList_AdjustWindows(false)
+      reaper.UpdateArrange()
+      reaper.defer(open)
+    else
+      open()
+    end
+    return
+  end
+  reaper.defer(function()
+    local ok,err=xpcall(function()
+      local original=reaper.EnumProjects(-1,"")
+      reaper.Main_OnCommand(40859,0)
+      local anchor=reaper.EnumProjects(-1,"")
+      assert(anchor~=original,"new project tab")
+      reaper.InsertTrackAtIndex(0,false)
+      reaper.GetSetMediaTrackInfo_String(reaper.GetTrack(0,0),"P_NAME","SDK alternate tab",true)
+      local lines={}
+      for index=0,8 do
+        local project=reaper.EnumProjects(index,"")
+        if not project then break end
+        local track=reaper.GetTrack(project,0)
+        local found,name=false,""
+        if track then found,name=reaper.GetTrackName(track,"") end
+        if found then lines[#lines+1]=index.." "..(project==anchor and "active " or "other ")..name end
+      end
+      save("App/sdk-project-tabs.txt",table.concat(lines,"\n"))
+      local function watch()
+        if reaper.file_exists(root.."/App/sdk-active.json") and reaper.EnumProjects(-1,"")~=anchor then
+          local found,name=reaper.GetTrackName(reaper.GetTrack(0,0),"")
+          if found then save("App/sdk-project-switch.txt",name) end
+        else
+          reaper.defer(watch)
+        end
+      end
+      open()
+      reaper.defer(watch)
+    end,debug.traceback)
+    if not ok then save("error.txt",err) end
+  end)
+end
+local ok,err=xpcall(launch,debug.traceback)
+if not ok then save("error.txt",err) end
+"""
+
+
+def prepare(args):
+    profile = Path(tempfile.mkdtemp(prefix="sdk-cases-", dir=args.work.resolve()))
+    plugins = profile / "UserPlugins"
+    plugins.mkdir()
+    extension = Path(shutil.copy2(args.extension.resolve(), plugins))
+    if args.surface:
+        shutil.copy2(args.surface,plugins)
+    if args.decoder_dll_dir:
+        for library in args.decoder_dll_dir.glob("*.dll"):
+            shutil.copy2(library, plugins)
+    digest = hashlib.sha256(extension.read_bytes()).hexdigest()
+    if args.save_runtime_control=="stock":
+        extension.unlink()
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "--force", "--sign", "-", str(extension)], check=True)
+        if args.surface:
+            subprocess.run(["codesign", "--force", "--sign", "-", str(plugins/args.surface.name)], check=True)
+    elif sys.platform.startswith("linux"):
+        for dep in args.extension.resolve().parent.glob("reawebapi-*"):
+            (plugins / dep.name).symlink_to(dep, target_is_directory=dep.is_dir())
+    for name in ("reaper-license.rk", "reaper-install-rev.txt", "reaper-clap-win64.ini", "reaper-vstplugins64.ini"):
+        source = args.seed / name
+        if source.is_file():
+            shutil.copy2(source, profile)
+
+    ini = ("[reaper]\nloadlastproj=0\nnewprojdo=0\nshowlastproj=0\nsplash=0\nverchk=0\n"
+           "errnowarn=5\nhasrecentlyopened=1\nvst_scan=0\n")
+    if args.midi_chase_fx:
+        fx_directory=profile/"ClapFixture"
+        fx_directory.mkdir()
+        shutil.copy2(args.midi_chase_fx,fx_directory)
+        (profile/"reaper-clap-win64.ini").unlink(missing_ok=True)
+        ini += f"clap_path={fx_directory}\n"
+    if "midi-source-save-callbacks" in args.case:
+        ini += "autosaveint=1\nautosavemode=1\nsaveopts=4\n"
+    cache_move_cases={"project-media-release-direct", "project-save-media-cache-release", "project-save-media-external-lock",
+                      "project-save-media-formats", "project-save-media-section", "project-save-media-retry"}
+    if ({"project-save-media-move"}|cache_move_cases).intersection(args.case):
+        ini += "undomaxmem=0\n"
+    osc_port=None
+    if args.osc_pattern_fixture:
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1",0))
+            osc_port=probe.getsockname()[1]
+        patterns=profile/"OSC"
+        patterns.mkdir()
+        (patterns/"SDKFixture.ReaperOSC").write_text("DEVICE_TRACK_COUNT 8\nTRACK_MUTE b/track/@/mute\n")
+        ini += f'csurf_cnt=1\ncsurf_0=OSC "ReaWeb SDK OSC fixture" 1 {osc_port} "" 0 1024 0 "SDKFixture"\n'
+    if args.lang_pack:
+        packs=profile/"LangPack"
+        packs.mkdir()
+        shutil.copy2(args.lang_pack,packs/args.lang_pack.name)
+        ini += f"langpack={args.lang_pack.name}\n"
+    probe_run_fx = "PluginWantsAlwaysRunFx" in args.case
+    probe_preview_midi = bool({"source-midi-preview-direct","source-midi-preview-bridge",
+                               "source-midi-editor-audition","source-midi-editor-matched-audition",
+                               "source-midi-editor-route","source-midi-tempo-follow","source-midi-tempo-context",
+                               "source-midi-tempo-take-context","source-midi-audition-secondary",
+                               "source-midi-audition-file","source-midi-tempo-file-context",
+                               "source-midi-editor-insert-route","source-midi-editor-drag-route",
+                               "source-midi-editor-drag-stock","source-midi-editor-show-direct",
+                               "source-midi-editor-drag-native-trace","source-midi-editor-drag-render-trace","source-midi-editor-output-route",
+                               "source-media-explorer-midi-clock",
+                               "source-media-explorer-midi-late","source-slice-preview-clock","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
+                               "source-midi-cycle-retrigger-playback","source-midi-cycle-held-stock","source-midi-cycle-held-resize",
+                               "source-midi-show-list-lifetime","source-midi-show-list-pair","source-midi-cc-boundary-reference",
+                               "source-midi-curve-candidates","source-midi-paired-cc-reference","source-midi-cycle-decode-compare",
+                               "source-midi-cycle-wrapped-off","source-midi-cycle-raw-wrapped","source-midi-raw-wrap-backseek",
+                               "source-midi-sampled-cc-reference","source-midi-interpolate-14-reference",
+                               "source-midi-interpolate-group-reference","source-midi-bezier-independent-fit","source-midi-bezier-multi-fit",
+                               "source-midi-bezier-adaptive-fit","source-midi-bezier-adaptive-bridge",
+                               "source-midi-bezier-multi-write","source-midi-bezier-overlap-write","source-midi-bezier-multi-segment",
+                               "source-midi-bezier-14-reference","source-midi-bezier-14-reopened",
+                               "source-midi-bezier-14-managed","source-midi-bezier-14-mixed",
+                               "source-midi-bezier-14-adjusted","source-midi-bezier-14-adjacent",
+                               "source-midi-bezier-14-priority","source-midi-bezier-14-budget","source-midi-bezier-14-seam",
+                               "source-midi-bezier-14-multi-cycle","source-midi-bezier-14-late-window","source-midi-bezier-14-late-pairs","source-midi-bezier-14-regions","source-midi-bezier-14-sparse-cycles","source-midi-bezier-14-multi-window","source-midi-bezier-14-window-budget","source-midi-bezier-block-compaction","source-midi-bezier-earlier-compaction","source-midi-bezier-mixed-compaction","source-midi-bezier-explicit-tail","source-midi-bezier-fragmented","source-midi-bezier-fractional-compaction","source-midi-bezier-subframe-seam","source-midi-notes-subframe-seam","source-midi-retrigger-subframe","source-midi-retrigger-subframe-stop","source-midi-mixed-subframe","source-midi-mixed-subframe-two-channels","source-midi-retrigger-mixed-subframe","source-midi-retrigger-mixed-subframe-prepared","source-midi-mixed-subframe-prepared","source-midi-retrigger-cc-prepared-blocks","source-midi-retrigger-mixed-stop","source-midi-retrigger-overlap","source-midi-retrigger-overlap-reopened","source-midi-retrigger-overlap-stop-reference","source-midi-bezier-gap-compaction","source-midi-bezier-offgrid-compaction","source-midi-bezier-ordered-overlap-compaction","source-midi-bezier-fragmented-bounds","source-midi-bezier-unanchored-both","source-midi-bezier-unanchored-both-reopened","source-midi-bezier-window-join","source-midi-bezier-extended-budget","source-midi-bezier-upper-budget","source-midi-bezier-prepared-full","source-midi-prepare-window-capacity","source-midi-prepare-window-limit","source-midi-prepare-window-timing","source-midi-prepare-controller-resume","source-midi-prepare-trace-short","source-midi-prepare-trace-long","source-midi-prepare-trace-profile","source-midi-prepare-phase-profile","source-midi-prepare-decoder-reuse","source-midi-prepare-shared-reference","source-midi-prepare-shared-reference-invalid","source-midi-prepare-shared-prefix","source-midi-prepare-shared-prefix-partial","source-midi-bezier-prepared-late-tolerance","source-midi-bezier-seam-native","source-midi-bezier-seam-unanchored-control","source-midi-bezier-seam-anchored","source-midi-bezier-seam-reset","source-midi-bezier-seam-overlap",
+                               "source-midi-managed-hold-reference","source-midi-managed-hold-bridge","source-slice-clock-reuse",
+                               "source-midi-cc-seam-reference",
+                               "source-midi-controlled-chase","source-midi-stock-chase","source-midi-clap-chase",
+                               "source-midi-clap-release","source-midi-clap-drain","source-midi-clap-external-release",
+                               "source-midi-clap-managed-release","source-midi-clap-managed-disconnect","source-midi-clap-managed-update",
+                               "source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice","source-midi-clap-managed-controls","source-midi-clap-managed-confirm","source-midi-clap-managed-stop","source-midi-clap-managed-batch",
+                               "source-slice-clock-project-handoff","source-slice-clock-source-handoff",
+                               "source-slice-clock-delayed-handoff","source-slice-clock-recovery","source-slice-tempo-bridge",
+                               "source-slice-tempo-managed","source-slice-tempo-loop","source-slice-tempo-schedule",
+                               "source-slice-tempo-project-map","source-slice-tempo-project-failure","source-slice-tempo-live-map","source-slice-tempo-live-invalid",
+            "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position",
+                               "source-slice-clock-seek","source-slice-clock-notify",
+                               "source-midi-overlap-raw","source-midi-preview-project-binding",
+                               "source-midi-preview-native-clock"}.intersection(args.case))
+    if probe_run_fx:
+        ini += "runallonstop=0\nrunafterstop=0\n"
+    if probe_preview_midi:
+        ini += "runallonstop=1\n"
+    if any(case.startswith("source-midi-pool-literal-") for case in args.case):
+        ini += "midiccenv=21\n"
+    record_input = json.loads(args.midi_record_input.read_bytes()) if args.midi_record_input else None
+    if "source-midi-calibrated-input-delay" in args.case:
+        folder = profile / "Effects"
+        folder.mkdir(exist_ok=True)
+        (folder / "ReaWebSDKInputDelay").write_text(
+            "desc:ReaWeb SDK Input Delay\n"
+            "slider1:4800<0,4800,2400>Reported delay in samples\n"
+            "@block\npdc_delay=slider1; pdc_bot_ch=0; pdc_top_ch=2; pdc_midi=1;\n"
+        )
+    if record_input:
+        ini += f"midiins={1 << record_input['index']}\nmidiouts=0\n"
+    elif args.midi_loopback:
+        output_mask = 0 if args.midi_output_index is None or args.midi_enable_on_demand else 1<<args.midi_output_index
+        if args.midi_destination_ready:
+            output_mask |= 1<<json.loads(args.midi_destination_ready.read_bytes())["index"]
+        ini += f"midiins=0\nmidiouts={output_mask}\n"
+    elif sys.platform=="win32" and any(case in ("midi_init","midi_reinit") for case in args.case):
+        ini += "midiins=0\nmidiouts=1\n"
+    if sys.platform == "darwin":
+        ini += "\n".join(line for line in (args.seed / "reaper.ini").read_text().splitlines() if line.startswith("coreaudio"))
+    elif args.waveout_output is not None:
+        ini += (f"[audioconfig]\nmode=0\nwaveout_srate=44100\nwaveout_bps=16\n"
+                f"waveout_devicein=-1\nwaveout_deviceout={args.waveout_output}\nwaveout_bs=512\n"
+                "waveout_numblocks=8\nwaveout_nch_in=0\nwaveout_nch_out=2\n")
+    elif args.asio_128:
+        seed_ini = (args.seed / "reaper.ini").read_text(encoding="utf-8",errors="replace")
+        configured = re.search(r"^\[audioconfig\]\s*\n([^\[]+)",seed_ini,re.M)
+        settings = dict(re.findall(r"^(asio_driver(?:_name)?)=(.+)$",configured.group(1),re.M)) if configured else {}
+        if not {"asio_driver", "asio_driver_name"} <= settings.keys():
+            raise RuntimeError("The ASIO fixture needs a configured driver in the seed REAPER ini")
+        ini += (f"[audioconfig]\nmode=3\nasio_driver={settings['asio_driver']}\n"
+                f"asio_driver_name={settings['asio_driver_name']}\nasio_bsize=128\nasio_bsize_use=1\n"
+                "asio_srate=48000\nasio_srate_use=1\nasio_input0=-1\nasio_input1=-1\nasio_output0=0\nasio_output1=1\n")
+    elif args.wasapi_loopback is not None:
+        ini += (f"[audioconfig]\nmode=5\nwasapi_mode={args.wasapi_loopback}\nwasapi_srate=48000\n"
+                f"wasapi_bps=16\nwasapi_devin=-1\nwasapi_devout=-1\nwasapi_bs={args.wasapi_buffer_size}\n"
+                f"wasapi_nch_in={0 if args.wasapi_loopback == 0 else 2}\nwasapi_nch_out=2\n")
+    else:
+        driver = 3 if args.jack_fixture is None else args.jack_fixture
+        ini += f"linux_audio_mode={driver}\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n"
+        if args.jack_fixture==0:
+            ini += "jack_midiins=1\njack_midiouts=1\n"
+        ini += "[audioconfig]\nmode=4\n"
+    (profile / "reaper.ini").write_text(ini + "\n")
+    if any(case in ("kbd_OnMidiEvent","kbd_OnMidiList","kbd_processMidiEventActionEx","midi-control-binding") for case in args.case):
+        (profile/"reaper-kb.ini").write_text("KEY 144 94 40297 0\n")
+    menus = []
+    if any(case in ("RefreshToolbar","RefreshToolbar2") for case in args.case):
+        menus.append("[Main toolbar]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\nicon_0=text_wide\n")
+    if "kbd_ProcessActionsMenu" in args.case:
+        menus.append("[Track control panel context]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\n")
+    if menus:
+        (profile/"reaper-menu.ini").write_text("\n".join(menus))
+    effect = profile / "Effects" / "SDKFocus"
+    effect.mkdir(parents=True)
+    (effect/"tone.jsfx").write_text("desc:SDK case tone\nslider1:0.5<0,1,0.01>Gain\n@sample\nspl0*=slider1; spl1*=slider1;\n")
+    if "source-midi-controlled-chase" in args.case:
+        (effect/"cycle_chase.jsfx").write_text("""desc:SDK isolated cycle chase
+@init
+ext_noinit=1;
+@block
+playing=(play_state&1)!=0;
+discontinuity=playing && (!previously_playing || abs(beat_position-expected)>.10);
+expected=beat_position+samplesblock*tempo/(60*srate);
+phase=beat_position-4*floor(beat_position/4);
+within=beat_position>=3.5 && (phase>=3.5 || phase<1.5);
+count=0; origin_on=0;
+while(midirecv(offset,status,key,vel)) (
+  key==73 && status==144 && vel>0 && offset==0 ? origin_on=1;
+  count<256 ? (
+    p=count*4;
+    p[0]=offset; p[1]=status; p[2]=key; p[3]=vel;
+    count+=1;
+  ) : midisend(offset,status,key,vel);
+);
+active && (discontinuity || !playing) ? (midisend(0,128,73,0); active=0;);
+injected=discontinuity && within && !origin_on;
+injected ? (midisend(0,144,73,96); active=1;);
+i=0;
+loop(count,
+  p=i*4; offset=p[0]; status=p[1]; key=p[2]; vel=p[3];
+  key==73 && (status==128 || status==144) ? (
+    status==144 && vel>0 ? (
+      !active ? (midisend(offset,status,key,vel); active=1;);
+    ) : (
+      active && !(injected && offset==0) ? (midisend(offset,status,key,vel); active=0;);
+    );
+  ) : midisend(offset,status,key,vel);
+  i+=1;
+);
+previously_playing=playing;
+""")
+    if probe_run_fx:
+        (effect/"idle_counter.jsfx").write_text(
+            "desc:SDK idle block counter\noptions:gmem=ReaWebSDKFxAcceptance\n@block\ngmem[0]+=1;\n")
+    if probe_preview_midi:
+        monitor="""desc:SDK MIDI preview monitor
+options:gmem=ReaWebSDKPreviewMidi
+@block
+gmem[1]+=1;
+gmem[2]=srate;
+while (midirecv(ofs, status, key, vel)) (
+  kind=status&240;
+  kind==144 && vel>0 ? held=key+1;
+  (kind==128 || (kind==144 && vel==0)) && held==key+1 ? held=0;
+  kind==176 && (key==120 || key==123) ? held=0;
+  ix=gmem[0];
+  ix<128 ? (
+    base=8+ix*4;
+    gmem[base]=frames+ofs;
+    gmem[base+1]=status;
+    gmem[base+2]=key;
+    gmem[base+3]=vel;
+    gmem[0]=ix+1;
+  );
+);
+frames+=samplesblock;
+@sample
+max(abs(spl0),abs(spl1))>0.00001 ? gmem[4]+=1;
+gmem[5]+=1;
+held ? (
+  phase+=440/srate;
+  phase-=floor(phase);
+  abs(sin(phase*2*$pi)*0.1)>0.02 ? gmem[3]+=1;
+);
+spl0=0;
+spl1=0;
+"""
+        if {"source-midi-controlled-chase","source-midi-stock-chase","source-midi-clap-chase","source-midi-clap-release",
+            "source-midi-clap-drain","source-slice-clock-project-handoff",
+            "source-slice-clock-source-handoff","source-slice-clock-delayed-handoff","source-slice-clock-recovery",
+            "source-slice-tempo-bridge","source-slice-tempo-managed","source-slice-tempo-loop",
+            "source-slice-tempo-schedule","source-slice-tempo-project-map","source-slice-tempo-project-failure","source-slice-tempo-live-map","source-slice-tempo-live-invalid",
+            "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position"}.intersection(args.case):
+            monitor=monitor.replace("@block", "@init\next_noinit=1;\n@block", 1)
+        if {"source-midi-editor-output-route","source-midi-show-list-pair","source-midi-clap-external-release",
+            "source-midi-clap-managed-release","source-midi-clap-managed-disconnect","source-midi-clap-managed-update",
+            "source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice","source-midi-clap-managed-controls","source-midi-clap-managed-confirm","source-midi-clap-managed-stop","source-midi-clap-managed-batch"}.intersection(args.case):
+            monitor=monitor.replace("  kind=status&240;", "  midisend(ofs,status,key,vel);\n  kind=status&240;")
+        if {"source-midi-cc-boundary-reference","source-midi-curve-candidates","source-midi-paired-cc-reference",
+            "source-midi-sampled-cc-reference","source-midi-interpolate-14-reference","source-midi-bezier-independent-fit",
+            "source-midi-bezier-multi-fit","source-midi-bezier-adaptive-fit","source-midi-bezier-adaptive-bridge",
+            "source-midi-bezier-multi-write","source-midi-bezier-overlap-write","source-midi-bezier-multi-segment",
+            "source-midi-bezier-14-managed","source-midi-bezier-14-mixed",
+            "source-midi-bezier-14-adjusted","source-midi-bezier-14-adjacent",
+            "source-midi-bezier-14-priority","source-midi-bezier-14-budget","source-midi-bezier-14-seam",
+            "source-midi-bezier-14-multi-cycle","source-midi-bezier-14-late-window","source-midi-bezier-14-late-pairs","source-midi-bezier-14-regions","source-midi-bezier-14-sparse-cycles","source-midi-bezier-14-multi-window","source-midi-bezier-14-window-budget","source-midi-bezier-block-compaction","source-midi-bezier-earlier-compaction","source-midi-bezier-mixed-compaction","source-midi-bezier-explicit-tail","source-midi-bezier-fragmented","source-midi-bezier-fractional-compaction","source-midi-bezier-subframe-seam","source-midi-notes-subframe-seam","source-midi-retrigger-subframe","source-midi-retrigger-subframe-stop","source-midi-mixed-subframe","source-midi-mixed-subframe-two-channels","source-midi-retrigger-mixed-subframe","source-midi-retrigger-mixed-subframe-prepared","source-midi-mixed-subframe-prepared","source-midi-retrigger-cc-prepared-blocks","source-midi-retrigger-mixed-stop","source-midi-retrigger-overlap","source-midi-retrigger-overlap-reopened","source-midi-retrigger-overlap-stop-reference","source-midi-bezier-gap-compaction","source-midi-bezier-offgrid-compaction","source-midi-bezier-ordered-overlap-compaction","source-midi-bezier-fragmented-bounds","source-midi-bezier-unanchored-both","source-midi-bezier-unanchored-both-reopened","source-midi-bezier-window-join","source-midi-bezier-extended-budget","source-midi-bezier-upper-budget","source-midi-bezier-prepared-full","source-midi-prepare-window-capacity","source-midi-prepare-window-limit","source-midi-prepare-window-timing","source-midi-prepare-controller-resume","source-midi-prepare-trace-short","source-midi-prepare-trace-long","source-midi-prepare-trace-profile","source-midi-prepare-phase-profile","source-midi-prepare-decoder-reuse","source-midi-prepare-shared-reference","source-midi-prepare-shared-reference-invalid","source-midi-prepare-shared-prefix","source-midi-prepare-shared-prefix-partial","source-midi-bezier-prepared-late-tolerance","source-midi-bezier-seam-native","source-midi-bezier-seam-unanchored-control","source-midi-bezier-seam-anchored","source-midi-bezier-seam-reset","source-midi-bezier-seam-overlap"}.intersection(args.case):
+            monitor=monitor.replace("ix<128", "ix<1024")
+        if {"source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-clock-seek","source-slice-clock-notify","source-slice-clock-reuse",
+            "source-slice-clock-project-handoff","source-slice-clock-source-handoff","source-slice-clock-delayed-handoff",
+            "source-slice-clock-recovery","source-slice-tempo-bridge","source-slice-tempo-managed","source-slice-tempo-loop",
+            "source-slice-tempo-schedule","source-slice-tempo-project-map","source-slice-tempo-project-failure","source-slice-tempo-live-map","source-slice-tempo-live-invalid",
+            "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position"}.intersection(args.case):
+            monitor=monitor.replace("@sample\n", """@init
+last_pulse=-1000000;
+@sample
+max(abs(spl0),abs(spl1))>.03 && gmem[5]-last_pulse>srate*.14 ? (
+  last_pulse=gmem[5];
+  pulse_count=gmem[6];
+  pulse_count<512 ? (gmem[1024+pulse_count]=last_pulse; gmem[6]=pulse_count+1;);
+);
+""")
+        if {"source-slice-clock-source-handoff","source-slice-clock-delayed-handoff","source-slice-clock-recovery",
+            "source-slice-tempo-marker-audio-envelope"}.intersection(args.case):
+            monitor=monitor.replace("gmem[5]+=1;", """bin_peak=max(bin_peak,max(abs(spl0),abs(spl1)));
+gmem[5]+=1;
+bin_frames+=1;
+bin_frames>=floor(srate/1000+.5) ? (
+  bin=gmem[7];
+  bin<18000 ? (
+    gmem[8000+bin]=floor(min(1,bin_peak)*32767+.5);
+    gmem[7]=bin+1;
+  );
+  bin_frames=0; bin_peak=0;
+);
+""")
+        if {"source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave"}.intersection(args.case):
+            monitor=monitor.replace("gmem[5]+=1;", """gmem[40000+(gmem[5]%524288)]=floor(min(1,max(-1,spl0))*32767+.5);
+gmem[5]+=1;""")
+        if {"source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave"}.intersection(args.case):
+            monitor=monitor.replace("@block\n", """@block
+wave_block=gmem[570000];
+wave_base=570001+(wave_block%2048)*2;
+gmem[wave_base]=gmem[5];
+gmem[wave_base+1]=play_position;
+gmem[570000]=wave_block+1;
+""")
+        (effect/"midi_preview.jsfx").write_text(monitor)
+    if "enum-rendering-project" in args.case:
+        (effect/"render-probe.jsfx").write_text(
+            "desc:SDK rendering probe\n@sample\nacc=0; loop(1200, phase+=0.00003; acc+=sin(phase)); spl0=spl1=acc*0.00001;\n")
+    if ASIO_STEREO_CASES.intersection(args.case):
+        stereo_fx = """desc:SDK stereo track audio probe
+options:gmem=ReaWebSDKAsioStereo
+@init
+ext_noinit=1;
+@block
+frames > 0 ? (
+  seq=gmem[0]; base=1+(seq%256)*7;
+  gmem[base]=position; gmem[base+1]=frames;
+  gmem[base+2]=left; gmem[base+3]=right; gmem[base+4]=difference;
+  gmem[base+5]=frame_start;
+  gmem[0]=seq+1;
+);
+position=play_position;
+frame_start=gmem[1800];
+frames=0; left=0; right=0; difference=0;
+@sample
+left+=spl0*spl0; right+=spl1*spl1; difference+=(spl0-spl1)*(spl0-spl1);
+frames+=1;
+"""
+        if ASIO_SIGNED_CASES.intersection(args.case):
+            stereo_fx += """frame_index=gmem[1800]; offset=4096+(frame_index%65536)*2;
+gmem[offset]=floor(min(1,max(-1,spl0))*32767+.5);
+gmem[offset+1]=floor(min(1,max(-1,spl1))*32767+.5);
+gmem[1800]=frame_index+1;
+"""
+        (effect/"asio_stereo.jsfx").write_text(stereo_fx)
+    app = profile / "App"
+    app.mkdir()
+    if {"peak-bitmap-source-lossy-snapshot", "peak-bitmap-source-wavpack-snapshot"}.intersection(args.case):
+        ffmpeg = os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("The lossy PCM fixture requires REAWEB_SDK_FFMPEG or ffmpeg on PATH")
+        codecs=(("wv","wavpack"),) if "peak-bitmap-source-wavpack-snapshot" in args.case else (("mp3","libmp3lame"),("ogg","libvorbis"))
+        for suffix, codec in codecs:
+            subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-nostdin","-f","lavfi","-i",
+                "aevalsrc=0.37*sin(2*PI*(223+18*t)*t)|0.24*cos(2*PI*(103+47*t)*t):s=48000:d=6:c=stereo",
+                "-c:a",codec,str(app/f"sdk-peak-lossy.{suffix}")],check=True,timeout=25)
+    if PEAK_SNAPSHOT_FILE_CASES.intersection(args.case):
+        first = struct.pack("<8h", *[-4000 + 240*i for i in range(8)])
+        second = struct.pack("<8h", *[4000 - 240*i for i in range(8)])
+        with wave.open(str(app/"sdk-peak-snapshot-ref.wav"),"wb") as audio:
+            audio.setparams((8,2,48000,0,"NONE","not compressed"))
+            for _ in range(24):
+                audio.writeframesraw(first*24000 + second*24000)
+        file = app/"sdk-peak-snapshot-editable.wav"
+        shutil.copyfile(app/"sdk-peak-snapshot-ref.wav",file)
+        expanded = "peak-bitmap-source-expanded-snapshot" in args.case
+        size = file.stat().st_size if "peak-bitmap-source-disk-fault" in args.case else (
+            PEAK_DISK_FULL_SIZE if "peak-bitmap-source-disk-full" in args.case else (1024 if expanded else 256) * 1024 * 1024 - 4)
+        with file.open("r+b") as audio:
+            audio.truncate(size)
+            audio.seek(4)
+            audio.write(struct.pack("<I",size-8))
+            audio.seek(40)
+            audio.write(struct.pack("<I",size-44))
+        if expanded:
+            ffmpeg = os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise RuntimeError("The expanded PCM fixture requires REAWEB_SDK_FFMPEG or ffmpeg on PATH")
+            subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-nostdin","-i",
+                str(app/"sdk-peak-snapshot-ref.wav"),"-c:a","flac",str(app/"sdk-peak-snapshot-ref.flac")],
+                check=True,timeout=25)
+    if "peak-bitmap-source-file-snapshot" in args.case:
+        first = struct.pack("<8h", *[-4000 + 240*i for i in range(8)])
+        second = struct.pack("<8h", *[4000 - 240*i for i in range(8)])
+        chunk = first*24000 + second*24000
+        with wave.open(str(app/"sdk-peak-snapshot.wav"),"wb") as audio:
+            audio.setparams((8,2,48000,0,"NONE","not compressed"))
+            for _ in range(24):
+                audio.writeframesraw(chunk)
+        shutil.copyfile(app/"sdk-peak-snapshot.wav",app/"sdk-peak-snapshot-ref.wav")
+        shutil.copyfile(app/"sdk-peak-snapshot.wav",app/"sdk-peak-snapshot-editable.wav")
+        pcm=struct.pack(">hh",-9000,13000)*24000
+        comm=struct.pack(">hIh",1,48000,16)+bytes.fromhex("400ebb80000000000000")
+        sound=struct.pack(">II",0,0)+pcm
+        form=b"AIFF"+b"COMM"+struct.pack(">I",len(comm))+comm+b"SSND"+struct.pack(">I",len(sound))+sound
+        (app/"sdk-peak-snapshot.aiff").write_bytes(b"FORM"+struct.pack(">I",len(form))+form)
+
+    if "peak-bitmap-source-paged" in args.case:
+        with wave.open(str(app/"sdk-peak-paged.wav"),"wb") as audio:
+            audio.setparams((6,2,48000,0,"NONE","not compressed"))
+            audio.writeframes(b"".join(struct.pack("<6h",-22000+i%211*53,
+                *(((i*(7+ch*5))%4001-2000)*(3+ch) for ch in range(5))) for i in range(33007)))
+    if "peak-bitmap-source-decoded" in args.case:
+        with wave.open(str(app/"sdk-peak-decoded.wav"),"wb") as audio:
+            audio.setparams((2,2,48000,0,"NONE","not compressed"))
+            audio.writeframes(b"".join(struct.pack("<hh",
+                -26000 + (i%157)*117 if i<1351 else (i%239)*211-24200,
+                (i%71)*271+2200 if i<2002 else 27000-(i%193)*276) for i in range(2507)))
+    if {"peak-bitmap-source-audio", "peak-bitmap-source-resampled"}.intersection(args.case):
+        with wave.open(str(app / "sdk-peak-pulses.wav"), "wb") as audio:
+            audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"".join(struct.pack("<hh",
+                -32700 if i == 24960 else -24576 if i % 3600 == 350 else 4096 if i % 3600 == 880 else 0,
+                32500 if i == 25050 else 21504 if i % 4800 == 2600 else -8192 if i % 4800 == 3900 else 0)
+                for i in range(25440)))
+    if args.midi_source_project:
+        shutil.copyfile(args.midi_source_project, app/"sdk-mutations.rpp")
+    if {"sink-derived-source", "sink-finish", "sink-quantization", "sink-track-hint", "sink-track-hint-borrowed"}.intersection(args.case):
+        (app/"sdk-derived-sink.txt").touch()
+    if (PEAK_SNAPSHOT_FILE_CASES | {"midi-second-slot-provider","source-lapping","peak-bitmap-source-mirror","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","peak-bitmap-source-revision","peak-bitmap-source-aba","peak-bitmap-source-segmented","peak-bitmap-source-segmented-tail","peak-bitmap-source-segmented-three","peak-bitmap-source-file-snapshot","source-label-typed","midi-source-editor-provider",
+        "midi-source-context-fixture","midi-source-context-sync","source-remaining-direct","source-remaining-bridge",
+        "source-slice-decoder-direct","source-slice-decoder-bridge"}).intersection(args.case):
+        (app/"sdk-peak-source.txt").touch()
+    if {"midi-source-save-callbacks","midi-source-save-as-callbacks"}.intersection(args.case):
+        (app/"sdk-save-callbacks.txt").touch()
+    if "custom-menu-named-section" in args.case:
+        (app/"sdk-named-section.txt").touch()
+    if CACHE_STATE_CASES.intersection(args.case):
+        (app / "sdk-cache-state-check.txt").touch()
+    if "UpdateTimeline-update-hook" in args.case:
+        (app / "sdk-update-hook-check.txt").touch()
+    if args.observe_ui and sys.platform != "win32":
+        (app / "sdk-swell-observe.txt").touch()
+        if sys.platform=="darwin" and any(case in ("APITest","context-focus","GetFocusedFX","GetFocusedFX2",
+                "UpdateTimeline","UpdateTimeline-update-hook","DockWindowRefresh","DockWindowRefresh-cocoa","mac-live-cursor-context",
+                "screenset-registered-focus") for case in args.case):
+            (app / "sdk-activate-fixture.txt").touch()
+        if sys.platform=="darwin" and {"GetFocusedFX","GetFocusedFX2","mac-live-cursor-context",
+                                       "DockWindowRefresh-cocoa"}.intersection(args.case):
+            (app / "sdk-dismiss-evaluation.txt").touch()
+    if OSC_LEARN_CASES.intersection(args.case):
+        (app/"sdk-osc-observer.txt").write_text("learn fixture OSC shortcut\n")
+    if "kbd_ProcessActionsMenu" in args.case:
+        (app/"sdk-menu-observer.txt").write_text("observe native action queries\n")
+    samples = b"\x00\x20" * 24000
+    with wave.open(str(app / "source.wav"),"wb") as source:
+        source.setparams((1,2,48000,24000,"NONE",""))
+        source.writeframes(samples)
+    wav_path = app / "source.wav"
+    if ({"project-save-media-copy","project-save-media-move"}|cache_move_cases).intersection(args.case):
+        shutil.copy2(wav_path,app/"sdk-relocate.wav")
+        pcm=b"\x20\x00"*24000
+        fmt=struct.pack(">HIH",1,24000,16)+bytes.fromhex("40 0e bb 80 00 00 00 00 00 00")
+        body=b"AIFFCOMM"+struct.pack(">I",len(fmt))+fmt+b"SSND"+struct.pack(">III",len(pcm)+8,0,0)+pcm
+        (app/"sdk-relocate.aiff").write_bytes(b"FORM"+struct.pack(">I",len(body))+body)
+    if "project-save-media-section" in args.case:
+        with wave.open(str(app/"sdk-section.wav"),"wb") as source:
+            source.setparams((1,2,48000,24000,"NONE",""))
+            source.writeframes(b"".join(struct.pack("<h",int(12000*math.sin(2*math.pi*(220+i/200)*i/48000)))
+                for i in range(24000)))
+    if "midi-source-format1-second-slot" in args.case:
+        tracks=[bytes.fromhex("00 ff 51 03 07 a1 20 00 ff 2f 00")]
+        for channel, note, text in ((0, 60, b"SDKAlpha"), (1, 72, b"SDKBeta")):
+            event_type=1 if channel==0 else 5
+            tracks.append(bytes([0,0xff,event_type,len(text)])+text+bytes([0,0x90+channel,note,100,
+                          0x81,0x70,0x80+channel,note,0,0,0xff,0x2f,0]))
+        (app/"sdk-slot2-multitrack.mid").write_bytes(b"MThd"+struct.pack(">IHHH",6,1,len(tracks),480)+
+            b"".join(b"MTrk"+struct.pack(">I",len(track))+track for track in tracks))
+    if "simple-wav-decoder" in args.case:
+        with wave.open(str(app / "simple-24.wav"), "wb") as output:
+            output.setparams((2,3,48000,0,"NONE",""))
+            output.writeframes(b"\x00\x00\x20\x00\x00\xc0" * 12000)
+    if "simple-float-wav-decoder" in args.case:
+        for bits, code, first in ((32, "f", .625), (64, "d", .625), (32, "f", math.nan)):
+            name = f"simple-float-{bits}" if math.isfinite(first) else "simple-float-nan"
+            align = 2*bits//8
+            format_chunk = struct.pack("<HHIIHHH",3,2,48000,48000*align,align,bits,0)
+            samples = struct.pack("<"+code*2,first,-.75)*12000
+            body = (b"WAVEfmt "+struct.pack("<I",len(format_chunk))+format_chunk+
+                    b"fact"+struct.pack("<II",4,12000)+b"data"+struct.pack("<I",len(samples))+samples)
+            (app/f"{name}.wav").write_bytes(b"RIFF"+struct.pack("<I",len(body))+body)
+    if {"preview-update", "borrowed-wave-preview"}.intersection(args.case):
+        with wave.open(str(app / "preview-silent.wav"), "wb") as output:
+            output.setparams((1,2,48000,0,"NONE",""))
+            output.writeframes(b"\x00\x00" * 48000)
+    if "bulk-sample-limit" in args.case:
+        with wave.open(str(app / "bulk-limit.wav"), "wb") as output:
+            output.setparams((1,2,48000,0,"NONE",""))
+            output.writeframes(b"\x00\x20" * (48000*3))
+    if {"spectral-peak-output", "structured-spectral-output", "hires-spectral-parity", "peak-extra-pair",
+        "peak-native-waveform", "peak-waveform-bitmap", "peak-native-new-combos", "peak-waveform-mode",
+        "peak-extra-spectrogram", "peak-extra-loudness", "peak-bitmap-wide-native"}.intersection(args.case):
+        tone = b"".join(struct.pack("<h",round(16384*math.sin(2*math.pi*i*frequency/48000)))
+                        for frequency in (500,1500) for i in range(48000))
+        with wave.open(str(app / "spectral.wav"), "wb") as output:
+            output.setparams((1,2,48000,0,"NONE",""))
+            output.writeframes(tone)
+    if {"peak-native-multichannel", "peak-managed-multichannel", "peak-slot-recheck", "peak-standalone-g"}.intersection(args.case):
+        for frequencies in ((500, 1500), (1500, 500), (500, 1500, 2500, 3500)):
+            channels = len(frequencies)
+            filename = "spectrogram-" + "-".join(map(str, frequencies)) + ".wav"
+            frames = (round(12000*math.sin(2*math.pi*i*frequency/48000))
+                      for i in range(48000*2) for frequency in frequencies)
+            with wave.open(str(app / filename), "wb") as output:
+                output.setparams((channels,2,48000,0,"NONE",""))
+                output.writeframes(b"".join(struct.pack("<h",sample) for sample in frames))
+    midi_text_fixtures = {
+        "peak-text.mid": {"peak-slot-recheck","midi-slot-channel-recheck"},
+        "sdk-independent.mid": {"midi-source-independent-file","midi-source-independent-file-peaks",
+                                "midi-source-temporary-file-take","midi-source-temporary-file-take-bridge",
+                                "midi-source-managed-file","midi-source-managed-file-project","midi-source-managed-file-close",
+                                "midi-source-managed-save","midi-source-save-callbacks","midi-source-save-as-callbacks",
+                                "midi-source-independent-implicit","midi-source-independent-openeditor",
+                                "midi-source-native-save-actions"},
+        "sdk-alternate.mid": {"midi-source-managed-save"},
+    }
+    for name, cases in midi_text_fixtures.items():
+        if cases.intersection(args.case):
+            track = b"\x78\xff\x01\x05Alpha\x83\x60\xff\x01\x04Beta\x83\x60\xff\x2f\x00"
+            (app/name).write_bytes(b"MThd"+struct.pack(">IHHH",6,0,1,480)+
+                                   b"MTrk"+struct.pack(">I",len(track))+track)
+    if {"peak-native-waveform", "borrowed-compressed-preview"}.intersection(args.case):
+        mono = b"".join(struct.pack(">h",round(16384*math.sin(2*math.pi*i*frequency/48000)))
+                        for frequency in (500,1500) for i in range(48000))
+        fmt = struct.pack(">HIH",1,96000,16)+bytes.fromhex("40 0e bb 80 00 00 00 00 00 00")
+        body = b"AIFFCOMM"+struct.pack(">I",len(fmt))+fmt+b"SSND"+struct.pack(">III",len(mono)+8,0,0)+mono
+        (app/"spectral.aiff").write_bytes(b"FORM"+struct.pack(">I",len(body))+body)
+    audio_fixtures={"borrowed-mp3-ogg-preview","owned-decoder-build-peaks","source-typed-optional","project-save-media-formats"}.intersection(args.case)
+    metadata_fixtures={"source-metadata-save","source-metadata-save-replace","source-metadata-in-place-direct",
+                       "source-metadata-in-place-variants","source-metadata-in-place-codecs","source-named-formats",
+                       "source-metadata-in-place-wavpack"}.intersection(args.case)
+    if audio_fixtures or metadata_fixtures or {"source-metadata-in-place-flac-padding","source-image-aac","source-metadata-in-place-mp3-padding","image-copy-sdk","image-owner-sdk","image-managed-copy","source-video-containers","source-dshow-graph","source-dshow-h264-avi",
+                         "audio-cache-minima"}.intersection(args.case) or "source-video-h264" in args.case and not args.video_fixtures:
+        ffmpeg = os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("Set REAWEB_SDK_FFMPEG or put FFmpeg on PATH to generate the H.264 fixture")
+        quiet = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if {"source-image-aac","image-copy-sdk","image-owner-sdk","image-managed-copy"}.intersection(args.case):
+        png = app/"sdk-still.png"
+        subprocess.run(quiet+["-f","lavfi","-i","testsrc2=size=160x96:rate=1:duration=1",
+            "-frames:v","1","-threads","1",str(png)],check=True,timeout=25)
+        subprocess.run(quiet+["-i",str(png),"-frames:v","1","-q:v","2",str(app/"sdk-still.jpg")],check=True,timeout=25)
+    if "source-image-aac" in args.case:
+        subprocess.run(quiet+["-f","lavfi","-i","sine=f=500:r=48000:d=1","-vn","-c:a","aac",
+            str(app/"sdk-aac-only.mp4")],check=True,timeout=25)
+    if {"source-video-containers","source-dshow-graph"}.intersection(args.case):
+        if not args.video_fixtures:
+            raise ValueError("--video-fixtures is required for the MOV and MKV comparison")
+        for suffix in ("mov","mkv"):
+            subprocess.run(quiet+["-i",str(args.video_fixtures/"sdk-video-no-audio.mp4"),"-map","0:v:0",
+                "-c:v","copy","-an",str(app/f"sdk-silent.{suffix}")],check=True,timeout=25)
+        if args.video_decoder=="dshow" or "source-dshow-graph" in args.case:
+            shutil.copyfile(args.video_fixtures/"sdk-video-no-audio.mp4",app/"sdk-silent.mp4")
+            subprocess.run(quiet+["-f","lavfi","-i","testsrc2=size=160x96:rate=25:duration=1",
+                "-an","-c:v","rawvideo","-pix_fmt","bgr24","-threads","1",str(app/"sdk-dshow-control.avi")],check=True,timeout=25)
+    if "source-dshow-h264-avi" in args.case:
+        if not args.video_fixtures:
+            raise ValueError("--video-fixtures is required for the H.264 AVI comparison")
+        subprocess.run(quiet+["-i",str(args.video_fixtures/"sdk-video-no-audio.mp4"),"-map","0:v:0",
+            "-c:v","copy","-bsf:v","h264_mp4toannexb","-vtag","H264","-an",str(app/"sdk-silent-h264.avi")],check=True,timeout=25)
+    if metadata_fixtures:
+        codecs=(("wv","wavpack"),) if "source-metadata-in-place-wavpack" in args.case else (
+            (("mp3","libmp3lame"),("ogg","libvorbis")) if "source-metadata-in-place-codecs" in args.case else (("flac","flac"),("wav","pcm_s16le")))
+        for suffix,codec in codecs:
+            subprocess.run(quiet+["-i",str(app/"source.wav"),"-c:a",codec,
+                "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",
+                str(app/f"sdk-tagged.{suffix}")],check=True,timeout=25)
+    if "source-metadata-in-place-padded" in args.case:
+        def riff_chunk(kind, data):
+            return kind+struct.pack("<I",len(data))+data+(b"\0" if len(data)%2 else b"")
+        wave_data=(app/"source.wav").read_bytes()
+        info=b"INFO"+riff_chunk(b"INAM",b"Reserved title".ljust(1024,b"\0"))
+        info+=riff_chunk(b"IART",b"SDK retained artist\0")
+        contents=wave_data[8:]+riff_chunk(b"LIST",info)+riff_chunk(b"JUNK",b"\0"*16384)
+        (app/"sdk-tagged.wav").write_bytes(b"RIFF"+struct.pack("<I",len(contents))+contents)
+    if "source-metadata-in-place-mp3-padding" in args.case:
+        fixture=app/"sdk-tagged.mp3"
+        subprocess.run(quiet+["-i",str(app/"source.wav"),"-ar","48000","-c:a","libmp3lame","-id3v2_version","3",
+            "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",str(fixture)],
+            check=True,timeout=25)
+        data=fixture.read_bytes()
+        assert data[:4]==b"ID3\x03" and data[5]==0
+        old_size=sum(data[i]<<(7*(9-i)) for i in range(6,10))
+        size=old_size+65536
+        encoded=bytes((size>>shift)&127 for shift in (21,14,7,0))
+        fixture.write_bytes(data[:6]+encoded+data[10:10+old_size]+bytes(65536)+data[10+old_size:])
+    if "source-metadata-in-place-flac-padding" in args.case:
+        fixture=app/"sdk-tagged.flac"
+        subprocess.run(quiet+["-i",str(app/"source.wav"),"-ar","48000","-c:a","flac",
+            "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",str(fixture)],
+            check=True,timeout=25)
+        data=fixture.read_bytes()
+        assert data[:4]==b"fLaC"
+        offset=4
+        blocks=[]
+        while True:
+            tag=data[offset]
+            size=int.from_bytes(data[offset+1:offset+4],"big")
+            end=offset+4+size
+            if tag&127!=1:
+                blocks.append(bytes([tag&127])+data[offset+1:end])
+            offset=end
+            if tag&128:
+                break
+        padding=65536
+        blocks.append(bytes([129])+padding.to_bytes(3,"big")+bytes(padding))
+        fixture.write_bytes(b"fLaC"+b"".join(blocks)+data[offset:])
+    if {"source-named-formats","older-midi-second-slot"}.intersection(args.case):
+        events=bytearray()
+        for kind,value in ((3,b"Named karaoke track"),(1,b"@TKaraoke title"),(5,b"Karaoke lyric")):
+            events+=bytes((0,255,kind,len(value)))+value
+        events+=b"\x00\x90\x3c\x64\x83\x60\x80\x3c\x00\x00\xff\x2f\x00"
+        midi=b"MThd"+struct.pack(">IHHH",6,0,1,480)+b"MTrk"+struct.pack(">I",len(events))+events
+        (app/"sdk-named.kar").write_bytes(midi)
+        (app/"sdk-named.mid").write_bytes(midi)
+    if "source-named-formats" in args.case:
+        (app/"sdk-named.musicxml").write_text('''<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1"><work><work-title>Named score</work-title></work>
+<part-list><score-part id="P1"><part-name>Named clarinet part</part-name></score-part></part-list>
+<part id="P1"><measure number="1"><attributes><divisions>480</divisions>
+<key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time>
+<clef><sign>G</sign><line>2</line></clef><transpose><chromatic>-2</chromatic></transpose></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1920</duration><type>whole</type>
+<lyric number="1"><syllabic>single</syllabic><text>Score lyric</text></lyric></note></measure></part></score-partwise>
+''',encoding="utf-8")
+    if {"notation-layout-sdk","notation-layout-source","notation-outputs-sdk","notation-outputs-bridge"}.intersection(args.case):
+        def notation_score(keys, clefs):
+            parts = ['<?xml version="1.0" encoding="UTF-8"?><score-partwise version="3.1">',
+                     '<part-list><score-part id="P1"><part-name>Notation fixture</part-name></score-part></part-list><part id="P1">']
+            for index, fifths in enumerate(keys, 1):
+                parts.append(f'<measure number="{index}"><attributes>')
+                if index == 1:
+                    parts.append('<divisions>480</divisions>')
+                parts.append(f'<key><fifths>{fifths}</fifths><mode>{"minor" if index%2==0 else "major"}</mode></key>')
+                if index == 1:
+                    parts.append('<time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves>')
+                    for staff,(sign,line,octave) in enumerate(clefs,1):
+                        parts.append(f'<clef number="{staff}"><sign>{sign}</sign><line>{line}</line>')
+                        if octave:
+                            parts.append(f'<clef-octave-change>{octave}</clef-octave-change>')
+                        parts.append('</clef>')
+                parts.append('</attributes>')
+                for staff,octave in ((1,5),(2,3)):
+                    if staff == 2:
+                        parts.append('<backup><duration>1920</duration></backup>')
+                    parts.append(f'<note><pitch><step>C</step><octave>{octave}</octave></pitch><duration>1920</duration>'
+                                 f'<voice>{staff}</voice><type>whole</type><staff>{staff}</staff></note>')
+                parts.append('</measure>')
+            parts.append('</part></score-partwise>')
+            return '\n'.join(parts)
+        (app/"sdk-notation.musicxml").write_text(notation_score([2,-3,4,0],[("G",2,0),("F",4,0)]),encoding="utf-8")
+        (app/"sdk-notation-variant.musicxml").write_text(notation_score([0,1,-2,3,-4,5,-6,7,-7,0],
+             [("C",3,0),("F",4,-1)]),encoding="utf-8")
+    if "audio-cache-minima" in args.case:
+        subprocess.run(quiet+["-f","lavfi","-i","sine=f=733:r=96000:d=2","-c:a","flac","-sample_fmt","s32",
+            str(app/"sdk-spectral-96k.flac")],check=True,timeout=25)
+    if "source-video-h264" in args.case:
+        without_audio = app/"sdk-video-no-audio.mp4"
+        with_audio = app/"sdk-video-with-audio.mp4"
+        if args.video_fixtures:
+            for path in (without_audio,with_audio):
+                shutil.copyfile(args.video_fixtures/path.name,path)
+        else:
+            subprocess.run(quiet+["-f","lavfi","-i","testsrc2=size=160x96:rate=25:duration=1",
+                "-an","-c:v","libx264","-pix_fmt","yuv420p","-profile:v","baseline",
+                "-movflags","+faststart",str(without_audio)],check=True,timeout=25)
+            subprocess.run(quiet+["-i",str(without_audio),"-f","lavfi","-i","anullsrc=r=48000:cl=stereo",
+                "-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-t","1",
+                "-movflags","+faststart",str(with_audio)],check=True,timeout=25)
+    if "source-video-aac-peaks" in args.case:
+        if not args.video_fixtures:
+            raise ValueError("--video-fixtures is required for the H.264/AAC peak comparison")
+        filename = "sdk-video-audio-tone.mp4"
+        shutil.copyfile(args.video_fixtures/filename, app/filename)
+    if audio_fixtures:
+        for suffix, codec in (("mp3","libmp3lame"),("ogg","libvorbis"),("flac","flac"),("aiff","pcm_s16be")):
+            subprocess.run(quiet+["-f","lavfi","-i","sine=f=500:r=48000:d=1","-c:a",codec,
+                str(app/f"sdk-decoder.{suffix}")],check=True,timeout=25)
+    if "source-video-flags" in args.case:
+        def avi_chunk(tag, payload):
+            return tag+struct.pack("<I",len(payload))+payload+(b"\0" if len(payload)&1 else b"")
+        width, height, frames = 32, 16, 16
+        frame = bytes((20,80,140))*(width*height)
+        avih=struct.pack("<14I",40000,len(frame)*25,0,0x10,frames,0,1,len(frame),width,height,0,0,0,0)
+        strh=struct.pack("<4s4sIHH8I4h",b"vids",b"DIB ",0,0,0,0,1,25,0,frames,len(frame),0xffffffff,0,0,0,width,height)
+        strf=struct.pack("<IiiHHIIiiII",40,width,height,1,24,0,len(frame),0,0,0,0)
+        media=avi_chunk(b"00db",frame)
+        index=b"".join(struct.pack("<4sIII",b"00db",0x10,4+i*len(media),len(frame)) for i in range(frames))
+        parts=(avi_chunk(b"LIST",b"hdrl"+avi_chunk(b"avih",avih)+
+                         avi_chunk(b"LIST",b"strl"+avi_chunk(b"strh",strh)+avi_chunk(b"strf",strf)))+
+               avi_chunk(b"LIST",b"movi"+media*frames)+avi_chunk(b"idx1",index))
+        (app/"silent-source.avi").write_bytes(avi_chunk(b"RIFF",b"AVI "+parts))
+    if {"peak-wide-formats","peak-format-ceiling"}.intersection(args.case):
+        ceiling = "peak-format-ceiling" in args.case
+        wide_rate, wide_channels = (768000,64) if ceiling else (384000,12)
+        block = (b"\x00\x20" * wide_channels + b"\x00\xe0" * wide_channels) * (wide_rate // (32 if ceiling else 8))
+        for factory in ("PeakBuild_Create", "PeakBuild_CreateEx"):
+            for mode in ("call", "run"):
+                with wave.open(str(app / f"peak-wide-{factory}-{mode}.wav"), "wb") as output:
+                    output.setparams((wide_channels, 2, wide_rate, 0, "NONE", "not compressed"))
+                    output.writeframes(block)
+    title = b"SDK WAV fixture\x00"
+    info = b"INFOINAM" + struct.pack("<I", len(title)) + title + b"\x00"*(len(title)%2)
+    chunk = b"LIST" + struct.pack("<I",len(info)) + info
+    if "source-metadata-cues" in args.case:
+        cue = struct.pack("<III4sIII",1,7,6000,b"data",0,0,6000)
+        label = struct.pack("<I",7) + b"Private cue\0"
+        associated = b"adtl" + b"labl" + struct.pack("<I",len(label)) + label
+        chunk += b"cue " + struct.pack("<I",len(cue)) + cue
+        chunk += b"LIST" + struct.pack("<I",len(associated)) + associated
+    wav = wav_path.read_bytes()
+    wav_path.write_bytes(wav[:4] + struct.pack("<I",len(wav)+len(chunk)-8) + wav[8:] + chunk)
+    if "audio-input-activity" in args.case and args.wasapi_loopback is not None:
+        tone = b"".join(struct.pack("<hh",sample,sample) for sample in
+                        (round(516*math.sin(2*math.pi*index/100)) for index in range(48000)))
+        with wave.open(str(app/"loopback-tone.wav"),"wb") as source:
+            source.setparams((2,2,48000,48000,"NONE",""))
+            source.writeframes(tone)
+    if "reduce_open_files" in args.case:
+        with wave.open(str(app/"streamed.wav"),"wb") as source:
+            source.setparams((1,2,48000,1440000,"NONE",""))
+            source.writeframes(b"\x00\x20"*1440000)
+    if {"GetTempoMatchPlayRate", "source-tempo-info"}.intersection(args.case):
+        acid = struct.pack("<IHHfIHHf",4,60,0,0.,1,4,4,120.)
+        loop = b"acid" + struct.pack("<I",len(acid)) + acid
+        (app/"tempo-loop.wav").write_bytes(wav[:4]+struct.pack("<I",len(wav)+len(loop)-8)+wav[8:]+loop)
+    if {"source-media-explorer-tempo","source-media-explorer-loopback"}.intersection(args.case):
+        frames=bytearray(4*48000*2)
+        frequency=3600 if "source-media-explorer-loopback" in args.case else 1000
+        for beat in range(8):
+            offset=beat*24000*2
+            frames[offset:offset+2400*2]=b"".join(
+                struct.pack("<h",round(16000*math.sin(2*math.pi*frequency*i/48000))) for i in range(2400))
+        path=app/"sdk-explorer-pulses.wav"
+        with wave.open(str(path),"wb") as output:
+            output.setparams((1,2,48000,0,"NONE",""))
+            output.writeframes(frames)
+        contents=path.read_bytes()
+        acid=struct.pack("<IHHfIHHf",4,60,0,0.,8,4,4,120.)
+        loop=b"acid"+struct.pack("<I",len(acid))+acid
+        path.write_bytes(contents[:4]+struct.pack("<I",len(contents)+len(loop)-8)+contents[8:]+loop)
+    if {"source-extra-queries", "source-midi-position"}.intersection(args.case):
+        conductor = bytes.fromhex("00 ff 51 03 07 a1 20 00 ff 58 04 03 02 18 08 "
+                                  "83 60 ff 51 03 06 1a 80 83 60 ff 2f 00")
+        notes = (b"\x00\xff\x03\x0aSDK melody" +
+                 bytes.fromhex("00 90 3c 64 81 70 80 3c 00 00 90 4c 64 81 70 80 4c 00 83 60 ff 2f 00"))
+        (app/"source-tempo.mid").write_bytes(b"MThd"+struct.pack(">IHHH",6,1,2,480)+
+            b"".join(b"MTrk"+struct.pack(">I",len(track))+track for track in (conductor,notes)))
+    if {"source-midi-audition-file","source-midi-tempo-file-context","source-midi-preview-native-clock",
+        "source-midi-staged-file","source-midi-file-embed-direct","source-midi-file-embed-bridge",
+        "source-midi-preview-project-binding","source-media-explorer-midi-clock","source-media-explorer-midi-late"}.intersection(args.case):
+        events=bytes.fromhex("00 ff 51 03 0a 2c 2b 3c 90 41 60 78 80 41 00 "
+                             "82 68 90 42 60 78 80 42 00 82 2c ff 51 03 06 1a 80 "
+                             "3c 90 43 60 78 80 43 00 82 68 90 44 60 78 80 44 00 82 2c ff 2f 00")
+        (app/"sdk-recording-tempo.mid").write_bytes(b"MThd"+struct.pack(">IHHH",6,0,1,480)+
+            b"MTrk"+struct.pack(">I",len(events))+events)
+    if "simple-extensible-wav" in args.case:
+        suffix=bytes.fromhex("00 00 10 00 80 00 00 aa 00 38 9b 71")
+        for name, subtype, valid, mask, pair in (
+            ("pcm",1,24,3,struct.pack("<ii",1<<29,-(1<<30))),
+            ("float",3,32,3,struct.pack("<ff",.625,-.75)),
+            ("pad",1,24,3,struct.pack("<ii",(1<<29)|1,-(1<<30))),
+            ("mask",1,24,1,struct.pack("<ii",1<<29,-(1<<30))),
+            ("subtype",6,32,3,struct.pack("<ff",.625,-.75))):
+            fmt=struct.pack("<HHIIHHHHII",0xfffe,2,48000,384000,8,32,22,valid,mask,subtype)+suffix
+            samples=pair*12000
+            body=b"WAVEfmt "+struct.pack("<I",len(fmt))+fmt+b"data"+struct.pack("<I",len(samples))+samples
+            (app/f"extensible-{name}.wav").write_bytes(b"RIFF"+struct.pack("<I",len(body))+body)
+    settings = {"cases":args.case, "directory":str(app), "surface":bool(args.surface), "observeUI":args.observe_ui,
+                "mode":args.mode, "platform":sys.platform, "audioLoopback":args.wasapi_loopback is not None}
+    if args.midi_drag_point:
+        settings["midiDragPoint"] = args.midi_drag_point
+    if args.video_decoder:
+        settings["videoDecoder"]=args.video_decoder
+    if args.midi_page_input:
+        settings["midiPageInput"] = args.midi_page_input
+    if record_input:
+        settings["midiRecordInput"] = record_input
+    if args.midi_record_blocks:
+        shutil.copyfile(args.midi_record_blocks,app/"sdk-recorded-blocks.txt")
+    if args.slice_tempo_sample:
+        shutil.copyfile(args.slice_tempo_sample,app/"sdk-clock.rx2")
+    if args.lang_pack:
+        settings["langPack"]=args.lang_pack.name
+    if osc_port:
+        settings["oscPatternFixture"]=True
+    if args.midi_loopback:
+        settings["midiLoopback"] = True
+        settings["midiOutput"] = args.midi_output_index
+        settings["jackMidi"] = args.jack_fixture==0
+        settings["midiEnableOnDemand"] = args.midi_enable_on_demand
+        if args.midi_destination_ready:
+            settings["midiDestination"] = json.loads(args.midi_destination_ready.read_bytes())
+        if args.midi_enable_on_demand:
+            (app/"sdk-midi-config-enabled.txt").write_text(f"{args.midi_output_index}\n")
+    if {"source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close"}.intersection(args.case):
+        settings["rexVerificationBlockSize"] = args.wasapi_buffer_size
+    if args.targets:
+        settings["targets"] = json.loads(args.targets.read_bytes())
+    seed_theme = args.seed / "ColorThemes/Default_7.0.ReaperThemeZip"
+    if seed_theme.is_file() and any(name.startswith("ThemeLayout_") or name in ("SetThemeColor","OpenColorThemeFile") for name in args.case):
+        shutil.copy2(seed_theme,app / "sdk-default.ReaperThemeZip")
+        other_theme = args.seed / "ColorThemes/Default_6.0.ReaperThemeZip"
+        if other_theme.is_file() and "OpenColorThemeFile" in args.case:
+            shutil.copy2(other_theme,app / "sdk-other.ReaperThemeZip")
+    prompts = []
+    can_answer = sys.platform == "win32" or args.observe_ui
+    if sys.platform=="win32" and "midi-source-native-save-actions" in args.case:
+        picker="Save project as (ReaWebAPI)"
+        error="ReaWebAPI project save"
+        prompts.extend([(picker,None,2),(picker,None,1,str(app/"sdk-action-existing.rpp")),
+                        (error,None,7),(picker,None,2),(picker,None,1,str(app/"sdk-action-refused.rpp")),
+                        (error,None,1),(error,None,1),(picker,None,1,str(app/"sdk-action-save-as.rpp"))])
+    if args.save_runtime_control:
+        prompts.append(("Save Project",None,1,str(app/"sdk-runtime-save-as.rpp")))
+    if can_answer and "guarded-process" in args.case:
+        command = f"/bin/echo REAWEB_FOCUS_{profile.name}"
+        if sys.platform == "win32":
+            command = '"' + str(Path(os.environ["SystemRoot"])/"System32/cmd.exe") + '" /d /c echo REAWEB_FOCUS_' + profile.name
+        settings["commands"] = [f"{command}_{timeout}" for timeout in (0,3000)]
+        prompts += [("ReaWebAPI","Run command line?\n\n"+json.dumps(text),6)
+                    for _ in range(1 if args.mode else 2) for text in settings["commands"]]
+    if sys.platform == "win32" and "guarded-process-async" in args.case:
+        shell = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+        settings["asyncCommands"] = {}
+        for mode in ((args.mode,) if args.mode else ("call", "run")):
+            commands = settings["asyncCommands"][mode] = []
+            for index in (1,2):
+                file = f"async-{mode}-{index}.txt"
+                token = f"REAWEB_ASYNC_{mode}_{index}"
+                command = f'"{shell}" /d /c echo {token}>"{app/file}"'
+                commands.append(dict(command=command,file=file,token=token))
+                prompts.append(("ReaWebAPI","Run command line?\n\n"+json.dumps(command),6))
+    if can_answer and "guarded-script" in args.case:
+        scripts = [app / "sdk-fixture-a.lua",app / "sdk-fixture-b.lua"]
+        for script in scripts:
+            script.write_text("return 'isolated SDK fixture'\n")
+        settings["scripts"] = [str(script) for script in scripts]
+        prompts += [("ReaWebAPI",f"{action} ReaScript?\n\n"+json.dumps(str(script)),6)
+                    for _ in range(1 if args.mode else 2) for action in ("Add","Remove") for script in scripts]
+    if can_answer and "modal-file-cancel" in args.case:
+        titles = [f"{profile.name} file mode {mode}" for mode in range(4)] + [f"{profile.name} legacy file"]
+        settings["fileTitles"] = titles
+        prompts += [(title,None,2) for _ in range(1 if args.mode else 2) for title in titles]
+    labels = ("save","open","multiple","directory","legacy")
+    file_modes = [label for label in labels if "modal-file-select-"+label in args.case]
+    if sys.platform == "win32" and file_modes:
+        paths = (args.mode,) if args.mode else ("call","run")
+        titles = {path:[f"{profile.name} {path} select {label}" for label in labels] for path in paths}
+        first, second, new = (app/name for name in ("select-a.txt","select-b.txt","select-new.txt"))
+        folder = app/"select-folder"
+        folder.mkdir()
+        first.write_text("first\n")
+        second.write_text("second\n")
+        expected = [[str(new)],[str(first)],[str(first),str(second)],[str(folder)],[str(first)]]
+        values = [str(new),str(first),f'"{first}" "{second}"',str(folder),str(first)]
+        settings["fileSelection"] = dict(titles=titles,expected=expected)
+        prompts += [(titles[path][labels.index(label)],None,1,values[labels.index(label)])
+                    for label in file_modes for path in paths]
+    if can_answer and "modal-message" in args.case:
+        settings["messageTitle"] = f"{profile.name} message"
+        prompts += [(settings["messageTitle"],None,1)]*(1 if args.mode else 2)
+    (app / "settings.js").write_text("export default "+json.dumps(settings)+";\n")
+    title = "<title>REAPER 手柄验收</title>" if "joystick-physical" in args.case else ""
+    (app / "index.html").write_text(
+        '<meta charset="utf-8">' + title + '<script type="module" src="./cases.js"></script>', encoding="utf-8")
+    if "source-midi-show-retained-close" in args.case:
+        (app/"retained-preview-child.html").write_text("""<script type="module">
+const native = reaper.native;
+const source = await native.run('return PCM_Source_CreateFromType("REAWEB_SHOW_RETAIN")');
+const list = await native.run('return MIDI_eventlist_Create()');
+await native.run('return method(input, "AddItem", {frameOffset: 0, bytes: [144, 69, 96]})', list);
+const started = await native.run('return method(input.source, "Extended", 0x10009, input.list)', {source, list});
+if (started.returnValue !== 1) throw new Error("The retained preview did not start");
+await native.release(list);
+await reaper.fs.writeText('sdk-retained-child.txt','ready',{overwrite:true});
+while ((await reaper.fs.readText('sdk-retained-child.txt').catch(()=>'')) !== 'close')
+  await new Promise(resolve=>setTimeout(resolve,30));
+await reaper.window.close();
+</script>""", encoding="utf-8")
+    if {"source-midi-clap-drain","source-midi-clap-external-release","source-midi-clap-managed-release",
+        "source-midi-clap-managed-batch","source-midi-clap-provider-voices"}.intersection(args.case):
+        (app/"chase-lifecycle.html").write_text("""<script type="module">
+const lease=await reaper.fs.readText('sdk-chase-lease.json').then(JSON.parse).catch(()=>null);
+const handle=lease&&await reaper.native.run('return method(GetTrack(0, 1), "ManageMidiNoteRelease", input)',lease.descriptor??lease);
+await reaper.fs.writeText('sdk-chase-child.txt','ready',{overwrite:true});
+let last=0;
+while ((await reaper.fs.readText('sdk-chase-child.txt').catch(()=>''))!=='close') {
+  const cmd=lease?.entry&&await reaper.fs.readText('sdk-chase-child-command.json').then(JSON.parse).catch(()=>null);
+  if(cmd?.id>last) {
+    last=cmd.id;
+    const args=[handle,cmd.method,cmd.fields];
+    const response={id:cmd.id};
+    try {
+      response.result=await reaper.native.run(lease.entry==='call'?'return method(...input)':'return globalThis.method(...input)',args);
+    } catch(error) {response.error=error.code||error.message;}
+    await reaper.fs.writeText('sdk-chase-child-result.json',JSON.stringify(response),{overwrite:true});
+  }
+  await new Promise(resolve=>setTimeout(resolve,30));
+}
+await reaper.fs.writeText('sdk-chase-child.txt','closing',{overwrite:true});
+await reaper.window.close();
+</script>""")
+    if {"source-midi-show-background-close","source-midi-show-concurrent-documents"}.intersection(args.case):
+        (app/"audition-close.html").write_text("""<script type="module">
+const {run,release}=reaper.native;
+const mode=await reaper.fs.readText('sdk-audition-entry.txt');
+const code=mode==='call'?'return method(...input)':'return globalThis.method(...input)';
+const source=await run('return PCM_Source_CreateFromType("REAWEB_SHOW_COMPLETE")');
+const list=await run('return MIDI_eventlist_Create()');
+await run(code,[list,'AddItem',{frameOffset:0,bytes:[144,69,96]}]);
+const started=await run(code,[source,'Extended',0x10009,list]);
+await release(list);
+await reaper.fs.writeText('sdk-audition-child.txt',started.returnValue===1?'armed':'failed',{overwrite:true});
+while ((await reaper.fs.readText('sdk-audition-stop.txt').catch(()=>''))!=='close')
+  await new Promise(resolve=>setTimeout(resolve,15));
+await reaper.window.close();
+</script>""", encoding="utf-8")
+    if "source-midi-clap-cross-track-contend" in args.case:
+        (app/"handoff-contender.html").write_text("""<script type="module">
+let last=0;
+for (;;) {
+  const cmd=await reaper.fs.readText('sdk-handoff-command.json').then(JSON.parse).catch(()=>null);
+  if(cmd?.seq>last) {
+    last=cmd.seq;
+    const response={seq:last};
+    try {
+      if(cmd.fields) {
+        const code=cmd.entry==='call'?'return method(...input)':'return globalThis.method(...input)';
+        const track=await reaper.native.run('return GetTrack(0, 2)');
+        const route=await reaper.native.run(code,[track,'ManageMidiNoteRelease',cmd.fields]);
+        response.generation=(await reaper.native.read(route)).generation;
+      } else response.code='closed';
+    } catch(error) {response.code=error.code||error.message;}
+    await reaper.fs.writeText('sdk-handoff-response.json',JSON.stringify(response),{overwrite:true});
+    if(!cmd.fields) break;
+  }
+  await new Promise(resolve=>setTimeout(resolve,25));
+}
+await reaper.window.close();
+</script>""", encoding="utf-8")
+    if {"midi-source-managed-file-close","midi-source-managed-save"}.intersection(args.case):
+        (app/"managed-child.html").write_text('<script type="module" src="./managed-child.js"></script>')
+        (app/"managed-child.js").write_text("""import settings from './settings.js';
+const native=(code,...args)=>reaper.native.run(code,args);
+try {
+  const mode=await reaper.fs.readText('sdk-managed-child-mode.txt');
+  const track=await native('return GetTrack(...input)',0,2);
+  const primary=await native('return MIDIEditor_GetTake(MIDIEditor_GetActive())');
+  const code=mode==='call' ? 'return method(...input)' : 'return globalThis.method(...input)';
+  const media=settings.cases.includes('midi-source-managed-save')?'sdk-alternate.mid':'sdk-independent.mid';
+  await native(code,track,'AttachMidiFile',settings.directory+'/'+media,primary);
+  await reaper.fs.writeText('sdk-managed-child-ready.txt','attached',{overwrite:true});
+  for (;;) {
+    if ((await reaper.fs.readText('sdk-managed-child-close.txt').catch(()=>''))==='close') break;
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  await reaper.window.close();
+} catch(error) {
+  await reaper.fs.writeText('sdk-managed-child-ready.txt',String(error),{overwrite:true});
+}
+""")
+    shutil.copy2(Path(__file__).with_name("fixtures") / "native_sdk_cases.js",app / "cases.js")
+    shutil.copy2(Path(__file__).with_name("fixtures") / "native_sdk_remaining.js",app / "native_sdk_remaining.js")
+    probe_hash = "true" if "accessor-hash" in args.case else "false"
+    theme_flag = "true" if (app/"sdk-default.ReaperThemeZip").is_file() else "false"
+    project_flag = "true" if "SelectProjectInstance" in args.case else "false"
+    point_case = ("GetItemFromPoint","UpdateArrange","UpdateItemInProject","track-item-dirty-hit-test")
+    point_flag = "true" if any(name in point_case for name in args.case) else "false"
+    dirty_point = "true" if "track-item-dirty-hit-test" in args.case else "false"
+    dirty_cache = "true" if DIRTY_CACHE_CASES.intersection(args.case) else "false"
+    (profile / "launch.lua").write_text("local root=[=[" + profile.as_posix() + "]=]\nlocal probeHash="+probe_hash+
+                                       "\nlocal seedTheme="+theme_flag+"\nlocal projectTabs="+project_flag+
+                                       "\nlocal pointCases="+point_flag+"\nlocal dirtyPointCase="+dirty_point+
+                                       "\nlocal dirtyCacheCase="+dirty_cache+"\nlocal discoverMidi="+
+                                       ("true" if args.discover_midi else "false")+"\nlocal discoverJack="+
+                                       ("true" if args.jack_fixture is not None else "false")+"\nlocal probeRunFx="+
+                                       ("true" if probe_run_fx else "false")+"\nlocal renderFixture="+
+                                       ("true" if "enum-rendering-project" in args.case else "false")+"\nlocal probeConfig="+
+                                       ("true" if "typed-host-config" in args.case else "false")+"\nlocal reopenMidiSource="+
+                                       ("true" if args.midi_source_project else "false")+"\nlocal midiEditorLifetime="+
+                                       ("true" if {"midi-source-editor-lifetime","midi-source-editor-list-retention",
+                                                   "midi-source-managed-file-project"}.intersection(args.case)
+                                        else "false")+"\nlocal probePreviewMidi="+
+                                       ("true" if probe_preview_midi else "false")+"\nlocal probeAsioStereoTrack="+
+                                       ("true" if ASIO_STEREO_CASES.intersection(args.case) else "false")+
+                                       "\nlocal probeAsioSigned="+("true" if ASIO_SIGNED_CASES.intersection(args.case) else "false")+
+                                       "\nlocal probePairedRex="+("true" if "source-slice-wasapi-paired-restart" in args.case else "false")+"\nlocal probeSliceClock="+
+                                       ("true" if {"source-slice-preview-clock","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-clock-seek",
+                                                   "source-slice-clock-notify","source-slice-clock-reuse","source-slice-clock-project-handoff",
+                                                   "source-slice-clock-source-handoff","source-slice-clock-delayed-handoff",
+                                                   "source-slice-clock-recovery","source-slice-tempo-bridge","source-slice-tempo-managed",
+                                                   "source-slice-tempo-loop","source-slice-tempo-schedule",
+                                                   "source-slice-tempo-project-map","source-slice-tempo-project-failure","source-slice-tempo-live-map","source-slice-tempo-live-invalid",
+            "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position"}.intersection(args.case) else "false")+
+                                       "\nlocal probeSliceWave="+("true" if {"source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave"}.intersection(args.case) else "false")+
+                                       "\nlocal probeSliceEnvelope="+("true" if {"source-slice-clock-source-handoff",
+                                                   "source-slice-clock-delayed-handoff","source-slice-clock-recovery",
+                                                   "source-slice-tempo-marker-audio-envelope"}.intersection(args.case) else "false")+"\nlocal probeCcBoundary="+
+                                       ("true" if {"source-midi-cc-boundary-reference","source-midi-curve-candidates","source-midi-paired-cc-reference",
+                                                   "source-midi-sampled-cc-reference","source-midi-interpolate-14-reference",
+                                                   "source-midi-bezier-independent-fit","source-midi-bezier-multi-fit",
+                                                   "source-midi-bezier-adaptive-fit","source-midi-bezier-adaptive-bridge",
+                                                   "source-midi-bezier-multi-write","source-midi-bezier-overlap-write",
+                                                   "source-midi-bezier-multi-segment","source-midi-bezier-14-managed",
+                                                   "source-midi-bezier-14-mixed","source-midi-bezier-14-adjusted",
+                                                   "source-midi-bezier-14-adjacent","source-midi-bezier-14-priority",
+                                                   "source-midi-bezier-14-budget","source-midi-bezier-14-seam",
+                                                   "source-midi-bezier-14-multi-cycle","source-midi-bezier-14-late-window","source-midi-bezier-14-late-pairs","source-midi-bezier-14-regions","source-midi-bezier-14-sparse-cycles","source-midi-bezier-14-multi-window","source-midi-bezier-14-window-budget","source-midi-bezier-block-compaction","source-midi-bezier-earlier-compaction","source-midi-bezier-mixed-compaction","source-midi-bezier-explicit-tail","source-midi-bezier-fragmented","source-midi-bezier-fractional-compaction","source-midi-bezier-subframe-seam","source-midi-notes-subframe-seam","source-midi-retrigger-subframe","source-midi-retrigger-subframe-stop","source-midi-mixed-subframe","source-midi-mixed-subframe-two-channels","source-midi-retrigger-mixed-subframe","source-midi-retrigger-mixed-subframe-prepared","source-midi-mixed-subframe-prepared","source-midi-retrigger-cc-prepared-blocks","source-midi-retrigger-mixed-stop","source-midi-retrigger-overlap","source-midi-retrigger-overlap-reopened","source-midi-retrigger-overlap-stop-reference","source-midi-bezier-gap-compaction","source-midi-bezier-offgrid-compaction","source-midi-bezier-ordered-overlap-compaction","source-midi-bezier-fragmented-bounds","source-midi-bezier-unanchored-both","source-midi-bezier-unanchored-both-reopened","source-midi-bezier-window-join","source-midi-bezier-extended-budget","source-midi-bezier-upper-budget","source-midi-bezier-prepared-full","source-midi-prepare-window-capacity","source-midi-prepare-window-limit","source-midi-prepare-window-timing","source-midi-prepare-controller-resume","source-midi-prepare-trace-short","source-midi-prepare-trace-long","source-midi-prepare-trace-profile","source-midi-prepare-phase-profile","source-midi-prepare-decoder-reuse","source-midi-prepare-shared-reference","source-midi-prepare-shared-reference-invalid","source-midi-prepare-shared-prefix","source-midi-prepare-shared-prefix-partial","source-midi-bezier-prepared-late-tolerance","source-midi-bezier-seam-native","source-midi-bezier-seam-unanchored-control","source-midi-bezier-seam-anchored","source-midi-bezier-seam-reset","source-midi-bezier-seam-overlap"}.intersection(args.case) else "false")+"\nlocal previewProjectBinding="+
+                                       ("true" if {"source-midi-preview-project-binding","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
+                                                   "source-midi-clap-drain","source-midi-clap-external-release",
+                                                   "source-midi-clap-managed-release","source-midi-clap-managed-disconnect",
+                                                   "source-midi-clap-managed-update","source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice",
+                                                   "source-midi-clap-managed-controls","source-midi-clap-managed-confirm","source-midi-clap-managed-stop","source-midi-clap-managed-batch"}.intersection(args.case) else "false")+
+                                       "\nlocal probeChaseLifecycle="+("true" if {"source-midi-clap-drain",
+                                                   "source-midi-clap-external-release","source-midi-clap-managed-release",
+                                                   "source-midi-clap-managed-disconnect","source-midi-clap-managed-update",
+                                                   "source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice","source-midi-clap-managed-controls","source-midi-clap-managed-confirm","source-midi-clap-managed-stop","source-midi-clap-managed-batch"}.intersection(args.case) else "false")+"\n"+LAUNCH)
+    if args.save_runtime_control:
+        (profile/"launch.lua").write_text("local root=[=["+app.as_posix()+"]=]\n"+r"""
+local function write(name,text)
+  local f=assert(io.open(root.."/"..name,"w"))
+  f:write(text)
+  f:close()
+end
+local expected=root.."/sdk-runtime-save-as.rpp"
+local host=reaper.GetAppVersion()
+write("sdk-host.txt",host)
+write("sdk-current.txt","midi-source-save-runtime call")
+reaper.InsertTrackAtIndex(0,false)
+reaper.GetSetMediaTrackInfo_String(reaper.GetTrack(0,0),"P_NAME","SDK runtime control",true)
+reaper.Main_SaveProjectEx(0,root.."/sdk-runtime-original.rpp",8)
+reaper.defer(function()
+  reaper.Main_OnCommand(40022,0)
+  local started=reaper.time_precise()
+  local function record()
+    if reaper.time_precise()-started<1.25 then reaper.defer(record); return end
+    local file=io.open(expected,"r")
+    local ok=file and file:read("*a"):find("SDK runtime control",1,true)
+    if file then file:close() end
+    write("sdk-cases.json",string.format('{"host":"%s","cases":[{"name":"midi-source-save-runtime","mode":"call","status":"%s","observed":{"saved":%s}}]}',
+      host,ok and "pass" or "fail",ok and "true" or "false"))
+  end
+  reaper.defer(record)
+end)
+""",encoding="utf-8")
+    return profile, digest, prompts, osc_port
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for arg in ("reaper","extension","seed","work"):
+        cli.add_argument(arg,type=Path)
+    cli.add_argument("--case", action="append", default=[], help="Run only the named fixture case. Repeat to select several.")
+    cli.add_argument("--targets", type=Path, help="JSON map of case names to SDK functions still under test.")
+    cli.add_argument("--midi-loopback", type=Path, help="Output log from the isolated CoreMIDI fixture.")
+    cli.add_argument("--midi-page-input", help="Name of a private MIDI input controlled by the paging fixture sender.")
+    cli.add_argument("--midi-record-input", type=Path, help="Name and index of a private virtual MIDI recording input.")
+    cli.add_argument("--midi-record-blocks", type=Path, help="Recorded MIDI blocks for the isolated C++ replay.")
+    cli.add_argument("--slice-tempo-sample", type=Path, help="An RX2 sample for the isolated stock slice-source control.")
+    cli.add_argument("--midi-drag-point", type=int, nargs=2, metavar=("X","Y"),
+                     help="Reuse a verified stock-editor piano roll coordinate for the forwarding source test.")
+    cli.add_argument("--midi-output-index", type=int, choices=range(32), metavar="INDEX",
+                     help="Enable only this output from the isolated MIDI fixture.")
+    cli.add_argument("--midi-destination-ready", type=Path, help="Private destination MIDI endpoint descriptor.")
+    cli.add_argument("--midi-enable-on-demand", action="store_true",
+                     help="Leave the fixture output closed until the observer changes its in-memory configuration.")
+    cli.add_argument("--wasapi-loopback", nargs="?", type=int, choices=(0,1,2,3), const=2,
+                     help="Select Windows WASAPI shared (0), exclusive (1), or loopback (2 or 3).")
+    cli.add_argument("--wasapi-buffer-size", type=int, choices=(128,144,256,512,1024), default=512)
+    cli.add_argument("--asio-128", action="store_true", help="Request 128 frames on the seed's ASIO driver in an isolated profile.")
+    cli.add_argument("--snapshot-full-fixture", type=Path, help="JSON marker identifying a dedicated 384 MiB NTFS VHDX for the disk-full probe.")
+    cli.add_argument("--waveout-output", type=int, help="Use this Windows waveOut device in the isolated profile.")
+    cli.add_argument("--discover-midi", action="store_true", help="Report only the isolated fixture's native MIDI port indices.")
+    cli.add_argument("--jack-fixture", nargs="?", type=int, choices=(0,1), const=1,
+                     help="Select the isolated Linux audio driver while testing JACK connectivity.")
+    cli.add_argument("--surface", type=Path, help="Native control-surface observer module for surface notification cases.")
+    cli.add_argument("--midi-chase-fx", type=Path, help="Native CLAP MIDI chase fixture for the isolated Windows profile.")
+    cli.add_argument("--video-decoder", choices=("ffmpeg","vlc","dshow"), help="Select an isolated Windows video decoder.")
+    cli.add_argument("--decoder-dll-dir", type=Path, help="Copy FFmpeg shared libraries into the isolated UserPlugins directory.")
+    cli.add_argument("--video-fixtures", type=Path, help="Reuse identical H.264 fixtures across decoder runs.")
+    cli.add_argument("--midi-source-project", type=Path, help="Open the saved source-mutation fixture in a clean profile.")
+    cli.add_argument("--observe-ui", action="store_true", help="Observe the isolated Windows process's native windows.")
+    cli.add_argument("--save-runtime-control", choices=("stock","bridge"), help="Run native Save As with no observer or managed attachment.")
+    cli.add_argument("--save-runtime-stack", type=Path, help="Windows stack collector for the isolated Save As dialog thread.")
+    cli.add_argument("--lang-pack",type=Path,help="Copy this language pack into the isolated profile and select it.")
+    cli.add_argument("--osc-pattern-fixture",action="store_true",help="Configure receive-only OSC in the isolated REAPER profile and send a local pattern control.")
+    cli.add_argument("--timeout", type=int, default=180, help="Wall-clock limit in seconds for this isolated profile.")
+    cli.add_argument("--mode", choices=("call","run"), help="Use a separate host instance for a single invocation path.")
+    args = cli.parse_args()
+    if DIRTY_CACHE_CASES.intersection(args.case) and (len(args.case) != 1 or not args.mode):
+        cli.error("Track-cache cases each require a fresh profile with one --case and one --mode")
+    if CACHE_STATE_CASES.intersection(args.case):
+        if (not args.surface or
+            hashlib.sha256(args.reaper.read_bytes()).hexdigest() != CACHE_STATE_HOST_SHA256.get(sys.platform)):
+            cli.error("State readbacks require a measured REAPER 7.86 image and --surface")
+    if args.observe_ui and sys.platform != "win32" and not args.surface:
+        cli.error("--observe-ui requires --surface outside Windows")
+    if args.midi_output_index is not None and not args.midi_loopback:
+        cli.error("--midi-output-index requires --midi-loopback")
+    if args.midi_enable_on_demand and (args.midi_output_index is None or not args.surface):
+        cli.error("--midi-enable-on-demand requires --surface and --midi-output-index")
+    if args.wasapi_loopback is not None and sys.platform!="win32":
+        cli.error("--wasapi-loopback requires Windows")
+    if args.asio_128 and (sys.platform!="win32" or args.waveout_output is not None or args.wasapi_loopback is not None):
+        cli.error("--asio-128 requires Windows and its own driver profile")
+    disk_full = "peak-bitmap-source-disk-full" in args.case
+    if bool(args.snapshot_full_fixture) != disk_full or (disk_full and (sys.platform!="win32" or not args.mode or len(args.case)!=1)):
+        cli.error("The disk-full probe requires a dedicated Windows profile, --mode, and --snapshot-full-fixture")
+    disk_root = None
+    if disk_full:
+        fixture = json.loads(args.snapshot_full_fixture.read_text(encoding="utf-8-sig"))
+        disk_root = Path(fixture["directory"]).resolve(strict=True)
+        capacity = shutil.disk_usage(disk_root).total
+        if (disk_root.name!="ReaWebSnapshotFixture" or disk_root.parent!=Path(disk_root.anchor) or
+            capacity < 360 * 1024 * 1024 or capacity > 384 * 1024 * 1024 or
+            (disk_root / "fixture-id.txt").read_text(encoding="ascii").strip()!=fixture["id"]):
+            cli.error("The mounted volume must be the dedicated 384 MiB snapshot fixture")
+    if args.waveout_output is not None and (sys.platform!="win32" or args.wasapi_loopback is not None):
+        cli.error("--waveout-output requires Windows and cannot be combined with --wasapi-loopback")
+    if args.jack_fixture is not None and not sys.platform.startswith("linux"):
+        cli.error("--jack-fixture requires Linux")
+    if "SelectProjectInstance" in args.case and (args.case != ["SelectProjectInstance"] or not args.mode):
+        cli.error("SelectProjectInstance requires its own profile and --mode")
+    if bool(args.midi_source_project)!=(args.case in (["midi-source-reopened"],["midi-source-notation-reopened"],
+                                                      ["source-midi-state-bank-middle-reopened"],
+                                                      ["source-midi-state-bank-multi-restore-reopened"],
+                                                      ["source-midi-state-bank-replaced-terminal-reopened"],
+                                                      ["source-midi-state-bank-retained-terminal-reopened"],
+                                                      ["source-midi-state-bank-managed-retained-middle-reopened"],
+                                                      ["source-midi-state-bank-managed-three-groups-reopened"],
+                                                      ["source-midi-bezier-14-reopened"],["source-midi-state-bank-reopened"],["source-midi-state-parameters-reopened"],["source-midi-state-refinements-reopened"],["source-midi-state-double-reopened"],["source-midi-state-double-bank-reopened"],["source-midi-state-double-bank-managed-reopened"],["source-midi-state-double-managed-reopened"],["source-midi-state-selected-groups-reopened"],["source-midi-state-channel-pressure-reopened"],["source-midi-state-channel-motion-reopened"],["source-midi-state-bank-note-order-reopened"],["source-midi-state-bank-separated-reopened"],["source-midi-state-bank-batch-reopened"],["source-midi-state-bank-chord-reopened"],["source-midi-state-bank-wide-reopened"],["source-midi-state-bank-suffix-reopened"],["source-midi-retrigger-overlap-reopened"],["source-midi-retrigger-overlap-stop-reference"],["source-midi-bezier-unanchored-both-reopened"],
+                                                      ["midi-source-lower-clef-reopened"])):
+        cli.error("--midi-source-project requires a single reopened MIDI source or notation case")
+    profile,digest,prompts,osc_port = prepare(args)
+    print(profile,flush=True)
+
+    def report_interruption(reason):
+        app = profile/"App"
+        active, host = app/"sdk-active.json", app/"sdk-host.txt"
+        if not (active.is_file() and host.is_file()):
+            raise RuntimeError(reason)
+        current = json.loads(active.read_bytes())
+        progress = app/"sdk-progress.json"
+        cases = json.loads(progress.read_bytes()) if progress.is_file() else []
+        if not any(case["name"] == current["name"] and case["mode"] == current["mode"] for case in cases):
+            project_switch = app/"sdk-project-switch.txt"
+            if current["name"] == "SelectProjectInstance" and project_switch.is_file():
+                reason += ". The independent host observer saw the alternate project selected"
+            if current["name"] == "CalcMediaSrcLoudness" and (app/"sdk-ui.json").is_file():
+                native_errors = [line for window in json.loads((app/"sdk-ui.json").read_bytes())["windows"]
+                                 for line in window.get("error",[])]
+                if native_errors:
+                    reason += ". REAPER reported: " + " ".join(native_errors)
+            cases.append(dict(current,status="fail",error=reason))
+        print(json.dumps({"host":host.read_text().strip(),"cases":cases,"extensionSha256":digest},ensure_ascii=False),flush=True)
+        print(reason,file=sys.stderr)
+        return 2
+
+    environment=os.environ.copy()
+    if args.midi_chase_fx:
+        environment["CLAP_PATH"]=str(profile/"ClapFixture")
+    disk_worker = None
+    disk_stop = threading.Event()
+    scratch = tempfile.TemporaryDirectory(prefix="sdk-peak-", dir=disk_root) if disk_root else None
+    if scratch:
+        environment.update(TEMP=scratch.name, TMP=scratch.name)
+    with (profile / "process.log").open("w") as log:
+        process = subprocess.Popen([str(args.reaper.resolve()), "-newinst", "-cfgfile", str(profile/"reaper.ini"), "-new",
+                                    "-ignoreerrors", "-nosplash", str(profile/"launch.lua")],
+                                   cwd=profile,stdout=log,stderr=log,env=environment)
+        try:
+            if scratch:
+                disk_worker = threading.Thread(target=fill_snapshot_volume, args=(profile/"App",Path(scratch.name),disk_stop))
+                disk_worker.start()
+            deadline = time.monotonic()+args.timeout
+            last_snapshot = 0.
+            events = {}
+            checkpoint = profile/"App/sdk-current.txt"
+            watch_wave = any(name in ("ClearPeakCache","ClearPeakCache-atomic","MarkTrackItemsDirty") for name in args.case)
+            watch_midi = sys.platform=="win32" and any(name in ("midi_init","midi_reinit") for name in args.case)
+            notation_cases = {"midi-source-editor","midi-source-notation-change","midi-source-notation-reopened",
+                              "midi-source-lower-clef","midi-source-lower-clef-save","midi-source-lower-clef-reopened"}
+            watch_notation = sys.platform=="win32" and notation_cases.intersection(args.case)
+            watch_tone = args.wasapi_loopback is not None and "audio-input-activity" in args.case
+            if watch_tone:
+                import winsound
+            loopback_sample = ""
+            destination_sample = ""
+            destination_synth = ""
+            loopback_synth = ""
+            active_midi_loopback = args.midi_loopback
+            tone_file = profile/"App/loopback-tone.wav"
+            tone_command = profile/"App/sdk-tone.txt"
+            tone_state = False
+            osc_request = profile/"App/sdk-osc-pattern.txt"
+            last_osc_request = ""
+            while time.monotonic()<deadline:
+                try:
+                    step = checkpoint.read_text().strip()
+                except (FileNotFoundError, PermissionError):
+                    step = ""
+                if watch_wave and step:
+                    replace_fixture_wave(profile/"App",step)
+                if "ClearPeakCache-peak-reader" in args.case and step:
+                    replace_fixture_peak(profile/"App",step)
+                if watch_midi and step:
+                    observe_midi_output(profile/"App",step)
+                if watch_notation and step.partition(" ")[0] in notation_cases:
+                    name, mode = step.split()
+                    ready = profile/"App/sdk-notation-stage.txt"
+                    try:
+                        request = ready.read_text().split()
+                    except (FileNotFoundError, PermissionError):
+                        request = []
+                    if name == "midi-source-editor":
+                        request = [mode, "default"] if request == [mode] else []
+                    if len(request) in (2, 3) and request[0] == mode and request[1] in ("default", "measure", "measure-read", "text", "lower", "lower-read"):
+                        tag = "-".join(request[:3]) if request[1] != "default" else mode
+                        finished = profile/f"App/sdk-notation-result-{tag}.json"
+                    else:
+                        finished = None
+                    if finished is not None and not finished.exists():
+                        from native_notation_driver import drive_notation
+                        try:
+                            clefs = drive_notation(process.pid, *request[1:])
+                        except (OSError, RuntimeError, ValueError, StopIteration) as error:
+                            clefs = {"error": str(error) or "No checked default clef"}
+                        temporary = finished.with_suffix(".tmp")
+                        temporary.write_text(json.dumps(clefs))
+                        temporary.replace(finished)
+                if osc_port:
+                    try:
+                        packet_request=osc_request.read_text().strip()
+                    except (FileNotFoundError,PermissionError):
+                        packet_request=""
+                    if packet_request and packet_request!=last_osc_request and packet_request==step:
+                        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as osc:
+                            osc.sendto(b"/track/1/mute\0\0\0,f\0\0"+struct.pack(">f",1),("127.0.0.1",osc_port))
+                        last_osc_request=packet_request
+                if watch_tone:
+                    try:
+                        play_tone = tone_command.read_text() == "play"
+                    except (FileNotFoundError, PermissionError):
+                        play_tone = False
+                    if play_tone != tone_state:
+                        winsound.PlaySound(str(tone_file) if play_tone else None,
+                                           winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP if play_tone else 0)
+                        tone_state = play_tone
+                if args.midi_loopback:
+                    if args.midi_destination_ready:
+                        destination = args.midi_destination_ready.parent
+                        if {"source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend"}.intersection(args.case):
+                            try:
+                                sample = (destination/"virtual-output.json").read_text()
+                                if sample!=destination_sample:
+                                    mirror = profile/"App/sdk-midi-destination-live.tmp"
+                                    mirror.write_text(sample)
+                                    mirror.replace(profile/"App/sdk-midi-destination-live.json")
+                                    destination_sample = sample
+                            except (FileNotFoundError,PermissionError):
+                                pass
+                        if {"source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend"}.intersection(args.case):
+                            try:
+                                snapshot = (destination/"virtual-synth.json").read_text()
+                                if snapshot!=destination_synth:
+                                    mirror = profile/"App/sdk-midi-destination-synth.tmp"
+                                    mirror.write_text(snapshot)
+                                    mirror.replace(profile/"App/sdk-midi-destination-synth.json")
+                                    destination_synth = snapshot
+                            except (FileNotFoundError,PermissionError):
+                                pass
+                        request_file = profile/"App/sdk-midi-destination-loss.txt"
+                        if request_file.is_file() and request_file.read_text()=="close":
+                            (destination/"virtual-output-stop").touch()
+                            if (destination/"virtual-output-closed").is_file():
+                                shutil.copyfile(destination/"virtual-output.json",profile/"App/sdk-midi-destination-wire.json")
+                                request_file.write_text("closed")
+                    if {"source-midi-clap-managed-disconnect","source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice"}.intersection(args.case):
+                        replace_virtual_output = profile/"App/sdk-private-output-loss.txt"
+                        request = replace_virtual_output.read_text() if replace_virtual_output.is_file() else ""
+                        if request == "close":
+                            args.midi_loopback.with_name("virtual-output-stop").touch()
+                            if args.midi_loopback.with_name("virtual-output-closed").is_file():
+                                replace_virtual_output.write_text("closed")
+                        elif request == "reopen":
+                            args.midi_loopback.with_name("virtual-output-reconnect").touch()
+                            second = args.midi_loopback.parent/"again"
+                            ready = second/"virtual-output-ready.json"
+                            if ready.is_file():
+                                active_midi_loopback = second/"virtual-output.json"
+                                replace_virtual_output.write_text(ready.read_text())
+                        elif request == "close-replacement":
+                            active_midi_loopback.with_name("virtual-output-stop").touch()
+                            if active_midi_loopback.with_name("virtual-output-closed").is_file():
+                                replace_virtual_output.write_text("closed")
+                        elif request == "return":
+                            args.midi_loopback.with_name("virtual-output-return").touch()
+                            renewed = args.midi_loopback.parent/"returned"
+                            ready = renewed/"virtual-output-ready.json"
+                            if ready.is_file():
+                                active_midi_loopback = renewed/"virtual-output.json"
+                                replace_virtual_output.write_text(ready.read_text())
+                    try:
+                        sample = active_midi_loopback.read_text()
+                    except (FileNotFoundError, PermissionError):
+                        sample = loopback_sample
+                    if sample!=loopback_sample:
+                        mirror = profile/"App/sdk-midi-loopback.tmp"
+                        mirror.write_text(sample)
+                        try:
+                            mirror.replace(profile/"App/sdk-midi-loopback.txt")
+                        except PermissionError:
+                            pass
+                        else:
+                            loopback_sample = sample
+                    synth_file=active_midi_loopback.with_name("virtual-synth.json")
+                    if {"source-midi-clap-external-release","source-midi-clap-managed-release",
+                        "source-midi-clap-managed-disconnect","source-midi-clap-managed-update",
+                        "source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice","source-midi-clap-managed-controls","source-midi-clap-managed-confirm","source-midi-clap-managed-stop","source-midi-clap-managed-batch"}.intersection(args.case) and synth_file.is_file():
+                        try:
+                            snapshot=synth_file.read_text()
+                        except (FileNotFoundError,PermissionError):
+                            snapshot=""
+                        if snapshot and snapshot!=loopback_synth:
+                            mirror=profile/"App/sdk-midi-synth.tmp"
+                            mirror.write_text(snapshot)
+                            try:
+                                mirror.replace(profile/"App/sdk-midi-synth.json")
+                            except PermissionError:
+                                pass
+                            else:
+                                loopback_synth=snapshot
+                if args.observe_ui and time.monotonic()-last_snapshot>=.18:
+                    if sys.platform=="win32":
+                        observe_windows(process.pid,profile/"App/sdk-ui.json",step,events)
+                    else:
+                        observe_swell(profile/"App",step,events,prompts)
+                    last_snapshot = time.monotonic()
+                if prompts and sys.platform=="win32":
+                    from native_dialog_driver import answer
+                    title,body,button,*extra = prompts[0]
+                    if answer(process.pid,title,False,body=body,button_id=button,filename=extra[0] if extra else None):
+                        prompts.pop(0)
+                for error in (profile/"error.txt",profile/"App/fatal.txt"):
+                    if error.is_file(): raise RuntimeError(error.read_text())
+                if args.discover_midi:
+                    ports = profile/"App/sdk-midi-discovery.txt"
+                    if ports.is_file():
+                        print(ports.read_text().strip(),flush=True)
+                        return 0
+                if args.save_runtime_control and events.get("runtime-dialogs"):
+                    apps=profile/"App"
+                    text=apps/"sdk-runtime-save-as.rpp"
+                    saved=text.is_file() and b"SDK runtime control" in text.read_bytes()
+                    host=(apps/"sdk-host.txt").read_text().strip()
+                    stack=[]
+                    if args.save_runtime_stack:
+                        dialog=events["runtime-dialogs"][0]
+                        capture=subprocess.run([str(args.save_runtime_stack.resolve()),str(process.pid),str(dialog["tid"])],
+                                               capture_output=True,text=True,timeout=10,check=True)
+                        stack=capture.stdout.splitlines()
+                        (apps/"sdk-runtime-stack.txt").write_text(capture.stdout,encoding="utf-8")
+                    print(json.dumps({"host":host,"cases":[{"name":"midi-source-save-runtime","mode":"call",
+                        "status":"pass","observed":{"saved":saved,"reproduced":True}}],
+                        "extensionSha256":digest,"saveRuntimeControl":args.save_runtime_control,
+                        "runtimeDialogs":events["runtime-dialogs"],"runtimeStack":stack},ensure_ascii=False),flush=True)
+                    return 0
+                result = profile/"App/sdk-cases.json"
+                if result.is_file():
+                    report = json.loads(result.read_bytes())
+                    if prompts and all(case["status"]=="pass" for case in report["cases"]):
+                        raise RuntimeError("One or more expected host confirmations did not open")
+                    report["extensionSha256"]=digest
+                    if args.save_runtime_control:
+                        report["saveRuntimeControl"]=args.save_runtime_control
+                    if args.observe_ui and (args.save_runtime_control or "midi-source-save-as-callbacks" in args.case
+                                            or "midi-source-native-save-actions" in args.case):
+                        report["runtimeDialogs"]=events.get("runtime-dialogs",[])
+                    print(json.dumps(report,ensure_ascii=False),flush=True)
+                    return 1 if any(case["status"]=="fail" for case in report["cases"]) else 0
+                if process.poll() is not None:
+                    return report_interruption(f"REAPER exited with status {process.returncode} during {step or 'startup'}")
+                time.sleep(.1)
+            return report_interruption(f"No SDK case report within {args.timeout} seconds")
+        finally:
+            disk_stop.set()
+            if disk_worker:
+                disk_worker.join()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            if scratch:
+                for retry in range(20):
+                    try:
+                        scratch.cleanup()
+                        break
+                    except PermissionError:
+                        if retry == 19:
+                            raise
+                        time.sleep(.25)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

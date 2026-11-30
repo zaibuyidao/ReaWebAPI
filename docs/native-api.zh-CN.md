@@ -1,0 +1,465 @@
+# Native API Bridge
+
+从 REAPER 调用 `reaper.ReaWeb_Open(path)` 打开本地 HTML。本地 Web 和 JSFX WebUI 默认获得全部 Native 权限，包括宿主文件和动作权限。页面通过 `reaper.native.run()` 调用 SDK。
+
+`ReaWeb_GrantNative(path, access)` 可限制规范路径对应的本地入口，设置持续至 REAPER 退出。读取、写入和执行 JavaScript 的权限位分别为 1、2、4。非零授权必须包含读取。传 0 禁用 Native，传 32767 恢复默认权限。页面打开的新窗口以调用方当时的权限为上限。重载保留窗口权限，旧文档的句柄失效。开发服务器页面和外部客户端无法使用此接口。
+
+本地 Web 和 JSFX WebUI 支持通过 `iframe` 和 `object` 嵌入同一应用内的文件。同源子页面可通过 `parent.reaper.native` 调用接口，共用父窗口的权限和句柄。跨源 HTTP(S) 子页面无法访问桥接。能否显示嵌入内容仍取决于页面自身的内容安全策略、目标站点的嵌入政策和平台 WebView。PDF 等文档需要 WebView 提供对应的渲染能力。
+
+```html
+<iframe src="./settings.html" title="轨道设置"></iframe>
+<object data="./signal-flow.svg" type="image/svg+xml"></object>
+```
+
+可选授权位为工程序列化状态读取（8）、宿主界面设置（16）、摇杆输入（32）、入口目录内的媒体快照（64）、硬件 MIDI 音符（128）、宿主动作（256）、共享设备与配置（512）、工程文件 I/O（1024）、共享脚本与渲染诊断（2048）、宿主文件路径和媒体解码器（4096）、完整 MIDI 消息（8192）、共享扩展命名空间与配置字符串（16384）。修改界面和发送硬件音符还需要写权限。缩减授权会使现有文档资源失效。`describe()` 的 `extraGrant`、`constraint`、`sdkLine` 分别给出额外授权、支持的调用模式和头文件声明行号。
+
+宿主 UI 授权允许直接打开 REAPER 原生对话框。`GetUserInputs` 的第 4 个参数为初始值，第 5 个参数为缓冲容量，返回的文本位于 `out.retvals_csv`。动作授权允许执行已安装的动作、脚本和自定义命令。工程文件 I/O 授权允许导入媒体、保存工程和替换对象状态块。切换工程会使当前请求失效。等待交互期间保留取消和撤权检查，每次交互会计入最多 1 ms 的同步宿主时间，其余等待时长单独处理。`reaper.native.release(handle)` 和 `run()` 内的 `release(handle)` 可提前释放文档拥有的资源。
+
+原生回调在 C++ 中执行。音频钩子提供音频块统计，OSC 回调收集有界数据包，screenset 回调保存和恢复字节数据。使用 `reaper.native.read(handle)` 或在 `run()` 内使用 `read(handle)` 读取回调数据与试听状态。宿主确认停止试听后才释放相应的源引用。
+
+未授予宿主文件访问时，媒体快照接受标准整数 PCM WAV，或仅含图像数据块的 8 位 RGB/RGBA PNG，文件上限为 2 MiB。WAV 源在销毁前读取私有副本。PNG 最大为 512 × 512。快照模式下，归一化和高分辨率峰值读取要求 WAV 文件不超过 250 ms。PCM 转峰值使用 `{channels, rate, samples, start?}` 和 `{channels, rate, points, start?}`，声道数和时间区间须一致。峰值率可以是小数。位图读取最多复制 8192 个像素。带虚析构函数的 DSP 接口在文档销毁时释放。
+
+`reaper.native.has(name)` 检查宿主导出和该 SDK 函数所需的权限。`describe(name)` 返回 SDK 签名、参数方向、属性键、数值写入范围和不可用原因。`runAvailable` 还检查 `run()` 所需的执行权限。离线手册按名称列出全部 SDK 函数及排除依据，平台包中的 `ReaWebAPI/native-api.json` 包含生成的 SDK 清单。
+
+在 `run()` 函数体内使用官方 SDK 函数名和参数顺序。无参函数使用 `()`，工程参数 0 表示当前工程。对象返回值为当前文档持有的不透明句柄或 null。切换工程、删除对象或更换文档后，原句柄失效。每个文档在当前工程中最多保留 4096 个对象身份。`EnumProjects(-1, null, capacity)` 可取得当前工程句柄。`inout` 参数传对应 SDK 类型的初值，`out` 指针传 null，字符串输出缓冲区的下一参数为包含结尾 NUL 的字节容量，文本容量最多为 262144 字节。标量直接返回，void 返回 null，含输出参数的结果为 `{returnValue, out}`。64 位有符号整数表示为 `{int64: "十进制字符串"}`。
+
+SDK 注册表从官方头文件生成，按宿主导出和语义约束决定能否调用。`exclusionCode` 和 `exclusionDetail` 给出静态排除依据。`writeWhen` 表示切换到写模式的布尔参数索引，从 0 起算。
+
+`PeakBuild_Create` 和 `PeakBuild_CreateEx` 成功后接管未共享且空闲的 PCM 源，原句柄随即失效。传入 `null` 可通过 `method(builder, 'ProcessSamples', planes, frames, channels, offset, stride)` 写入分离声道采样。构建完成后先释放 builder 以落盘，再打开读取器。两个构建器与 `PeakGet_Create` 接受最高 64 声道、768 kHz。
+
+`CalculateNormalization` 接受有限的 dBFS 或 LUFS 目标值。`AdvancePlaybackPosition` 的 `max_spls` 接受正的 SDK `int`，更新后的块长度从 `out.max_spls` 读取。
+
+`Dock_UpdateDockID`、`GetConfigWantsDock` 和 `DockWindowAddEx` 按同一入口解析停靠标识。
+
+行内 MIDI 数据使用 0–255 的整数数组，输入长度须与 SDK 字节数一致。行内音频输出每次最多返回 8,192 个交错采样值。GUID 使用带花括号的字符串。音频访问器、位图等由文档持有，最多同时保留 16 个，可调用 SDK 对应的销毁函数提前释放。借用的媒体源由父对象及工程修订号校验。窗口句柄按宿主角色复验，活动 MIDI 编辑器还需匹配原 take。以 `SET:` 开头的节拍器模式需要写权限。完全授权可访问宿主共享扩展状态。权限位 16384 未启用时，扩展状态按 HTML 入口隔离，section 与键名限 96 个 ASCII 字母、数字、下划线、点或连字符。切换工程、撤销授权或关闭文档会回收资源。
+
+```js
+const trackCount = await reaper.native.run('return CountTracks(0);');
+```
+
+`run(source, input = null)` 接收 JavaScript 函数体字符串与可选的普通 JSON 数据。像上面的单次调用，宿主确认语义等价后直接执行 SDK。其余函数体在 REAPER 主线程通过 QuickJS-NG 执行。两条路径使用相同的权限检查、SDK 参数转换和结果格式。SDK 调用同步返回，可用于循环、条件和后续调用。局部声明遵循 JavaScript 作用域规则。外部数据通过 `input` 传递。执行器不提供浏览器对象、系统模块或定时器。
+
+```js
+const result = await reaper.native.run(`
+  const count_tracks = CountSelectedTracks(0);
+  const tracks = [];
+  for (let i = 0; i < count_tracks; i++) {
+    const track = GetSelectedTrack(0, i);
+    const volume = GetMediaTrackInfo_Value(track, "D_VOL");
+    if (volume < input.threshold) continue;
+    const fx = [];
+    const n = TrackFX_GetCount(track);
+    for (let j = 0; j < n; j++) fx.push(TrackFX_GetEnabled(track, j));
+    tracks.push({volume, fx});
+  }
+  return {count_tracks, tracks};
+`, {threshold: 0.5});
+```
+
+工程标签可按索引枚举，−1 表示当前工程。取得授权位 4096 后，文件路径和工程前缀直接交给宿主，相对路径按宿主规则解析。`GetSet_ArrangeView2` 接受 SDK 屏幕坐标和有限时间值。轨道与 take 的 FX 添加接口支持按 SDK 插入位置添加。
+
+`SelectProjectInstance` 切换工程后正常返回。把切换作为 `run()` 的最后一个 SDK 调用，在下一次请求中获取新工程的对象句柄。切换前先结束托管 Undo 手势。
+
+停靠接口以 `"self"` 标识当前独立窗口。`OpenMediaExplorer` 接受应用目录内现有文件，授权位 4096 也允许传入宿主路径。返回值表示窗口是否打开。`LICE__SetFromHFont` 接受 `{family,height,weight?,italic?}`，字体由 LICE 对象释放。`kbd_getCommandName` 将首个快捷键写入 `out.s`。自定义菜单标识按入口隔离，由宿主持有至退出。
+
+用 `realloc_cmd_register_buf(bytes, capacity)` 创建最多 1 MiB 的文档缓冲区，初始字节最多 64 KiB。`realloc_cmd_ptr(handle, capacity, newSize)` 调整容量。用 `method(buffer, 'WriteBytes', byteOffset, bytes)` 和 `method(buffer, 'ReadBytes', byteOffset, byteCount)` 分段读写，每次最多 16,384 字节。`native.read(handle)` 整体读取最多 64 KiB。`realloc_cmd_clear(handle)` 释放缓冲区。支持的文本输出参数接受句柄及各自规定的容量。宿主注册在操作返回前配平。`GetColorThemeStruct(null)` 返回可枚举的整数颜色和原生结构大小。
+
+用 `method(buffer, 'WriteDoubles', byteOffset, values)` 写入有限的双精度值，偏移须为 8 的倍数，每次最多 8,192 个值。
+
+`__mergesort(base, count, recordSize, comparator, scratch)` 对定宽记录进行稳定排序。`base` 传字节数组时最多排序 64 KiB，从 `out.base` 读取副本。传文档缓冲区句柄时可原地排序最多 256 KiB 的记录前缀。`scratch` 传 `null` 或独立的文档缓冲区句柄，容量至少为 `count * recordSize` 字节。
+
+```javascript
+const sorted = await reaper.native.run('return __mergesort(...input)', [
+  [0, 3, 255, 254, 0, 1], 3, 2,
+  { fields: [{ offset: 0, type: 'i16', endian: 'big' }] }, null
+]);
+// sorted.out.base 为 [255, 254, 0, 1, 0, 3]。
+```
+
+传 `'asc'` 或 `'desc'` 按整条记录的字节比较。`fields` 按优先级填写，最多 16 项。类型包括 `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`f32`、`f64` 和 `bytes`。`bytes` 要填写 `width`。数值字段默认 `endian: 'little'`，各字段默认 `order: 'asc'`。正零与负零视为相等。NaN 之间视为相等，升序时排在末尾。比较在桥接层同步执行。
+
+在 `run()` 内可传同步 JavaScript 比较函数。两个参数是当前记录的字节数组副本。返回有限的负数、零或正数，分别表示排在前面、相等或排在后面。比较规则须一致，且不可调用 SDK。抛错、返回无效结果或执行超时时，托管 `base` 和 `scratch` 的排序写入均被丢弃。比较函数可访问 `input`，并受 `run()` 的执行预算约束。
+
+```javascript
+const sorted = await reaper.native.run(`
+  return __mergesort(input.records, 3, 2,
+    (a, b) => (a[0] % input.mod) - (b[0] % input.mod), null)
+`, { records: [5, 10, 4, 20, 1, 30], mod: 4 });
+// sorted.out.base 为 [4, 20, 5, 10, 1, 30]。
+```
+
+`MIDI_SetAllEvts` 也接受文档缓冲区和准确的打包字节数，上限 1 MiB。分段填充后一次提交完整 MIDI 记录。
+
+`GetAudioAccessorSamples`、`GetMediaItemTake_Peaks` 和 `PCM_Source_GetPeaks` 的最后一个参数可传文档缓冲区，最多输出 131,072 个双精度值，对应的 `out` 字段返回同一句柄。使用 `method(buffer, 'ReadDoubles', byteOffset, valueCount)` 分段读取，偏移须为 8 的倍数，每次最多读取 8,192 个值。传 `null` 仍可直接返回最多 8,192 个值。峰值按 SDK 顺序排列为交错的最大值块、最小值块和可选频谱块。
+
+原生峰值块接受 `{channels, rate, points, start?, sampleRate?, includeMin?, extras?}`。`sampleRate` 是显示提示，`includeMin: false` 省略最小值缓冲区。`extras` 最多接收两个 `{type, buffer}`，各用独立文档缓冲区。用 `null` 留空槽，例如 `[null, {type, buffer}]`。每个请求声道每点预留的字节数分别为 `s`（频谱峰值）4、`r`（原始响度）8、`g`（频谱图）192、`G`（高分辨率频谱图）1,536、`m`（MIDI 显示）1。频谱图按点交错排列各声道。返回的 `extras` 保留槽位，元素为 `null` 或 `{type, buffer, points, bytes}`。用 `ReadBytes` 读取原始字节。只请求 `s` 时可用 `spectral` 简写，结果为 `spectral: {buffer, points, bytes}`。频谱值采用小端格式，低 15 位为频率，接下来的 14 位为音调性。
+
+各槽的输出取决于媒体源。Windows REAPER 7.86 实测重建缓存后，以 40 或 80 点/秒可单独读取双声道 `g`，也可将 `g` 与 `G` 配对请求。实测内置 MIDI 源在第一槽返回 `m` 显示字节，第二槽返回 0 点，包括保留两轨数据的单个 SMF Format 1 源。注册的原生测试源通过同一适配器写入了第二槽。完整 MIDI 文本事件可用 `MIDI_GetTextSysexEvt` 读取。对实测 WAV 和 AAC 调用 `HiresPeaksFromSource` 时，C++ 直调和桥接均取得波形，频谱点为 0。同一 AAC 的峰值缓存通过 FFmpeg 和 VLC 解码均返回 16 个频谱点。
+
+`GetPeaksBitmap` 接受 `{channels, rate, points, max, min?, sampleRate?, mode?}`，可绘制到最大 1024 × 1024 的文档自有位图。默认宽度不能超过 `points`。模式 `0`、`1` 分别绘制峰值、波形，模式 `2`、`3`、`4` 分别绘制 MIDI 音符、鼓点、三角鼓点。MIDI 绘图接受单声道，数值范围为 0–127。Windows REAPER 7.86 上，实测三种 MIDI 模式省略 `min` 时仍可绘制，所测音频峰值与波形模式则返回空值且像素保持原值。`LICE_CreateBitmap` 与 `LICE__resize` 接受最高 1024 × 1024 的尺寸。矩形像素读写每次最多传输 8,192 个像素。
+
+显式音频数组可用 `upsample: true` 绘制到宽于 `points` 的位图。桥接按时间区间复制各声道峰值并同比例提高峰值率，扩展后最多 8,192 个声道采样值。`minFromMax: 'mirror'` 从非负最大值生成对称下包络，可与扩展组合使用，`min` 须省略或为 `null`。
+
+传入 `{source, channels, rate, points, start?, sampleRate?, mode?, includeMin?, minFromMax?}` 可在同一个宿主任务中读取并绘制峰值。使用有效的 PCM 源句柄并指定声道数，默认要求有效点数覆盖位图宽度。音频默认使用源提供的最小值。可设 `minFromMax: 'mirror'`，用非负最大值生成下包络，适用于只返回最大值的源。此选项要求省略 `includeMin` 或设为 `true`，可与 `resample: 'envelope'` 组合。点数不足或缺少所需最小值时返回 `null`，位图不变。
+
+在有效音频源上设置 `extrema: 'decoded'`，通过独立 PCM 解码器按源采样率计算真实最大值和最小值。声道数须与源一致，起点以非负秒数表示，峰值率不得超过源采样率。一次绘图最多解码 131,072 个交错采样值。尾部不满一桶时使用实际读到的样本。此模式需要最小值，可与 `resample: 'envelope'` 组合。
+
+较长区间可用 `extrema: 'paged'` 取得扫描句柄。反复调用 `method(scan, 'Step')`，完成时返回 `{status: 'ready', frames, bitmap}`，处理中返回 `{status: 'pending', frames}`。`frames` 为累计读取的帧数。每步最多处理 32,768 个交错采样值，单次扫描最多 8,388,608 个。源和指定的目标位图须保持有效，位图在完成时才绘制。设置 `verifySource: true` 会要求源支持 `PCM_SOURCE_EXT_GETHASH` 数据哈希。每步读取前后均校验，数据变化会在绘制前使扫描失效。释放扫描句柄可取消或回收。
+
+设置 `verifySource: 'revision'` 可要求源支持 `reaweb_pcm_source.h` 定义的单调内容修订号。每次内容变化都须递增修订号，恢复原字节也一样。源缺少所需的校验选择器时返回 `NATIVE_UNAVAILABLE`。更长的扫描可在修订号模式下设置 `segments` 为 2 至 16。每段最多处理 8,388,608 个交错值，边界以完整采样帧计。每步额外返回 `completedSegments`。所有分段使用同一套峰值区间，仅在最终修订号校验通过后绘制一次。释放扫描、自有源或目标位图时会释放扫描解码器。
+
+具备宿主文件权限时，可用 `verifySource: 'snapshot'` 扫描 WAVE 或 AIFF 文件，默认上限为 256 MiB。Windows 也支持本地固定磁盘上的 FLAC、MP3、Ogg Vorbis 和 WavPack，`snapshotMaxBytes` 最高可设为 `1073741824`。后台复制前检查可用空间，复制期间锁定原文件，`Step` 可返回 `{status: 'pending', stage: 'snapshot', frames: 0}`。Windows 复制写入失败时，`Step` 报 `NATIVE_RESOURCE`，原文件解锁，未写完的快照被删除，目标位图保持原样。重试需重新发起扫描。释放扫描、自有源或目标位图可取消后续工作。macOS 和 Linux 要求文件系统支持原子克隆，上限为 256 MiB。
+
+传入 `resample: 'envelope'` 可把有效音频峰值映射到位图宽度。缩窄时逐声道保留每个区间的最大值和最小值，扩展时重复原区间。使用源句柄时只覆盖 REAPER 实际返回的采样点，源尾短读时同样按有效点计算。没有有效点时返回 `null`。
+
+从有效的 PCM 源直接绘制 MIDI 时，传入 `{source, channels: 1, rate, points, mode, start?, sampleRate?, includeMin?}`。桥接在同一宿主任务中读取源并绘制，保留 REAPER 的 MIDI 绘图上下文。`includeMin` 默认为 `true`。绘图宽度不能超过源实际返回的点数。
+
+`LICE_GetPixel`、`LICE_PutPixel`、`LICE_FillRect`、`LICE_DrawRect`、`LICE_Line`、`LICE_LineInt`、`LICE_Blit`、`LICE_ScaledBlit` 和 `LICE_RotatedBlit` 支持绝对值不超过 1024 的坐标。
+
+`LICE_ClipLine`、`LICE_DrawChar`、`LICE_GradRect`、`LICE_RoundRect`、`LICE_FillCircle`、`LICE_Arc`、`LICE_Circle` 和 `LICE_DrawGlyph` 也接受 1024 像素范围内的几何参数。`LICE_DrawGlyph` 可传文档缓冲区，每个字形像素使用一个 Alpha 字节。
+
+`LICE_DrawCBezier`、`LICE_FillCBezier`、`LICE_FillTriangle`、`LICE_FillTrapezoid`、`LICE_DrawText` 和 `LICE_Blur` 接受相同的坐标范围。
+
+```javascript
+const samples = await reaper.native.run('return realloc_cmd_register_buf([], 80000)');
+try {
+  const block = await reaper.native.run(
+    'return GetAudioAccessorSamples(...input)', [accessor, 48000, 1, start, 10000, samples]
+  );
+  if (block.returnValue === 1) {
+    const tail = await reaper.native.run('return method(...input)', [samples, 'ReadDoubles', 72000, 1000]);
+  }
+} finally {
+  await reaper.native.release(samples);
+}
+```
+
+单次脚本任务的源码上限为 32 KiB，输入和结果各限 256 KiB，引擎内存 8 MiB，JS 栈 192 KiB，最多调用 SDK 2048 次。脚本的主线程执行预算为 25 ms，每窗口最多排队 256 个请求。已进入的宿主函数可能超过预算。异常、超时和取消均保留已执行的写入。执行错误包含错误码、阶段、最近 API、已调用次数和执行状态。任务不会隐式开启 Undo 或重试写入。长任务可拆分或使用 ReaScript，高频订阅和控制沿用 Realtime Service。
+
+本地 Web 示例通过 `ReaWeb_Open` 启动，按音量筛选选中的轨道。将 SDK 的 `jsfx/examples/native-api` 复制到 `Effects` 后，直接打开效果器界面。切换按钮操作第一条选中轨道的第一个 FX。
+
+图标主题查询返回公开结构前缀中的工具栏位图信息。按名称查询可判断资源是否存在，已识别的工具栏位图另附采样像素。设备上下文可用于 LICE 绘图，源系统位图销毁后失效。旧版 screenset 入口复用类型化状态回调。`LICE_LoadPNG` 和 `LICE_LoadPNGFromResource` 可传入已有位图作为解码目标，成功时返回同一句柄。资源加载接口在 Windows 上接受宿主程序内的资源名或编号。`ShowPopupMenu` 的 ctx 参数可传轨道或媒体项句柄，类型须与菜单名对应。
+
+用 `method(bitmap, 'ReadPixels', x, y, width, height)` 和 `method(bitmap, 'WritePixels', x, y, width, height, pixels)` 访问自有 LICE 位图的矩形区域。坐标从左上角起算，像素按行传递为 SDK 打包整数，每次最多 8,192 个。写入需要 Native 写权限。
+
+`PCM_Sink_ShowConfig(config, size, parent)` 接受已安装编码器的四字节标记，或当前文档从配置窗口读回的完整配置。传入准确的字节数，父窗口用 `'self'` 或已校验的宿主窗口句柄。用 `native.read(handle)` 读取配置，用 `native.release(handle)` 关闭窗口。`PCM_Sink_Create` 和 `PCM_Sink_CreateEx` 接受最高 64 声道、768 kHz，实际格式取决于编码器。
+
+注册表收录 REAPER 7.86 的 879 项声明。参数与平台限制见 `describe(name).constraint`。`AddRemoveReaScript(add, section, path, commit)` 和 `ExecProcess(cmdline, timeoutmsec)` 经 REAPER 确认后转发 SDK 参数。两项均需宿主界面和动作授权。命令行、脚本路径和进程结果受 Native 通用数据上限约束。`ReaScriptError` 追加共享脚本输出，`SetRenderLastError` 覆盖共享渲染诊断。由宿主决定消费消息的脚本或渲染任务。Lua 的终止前缀属于 Lua 包装层。
+
+LICE 位图传输支持 WDL 混合模式，以及双线性、源 alpha 和忽略缩放标志。通道复制模式适用于 `LICE_Blit`。`SetMouseModifier` 支持 SDK 的重置值 `-1` 和用于动作选中及移动标志的 `1024` 位。`GetSetRegionOrMarkerInfo` 的 `B_*` 属性可传布尔值写入。
+
+`WDL_VirtualWnd_ScaledBlitBG` 接受位图句柄或 `{bitmap, margins?, outside?, alphaFlags?}`，支持 WDL 区域标志。边距按 `[左, 上, 右, 下]` 顺序，以 1 为起点。键盘加速键消息接受 `{key, down, system?, repeat?, scanCode?, extended?, altContext?, previous?, time?, point?}`。`AddCustomizableMenu` 接受已注册的原生 `accel_section` 名称，传 `null` 使用主动作分区。对有效设备查询越界的 `joystick_getpov` 索引时，返回 SDK 定义的 `655.35`。
+
+编码器配置、撤销快照、播放和独奏状态切换、FX 操作、窗口停靠、动作选择器及音频与 MIDI 设备初始化均在主线程完成。这些操作的同步宿主耗时与 JavaScript 执行预算分开核算。
+
+查询 `GetSet…Info_String` 时传入 null 或初始文本，从 `out` 的同名字段取值。写入时传字符串并读取 SDK 布尔返回值。`ResolveRenderPattern` 接受空路径，输出传 null 和零容量可查询所需字节数，再次调用后从 `out.targets` 读取文件名数组。
+
+通过 `method(handle, name, ...args)` 调用托管 SDK 接口。变调器设置采样率和声道数后，通过 `BufferDone(samples)` 提交交错采样，使用 `GetSamples(frames)` 读回。`ResamplePrepare(frames, channels)` 返回需要提交的输入帧数，`ResampleOut(samples, outputFrames)` 返回交错输出。重采样器的 `Extended` 接受官方 `RESAMPLE_EXT_*` 整数，支持模式选择、输入或输出进料、预分配和小数位置重置。进料模式传布尔值。变调器支持声道上限与输出 BPM 操作。PCM sink 的 `WriteDoubles` 接受按声道排列的采样数组，也可读取格式和位深、查询峰值、设置速率与处理块时间。格式专属操作由 `Extended` 返回 SDK 状态。MIDI 事件列表使用 `{frameOffset, bytes}`，游标以字节计。
+
+`BufferDone` 和 `ResampleOut` 的输入可传 `{buffer, samples}`，其中 `samples` 是交错采样值数量。`GetSamples(frames, outputBuffer)` 与 `ResampleOut(input, outputFrames, outputBuffer)` 返回实际写入的 `{frames, buffer}`。用 `ResamplePrepare(frames, channels, true)` 准备较大的托管块。托管块最多 131,072 个双精度值。实际帧数由 SDK 返回，变调输出可能需要分多次读取。
+
+`PCM_Source_CreateFromSimple(null, relativeWavPath)` 打开入口目录内最多 2 MiB 的 WAV。支持标准整数 PCM、32 位或 64 位 IEEE 浮点及其 `WAVE_FORMAT_EXTENSIBLE` 子格式。扩展整数格式的有效位左对齐。解码器持有采样快照。内存 PCM 模式使用 `({channels, rate, samples}, null)`。
+
+通过 `method(source, 'Extended', operation, ...args)` 查询有效 PCM 源。结果包含 SDK 状态和具名输出。
+
+| 操作 | 附加参数 | 输出 |
+| --- | --- | --- |
+| `0x10002`（`GETEDITORSTRING`） | 索引 `0` 或 `1`，可传 `null` 跳过编辑器历史输出 | `returnValue`、`out.description`、`out.hadEditor`（跳过时为空） |
+| `0x10006`（`GETASSOCIATED_RPP`） | — | `out.path`（需要宿主文件访问权限） |
+| `0x10007`（`GETMETADATA`） | 元数据键、字节容量 | `out.value` |
+| `0x10008`（`SETASSECONDARYSOURCE`） | 目标编辑器主 take 的源句柄、可选 `{move: true}` | `returnValue`，移动模式另有 `out.detached`、`out.attached` |
+| `0x1000B`（`SETSECONDARYSOURCELIST`） | MIDI 次级 take 源句柄数组、可选 `closeUnlisted` 标志。传 `[], true` 清空。 | `returnValue`，清空时另有 `out.closed`、`out.remaining` |
+| `0x1000C`（`ISOPENEDITOR`） | 省略或传 `0` 查询，传 `1` 关闭。末尾可传 `null` 省略标志输出。 | `returnValue`（SDK 状态）、`out.flags`、`out.hidden` |
+| `0x1000D`（`SETEDITORGRID`） | 以全音符为单位的网格间距、整数摇摆模式、摇摆量 | `returnValue` |
+| `0x10010`（`GETITEMCONTEXT`） | — | `out.item`、`out.take`、`out.track`（已校验的工程句柄或空值） |
+| `0x10004`（`SETITEMCONTEXT`） | 当前工程的媒体项及其 take，源须声明同步读取 | SDK 返回值 |
+| `0x10005`（`ADDMIDIEVENTS`） | `{events, frames, sampleRate, time?, itemTime?, playRate?, mode?, quantize?, quantizeCutoff?, pooled?}` | `returnValue` |
+| `0x10012`（`GETBITRATE`） | — | `out.bitrate` |
+| `0x10013`（`ENUMMETADATA`） | 索引 | `out.key`、`out.value` |
+| `0x10014`（`GETINFOSTRING`） | 字节容量 | `out.value` |
+| `0x10009`（`SHOWMIDIPREVIEW`） | 文档自有 MIDI 事件列表或 `null` 停止 | `returnValue` |
+| `0x20008`（`WRITE_METADATA`） | 入口目录内的新路径、有序 `[key, value]` 对、标志 `2` 或 `3` | `returnValue` |
+| `0x40000`（`GETBPMANDINFO`） | — | `out.bpm`、`out.offset`（秒） |
+| `0x80000`（`GETNTRACKS`） | — | `returnValue`（轨道数）、`out.channelMask` |
+| `0x80001`（`GETTITLE`） | — | `out.title` |
+| `0x80002`（`ENUMTEMPOMAP`） | 索引 | `out.change: {time, qn, bpm, numerator, denominator, linear}` |
+| `0x80004`（`GETNOTATIONSETTINGS`） | 选择值 `0`、`1` 或 `2` | `returnValue`，以及对应的 `out.keySigMap`、`out.semitones` 或 `out.clef1` 与 `out.clef2` |
+| `0x90001`（`WANT_TRIM`） | — | `out.samples`（十进制字符串）、`out.start`、`out.end` |
+| `0x90004`（`EXPORTTOFILE`） | 应用目录内的新 `.mid` 或 `.midi` 路径 | `returnValue` |
+| `0x90006`（`ENUMSLICES`） | `null` 查询数量，索引查询吸附偏移，索引后传 `true` 请求自有解码器 | `out.count`、`out.bpm`、`out.offset`、可选 `out.decoder` |
+| `0x90009`（`GETRAWMIDIEVENTS`） | `{sampleRate, frames, start?, bpm?}` 及 SDK `RAWMIDI` 标志 | `out.events`（自有事件列表） |
+| `0x9000C`（`SETSIZE`） | 以四分音符计的起点和终点，可选 `true` 调整共享池 | `returnValue`、`out.start`、`out.end` |
+| `0x9000D`（`GETSOURCETEMPO`） | — | `out.bpm`、`out.timeSignature`（高字节为分子）、`out.previewTempo` |
+| `0x9000E`（`ISABNORMALAUDIO`） | — | `returnValue`（SDK 导出分类） |
+| `0x90011`（`GETHASH`） | — | `out.hash`（无符号十进制字符串） |
+| `0x90012`（`GETIMAGE`） | 可选建议尺寸 `{width, height}` | `returnValue`、`out.bitmap`、`out.width`、`out.height` |
+| `0x90013`（`NOAUDIO`） | 省略参数以查询 `audioOnly`，传 `null` 跳过输出指针 | `returnValue`、`out.audioOnly`（跳过时为空） |
+| `0x90014`（`HASMIDI`） | — | `out.offset`（首个 MIDI 事件） |
+| `0x90015`（`DELETEMIDINOTES`） | 以全音符计的最短音符长度、可选的仅尾部布尔值，以及允许编辑共享池的可选 `true` | `out.deletedNotes`（实际删除数量）、`out.reportedDeleted`（SDK 标志） |
+| `0x90016`（`ENUMCUES_EX`） | 索引 | `out.cue` |
+| `0x90017`（`GETGUID`） | — | `out.guid` |
+| `0x90018`（`GETNOTERANGE`） | — | `out.low`、`out.high` |
+| `0x90020`（`PPQCONVERT`） | 位置、SDK 模式 0–4 | `out.position` |
+| `0x90021`（`COUNTMIDIEVTS`） | — | `out.notes`、`out.cc`、`out.text` |
+| `0x90023`（`GETSUGGESTEDTEXT`） | — | `returnValue`、`out.text`（无结果时为空） |
+| `0x90024`（`GETSCALE`） | SDK 选择位、可选名称字节容量 | `returnValue`、`out.name` |
+| `0x90026`（`GETGRIDINFO`） | — | `out.grid`、`out.swing`、`out.noteLength` |
+| `0x90031`（`GETPOOLEDMIDIID2`） | — | `out.guid`、`out.users`、`out.firstTake`（已校验的工程句柄） |
+| `0x90032`（`GETSETMIDICHANFILTER`） | 省略参数读取，传入有符号 32 位掩码写入 | `returnValue`，读取时返回 `out.mask`（未写入时为 `null`） |
+| `0x90040`（`GET_LYRICS`） | 字节容量、标志 0–3 | `out.lyrics`、`out.bytes` |
+| `0x90041`（`SET_LYRICS`） | 以制表符分隔的拍位与歌词对，例如 `"1.1.2\t首句\t"` | `returnValue` |
+| `0xC0100`（`GETLAPPING`） | 采样容量、可选文档缓冲区 | `returnValue`（采样数）、`out.samples`（采样值或传入的缓冲区） |
+| `0xC0105`（`SET_IGNTEMPO`） | `{enabled, flags?, bpm, numerator, denominator}` | `returnValue` |
+| `0xC0106`（`GET_IGNTEMPO`） | — | `out.tempo` 的 `enabled`、`flags`、`bpm`、`numerator`、`denominator` |
+
+每次按 SDK 返回值递增提示点索引，返回零时结束。`GETITEMCONTEXT` 返回零时仍可能在 `out` 中提供有效句柄。`NOAUDIO` 分别转发源状态和可选的仅音频标志。Windows REAPER 7.86 下，实测 PNG 和 JPEG 返回 `1`，纯 AAC MP4 返回 `0` 且 `audioOnly: true`。源写入操作需写权限。速度覆盖接受大于 0 且不超过 10,000 的 BPM，拍号分子与分母为 1–255，`flags` 范围为 0–3，默认为 `0`。
+
+`SETITEMCONTEXT` 需要写权限，并要求原生工厂为所返回的确切源实例声明 `REAWEB_SOURCE_ITEM_CONTEXT_SYNC_V1`。在 `PCM_Source_CreateFromType`、`PCM_Source_CreateFromFile` 或 `PCM_Source_CreateFromFileEx` 的工厂调用中，通过 REAPER 的 `GetFunc` 解析 `ReaWeb_DeclareSourceItemContext`。已校验的 item 和 take 指针只可在本次调用中同步读取。声明接口见 SDK 包中的 `reaweb_pcm_source.h`。
+
+```javascript
+const result = await reaper.native.run(
+  'return method(...input)',
+  [source, 'Extended', 0x10004, item, take]
+)
+```
+
+`ISOPENEDITOR` 查询返回 `0` 表示关闭，`1` 表示打开，`2` 表示已作为次级源打开。标志第 0 位表示编辑器隐藏。关闭操作需要写权限及宿主界面权限，可再次查询确认关闭结果。`SETEDITORGRID` 需要写权限。传 `0.25, 1, 0.37` 设置四分音符网格和 37% 摇摆。`GETSETMIDICHANFILTER` 的第 0 位对应 MIDI 声道 1，第 15 位对应声道 16。掩码 `0x8001` 启用声道 1 和 16。
+
+`SETASSECONDARYSOURCE` 需要写权限及宿主界面权限。两个源应分别来自当前工程的不同 MIDI take。默认模式要求接收方的编辑器状态为 `0`，目标编辑器处于活动状态。
+
+传入 `{move: true}` 可在一次请求中解除次级源，再挂接到目标编辑器。Windows 在另一个 MIDI 编辑器处于活动状态时，也可指定已打开的非活动目标。桥接先验证目标，再解除源，并保留当前焦点。Windows 会拒绝归属不明确的源。确认挂接后返回 `1`，挂接未完成时返回 `0`。解除成功但挂接失败时，`out.detached` 为 `true`，`out.attached` 为 `false`，可用同一模式重试。源已挂接到目标时直接返回成功。
+
+文件型 MIDI 源可先交给工程 take，再挂接到编辑器。此后由 take 持有源，删除 take 时释放。
+
+Windows 支持用 `method(primaryTake, "ActivateMidiEditor")` 激活该 take 的已打开编辑器。需要宿主界面权限，目标编辑器必须有可见区域。停靠时先选中目标标签页，再向已校验的编辑器发送激活消息，光标保持原位。宿主确认目标已活动时返回 `true`。
+
+`method(track, "AttachMidiFile", path, primaryTake, position)` 在当前工程的指定轨道创建临时媒体项和 take，把文件型 MIDI 源交给 take，再挂接到 `primaryTake` 所在的已打开编辑器。路径须为绝对路径，位置以秒为单位，默认为零。该方法需要写权限、宿主界面权限和宿主文件权限，沿用 `{move: true}` 的编辑器校验。
+
+`method(track, "AttachMidiEvents", {length, events}, primaryTake, position)` 在同一编辑器挂接内存 MIDI take。`length` 和 `position` 以秒为单位，`events` 为最多 64 KiB 的 `MIDI_SetAllEvts` 打包字节。需要写权限和宿主界面权限，沿用相同的挂接句柄、释放和保存清理。
+
+```javascript
+const attachment = await reaper.native.run(
+  'return method(...input)',
+  [track, 'AttachMidiFile', midiPath, primaryTake, 2.5]
+)
+try {
+  const { attached } = await reaper.native.read(attachment)
+  if (attached) await editInMidiEditor()
+} finally {
+  await reaper.native.release(attachment)
+}
+```
+
+释放先解除挂接，再删除临时媒体项。同一文档及工程内可重复释放。宿主拒绝解除或删除时，返回 `RESOURCE_BUSY`，可用原句柄重试。关闭文档或切换工程会使句柄失效，尚未完成的清理会在宿主线程重试。
+
+临时媒体项存在期间按普通工程媒体项处理。可先释放再保存，也可在 `Main_SaveProjectEx` 的第四个参数传入 `{releaseMidiAttachments: true}`，合并清理与保存。该模式仅限当前工程，支持标志 `0` 或 `8`，需要工程 I/O、写权限和宿主界面权限。
+
+```javascript
+await reaper.native.run(
+  'return Main_SaveProjectEx(...input)',
+  [0, projectPath, 8, { releaseMidiAttachments: true }]
+)
+```
+
+目标应为现有目录下的绝对路径。未授予宿主文件权限时，目标须解析到应用目录内。桥接会释放当前工程中仍在跟踪的托管挂接，包括其他文档持有或等待清理的挂接。任一媒体项无法安全移除时，返回 `RESOURCE_BUSY` 并中止保存，已完成的释放继续生效。
+
+当前工程有托管 MIDI 挂接时，REAPER 的普通保存动作会先释放挂接，再继续保存到已有的可写工程文件。另存以及当前文件不可写时，桥接先询问目标路径，必要时再确认覆盖。取消任一提示都会保留挂接，清理失败会中止保存。桥接另存写出工程并更新当前文件名。原生另存的复制、移动媒体选项只在原生对话框中提供。REAPER 自带定时备份仍会保存工程中当时存在的媒体项。
+
+显式另存可在选项中加入 `media`。使用标志 `8`、宿主文件权限和新的 `.rpp` 路径。支持 WAVE、AIFF、FLAC、MP3 和 Ogg Vorbis，以及单层内置 `SECTION` 包装。桥接把文件复制到同级的新媒体目录并重连对应 take。`SECTION` 保留裁切边界和反向状态。
+
+```javascript
+const result = await reaper.native.run('return Main_SaveProjectEx(...input)', [
+  0, projectPath, 8,
+  { releaseMidiAttachments: true, media: { mode: 'copy', takes: [take] } }
+])
+```
+
+`mode: 'move'` 还须传入 `exclusive: true`，声明源文件只供此工程使用。移动要求工程从未保存、Undo 和 Redo 历史为空，且源文件位于应用目录内。其他已打开工程的引用、硬链接和不支持的包装源会阻止移动。验证已保存的引用及文件字节后才移除原文件。返回 `files`、`removed` 和 `retained` 路径数组。
+
+Windows 移动可另传 `releaseCachedFiles: true`，需要宿主共享配置权限（512）。遇到共享冲突时，桥接调用一次 `reduce_open_files(2)` 释放 REAPER 共享缓存中可关闭的文件，重新核验工程引用、文件身份和字节后再尝试删除。其他句柄仍占用的文件继续列于 `retained`。
+
+移动返回 `retry` 时，可调用 `method(retry, 'Retry')` 继续移除保留的原件，无需再次保存。句柄归当前文档和原工程所有。重试检查已保存工程未被更改、打开工程的引用、同目录备份、撤销历史、文件身份和字节，返回 `removed` 和 `retained`。完成后释放句柄。
+
+```javascript
+if (result.retry) {
+  const pending = await reaper.native.run('return method(...input)', [result.retry, 'Retry'])
+  if (pending.retained.length === 0) await reaper.native.release(result.retry)
+}
+```
+
+桥接不自动创建撤销记录。显式撤销可移除媒体项，此时 `read` 返回 `attached: false`。
+
+`SETSECONDARYSOURCELIST` 同样需要写权限及宿主界面权限，通过当前活动 MIDI 编辑器的主 take 源调用。数组中的源须各不相同，来自当前工程的 MIDI take，且处于关闭状态或已挂接到该编辑器。`closeUnlisted` 默认 `false`，接受布尔值或 `0`／`1`。非空列表传 `true` 会解除列表之外的次级源。
+
+桥接收到 `[], true` 后逐个解除工程内 MIDI 次级 take 源。主编辑器仍打开且次级源已清空时返回 `1`，清空不完整时返回 `0`。`out.closed` 是确认已解除的数量，无法确认最终编辑器状态时 `out.remaining` 为 `null`。已解除的源在重试时保持关闭。Windows 下若另一编辑器也枚举到同一 take，桥接会保留该源。Windows REAPER 7.86 的原生空列表调用会保留现有挂接。
+
+`PCM_Source_BuildPeaks` 可为文档自有 WAV 快照以及用宿主文件权限打开的文档自有源创建缓存。模式 `0` 成功启动后，用模式 `1` 持续构建，完成后用模式 `2` 结束。
+
+`GETLAPPING` 支持最多 8,192 个内联采样或 131,072 个缓冲区采样。用 `ReadDoubles` 读取托管采样，返回数量之后的缓冲区内容保留原值。实际数据由媒体源提供。
+
+`GETEDITORSTRING` 和 `GETSUGGESTEDTEXT` 在宿主任务内从已验证的加载模块存储中复制文本，最多 4,095 个 UTF-8 字节。Windows 同时检查地址所在区域的只读属性。无法验证的指针返回 `NATIVE_UNAVAILABLE`。
+
+`GETIMAGE` 在确认 PNG 或 JPEG 静态图像源的位图位于加载模块后同步复制。建议尺寸和返回尺寸均限 1024 × 1024。返回的文档位图可独立于源读取，通过 `reaper.native.release` 释放。
+
+`SHOWMIDIPREVIEW` 接收文档自有 MIDI 事件列表，传 `null` 停止试听。调用需要写权限和宿主界面权限。PCM 源须由文档持有，且原生工厂须通过 `ReaWeb_DeclareSourceMidiPreview` 声明试听契约。`REAWEB_SOURCE_MIDI_PREVIEW_COPY_V1` 表示提供方在返回前复制所需事件。`REAWEB_SOURCE_MIDI_PREVIEW_RETAIN_V1` 允许异步读取桥接自有副本。停止得到确认后才回收副本，未确认时停止或替换返回 `RESOURCE_BUSY`。开始调用结束即可释放原列表。源销毁返回前须停止所有读取。
+
+`REAWEB_SOURCE_MIDI_PREVIEW_COMPLETION_V1` 还允许提供方按启动时复制的代次确认自然结束。`method(source, 'AuditionStatus')` 在宿主线程查询提供方，返回 `{active, generation}`。代次为十进制字符串。`active` 表示提供方尚未确认释放当前列表。宿主在正常调度中轮询仍持有列表的源，页面闲置时也会执行。提供方确认当前代次结束或确认停止后，桥接才回收私有列表。
+
+`WRITE_METADATA` 需要写权限和宿主文件访问权限，输出为入口目录内的新文件。默认标志 `2` 替换元数据，标志 `3` 合并元数据。使用源格式识别的键，最多传入 256 对，键和值的存储合计最多 64 KiB。
+
+对 MIDI 源，`GETNOTATIONSETTINGS` 的 `0` 复制原生调号表，每组四个数值，最多 8,192 个。`1` 读取以半音计的显示移调。`2` 返回无符号原始谱号码，宿主未写入时为 `null`。Windows REAPER 7.86 重开工程后保留独立的下谱表谱号，原生查询仍只写入 `clef1`。
+
+`GETRAWMIDIEVENTS` 从工程 MIDI take 读取最多 65,536 帧。标志 `1` 仅返回音符，`2` 不过滤，`3 | (channelMask << 4)` 按声道读取。用完后释放返回的事件列表。
+
+`ADDMIDIEVENTS` 使用文档自有的事件列表。`mode` 默认为 `-1`（原样追加）。`-2` 追加事件并跳过默认 CC 曲线，`0` 表示叠录，`1` 表示替换，`0x10000 | channelMask` 表示按声道替换。叠录和替换要求事件有序，每条至少三个字节，音符在同一块内完整配对。以上模式可通过 `pooled: true` 显式应用到共享池。
+
+叠录和替换的 `quantize` 接受以四分音符计的正数网格，或 `{quantamt, quantstrength?, swingamt?, range_min?, range_max?, sizemode?, movemode?}`。强度为 1–100，默认 100。摇摆为 0–100，默认 0。范围为有序百分比，默认 0–100。长度模式 `0` 保留时长，`1` 量化音符终点。移动方向 `-1` 仅提前，`0` 允许双向，`1` 仅延后。
+
+启用量化后，可用 `quantizeCutoff` 指定相对于写入块起点的秒数上限。传 0 禁用该上限。宿主可能把音符起止裁到同一位置。
+
+`method(source, 'ConvertMidiToInProject')` 在停止状态下将活动 take 的文件型 MIDI 转为工程内源。需要写入和宿主 UI 权限，保留媒体项选区并生成一条撤销记录。原 MIDI 文件保留。转换后，用 `GetMediaItemTake_Source` 重新获取源再编辑。
+
+`method(source, 'BeginMidiWrite', {sampleRate, time?, mode?, pooled?, singleCycle?, splitCycles?, subframeCycles?, cycleNotes?, overlap?, ccBoundary?, ccTolerance?, ccInterpolation?})` 为停止状态下的工程内 MIDI take 暂存多个写入块。`time` 使用工程秒数，默认是媒体项起点。模式可选全替换（默认 `1`）或声道掩码。传 `pooled: true` 编辑共享源的全部成员，提交时会复验成员列表。
+
+传 `singleCycle: true` 可写入同一源循环。传 `splitCycles: true` 可在循环边界拆块。可编辑 CC 也接受落在两个输入帧之间的边界，要求宿主 PPQ 能确定事件所属轮次，且舍入结果留在该轮写入范围内。两个模式均可与 `pooled: true` 一起用于共享源。默认要求音符在本轮结束，各块映射到的源 PPQ 区间互不重叠。控制器覆盖状态在循环边界重置。源的修改会反映在各个重复轮次。桥接会在速度标记处拆块，并细分渐变区间。帧区间无法对齐时，提交会在写入前拒绝。普通写入最多支持 128 个映射块。可编辑 CC 直接映射最多 4,096 个区间，保留原音符事件。一个会话最多暂存 64 个块和 4,096 个事件，含自动生成的事件。暂存块达到上限后，可合并较早的相邻 CC 块，为后续写入腾出空间。同一段的相邻块可共用暂存。可编辑 CC 区间可跨非整数帧间隔共用暂存。`overlap: "lastWins"` 下，回跳和相互重叠的写入也可共用暂存，每段保留原始帧起点和提交顺序。遇到非整数 PPQ 边界时，映射保留原逻辑分割。各控制器仍按各自的区间舍入和覆盖。提交顺序保持原样。写入块须在媒体项范围内。启用 `splitCycles: true` 后，可用 `subframeCycles: true` 和按声道掩码的 `overlap: "lastWins"` 替换亚帧接缝两侧的闭合音符。每对起止事件舍入后须占据本轮两个不同的刻度。
+
+开启 `splitCycles` 后，可选 `cycleNotes: 'retrigger'`，在边界前结束持音并在下一轮以原力度重触发，源区间须互不重叠。也可选 `overlap: 'lastWins'`，按暂存顺序执行声道掩码替换。后块覆盖其源 PPQ 区间，跨界音符保留区间外的片段并补齐起止事件。同一源循环内连续写入块的音符先配对再合并。同声道同音高的歧义重叠可用 `WriteRawMidi` 原样写入。
+
+启用 `subframeCycles: true` 后，按声道掩码的 `cycleNotes: "retrigger"` 可在源末刻度结束跨界音符，在下一轮第零刻度以原力度重触发。每段音符须占据两个不同刻度。重触发可与 `overlap: "lastWins"` 组合，先按轮次拆分，再按提交顺序替换重叠的源区间，保留区间外可配对的片段。按声道掩码的重触发模式也可同时写入可编辑 CC。`overlap: "lastWins"` 也可混写闭合音符和可编辑 CC。两种混写均使用 `ccBoundary: "restore"` 和 `ccTolerance: {editable: true, value, ticks}`。独立 7 位控制器及完整 14 位配对适用现有曲线及舍入规则。音符和 CC 共用一条撤销记录。
+
+`cycleNotes: 'hold'` 在相邻两轮间追加唯一配对的持音。连续写入轮尾 Note On 和下一轮轮首 Note Off，桥接生成原始事件并保留源长度。每个声道和音高须在原始源中未使用，在会话内只接受一对事件。事件须避开精确循环边界，且持音短于一轮。此模式仅接受音符，省略替换 `mode`，使用连续写入。REAPER 停止或跳转时释放已响的音符。从持音中途起播时，宿主可能只播放后续 Note Off。
+
+`lastWins` 仅替换该块写入的 CC 声道和编号。区间内的普通 CC 点及完整曲线可被覆盖，未涉及的曲线保留。默认在边界切入同一 CC 曲线时拒绝提交。新增 CC 在同一 PPQ 的新起音之前生效，并可保持到下一个点。合并提交及回滚均核对全部池成员的原始事件。
+
+为 `lastWins` 传 `ccBoundary: 'restore'` 可保留区间外的阶梯或线性段，并在右边界恢复已知的原值。独立 7 位控制器支持 CC 1–31（除 6）、70–79 和 91–95。线性补点须能用整数 MIDI 值精确表示，生成的恢复点须位于源循环内。静音、同刻度重复或无法精确切分的曲线仍受限。
+
+同时可传 `ccTolerance: {value, ticks}`，显式允许独立 7 位 CC 的采样近似。`value` 是 MIDI 值的最大差，取整数 0–127。`ticks` 是最大时序偏差，取源 PPQ 的 0–1 刻度。桥接以 120 BPM、48 kHz 解码独立源副本，将边界穿过的单调线性或 Bézier 段转换为阶梯点。超过任一容限或事件上限时在写入前拒绝。此模式要求源在该时基下不超过 8 秒，且 take 倍率为 1、源偏移为 0。
+
+在 `ccTolerance` 中传 `editable: true`，可保留写入区间外的可编辑 Bézier 段。独立 7 位 CC 和完整的 14 位 CC 对均可跨多段原曲线。源 PPQ 由宿主按 take 倍率和源偏移解析。启用 `splitCycles: true` 后，默认可写入相邻两轮的非重叠区间。显式传 `ccTolerance.crossCycle: 'lastWins'` 后，可跨相距较远的源周期写入。重叠的源 PPQ 以后提交的块为准，仍受会话的写入块和事件上限约束。各轮共享同一编辑结果。成对写入须在同一块的同一帧先传 MSB，再传 LSB。容限针对完整值和时序，原生形状保存在 MSB。仅编辑成对 CC 时，`value` 上限为 16,383。同时编辑 7 位 CC 时，上限为 127。
+
+相邻源区间合并。写入区间两侧须有已知锚点，且源 PPQ 分辨率须为整数。长曲线可独立验证多个窗口。重叠窗口合并后若超过 16 秒，可在写入区间外的保留锚点处分段。相邻窗口均覆盖该锚点，原生解码必须在接缝处一致。`ccTolerance.verificationSeconds` 为每条曲线设定累计验证预算，按 120 BPM 计算，范围 1–256 秒，默认 128 秒。每条曲线最多使用 768 个拟合锚点。每个窗口从前方锚点的前一个音频块开始，覆盖后方锚点，在 120 BPM 下最长 16 秒。`ccTolerance.maxAnchors` 可为每个窗口设定 48–96 个拟合锚点，默认 48。桥接保留未触及的锚点和张力，全部窗口通过原生解码后一次提交，可整体撤销。
+
+累计预算约束解码的源时长。宿主任务另有执行时限，拟合超时会保留原源及所有池成员。可编辑跨轮 CC 写入可反复调用 `method(session, 'Prepare')`，状态变为 `ready` 后用 `Stop` 一次提交。启用 `subframeCycles` 的音符与 CC 混写也适用。准备期间不改写 MIDI 事件。同一事务可暂存不连续的写入块，并在跨轮重叠区间按显式设置采用后写优先。速度图、take 或池成员变化会使准备失效。用 `Reset` 或释放句柄可丢弃暂存数据。读取会话可查看准备阶段的 `decoderWindows`、估算的 `decoderStateBytes`、`tracePoints`、`controllerCacheBytes` 和 `reusedControllerFits`。已完成的控制器拟合可在缓存预算内复用，最终仍通过合并后的原生解码校验。
+
+较短窗口和缓存中的较长窗口从同一帧开始，且只覆盖完整解码块时，可以跨控制器复用原始解码。预读历史或块长不同的窗口需要独立验证后再复用。`referenceDecoderReads` 统计原生参考读取次数，`sharedReferencePrefixes` 统计这类缓存命中。候选曲线各自保留拟合状态。
+
+传 `ccTolerance.seam: 'anchored'` 可写到轮首或覆盖轮尾。该条 CC 的原始首锚必须在源 PPQ 0，原始尾锚必须在最后一个源 PPQ。写入块须显式提供被覆盖端点的替换值，并保留一段内部源区间。成对 CC 的端点必须提供完整高低字节。
+
+启用 `splitCycles: true` 后，传 `ccTolerance.seam: 'reset'` 可在原本无首锚点的轮首写入显式复位值。每条编辑的 CC 须在源 PPQ 0 提供值，轮首写入可覆盖首个原始锚点。右侧须保留足够的锚点和源数据，以便按容限恢复原曲线。复位值持续到同一控制器的下一事件。
+
+启用 `splitCycles` 后，传 `ccTolerance.seam: 'tail'` 可写到原本无尾锚点的最后一个源刻度。每条受影响的 CC 须提供最后一 tick 的值，并保留足够的原始数据供左侧曲线验证。成对 CC 在最后一 tick 须提供完整字节。传 `seam: 'both'` 可在同一事务写入显式首尾值，仍须保留可验证的原始内部曲线。
+
+CC 1–31（除 6）也支持与对应低字节一起恢复阶梯 14 位值。原始点和写入点都须在同一 PPQ 提供完整的高低字节，顺序为先高后低。两字节作为一次桥接事务提交，播放时由宿主发送两条 MIDI 消息。Bank Select、RPN 和 NRPN 用 `WriteMidiState` 按组写入。
+
+传 `ccInterpolation: 'linear14'` 可对同一源循环内连续写入块里的完整成对 CC 点做 14 位线性插值。每个锚点的高低字节须在同一块。整数源刻度取最接近的完整值，正好一半时朝下一个点取整。值发生变化时生成一对高低字节，并在连续写入段的右边界恢复原有阶梯值。`Seek`、`Reset` 和循环回绕结束当前插值段。
+
+配合 `ccBoundary: 'restore'` 使用 `ccInterpolation: 'linear14Cycle'`，可在相邻两轮间连续插值一次。每组成对 CC 在轮尾和轮首都须提供完整锚点，且下一轮写入段右端须有已知原值。轮尾和轮首映射到源上的区间须互不重叠，并留出恢复点。桥接在轮首写入插值后的高低字节，并在连续段结束时恢复原值。写入间隔、`Seek` 或 `Reset` 会结束当前插值段。
+
+- `method(session, 'Write', events, frames)` 复制文档自有事件列表，按帧数推进，并维护跨块的音符和控制器覆盖状态。支持 Note On、Note Off 和 CC 0–119。
+- `method(session, 'Seek', time)` 在上一块边界结束持音并清除覆盖状态，再移动暂存游标。
+- `method(session, 'Reset')` 丢弃暂存块并回到原起点。
+- `method(session, 'Stop')` 结束剩余持音，将暂存块写入同一个撤销条目。take 的事件或时序在暂存期间发生变化时，写入会被拒绝。释放会话句柄可丢弃暂存数据或回收已停止的会话。
+
+`method(source, 'WriteMidiState', groups, {pooled?, replace?}?)` 为已停止工程的工程内 MIDI 源写入有序状态消息。每组指定整数源 `ppq` 和从 1 开始的 `channel`。Bank Select 和 Program Change 用 `bank: [msb, lsb, program]`。对 `rpn: [msb, lsb]` 或 `nrpn: [msb, lsb]`，可使用 `value: [msb, lsb?]`、`step: 1` 或 `step: -1`，并同时提供 `restore`。传原选择器对象可恢复参数选择，传 `null` 可取消选择。相对增减发送 CC 96 或 97，实际步长和上下限由接收端定义。
+
+新组按提交顺序插入同刻度的既有事件之前。传 `replace: true` 可替换同声道、同刻度的完整同类组，写入时保留原位置及选中、静音标记。默认只替换连续消息。撤销、重做或重开工程时，REAPER 可能把 Bank Select 和 Program Change 排到同刻度的其他事件之前。此时组内音符可能收到新音色。单批写入共用一条撤销记录，编辑共享源须传 `pooled: true`。
+
+完整组中间夹有其他声道的 MIDI 消息或同声道多音触后、通道触后或 Pitch Bend 时，可为该组提供 `match: [[index, flags, bytes], ...]`。条目按原始顺序列出同刻度原始事件的零基索引、标记及 MIDI 字节。桥接复验原消息和消息类型后逐条原位替换。其他同声道消息或系统消息交错、原消息不匹配，以及改变消息数量、状态字节或控制器编号均会使该批写入失败。精确匹配的 Bank/Program 组也可原位保留夹在匹配位置之间的同声道 Note On 和 Note Off。
+
+若相邻音符需要在撤销或重开工程后保持不同音色，可给需要错拍的精确匹配 Bank/Program 替换组添加 `separate: {programPpq, notePpq, noteMatch: [index, flags, bytes]}`。原刻度、新 Program 刻度和新 Note On 刻度须依次递增，默认跨度最多 64 tick。可用 `maxShiftTicks` 显式扩大跨度。目标位置和每个移动后的 Note Off 仍须位于源内。匹配的 Note On 须位于原刻度且在原 Program Change 之后。移动和弦时用 `noteMatches: [[index, flags, bytes], ...]` 替代 `noteMatch`。每个音高须不同且有唯一配对的 Note Off。每对消息按相同偏移移动。可在同一事务中处理多个独立组。同声道同刻度可按原顺序移动末尾连续的组，前面的组保留原位。每个音符必须属于其匹配组，且移到下一组 Program Change 之前。目标区间重叠、存在其他同声道事件或音符配对不唯一时，整批拒绝。
+
+在同声道同刻度错拍移动多个不连续组时，每组提供 `separate.restore: {ppq, match}`，并保持原组顺序。`match` 须精确匹配原刻度最后一组 Bank/Program 的三个原始消息位置。若同批还原位替换末组，每个受影响的恢复项均须用 `separate.restore.bank` 指明替换后的 Bank MSB、Bank LSB 和 Program。恢复刻度位于本组新 Note On 之后、下一条同声道事件或下一组新 Program Change 之前，且在 `maxShiftTicks` 内。移动组、恢复组和所移动的音符均须取消静音。若需同时错拍末组，可对末组设 `separate.retainOriginal: true`。三个原始消息留在原刻度，供未移动且音高不同的未静音音符使用。此前各恢复点仍引用原始末组，移动后的状态在新的 Program Change 刻度生效。宿主重做时可能将 Bank/Program 排在同刻度的 Note On 前，原刻度保留中间组会使剩余音符收到不同音色。`events` 对每次恢复多计三条消息。
+
+要保留较早组的原始音色，该组须留有至少一个未匹配、未静音且音高不同的音符。同次写入须把其余同声道 Bank/Program 组全部移离原刻度，按原顺序为各组显式填写目标 PPQ 和 Note On 匹配。对要保留的较早组设置 `retainOriginal: true`，省略 `restore`。该声道在原刻度只可保留一个 Bank/Program 组。其他声道保留各自的状态。
+
+显式匹配保留每条消息的选中标记，原组内的静音状态须一致。同声道、同刻度有多组同类 Bank/Program 或 RPN/NRPN 时，可只匹配需替换的组，按原事件顺序提供互不重叠的位置。未匹配组保留原始字节和顺序。同类原组仍须完整。
+
+```js
+await reaper.native.run(
+  'return method(GetMediaItemTake_Source(input.take), "WriteMidiState", input.groups, {replace: true})',
+  {
+    take,
+    groups: [
+      { ppq: 0, channel: 1, bank: [2, 7, 11] },
+      { ppq: 480, channel: 1, rpn: [0, 0], value: [12, 0], restore: null },
+      { ppq: 720, channel: 1, rpn: [0, 0], step: 1, restore: null }
+    ]
+  }
+)
+```
+
+`method(source, 'WriteRawMidi', data, byteCount, {pooled?}?)` 在停止状态下替换工程内 take 的完整原始事件流。可传 `MIDI_GetAllEvts` 格式的字节数组或自有缓冲。共享源须传 `{pooled: true}`。成功时保留原样字节并创建一条撤销记录。宿主拒绝或改写事件时，桥接恢复原事件流并核对所有受影响的 take。重叠音符保留原始事件顺序。
+
+显式原始事件可表示轮尾 Note On 和轮首 Note Off。使用该布局时保留原始源终止事件，并以原始事件接口读取和编辑。常规音符查询的配对结果由宿主决定。
+
+`SETSIZE` 使用四分音符模式，末尾传 `true` 可调整共享池。共享池的 `DELETEMIDINOTES` 在最短长度后传 `true, true` 仅删除尾部短音符，或传 `false, true` 删除全部短音符。需要记录共享池编辑的撤销时，用 `Undo_BeginBlock2` 开始撤销块，再用 `Undo_EndBlock2(project, label, -1)` 结束。这些编辑需要写权限。
+
+`ENUMSLICES(index, true)` 只为在原生工厂调用中通过 `ReaWeb_DeclareSourceSlices` 声明所有权的确切源实例返回托管解码器。用 `method(decoder, 'GetSamples', sampleRate, channels, start, frames)` 读取最多 8,192 个交错样本，`start` 以秒计。父源释放后解码器仍可读取，用 `reaper.native.release` 释放。
+
+`method(list, 'ReadRange', cursor, count)` 分页读取托管 MIDI 列表，返回 `{events, next, done}`。`method(input, 'GetReadBuf', cursor, count)` 分页复制当前设备缓冲区。从字节游标 0 开始，后续使用 `next`。每页最多 256 条事件和 48 KiB 事件数据。设备游标有效至下一次缓冲区交换。
+
+`PCM_Sink_CreateMIDIFile` 和 `PCM_Sink_CreateMIDIFileEx` 接受最高 2,400 BPM，PPQ 的 `div` 为 1–32,767。SMPTE 使用有符号分辨率字 `-frameCode * 256 + ticksPerFrame`。帧率代码为 24、25、29（29.97 drop-frame）或 30，每帧 1–255 tick。例如 `-6360` 表示 25 fps、每帧 40 tick。`RenderFileSection` 接受 0.0025–128 倍播放速度。
+
+预览可设置 `position`（秒）和 `outputChannel`。硬件输出使用 SDK 声道索引与可选的 `1024` 单声道标志。轨道预览可传工程轨道索引，或传 `track` 句柄并将 `outputChannel` 设为 `-1`。`DockWindowActivate` 和 `DockWindowRefreshForHWND` 接受 `'self'` 来指向自己的 Web 窗口。
+
+具备宿主文件访问权限时，预览可接收从工程 take 借用的文件型 WAVE、AIFF、FLAC、MP3 或 Ogg Vorbis 源。预览持有独立副本，直至播放停止。
+
+`PlayTrackPreview2Ex` 可传工程 MIDI take 的源和目标轨道句柄，再用 `midiTempo` 为副本指定 1–2,400 BPM。调用 `StopTrackPreview2` 或释放预览句柄可停止试听。改变速度时启动新的预览。
+
+传入已拥有的文件型 REX 源和目标轨道句柄时，可用 `sliceTempo` 为预览副本指定 1–2,400 BPM。`position` 是指定速度下的源偏移秒数。此模式要求宿主将文件解码为 `REX`。本次验收的 REAPER 7.86 macOS arm64 和 Linux x86-64 环境将同一 REX2 素材打开为零长度的 `WAVE` 源，且无解码音频，因此该素材在这两个环境中无法使用此模式。
+
+用 `PlayTrackPreview2Ex` 启动预览且两个调度参数均为 0 时，可调用 `method(preview, 'SetSliceTempo', bpm)`。它停止同一副本，切速后从同一源拍位续播，返回 `{bpm, position, sourceBeat}`。循环预览保留当前源循环内的拍位。重启失败后预览停在原源拍位，可用同一句柄重试，也可调用 `StopTrackPreview2` 或释放句柄取消。
+
+工程播放时，`method(preview, 'SetSliceTempo', 0)` 跟随工程速度图，包括渐变和实时编辑。桥接按 0.012 个四分音符的默认计划容限自动分段，确认跳转后重新调度。初始计划在调度上限内无法满足容限时，返回错误并保留当前调度。可通过选项对象指定 `rampStep` 或 `rampToleranceBeats` 控制分段。实际音频时序还取决于宿主时钟和预览重启。
+
+工程播放时，`SetSliceTempo` 也可接收最多 4,096 个按工程秒数递增的 `{time, bpm}`，仍受 Native 请求大小限制。调度每窗最多覆盖 64 个点，较长的队列通过 `tempoSchedule.loadedThrough` 报告窗口末端。第一点须至少提前 100 ms，相邻点须至少间隔 100 ms。`native.read(preview).tempoSchedule` 返回进度和最近一次切速时观察到的工程位置。默认策略遇到迟到达到 100 ms 的点时取消剩余队列。暂停、停止、检测到播放跳转或预览目标失效也会取消剩余点。传 `[]` 可主动取消。队列使用主线程播放时钟，每个点仍执行停止、切速和续播。
+
+用 `method(preview, 'SetSliceTempo', {points})` 建立可追加的队列，随后用 `method(preview, 'AppendSliceTempo', {queue, points})` 提交下一批点。首个新点须比已接受的最后一点和当前播放位置均至少晚 100 ms。追加时回收已处理的点，默认情况下，4,096 点上限约束待处理队列。`total` 和 `applied` 分别累计接受的点数和实际切速次数，`loadedThrough` 报告当前调度窗口末端。队列被替换、取消或完成后，`queue` 令牌失效。显式队列可传入 `waitForAppendMs`（100–30,000）在耗尽后短暂保留令牌。预览维持当前 BPM，队列报告 `waiting`，超时后报告 `appendTimeout`。
+
+配合 `{points}` 或 `{projectTempo: true}` 传 `onLate: 'catchUp'`，可跳过已过期的点，一次应用实际工程位置对应的 BPM，并保留源拍位和后续队列。进度中的 `skipped` 和 `recoveries` 分别记录跳过点数和恢复次数。传 `onLate: 'coalesce'` 时，若迟到恢复距下一点不足 100 工程毫秒，则推迟重启，到期时只应用最新有效的 BPM。该策略也会等上次切速满 100 工程毫秒后再执行过近的后续切速。
+
+传 `{projectTempo: true, onSeek: 'reschedule'}` 可从当前工程的阶跃速度图建立队列。检测到播放跳转或工程循环回绕后，应用目标位置的 BPM，并保留预览已播放到的源拍位。默认 `onSeek: 'cancel'`。再传 `live: true` 可在播放中跟踪速度图编辑，更新待执行的速度点。`tempoSchedule.seeks` 记录检测到的跳转次数，`applied` 记录实际切速次数，`updates` 记录检测到的速度图变化。工程速度图最多支持 4,096 次 BPM 变化，相邻变化须至少间隔 100 ms。每次调度窗口最多覆盖 64 个速度点，长速度图通过 `tempoSchedule.loadedThrough` 报告窗口末端。播放中刷新遇到不兼容的速度图时，队列报告失败并请求将预览停在当前源拍位。
+
+启用 `onSeek: 'reschedule'` 后，可调用 `method(preview, 'SeekProject', projectSeconds)` 移动当前播放工程的游标。`tempoSchedule.seekStatus` 先返回 `pending`，宿主时钟确认跳转后变为 `observed`，并从实际位置重排。短距离前跳还会检查下一音频块和可听位置是否同时重置到目标。宿主已经移动播放位置而桥接时钟无法确认时，仍可返回 `unobserved`。短距离原生跳转可能发生在两次时钟采样之间。保留源拍位不保证采样级相位对齐。显式队列可用 `onSeek: 'forward'` 处理经宿主确认的向前跳转。到达后只应用目标位置有效的 BPM，保留源拍位和后续点。`onSeek: "forward"` 遇到向后跳转会取消队列。显式队列也可用 `onSeek: "reschedule"` 恢复经宿主确认的回跳和循环回绕。历史和待执行点共保留最多 4,096 点。`historyFrom` 报告可恢复的最早工程时间。宿主跳到此前的时间时，队列以 `seekOutsideHistory` 取消。
+
+传 `rampStep`（0.1–2 秒）或 `rampToleranceBeats`（0.0001–0.25 个四分音符）可将工程渐变近似为定速段。桥接按 REAPER 返回的工程拍位计算每段平均 BPM，指定容限时按需缩短分段。受队列上限和最小间隔影响而无法满足容限时拒绝该方案。`tempoSchedule.rampErrorBeats` 返回分段方案的最大采样误差。实际播放时序取决于宿主调度和解码器。
+
+`method(track, 'ManageMidiNoteRelease', {fx, output, channel, notes})` 为 CLAP 轨道 FX 登记独立 MIDI 硬件通道上的待释放音高。`fx` 接受零基顶层索引或宿主返回的容器子级索引。`output` 从 0 开始，`channel` 为 1–16。轨道须已路由到指定输出和通道。该通道应由工具独占，`notes` 只传工具拥有的音高。桥接按 GUID 跟踪同轨重排后的 FX，并检查它和各级父容器的启用与在线状态。旁路、删除、离线、静音、路由变化、关页、切换工程或显式释放时，会为每个音高请求发送定向 Note Off。`native.read(handle).status` 可返回 `armed`、`sent` 或 `deviceUnavailable`。`sent` 表示已向 REAPER 发出发送请求。宿主报告设备丢失后，桥接会解除登记。SDK 不提供设备端的接收回执。
+
+将已登记的 FX 移到另一轨会在原输出释放其音高。用目标轨重新调用 `ManageMidiNoteRelease` 可登记新路由。该调用按声道和音高定位。若要独立释放同声道同音高的重叠声部，接收器接口须能传递声部标识并确认释放。协作提供方可先确认旧路由释放并提交已验证的端点变更，再移动 FX 并登记目标轨。若目标实例在预检期间退役，提交失败，回执仍保留已确认的释放。`method(handle, 'Update', {notes})` 可替换正在监控的音高。被移除的音高各发送一次 Note Off，新增音高只登记。传空列表可释放当前音符并继续监控该通道。返回 `{status, released}`。设备恢复后重新调用 `ManageMidiNoteRelease` 取得新句柄。宿主和 FX 也可自行发送 Note Off，例如静音时可能收到两条同音高释放消息。
+
+续接绑定原生接收端实例的路由时，登记目标须同时传入 `endpointId`、`endpointGeneration` 和十进制字符串 `receiverInstance`。代次或实例改变时，在启动路由前拒绝登记。其他文档已登记该通道时返回 `RESOURCE_BUSY`。
+
+协作 FX 或接收端确认某音高已释放后，可在同一次 `Update` 传入 `confirmedOff`。列表只能包含本次移除且原本归该登记所有的音高。桥接撤销登记并跳过这些音高的 Note Off，`released` 只计本次实际发送的消息。
+
+停用协作 FX 前，可调用 `method(handle, 'PrepareStop', {timeoutMs})`，允许等待 50–2,000 ms。该方法返回 `{ticket, notes}` 并冻结登记。FX 或接收端可分批确认释放。调用 `method(handle, 'ConfirmStop', {ticket, confirmedOff})` 记录一批，返回 `{confirmed, remaining}`，重复确认不会重复计数。调用 `method(handle, 'FinishStop', {ticket, confirmedOff})` 记录最后一批，为其余音高发送 Note Off 并结束登记。超时或登记失效时只释放尚未确认的音高。超时会设置 `native.read(handle).stopTimedOut` 并关闭凭据。FX 的启停由调用方控制。
+
+协作原生端点可通过 `reaweb_midi_endpoint.h` 的 `ReaWeb_SetManagedMidiEndpoint` 发布稳定 ID、连接代数和预留输出通道。REAPER 枚举到该路由后在宿主主线程逐通道发布。一个端点 ID 可预留同一输出的多个通道，各自维护连接代数。断开、改变路由或卸载前撤销受影响的通道。调用 `ManageMidiNoteRelease` 时传入已发布的 `endpointId`，将登记绑定到当前代。断开或撤销通道后，等同一原生提供方确认该通道的新一代连接、轨道路由指向相应输出，再调用 `method(handle, 'Reconnect', {output, notes})`。只传新连接拥有的音高。上一代音高会被清空，句柄报告新代编号。用 `method(route, 'ReconnectGroup', [{route, output, notes}, ...])` 可一次重连 2–16 条登记，须包含调用句柄。各句柄须属于同一文档、同一端点的不同通道。桥接在任何通道重新登记前验证整组轨道路由和连接代数。原生提供方也可用同一头文件中的 `ReaWeb_SetManagedMidiEndpointBatch`，为单个端点批量发布或撤销 1–16 个不同通道。拒绝时保留整批原有登记。用 `ReaWeb_ReplaceManagedMidiEndpointBatch` 可校验每路预期旧代，并一次将活动通道切换到新代。提供方负责在成功换代前结束旧声部。用 `ReaWeb_ApplyManagedMidiEndpointTopology` 可一次新增、移除和替换同一端点的不同通道。未活动通道的 `expectedGeneration` 为零，有活动代数时须匹配当前代数。移除时在替换结构中传入当前代数、`output=-1` 和 `name=NULL`。新代数必须高于该通道的历史代数。 `Reconnect` 和 `ReconnectGroup` 的条目均可提供 `endpointGeneration` 和十进制字符串 `receiverInstance`。任一条目不匹配时，整个续接请求失败。
+
+需要提供方确认释放时，使用 `ReaWeb_PrepareManagedMidiEndpointTopology`、`ReaWeb_ConfirmManagedMidiEndpointTopology` 和 `ReaWeb_FinishManagedMidiEndpointTopology`。预检在宿主主线程验证更新，并锁定受影响的托管路由 50–2,000 ms。仅确认提供方已经结束的音高。预检及提交时均核对 REAPER 当前枚举的目标输出索引和名称。所有托管音高均已确认，且当前代数及目标输出仍匹配时，提交才生效。过期、取消或失效的回执保留已确认音高。过期回执须在十秒内读取。交接过程本身不发送 MIDI 消息。
+
+协作提供方可用 `ReaWeb_SetManagedMidiEndpointInstance` 发布已确认的接收端。实例编号在同一端点与输出上递增，断开前撤销。用 `ReaWeb_PrepareManagedMidiEndpointTopologyForInstance` 可将预检绑定到活动实例。提交时重新校验实例，失效时保留已确认的释放回执。
+
+一次性替换和拓扑接口提交前会从 REAPER 当前设备目录校验目标输出索引和名称。目标曾发布接收端实例时，须把当前活动实例传给 `ReaWeb_ReplaceManagedMidiEndpointBatchForInstance` 或 `ReaWeb_ApplyManagedMidiEndpointTopologyForInstance`。调用前由提供方结束旧声部。
+
+单通道及批量首次发布也校验当前输出目录，撤销允许在断开后执行。分阶段交接会保留预检时的目标实例及其代数。若目标在预检后首次发布实例、重连或退役，提交失效，已确认的释放回执仍可读取。
+
+协作接收端可以将不同的登记音高映射为相同发声音高的独立声部。映射由接收端在音符生命周期内维护，并由接收端在独立路由上确认释放。
+
+`method(preview, 'Update', {position?, volume?, loop?})` 在 SDK 锁内更新播放中的自有预览，需要 Native 写权限。调用结果与 `native.read(preview)` 返回当前位置、音量、循环状态、峰值和输出声道。
+
+选择变调子模式后，通过 `Extended` 查询 `REAPER_PITCHSHIFT_EXT_WANT_OUTPUT_BPM`（`0x201`）。返回 `1` 时，用 `REAPER_PITCHSHIFT_EXT_SET_OUTPUT_BPM`（`0x200`）传入速度。ReaReaRea 的音符时值淡化模式会根据 BPM 计算淡化时长。
+
+`PCM_SINK_EXT_ADDCUE` 接受瞬态位置或 `{time, endTime?, isRegion?, name?, flags?}`。编码器支持 `PCM_SINK_EXT_CREATESOURCE` 时，`out.source` 返回托管源。源释放前保留对应的 sink。
+
+- `method(sink, 'Extended', 0x80001, parent?, metadata?)` 在写入完成后发送一次 `PCM_SINK_EXT_DONE`。父窗口可传 `'self'`、已校验的窗口句柄或 `null`。元数据可传 `null` 或有序的 `[key, value]` 字符串对数组，最多 128 对、64 KiB。请先释放派生源。此操作需要写入和宿主界面权限。完成后不可继续写入，用完后可释放 sink。元数据是否更新由编码器决定，部分编码器要求在创建 sink 前预留元数据空间。
+- `method(sink, 'Extended', 0x80003, quantization)` 需要写入权限，发送 `PCM_SINK_EXT_SETQUANT`。传 `null` 禁用，或传 `{doquant, movemode?, sizemode?, quantstrength?, quantamt?, swingamt?, range_min?, range_max?}`。启用时 `quantamt` 为正数，单位为四分音符。编码器决定是否支持此操作。
+- `method(sink, 'Extended', 0x8000A, track, source?)` 需要写入权限，并要求原生编码器为该 sink 实例声明同步契约。轨道必须属于当前工程。支持源参数的编码器可接收文档持有或已校验的工程源。未声明契约的 sink 返回 `NATIVE_UNAVAILABLE`。
+
+原生编码器通过 `reaweb_pcm_sink.h` 中的 `ReaWeb_DeclareSinkTrackHint` 在工厂线程声明即将返回的确切 `PCM_sink*`。编码器只在 `Extended` 调用内读取对象，可保留复制后的数据。契约禁止保留任一指针、把指针交给其他线程，以及重入可能使对象失效的代码。四字节格式标记不携带此声明。
+
+`get_config_var` 将 SDK 已声明的宿主字段复制到 `returnValue`，包括语言包文件名和 ReaScript 计数器。实时线程优先级仅适用于 Linux。普通 INI 键使用 `get_config_var_string`。
+
+按名称查找已有 take 包络时，将 `GetEnvelopeName` 返回的名称传给 `GetTakeEnvelopeByName`。该名称可以是宿主当前语言的本地化文本。
+
+`OscLocalMessageToHost` 按 REAPER 默认 OSC 映射处理地址。`CSurf_OnOscControlMessage` 系列可触发已学习的动作绑定。在 Windows REAPER 7.86 中，`StartPreviewFade` 支持由 `PlayTrackPreview2Ex` 启动的预览。旧 `PlayTrackPreview` 即使播放成功，淡化请求仍可能返回 0。已弃用的 `GetAudioAccessorHash` 对成功读取音频的轨道或 take 访问器也可能返回空值。检测变化可使用 `AudioAccessorStateChanged`。

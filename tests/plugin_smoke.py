@@ -423,7 +423,8 @@ entry.restype = C.c_int
 info = Info(0x20E, owner_window, register, get_func)
 assert entry(None, C.byref(info)) == 1
 try:
-    assert len(registrations) == 85 + (sys.platform in ('darwin', 'win32')), list(registrations)
+    assert len(registrations) == 88 + (sys.platform in ('darwin', 'win32')), list(registrations)
+    assert all(prefix + b'ReaWeb_GrantNative' in registrations for prefix in (b'API_', b'APIdef_', b'APIvararg_'))
     assert (b'accelerator' in registrations) == (sys.platform in ('darwin', 'win32'))
     assert b'prefpage' in registrations
     assert C.string_at(registrations[b'APIdef_ReaWeb_SetShortcutRouting']) == b'bool'
@@ -533,7 +534,7 @@ try:
         expected_name = json.dumps('Guitar 吉他 "A"')
         (folder / 'app.js').write_text('''(async () => {
   const capabilities = await reaper.lifecycle.ready;
-  const namespaces = ["window","theme","dialog","events","lifecycle","debug","fs","audio","clipboard","dragDrop","app","system","transaction","host","stream","realtime","video"];
+  const namespaces = ["window","theme","dialog","events","lifecycle","debug","fs","audio","clipboard","dragDrop","app","system","transaction","host","stream","realtime","video","native"];
   if (Object.keys(reaper).length !== namespaces.length || Object.keys(reaper).some(name => name.startsWith('ReaWeb')) || 'ready' in reaper)
     throw new Error('Runtime root exposes a flat API or has missing namespaces');
   if (JSON.stringify(capabilities.runtime.namespaces) !== JSON.stringify(namespaces) || namespaces.some(name => !Object.isFrozen(reaper[name])))

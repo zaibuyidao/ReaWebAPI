@@ -1,16 +1,16 @@
 # Runtime API 完整清单 / Complete API inventory
 
-JavaScript Runtime 公开以下 **17 个命名空间、103 个方法和 1 个 Promise 属性**。Host Service 代理另提供 `invoke/send/on/off`。
+JavaScript Runtime 公开以下 **18 个命名空间、107 个方法和 1 个 Promise 属性**。Host Service 代理另提供 `invoke/send/on/off`。
 
-The JavaScript Runtime exposes seventeen namespaces: 103 methods and one Promise property, plus `invoke/send/on/off` on named service proxies. Exact types: [runtime-api.d.ts](../runtime/runtime-api.d.ts). Contracts: [中文](runtime-api.zh-CN.md) · [English](runtime-api.md) · [Native Services](native-services.md).
+The JavaScript Runtime exposes eighteen namespaces: 107 methods and one Promise property, plus `invoke/send/on/off` on named service proxies. Exact types: [runtime-api.d.ts](../runtime/runtime-api.d.ts). Contracts: [中文](runtime-api.zh-CN.md) · [English](runtime-api.md) · [Native Services](native-services.md).
 
 Lua bootstrap is separate: `reaper.ReaWeb_Open(path)` runs before the browser exists. Lua-only native entry points remain documented in [Host API](host-api.md#lua-entry-points). They are not JavaScript aliases. Native transport command names in `capabilities.methods` are diagnostic wire identifiers, not callable JavaScript property paths; use `capabilities.runtime.namespaces` and this inventory for the public SDK surface.
 
 Lua 通过原生函数 `reaper.ReaWeb_Open(path)` 启动页面。JavaScript 使用本清单中的 Runtime 命名空间。内部通信命令是桥接协议的一部分。
 
-全部 17 个命名空间已有具体能力。`capabilities.runtime.reservedNamespaces` 现在为空数组。`app` 提供当前应用信息，`dragDrop` 提供原生文件／文本拖放。大小写统一为 `dragDrop`，没有 `dragdrop` 别名。
+全部 18 个命名空间已有具体能力。`capabilities.runtime.reservedNamespaces` 现在为空数组。`app` 提供当前应用信息，`dragDrop` 提供原生文件／文本拖放。大小写统一为 `dragDrop`，没有 `dragdrop` 别名。
 
-All seventeen namespaces have implemented members. App identity is shared with browser storage. Manifest metadata is read at App creation, and the validator checks complete manifests.
+All eighteen namespaces have implemented members. App identity is shared with browser storage. Manifest metadata is read at App creation, and the validator checks complete manifests.
 
 ## reaper.host
 
@@ -261,6 +261,16 @@ Since v0.3.9.2, `window.setFrameless`, `window.setCornerRadius` and `fs.moveFile
 | `reaper.realtime.getDiagnostics()` | `Promise<ReaWebRealtimeDiagnostics>` | This window's subscriptions and shared sampling counters |
 
 See [Realtime sources](realtime.md). This additive namespace does not change JSFX streams or frame events.
+
+## reaper.native
+
+| Method | Contract |
+|---|---|
+| `reaper.native.has(name)` | Current-document access and host availability. |
+| `reaper.native.describe(name)` | SDK signature, parameter directions and restrictions. |
+| `reaper.native.run(source, input?)` | Execute a JavaScript function body that calls SDK functions by name. The host invokes equivalent single calls directly. |
+| `reaper.native.read(handle)` | Snapshot a readable document registration. |
+| `reaper.native.release(handle)` | Release a document-owned resource or registration. |
 
 ## reaper.video
 

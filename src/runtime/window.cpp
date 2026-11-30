@@ -75,7 +75,7 @@ int Runtime::open_dev(const std::string& url, const fs::path& base) {
   return open_impl("", base, validate_dev_url(url));
 }
 
-int Runtime::open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source, bool hidden, bool frameless, bool resizable, bool transparent, std::shared_ptr<Session::Jsfx> jsfx, OverlayOptions overlay) {
+int Runtime::open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source, bool hidden, bool frameless, bool resizable, bool transparent, std::shared_ptr<Session::Jsfx> jsfx, OverlayOptions overlay, int native_limit) {
   check_thread();
   const auto requested = Clock::now();
   std::string diagnostic_app;
@@ -155,7 +155,9 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
   session->title = "ReaWebAPI — " + entry.parent_path().filename().u8string();
   session->default_title = session->title;
   session->bridge = std::make_unique<Bridge>(host_, Bridge::Controls{
-    [this, entry, launcher = app->launcher_source](const std::string& next) { return open_impl(next, entry.parent_path(), "", launcher); },
+    [this, id, entry, launcher = app->launcher_source](const std::string& next) {
+      return open_impl(next, entry.parent_path(), "", launcher, false, false, true, false, {}, {}, native_bridge_.access(*sessions_.at(id)));
+    },
     [this, id] { close(id); }, [this, id] { devtools(id); },
     [this, id](bool docked) { return set_docked(id, docked); }, [this, id] { return is_docked(id); },
     [this, id](const std::string& method, const Json& args) { return host_call(id, method, args); },
@@ -166,9 +168,10 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
 #ifndef _WIN32
   if (app->loopback) app->loopback->attach(window_resources);
 #endif
+  native_bridge_.open_session(*session, native_limit);
   trace(*session, "webview.create.begin");
   session->window = app->platform->open(WindowOptions{entry,
-    std::string("(() => { const reawebLocalResources = ") + (window_resources ? "true;" : "false;") + "const reawebIsolationRequired = " + (window_resources && window_resources->isolation_required() ? "true;" : "false;") + bridge_script + "})();" +
+    "(() => { " + native_bridge_.script_prefix(*session) + "const reawebLocalResources = " + (window_resources ? "true;" : "false;") + "const reawebIsolationRequired = " + (window_resources && window_resources->isolation_required() ? "true;" : "false;") + bridge_script + "})();" +
     (dock_.daw_shortcut && !session->jsfx ? std::string(shortcut_keyboard_script) : "") +
     (dock_.daw_space ? std::string(daw_keyboard_script) : ""), session->title,
     [this, weak](std::string message) {
@@ -549,7 +552,7 @@ bool Runtime::set_mouse_regions(int id, const Json& value) {
   return true;
 }
 
-bool Runtime::set_docked(int id, bool docked) {
+bool Runtime::set_docked(int id, bool docked, const std::function<void(void*)>& add, bool allow_show) {
   check_thread();
   if (!is_open(id)) throw Error("WINDOW_CLOSED", "Window is no longer open");
   auto& session = *sessions_.at(id);
@@ -562,6 +565,7 @@ bool Runtime::set_docked(int id, bool docked) {
   if (!handle || !dock_.index || !dock_.add || !dock_.remove || !dock_.activate)
     throw Error("DOCK_UNAVAILABLE", "REAPER docking APIs are unavailable");
   if (docked == is_docked(id)) return docked;
+  if (add && session.background_start) throw Error("DOCK_UNAVAILABLE", "Window presentation is pending");
   if (session.background_start) { session.pending_dock = docked; return docked; }
   const bool reparents = session.window->dock_reparents_window();
   // Docking hides the native window while the Docker takes it over, so remember
@@ -579,15 +583,16 @@ bool Runtime::set_docked(int id, bool docked) {
       if (dock_.remember && saved_dock >= 0) dock_.remember(session.ident, saved_dock);
     }
     session.window->prepare_dock();
-    dock_.add(handle, session.title, session.ident);
+    if (add) add(handle);
+    else dock_.add(handle, session.title, session.ident);
     if (!is_docked(id)) {
       session.window->restore_floating();
       if (reparents && !was_visible) session.window->set_visible(false);
       session.icon_dirty = true; refresh_icon(session);
       throw Error("DOCK_FAILED", "REAPER did not accept the window into its Docker");
     }
-    if (!session.window->presentation_pending()) dock_.activate(handle);
-    if (reparents && was_visible) session.window->set_visible(true);
+    if (allow_show && !session.window->presentation_pending()) dock_.activate(handle);
+    if (allow_show && reparents && was_visible) session.window->set_visible(true);
   } else {
     const auto index = dock_.index(handle);
     if (dock_.remember && index >= 0) dock_.remember(session.ident, index);

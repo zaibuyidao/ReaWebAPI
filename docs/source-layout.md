@@ -17,6 +17,9 @@ src/
 │  ├─ external_transport.cpp / external_transport.hpp
 │  ├─ external_settings.cpp / external_settings.hpp
 │  ├─ events.cpp
+│  ├─ native_bridge.cpp
+│  ├─ native_api.cpp / native_api.hpp / native_run.cpp
+│  ├─ native_registration.cpp / native_menu_adapter.cpp / native_peak_adapter.cpp
 │  ├─ native_monitor.cpp / native_monitor.hpp
 │  ├─ host_service.cpp / host_service.hpp
 │  ├─ native_stream.cpp / native_stream.hpp
@@ -93,6 +96,10 @@ These are source responsibility groups, not five independent libraries. `reaweb_
 这五层是源码职责划分，不强行对应五个独立库。`reaweb_core` 构建通用桥接和可移植服务，`reaweb_runtime` 构建会话、窗口、事件和生命周期调度，`reawebapi` 加入插件入口与选定的平台后端。Runtime 测试和 Windows 原生拖放测试与扩展共用同一份 `reaweb_runtime`；Linux WebKit helper 仍是独立进程。
 
 ## API boundaries / API 边界
+
+`native_bridge.cpp` owns Native SDK dispatch, per-entry grants, window credentials and handle cleanup. `native_run.cpp` recognizes equivalent single calls and executes other bodies in QuickJS. Both paths use the SDK registry and type adapters in `native_api.cpp`. The shared Runtime schedules requests and supplies project, window and Undo operations to the bridge.
+
+`native_bridge.cpp` 管理 Native SDK 请求、入口权限、窗口凭据和句柄清理。`native_run.cpp` 识别可等价直调的单次调用，其余函数体通过 QuickJS 执行。两条路径共用 `native_api.cpp` 中的 SDK 注册表和类型适配。共享 Runtime 调度请求，并为桥接提供工程、窗口和 Undo 操作。
 
 `shared/startup.hpp` owns first-presentation visibility intent and navigation generations on Windows and macOS. Windows keeps the HWND cloaked while WebView2 prepares a capture, using an empty window region when docking before the first frame. macOS waits for a WKWebView snapshot before ordering the window. On these platforms, document loading requests a native capture, independently of the Runtime handshake. Linux retains its v0.3.8.10 display, resize and docking paths without startup snapshots. These are internal hooks and add no public creation options.
 

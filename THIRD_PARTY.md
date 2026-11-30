@@ -1,6 +1,7 @@
 # Third-party components
 
-- [REAPER extension SDK](https://github.com/justinfrankel/reaper-sdk), Cockos Incorporated: zlib-style license; SDK header retains the complete notice.
+- [REAPER extension SDK](https://github.com/justinfrankel/reaper-sdk), Cockos Incorporated. The vendored headers retain the zlib-style license. The source revision and file hashes are recorded in `src/vendor/reaper-sdk/source.json`.
+- [QuickJS-NG 0.15.1](https://github.com/quickjs-ng/quickjs/releases/tag/v0.15.1), MIT. The extension statically links the pinned source archive. The build marks out-of-memory and stack-overflow exceptions as uncatchable for bounded execution. The platform package includes its license.
 - [WDL / SWELL](https://github.com/justinfrankel/WDL), Cockos Incorporated: zlib-style license. Used for native dockable containers on macOS and Linux.
 - [JSFX](https://github.com/justinfrankel/jsfx), Copyright (C) 2004 and onwards, Cockos Incorporated: LGPL. `src/runtime/jsfx_engine_api.hpp` adapts the engine API prefix for the native channel and loaded-instance enumeration metadata. See `COPYING.LESSER` and `COPYING`.
 - [nlohmann/json 3.11.3](https://github.com/nlohmann/json), Niels Lohmann and contributors: MIT.

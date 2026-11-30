@@ -14,6 +14,12 @@ inline bool local_navigation(const std::string& uri, const std::string& entry) {
      uri[origin.size()] == '?' || uri[origin.size()] == '#');
 }
 
+inline bool embedded_navigation(const std::string& uri, const std::string& app_origin) {
+  return !app_origin.empty() && (uri.compare(0, app_origin.size() + 1, app_origin + "/") == 0 ||
+    uri.rfind("https://", 0) == 0 || uri.rfind("http://", 0) == 0 ||
+    same_document(uri, "about:blank") || same_document(uri, "about:srcdoc"));
+}
+
 // Called only after the native navigation decision has been cancelled.
 template<class Open, class Evaluate>
 void blocked_navigation(const std::string& uri, const std::string& entry, Open open, Evaluate evaluate) {

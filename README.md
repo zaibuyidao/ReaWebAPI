@@ -12,6 +12,7 @@ ReaWebAPI is a native REAPER extension for building dockable tools and JSFX edit
 - **Project control.** Read transport state, observe track and FX changes, and update track controls or FX parameters. Explicit edit gestures can group changes into a single undo step.
 - **Audio and video.** Consume native audio streams for waveforms, spectrum analysis and loudness metering. Project video preview depends on the host and platform backend.
 - **JSFX editors.** Associate a web UI with a JSFX instance to read and edit its parameters. Effects that implement the optional EEL SDK can also expose DSP data, commands and binary resources.
+- **Native SDK calls.** Local Web and JSFX WebUI pages use `reaper.native.run()` to call SDK functions from JavaScript. [Native API Bridge](docs/native-api.md)
 
 ## Architecture
 

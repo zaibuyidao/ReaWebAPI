@@ -1,0 +1,14 @@
+{
+  "repository": "https://github.com/justinfrankel/reaper-sdk",
+  "commit": "61cc0d4ada1e4d8438186ed8ba5e5f9d72b148b9",
+  "sha256": {
+    "LICENSE": "b3ec01ad0869c5c50937bc68780cd0bb44e235ad858dfa54a7a381dced9b115a",
+    "localize-import.h": "e8b3e456bd5067f0e0283f184ca6c53d9f0368eb766328155ab90332a5f75a92",
+    "reaper_plugin.h": "e94b69bf3dd5573da6c34ac8f35af6911b302c4f79a33be424d2a8e49ba2651b",
+    "reaper_plugin_functions.h": "93fadf37e37793a139902d1623e0a07087f433adac13b4c8c5421e3248a42c20",
+    "reaper_plugin_fx_embed.h": "0cecd370fd2a45237fa8572ec53e9523c5692204e04b3e78c72234d18da2df4b",
+    "reaper_vst3_interfaces.h": "1d381882092e0c17fdcc23dea9163425606a2c45daadb27451c1402031079a81",
+    "video_frame.h": "7f8e7ed929f7be1b58f64a858b86f5a9a74e8abd04c81ea54f86f09ee4e0e812",
+    "video_processor.h": "7b5fb72c4c76e9ebf765be5ef06c791f9781b4054f522bb3354a77420c718057"
+  }
+}

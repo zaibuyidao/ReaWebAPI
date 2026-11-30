@@ -105,6 +105,12 @@ void open_external(const std::string& url) {
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))handler {
   const std::string uri = action.request.URL.absoluteString.UTF8String ?: "";
+  if (action.targetFrame && !action.targetFrame.mainFrame) {
+    const bool allowed = !isClosed && options.resources &&
+      reaweb::embedded_navigation(uri, options.resources->origin());
+    handler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+    return;
+  }
   bool allowed = action.targetFrame && action.targetFrame.mainFrame &&
     reaweb::same_document(uri, entryURI);
   const bool fragment = webView.URL && action.navigationType != WKNavigationTypeReload &&

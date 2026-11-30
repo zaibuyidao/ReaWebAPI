@@ -1,4 +1,10 @@
 # Declaration summaries supplement runtime/*.d.ts. Key, English, Simplified Chinese.
+ReaWebNativeDescription	SDK signature, parameter directions, attribute constraints and availability for this document.	当前文档中的 SDK 签名、参数方向、属性限制和可用状态。
+reaper.native.has	Check this document's grant, SDK policy and host exports for one SDK function.	检查当前文档授权、SDK 策略和宿主导出。
+reaper.native.describe	Read the SDK signature, supported keys and availability.	读取 SDK 签名、可用参数键与调用状态。
+reaper.native.release	Release an owned SDK resource.	释放当前文档拥有的 SDK 资源。
+reaper.native.read	Read data collected by a native registration.	读取原生注册对象采集的数据。
+reaper.native.run	Call SDK functions by name in a JavaScript function body with optional JSON input. The host invokes equivalent single calls directly.	在 JavaScript 函数体内按官方函数名调用 SDK，可传入 JSON 数据。宿主直接执行可确认等价的单次调用。
 ReaWebAudioFileInfo	Describes the decoded audio source, including duration, sample rate, channel count and available bit depth.	描述解码器读取的音频源，包括时长、采样率、声道数和可用位深。
 ReaWebBounds	Window bounds in native desktop units, with the current floating or docked mode.	窗口在桌面原生坐标系中的位置、尺寸及停靠状态。
 ReaWebBrowserCapabilities	Results of feature probes for the current WebView document. A null result indicates an untested feature.	当前 WebView 页面的功能探测结果。null 表示该项尚未验证。

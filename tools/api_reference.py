@@ -14,6 +14,9 @@ import tempfile
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.version import ROOT, source_version
+from tools.native_registry import inventory
+
+SDK_HEADER = ROOT / 'src/vendor/reaper-sdk/sdk/reaper_plugin_functions.h'
 
 NAME = 'reawebapihelp.html'
 INSTALLED = 'ReaWebAPI/docs/' + NAME
@@ -112,10 +115,22 @@ def jsfx_methods(document):
     return methods
 
 
-def render(version, revision):
+def render(version, revision, *, sdk_header=SDK_HEADER):
     docs = {name: (ROOT / f'docs/{name}.md').read_text(encoding='utf-8') for name in DOCS}
     entries = json.loads(subprocess.check_output(['node', str(TEMPLATES / 'contract.mjs')], cwd=ROOT))
     entries.extend(hosts())
+    for name, meta in inventory(sdk_header).items():
+        access = ('write', '写入') if meta.get('write') else ('read', '读取')
+        if 'writeWhen' in meta or any('writePrefix' in p for p in meta.get('parameters', [])):
+            access = ('read access for queries and write', '查询时读取、修改时写入')
+        surface = 'reaper.native.run'
+        grant = meta.get('extraGrant', 0)
+        extra_en = f' Additional host grant bit {grant}.' if grant else ''
+        extra_zh = f' 还需宿主授权位 {grant}。' if grant else ''
+        entries.append(dict(id='sdk.' + name, name=name, group='REAPER SDK', kind='sdk',
+                            en=meta.get('exclusionDetail') or f'{surface}. Requires {access[0]} access and a host export.{extra_en}',
+                            zh=meta.get('exclusionDetail') or f'{surface}。需要{access[1]}权限及宿主导出。{extra_zh}',
+                            signatures=[dict(label='C++', text=meta['signature'].replace('(*REAPERAPI_FUNCNAME(' + name + '))', name))]))
     names = {e['name']: e for e in entries}
     for document in ('host-api', 'host-api.zh-CN', 'runtime-api-inventory', 'runtime-api', 'runtime-api.zh-CN',
                      'native-services', 'native-services.zh-CN', 'file-export', 'file-export.zh-CN'):
@@ -178,6 +193,7 @@ def render(version, revision):
                 entry['examples'] = {'js': f"await reaper.host.service('runtime').invoke('{method}')"}
             entries.append(entry)
     host_notes = {
+        'GrantNative': '为规范的本地 HTML 入口覆盖默认 Native 权限。读取、写入和执行位分别为 1、2、4。传 0 禁用，传 32767 恢复默认权限。设置在 REAPER 退出时失效。',
         'Open': '打开本地 HTML，相对路径以 REAPER 资源目录的 Scripts 为基准。成功返回窗口 ID，失败返回 0。',
         'OpenEx': '使用 JSON 指定实例键、窗口层级、初始外观和鼠标策略。复用已有窗口时保留其配置。成功返回窗口 ID，失败返回 0。',
         'OpenDev': '打开明确受信任的本机回环 HTTP 开发页面，失败返回 0。',
@@ -378,8 +394,8 @@ def write(path, content):
     Path(tmp.name).replace(path)
 
 
-def build(directory, version, revision):
-    inputs = [Path(__file__), ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
+def build(directory, version, revision, *, sdk_header=SDK_HEADER):
+    inputs = [Path(__file__), sdk_header, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
               ROOT / 'examples/templates/modern/package-lock.json', ROOT / 'runtime/reaper.js',
               ROOT / 'runtime/reaper.d.ts', ROOT / 'runtime/runtime-api.d.ts',
               *(TEMPLATES / name for name in ('page.html', 'contract.mjs', 'tsconfig.json', 'descriptions.tsv', 'comments.zh-CN.tsv')), *(ROOT / f'docs/{name}.md' for name in DOCS)]
@@ -393,7 +409,7 @@ def build(directory, version, revision):
             return checked(directory, version, revision)
         except (OSError, ValueError):
             pass
-    page = render(version, revision)
+    page = render(version, revision, sdk_header=sdk_header)
     directory.mkdir(parents=True, exist_ok=True)
     write(directory / NAME, page)
     manifest = dict(version=version, revision=revision, sha256=hashlib.sha256(page).hexdigest())

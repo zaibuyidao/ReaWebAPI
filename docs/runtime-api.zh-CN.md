@@ -12,7 +12,9 @@
 
 等待 `reaper.lifecycle.ready` 完成握手，再调用运行时服务。
 
-17 个命名空间共 91 个方法和 1 个 Promise 属性，Host Service 代理另提供 `invoke/send/on/off`。`capabilities.runtime.reservedNamespaces` 为空数组。完整方法和类型见 [API 清单](runtime-api-inventory.md)。
+SDK 调用、原生 JavaScript 控制流和授权规则见 [Native API Bridge](native-api.zh-CN.md)。
+
+18 个命名空间共 107 个方法和 1 个 Promise 属性，Host Service 代理另提供 `invoke/send/on/off`。`capabilities.runtime.reservedNamespaces` 为空数组。完整方法和类型见 [API 清单](runtime-api-inventory.md)。
 
 使用 `transaction.withUndo` 为相关编辑创建一个撤销步骤。
 

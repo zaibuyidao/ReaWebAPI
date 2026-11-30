@@ -12,6 +12,7 @@ ReaWebAPI 是 REAPER 的原生扩展，可用 HTML、CSS 和 JavaScript 开发�
 - **工程控制**　读取走带状态，订阅轨道和 FX 变化，调整轨道控件或 FX 参数。通过显式编辑手势，可将多次修改合并为一步撤销。
 - **音频与视频**　通过原生音频流绘制波形、分析频谱和测量响度。工程视频预览的可用性取决于宿主和平台后端。
 - **JSFX 编辑器**　将网页界面与 JSFX 实例关联，即可读写该实例的参数。效果器接入可选的 EEL SDK 后，还可提供 DSP 数据、命令和二进制资源。
+- **原生 SDK 调用。** 本地 Web 页面和 JSFX WebUI 通过 `reaper.native.run()` 用 JavaScript 调用 SDK。[Native API Bridge](docs/native-api.zh-CN.md)
 
 ## 工作原理
 

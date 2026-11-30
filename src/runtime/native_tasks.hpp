@@ -14,6 +14,7 @@ public:
   int cancel(uint64_t id, int window = 0);
   void cancel_window(int window);
   void cancel_owner(uint64_t owner);
+  bool submit_file(std::function<void()> work);
   std::vector<Event> tick(Clock::time_point deadline);
 private:
   struct Watch;
@@ -23,6 +24,7 @@ private:
   uint64_t sequence_ = 0;
   std::mutex mutex_;
   std::deque<Event> events_;
+  std::deque<std::function<void()>> file_jobs_;
   bool stopping_ = false;
   std::condition_variable wake_;
   std::thread thread_;

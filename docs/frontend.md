@@ -78,7 +78,7 @@ The v1 support contract is the required column below, on supported and maintaine
 | External HTTP/HTTPS fetch, WebSocket | Optional | Remote CORS, certificates, CSP, network and browser restrictions apply; no native proxy or CORS bypass |
 | IndexedDB, classic Worker, module Worker | Optional | Use feature detection and handle runtime errors/quotas |
 | WebGL | Optional | Depends on browser, GPU, driver and session |
-| Bridge calls inside Workers/iframes | Not supplied | Send Worker messages to the top-level page and call `reaper` there |
+| Bridge calls in Workers and frames | The bridge is installed in the top-level page | Workers can send messages to the page. A same-origin app frame can use `parent.reaper` |
 
 No special support is added for Service Worker, PWA, push, geolocation, camera, microphone, WebRTC, payment, Bluetooth or USB. An engine may expose some constructors; that is not a ReaWebAPI support promise. Node.js/npm/Electron APIs are not part of the runtime.
 

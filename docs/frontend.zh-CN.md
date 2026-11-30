@@ -78,7 +78,7 @@ render(config, track);
 | 外部 HTTP/HTTPS fetch、WebSocket | 可选 | 受对端 CORS、证书、CSP、网络和浏览器策略限制，不提供代理或 CORS 绕过 |
 | IndexedDB、普通 Worker、Module Worker | 可选 | 检测能力，处理配额及运行错误 |
 | WebGL | 可选 | 取决于浏览器、GPU、驱动与桌面环境 |
-| Worker/iframe 内 REAPER 桥接 | 不提供 | Worker 通过消息通知顶层页面调用 `reaper` |
+| Worker 与嵌入页调用桥接 | 桥接安装在顶层页面 | Worker 可向页面发送消息。同源应用子页可使用 `parent.reaper` |
 
 不专门支持 Service Worker、PWA、Push、定位、摄像头、麦克风、WebRTC、支付、Bluetooth、USB。WebView 暴露某些构造器不等于 ReaWebAPI 承诺支持。运行时不包含 Node.js/npm/Electron API。
 
