@@ -214,6 +214,7 @@ struct Slot {
   double real = 0;
   float single = 0;
   signed char byte_value = 0;
+  bool omitted_output = false;
   std::string property_type;
   int number = 0;
   unsigned int bits = 0;
@@ -593,6 +594,12 @@ MIDI_event_t* midi_event(const Json& v,Slot& slot) {
 
 template<class T> T decode(NativeTask& task, const Json& args, const Json& p, size_t i, Slot& slot) {
   const Json& v = args[i];
+  if constexpr (std::is_pointer_v<T>) {
+    if (p.value("omitOutput", false) && v.is_object() && v.size()==1 && v.value("omit",Json())==true) {
+      slot.omitted_output = true;
+      return nullptr;
+    }
+  }
   if (p.contains("constant") && p.at("constant") != v) invalid("Unsupported SDK mode");
   if (p.contains("values") && std::find(p["values"].begin(), p["values"].end(), v) == p["values"].end())
     invalid("Unsupported SDK parameter value");
@@ -613,6 +620,7 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
     }
   }
   if constexpr (std::is_same_v<T, ReaProject*>) {
+    if (v.is_null() && p.value("nullable",false)) return static_cast<ReaProject*>(task.project);
     if (task.api=="SelectProjectInstance" && v.is_object() && v.size()==1 && v.contains("projectIndex")) {
       auto enumerate=reinterpret_cast<decltype(sdk_EnumProjects)>(task.host.native_function("EnumProjects"));
       auto project=enumerate(integer(v["projectIndex"],0,INT32_MAX),nullptr,0);
@@ -1077,6 +1085,7 @@ Json outputs(NativeTask& task, const Json& params, const Json& args, Slot* slots
     auto& slot = slots[i];
     if (p.value("encoding","")=="sdk-string" && args.back()==true) continue;
     auto& v = out[p.at("name").get_ref<const std::string&>()];
+    if (slot.omitted_output) continue;
     if (p.value("encoding","")=="sdk-string") {
       if (result==true) v=utf8(slot.registered_text,std::min(std::max(0,slot.registered_size),262144));
       continue;

@@ -27,16 +27,15 @@ def connect(info, origin='http://127.0.0.1:9000'):
     return sock
 
 
-def exact(sock, length, timeout=None):
+def exact(sock, length, deadline=None):
     output = bytearray(length)
     view = memoryview(output)
     received = 0
-    if timeout is not None:
+    if deadline is not None:
         previous_timeout = sock.gettimeout()
-        deadline = time.monotonic() + timeout
     try:
         while received < length:
-            if timeout is not None:
+            if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
@@ -47,30 +46,30 @@ def exact(sock, length, timeout=None):
     except TimeoutError as error:
         raise TimeoutError(f'Read timed out after {received}/{length} bytes') from error
     finally:
-        if timeout is not None:
+        if deadline is not None:
             sock.settimeout(previous_timeout)
     return output
 
 
 def receive(sock):
-    header = exact(sock, 2)
+    shared = first.get('sharedVideo') and sock is a
+    # Use one bounded window for the entire large frame, including publication and the header.
+    deadline = time.monotonic() + 15 if first['maxBytes'] >= 16 * 1024 * 1024 and not shared else None
+    header = exact(sock, 2, deadline)
     length = header[1] & 127
     if length == 126:
-        length = struct.unpack('!H', exact(sock, 2))[0]
+        length = struct.unpack('!H', exact(sock, 2, deadline))[0]
     elif length == 127:
-        length = struct.unpack('!Q', exact(sock, 8))[0]
+        length = struct.unpack('!Q', exact(sock, 8, deadline))[0]
     if header[0] & 15 == 8:
         assert length <= 125
-        data = exact(sock, length)
+        data = exact(sock, length, deadline)
         assert data[2:] == b'STREAM_CLOSED'
         return None
-    shared = first.get('sharedVideo') and sock is a
     header_size = 80 if stream_version == 2 else 56 if stream_version == 3 else 40
     if stream_version != 3:
         assert length == header_size + (4 if shared else first['maxBytes'])
-    # Allow a bounded transfer window for large video frames on slower runners.
-    timeout = 15 if video and length > 16 * 1024 * 1024 else None
-    data = exact(sock, length, timeout)
+    data = exact(sock, length, deadline)
     assert data[:4] == b'RWS'+bytes([stream_version])
     sequence = struct.unpack_from('<Q', data, 8)[0]
     assert data[5] == int(video and sequence % 3 == 1) | (2 if shared else 0), 'Video discontinuity flag leaked or was lost'
@@ -136,6 +135,8 @@ try:
             seq_b = first_sequence + 2
         process.stdin.write('close\n'); process.stdin.flush()
     elif jitter:
+        if sys.argv[2] in ('frame-max', 'video-4k'):
+            assert seq_a == seq_b == 1, (seq_a, seq_b)
         def publish(sequence):
             ack(b)
             process.stdin.write(str(sequence)+'\n'); process.stdin.flush()

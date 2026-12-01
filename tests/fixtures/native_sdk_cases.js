@@ -86,6 +86,74 @@ async function primary() {
   const item=await native('GetTrackMediaItem',track,0);
   const take=await native('GetActiveTake',item);
   check(track && target && item && take,'seeded project objects');
+  if(selected.has('sdk-optional-output-pointers')) {
+    await probe('sdk-optional-output-pointers',[
+      'CountTracks','EnumProjExtState','EnumThemeColors','GetItemFromPoint','GetTakeMarker',
+      'GetTrackFromPoint','MIDI_GetGrid','MIDI_GetTextSysexEvt','ThemeLayout_GetParameter',
+      'TimeMap2_timeToBeats','TimeMap_QNToMeasures'],
+      'Checks actual values with optional outputs present and omitted on the same REAPER state.',async sdk=>{
+        if(!settings.surface) blocked('The native optional-output C++ observer is required.');
+        const omit={omit:true};
+        const clockReference=(await observerValue('probe-optional-time-map',until)).trim().split(/\s+/).map(Number);
+        check(clockReference.length===6 && clockReference.every(Number.isFinite),'native time-map reference');
+        const queries=[
+          ['EnumThemeColors',[0],['typeOutOptional','nameOutOptional']],
+          ['GetItemFromPoint',[-30000,-30000,false],['takeOutOptional']],
+          ['GetTrackFromPoint',[-30000,-30000],['infoOutOptional']],
+          ['MIDI_GetGrid',[take],['swingOutOptional','noteLenOutOptional']],
+          ['ThemeLayout_GetParameter',[0],['descOutOptional','valueOutOptional','defValueOutOptional','minValueOutOptional','maxValueOutOptional']],
+          ['TimeMap2_timeToBeats',[0,.75],['measuresOutOptional','cmlOutOptional','fullbeatsOutOptional','cdenomOutOptional']],
+          ['TimeMap_QNToMeasures',[0,1.25],['qnMeasureStartOutOptional','qnMeasureEndOutOptional']],
+        ];
+        const projectCount=await sdk('CountTracks',null);
+        same(projectCount,await native('CountTracks',0),'optional current project');
+        check(projectCount>0,'seeded project count');
+        const values={CountTracks:projectCount};
+        for(const [name,args,keys] of queries) {
+          const full=await sdk(name,...args,...keys.map(()=>null));
+          const none=await sdk(name,...args,...keys.map(()=>omit));
+          const clockOffset=name==='TimeMap2_timeToBeats'?0:name==='TimeMap_QNToMeasures'?3:-1;
+          if(clockOffset>=0) same([full.returnValue,none.returnValue],clockReference.slice(clockOffset,clockOffset+2),name+' native SDK returns');
+          else if(typeof full.returnValue==='number' && !Number.isInteger(full.returnValue))
+            near(none.returnValue,full.returnValue,name+' return value without optional outputs');
+          else same(none.returnValue,full.returnValue,name+' return value without optional outputs');
+          same(keys.map(key=>none.out[key]),keys.map(()=>null),name+' omitted output values');
+          const partial=await sdk(name,...args,...keys.map((_,index)=>index%2?omit:null));
+          if(clockOffset>=0) same(partial.returnValue,clockReference[clockOffset+2],name+' mixed native SDK return');
+          for(const [index,key] of keys.entries()) {
+            const expected=index%2?null:full.out[key];
+            if(typeof expected==='number' && !Number.isInteger(expected)) near(partial.out[key],expected,name+' '+key);
+            else same(partial.out[key],expected,name+' '+key);
+          }
+          values[name]=full.returnValue;
+        }
+        const namespace='NativeSdkOptionalAudit';
+        try {
+          check(await native('SetProjExtState',0,namespace,'key','value')>0,'test project state');
+          const key=await sdk('EnumProjExtState',0,namespace,0,null,64,null,0);
+          const value=await sdk('EnumProjExtState',0,namespace,0,null,0,null,64);
+          const neither=await sdk('EnumProjExtState',0,namespace,0,null,0,null,0);
+          same([key,value,neither].map(r=>[r.returnValue,r.out.keyOutOptional,r.out.valOutOptional]),
+            [[true,'KEY',null],[true,null,'value'],[true,null,null]],'optional key/value buffers');
+          values.EnumProjExtState={key:key.out.keyOutOptional,value:value.out.valOutOptional};
+        } finally { await native('SetProjExtState',0,namespace,'',''); }
+        const marker=await native('SetTakeMarker',take,-1,'audit marker',.25,0x10000ff);
+        check(marker>=0,'test take marker');
+        try {
+          const read=await sdk('GetTakeMarker',take,marker,null,64,omit);
+          same([read.returnValue,read.out.nameOut,read.out.colorOutOptional],[.25,'audit marker',null],'omit take marker color');
+          values.GetTakeMarker=read.returnValue;
+        } finally { await native('DeleteTakeMarker',take,marker); }
+        const midi=[97,117,100,105,116];
+        check(await native('MIDI_InsertTextSysexEvt',take,false,false,192,1,midi,midi.length),'test MIDI text event');
+        const event=await sdk('MIDI_GetTextSysexEvt',take,0,omit,omit,null,null,null,64);
+        same([event.returnValue,event.out.selectedOutOptional,event.out.mutedOutOptional,event.out.typeOutOptional,event.out.msgOptional],
+          [true,null,null,1,midi],'optional MIDI scalar outputs');
+        values.MIDI_GetTextSysexEvt=event.out.msgOptional;
+        return values;
+      });
+    return;
+  }
   const setupPool=async items=>{
     const pool=String((await native('genGuid',null)).out.g);
     for(const item of items) {

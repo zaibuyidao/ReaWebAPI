@@ -25,6 +25,8 @@
 
 SDK 注册表从官方头文件生成，按宿主导出和语义约束决定能否调用。`exclusionCode` 和 `exclusionDetail` 给出静态排除依据。`writeWhen` 表示切换到写模式的布尔参数索引，从 0 起算。
 
+`describe()` 中标记 `omitOutput` 的参数可传 `{omit: true}`，向 SDK 转发空指针，该字段返回 `null`。单独传 `null` 仍会分配输出位置。对 `EnumProjExtState` 等接口的可选文本缓冲区，使用 `null` 和容量 `0` 省略输出。`CountTracks(null)` 也可读取当前工程的轨道数。
+
 `PeakBuild_Create` 和 `PeakBuild_CreateEx` 成功后接管未共享且空闲的 PCM 源，原句柄随即失效。传入 `null` 可通过 `method(builder, 'ProcessSamples', planes, frames, channels, offset, stride)` 写入分离声道采样。构建完成后先释放 builder 以落盘，再打开读取器。两个构建器与 `PeakGet_Create` 接受最高 64 声道、768 kHz。
 
 `CalculateNormalization` 接受有限的 dBFS 或 LUFS 目标值。`AdvancePlaybackPosition` 的 `max_spls` 接受正的 SDK `int`，更新后的块长度从 `out.max_spls` 读取。

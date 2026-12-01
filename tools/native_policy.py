@@ -625,6 +625,13 @@ def classify(e):
     for p in args:
         if p["type"] in OBJECTS and p["name"].endswith("InOptional"):
             p["nullable"] = True
+        if p["type"] == "ReaProject*" and p["name"] == "projOptional":
+            p["nullable"] = True
+        if p["direction"] == "out" and p["name"].endswith("OutOptional"):
+            if p["type"] == "char*" and p.get("capacity"):
+                p["nullable"] = True
+            elif p["type"] in {"int*", "bool*", "double*", "const char**", "MediaItem_Take**"}:
+                p["omitOutput"] = True
     if name == "MIDI_SetAllEvts":
         args[1]["encoding"] = "bytes-or-document-buffer"
         e["constraint"] = "Accepts a validated packed MIDI byte array (up to 64 KiB) or a complete record prefix in a document buffer (up to 1 MiB)."

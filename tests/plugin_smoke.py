@@ -423,16 +423,33 @@ entry.restype = C.c_int
 info = Info(0x20E, owner_window, register, get_func)
 assert entry(None, C.byref(info)) == 1
 try:
-    assert len(registrations) == 88 + (sys.platform in ('darwin', 'win32')), list(registrations)
-    assert all(prefix + b'ReaWeb_GrantNative' in registrations for prefix in (b'API_', b'APIdef_', b'APIvararg_'))
-    assert (b'accelerator' in registrations) == (sys.platform in ('darwin', 'win32'))
-    assert b'prefpage' in registrations
+    expected_registrations = {b'prefpage', b'hwnd_info', b'projectconfig', b'hookcommand', b'csurf_inst', b'timer'}
+    if sys.platform in ('darwin', 'win32'):
+        expected_registrations.add(b'accelerator')
+    native_only = b'''
+        RegisterService SetServiceInput SetServiceShutdown UnregisterService CompleteServiceCall EmitServiceEvent
+        CreateFrameStream PublishFrame CreateAudioStream PublishAudio CreateSpectrumStream PublishSpectrum
+        CreateMeterStream PublishMeter CreateWaveformStream PublishWaveform CreateBinaryStream PublishBinary
+        CreateMIDIStream PublishMIDI CloseStream CreateTimer CancelTimer
+        DeclareSinkTrackHint DeclareSourceItemContext DeclareSourceSlices DeclareSourceMidiPreview
+        SetManagedMidiEndpoint SetManagedMidiEndpointBatch ReplaceManagedMidiEndpointBatch
+        ApplyManagedMidiEndpointTopology PrepareManagedMidiEndpointTopology ConfirmManagedMidiEndpointTopology
+        FinishManagedMidiEndpointTopology SetManagedMidiEndpointInstance PrepareManagedMidiEndpointTopologyForInstance
+        ReplaceManagedMidiEndpointBatchForInstance ApplyManagedMidiEndpointTopologyForInstance
+    '''.split()
+    reascript = b'''
+        Open Close OpenEx GrantNative SetShortcutRouting SetMouseMode SetMouseRegions Show IsOpen DevTools
+        GetLastError SetDocked IsDocked IsReady Focus GetDiagnostics Send Receive SetFrame OpenDev
+    '''.split()
+    expected_registrations.update(b'API_ReaWeb_' + name for name in native_only)
+    expected_registrations.update(prefix + name
+                                  for prefix in (b'API_ReaWeb_', b'APIvararg_ReaWeb_', b'APIdef_ReaWeb_')
+                                  for name in reascript)
+    actual_registrations = set(registrations)
+    assert actual_registrations == expected_registrations, (
+        f'Missing registrations: {sorted(expected_registrations - actual_registrations)}. '
+        f'Unexpected registrations: {sorted(actual_registrations - expected_registrations)}.')
     assert C.string_at(registrations[b'APIdef_ReaWeb_SetShortcutRouting']) == b'bool'
-    assert b'APIvararg_ReaWeb_SetShortcutRouting' in registrations
-    for name in (b'ReaWeb_RegisterService', b'ReaWeb_UnregisterService', b'ReaWeb_CompleteServiceCall', b'ReaWeb_EmitServiceEvent'):
-        assert b'API_' + name in registrations
-        assert b'APIvararg_' + name not in registrations
-    assert b'csurf_inst' in registrations
     native_open = C.CFUNCTYPE(C.c_int, C.c_char_p, C.c_char_p, C.c_char_p, C.POINTER(C.c_bool))(registrations[b'API_ReaWeb_Open'])
     definition = registrations[b'APIdef_ReaWeb_Open']
     assert C.string_at(definition) == b'int'
@@ -442,9 +459,6 @@ try:
     def open_window(path, instance_key=None, name=None, multiple=None):
         flag = C.c_bool(multiple) if multiple is not None else None
         return native_open(path, instance_key, name, C.byref(flag) if flag is not None else None)
-    for prefix in (b'API_', b'APIvararg_', b'APIdef_'):
-        assert prefix + b'ReaWeb_Open' in registrations
-        assert prefix + b'ReaWebOpen' not in registrations
     is_open = C.CFUNCTYPE(C.c_bool, C.c_int)(registrations[b'API_ReaWeb_IsOpen'])
     close_window = C.CFUNCTYPE(C.c_bool, C.c_int)(registrations[b'API_ReaWeb_Close'])
     get_error = C.CFUNCTYPE(C.c_char_p)(registrations[b'API_ReaWeb_GetLastError'])

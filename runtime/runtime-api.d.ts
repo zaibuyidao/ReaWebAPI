@@ -349,7 +349,7 @@ interface ReaWebNativeDescription {
   exclusionDetail?: string;
   signature?: string;
   returnType?: string;
-  parameters?: { name: string; type: string; direction: 'in' | 'out' | 'inout'; capacity?: string; fixedCapacity?: number; bounds?: [number, number]; values?: (string | number)[]; encoding?: string; constant?: boolean; nullOnly?: boolean }[];
+  parameters?: { name: string; type: string; direction: 'in' | 'out' | 'inout'; capacity?: string; fixedCapacity?: number; bounds?: [number, number]; values?: (string | number)[]; encoding?: string; constant?: boolean; nullOnly?: boolean; nullable?: boolean; omitOutput?: boolean }[];
   write?: boolean;
   writeWhen?: number;
   ranges?: Record<string, [number, number]>;

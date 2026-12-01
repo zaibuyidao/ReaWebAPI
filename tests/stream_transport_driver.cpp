@@ -55,9 +55,9 @@ int main(int argc,char** argv) {
     std::fill(pixels.begin(), pixels.end(), static_cast<unsigned char>(sequence));
     const StreamBuffer::Timing timing{99,9007199254740992ULL+sequence,17,0.5,1,true};
     const auto status = hub.publish(REAWEB_FRAME, handle, pixels.data(), static_cast<uint32_t>(pixels.size()), sequence, sequence / 60.0,timing_packets?&timing:nullptr,video && sequence % 3 == 1,nullptr,dynamic_video?&layout:nullptr);
-    // A descheduled producer can catch up while transport owns a buffer slot.
-    if (status != REAWEB_OK && status != REAWEB_BUFFER_FULL) {
-      std::cerr << "Frame publication failed: " << status << std::endl;
+    // Jitter mode publishes on demand and must deliver each requested frame.
+    if (status != REAWEB_OK && (jitter || status != REAWEB_BUFFER_FULL)) {
+      std::cerr << "Frame " << sequence << " publication failed: " << status << std::endl;
       return false;
     }
     return true;

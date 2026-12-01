@@ -21,6 +21,8 @@ Use the official SDK function names and argument order inside `run()`. Use `()` 
 
 The SDK registry is generated from the official headers. Static exclusions have an `exclusionCode` and `exclusionDetail`. Where present, `writeWhen` identifies the zero-based boolean argument that selects write mode.
 
+For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` passes a C++ null pointer and returns `null` for that field. Passing `null` alone still allocates an output slot. To omit an optional text buffer such as either `EnumProjExtState` output, pass `null` with capacity `0`. `CountTracks(null)` also selects the current project.
+
 The host UI grant opens native REAPER dialogs. Pass initial text and byte capacity to `GetUserInputs` and read `out.retvals_csv`. The action grant can dispatch installed scripts and custom actions. Project file I/O can import media, save projects and replace serialized object state. A project switch invalidates the active request. Authorized synchronous interactions charge up to 1 ms of host time to the execution budget and check cancellation on return. Release document-owned resources with `reaper.native.release(handle)` or `release(handle)` inside `run()`.
 
 Native callbacks run in C++. Audio hooks expose block statistics, local OSC callbacks collect bounded packets, and screenset callbacks save and restore bytes. Use `reaper.native.read(handle)` or `read(handle)` inside `run()` for these registrations and preview state. Preview playback pins its source until the host confirms a stop.

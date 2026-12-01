@@ -436,6 +436,14 @@ int main(int argc,char** argv) {
   }
   Host host;
   host.native_function = [](const char* name) -> void* {
+    if (std::string_view(name)=="TimeMap2_timeToBeats")
+      return reinterpret_cast<void*>(+[](ReaProject*,double time,int* measure,int* cml,double* beats,int* denom) {
+        if (measure) *measure=2;
+        if (cml) *cml=4;
+        if (beats) *beats=time*2;
+        if (denom) *denom=4;
+        return static_cast<double>((!measure)+2*(!cml)+4*(!beats)+8*(!denom));
+      });
     if (std::string(name)=="GetAppVersion") return reinterpret_cast<void*>(+[](){return legacy_timestamp ? "7.86/x64" : "7.87/x64";});
     if (std::string(name)=="Undo_OnStateChangeEx2") return reinterpret_cast<void*>(undo_notice);
     if (std::string(name)=="Undo_GetEntryTime") {
@@ -510,6 +518,10 @@ int main(int argc,char** argv) {
     check(task.describe("GetTrack")["reason"] == "HOST_UNAVAILABLE");
     check(task.describe("Main_OnCommand")["reason"] == "PERMISSION_DENIED");
     check(run("return CountTracks(0);") == 3 && task.calls == 1 && task.init_ms == 0);
+    check(run("return CountTracks(null)") == 3 && task.calls == 1 && task.init_ms == 0);
+    auto omitted=run("const skip={omit:true}; return TimeMap2_timeToBeats(0,0.75,null,skip,null,skip)");
+    check(omitted.at("returnValue")==10 && omitted.at("out")==Json{{"measuresOutOptional",2},
+      {"cmlOutOptional",nullptr},{"fullbeatsOutOptional",1.5},{"cdenomOutOptional",nullptr}});
     check(run("return CountTracks(-0.0);") == 3 && task.calls == 1 && task.init_ms == 0);
     task.calls = 0;
     check(native_run(task, "return CountTracks(input);", 0) == 3 && task.calls == 1 && task.init_ms == 0);
