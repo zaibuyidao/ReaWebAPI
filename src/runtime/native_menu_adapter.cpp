@@ -13,10 +13,12 @@
 
 namespace reaweb {
 Json native_menu_snapshot(NativeTask& task, const Json& handle) {
-  const auto menu=static_cast<HMENU>(task.resolve(handle,"HMENU"));
+  const auto menu=task.resolve(handle,"HMENU");
+  if (!task.host.popup_item_count || !task.host.popup_item)
+    throw Error("HOST_UNAVAILABLE","Popup menu inspection is unavailable");
   size_t remaining=1024;
-  const auto snapshot=[&](auto&& self,HMENU current,int depth) -> Json {
-    const int count=GetMenuItemCount(current);
+  const auto snapshot=[&](auto&& self,void* current,int depth) -> Json {
+    const int count=task.host.popup_item_count(current);
     if (count<0) throw Error("INVALID_HANDLE","Menu is no longer available");
     if (depth>16 || static_cast<size_t>(count)>remaining)
       throw Error("NATIVE_RESULT","Menu snapshot exceeds the supported size");
@@ -24,13 +26,12 @@ Json native_menu_snapshot(NativeTask& task, const Json& handle) {
     auto items=Json::array();
     for (int index=0;index<count;++index) {
       task.check();
-      MENUITEMINFO item{};
-      item.cbSize=sizeof(item);
-      item.fMask=MIIM_ID | MIIM_SUBMENU;
-      if (!GetMenuItemInfo(current,index,TRUE,&item))
+      unsigned int command=0;
+      void* submenu=nullptr;
+      if (!task.host.popup_item(current,index,command,submenu))
         throw Error("NATIVE_RESULT","Could not read a menu item");
-      if (item.hSubMenu) items.push_back(Json{{"children",self(self,item.hSubMenu,depth+1)}});
-      else items.push_back(Json{{"command",item.wID}});
+      if (submenu) items.push_back(Json{{"children",self(self,submenu,depth+1)}});
+      else items.push_back(Json{{"command",command}});
     }
     return items;
   };

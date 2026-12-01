@@ -332,6 +332,16 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     host.native_function = rec->GetFunc;
     host.create_popup=[]() -> void* { return CreatePopupMenu(); };
     host.destroy_popup=[](void* menu) { DestroyMenu(static_cast<HMENU>(menu)); };
+    host.popup_item_count=[](void* menu) { return GetMenuItemCount(static_cast<HMENU>(menu)); };
+    host.popup_item=[](void* menu, int index, unsigned int& command, void*& submenu) {
+      MENUITEMINFO item{};
+      item.cbSize=sizeof(item);
+      item.fMask=MIIM_ID | MIIM_SUBMENU;
+      if (!GetMenuItemInfo(static_cast<HMENU>(menu),index,TRUE,&item)) return false;
+      command=item.wID;
+      submenu=item.hSubMenu;
+      return true;
+    };
     host.own_encoder_dialog = [](void* ptr,std::function<Json()>& read,std::function<void()>& close) {
       auto window=static_cast<HWND>(ptr);
       auto token=std::make_shared<char>(0);

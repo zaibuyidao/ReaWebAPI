@@ -99,6 +99,27 @@ async function primary() {
   const item=await native('GetTrackMediaItem',track,0);
   const take=await native('GetActiveTake',item);
   check(track && target && item && take,'seeded project objects');
+  if(selected.has('owned-menu-snapshot')) {
+    await probe('owned-menu-snapshot',['DuplicateCustomizableMenu'],
+      'Reads a real REAPER stock menu copy through the host adapter and verifies release.',async sdk=>{
+        const source=await native('GetContextMenu',0);
+        check(source,'stock REAPER context menu');
+        const copy=await sdk('DuplicateCustomizableMenu',source,null);
+        const menu=copy.out.destmenu;
+        check(copy.returnValue && menu,'owned copy of the stock context menu');
+        let tree;
+        try {
+          tree=await reaper.native.read(menu);
+          const entries=items=>items.flatMap(item=>Array.isArray(item.children) ? entries(item.children) : [item.command]);
+          const commands=entries(tree);
+          check(commands.some(id=>Number.isInteger(id) && id>0),'stock menu contains a native command');
+          same(await reaper.native.read(menu),tree,'owned menu traversal is consistent');
+        } finally { await reaper.native.release(menu); }
+        same(await reaper.native.read(menu).then(()=>null,error=>error.code),'INVALID_HANDLE','released menu is unreadable');
+        return {items:tree.length,released:true};
+      });
+    if(!selected.size) return;
+  }
   if ([...selected].some(name => name.startsWith('windows-audit-'))) {
     const reference = settings.surface ? operation => observerValue(operation,until) : null;
     await windowsAuditCases({track,target,item,take}, {probe,native,check,near,same,until,blocked,audioTake,reference,

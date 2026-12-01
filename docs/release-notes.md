@@ -9,3 +9,4 @@
 - Expand source fractions and playback rates for media section rendering. Accept managed PCM input in both peak calculators.
 - Fix short output buffers for authorized path resolution and empty-buffer reads of legacy project state APIs.
 - Complete authorized project loads and switches before invalidating prior project handles. Validate linked subproject handles against their current source.
+- Fix macOS and Linux regression-test linking for owned menu snapshots by routing menu inspection through the host adapter.

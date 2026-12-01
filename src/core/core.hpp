@@ -33,6 +33,8 @@ struct Host {
   std::function<void(void*,std::function<Json()>&,std::function<void()>&)> own_encoder_dialog;
   std::function<void*()> create_popup;
   std::function<void(void*)> destroy_popup;
+  std::function<int(void*)> popup_item_count;
+  std::function<bool(void*, int, unsigned int&, void*&)> popup_item;
   std::function<void*()> current_project;
   std::function<int(void*)> count_selected_tracks;
   std::function<void*(void*, int)> get_selected_track;
