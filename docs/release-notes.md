@@ -2,46 +2,10 @@
 
 ## Release Notes
 
-- Support atomic Bank/Program separation for groups and explicitly matched chords with configurable tick budgets. At one tick, move ordered same-channel groups and explicitly restore the terminal state. A single write can replace the terminal group in place or move it while retaining its original state for unmoved notes. Support segmented PCM scans with revision checks or file snapshots. On Windows, snapshots support FLAC, MP3, Ogg Vorbis and WavPack and an opt-in 1 GiB ceiling, with background copying and cleanup. Reclaim completed native audition lists in the background and verify receiver identity for MIDI registration and reconnection.
-- Share original PCM decoder reads between controller lanes when fitting editable MIDI curves, including whole-block prefixes of compatible cached windows. Reuse isolated decoder states and matching controller traces. Retire peak scan decoders when their source or destination is released.
-- Add a REAPER SDK bridge with full Native access by default for local Web windows and JSFX WebUI. `reaper.native.run()` accepts a JavaScript function body using SDK function names directly. Equivalent single calls bypass QuickJS. The registry contains 879 SDK declarations.
-- Support same-app iframe and object embeds in local Web and JSFX WebUI. Same-origin child pages can use the parent bridge.
-- Update the bundled SDK headers to REAPER 7.86.
-- Account for synchronous joystick enumeration so a device discovered by REAPER can return without a script timeout.
-- Handle the REAPER 7.86 native undo timestamp and marker property setter return types.
-- Accept WDL blit flags, REAPER mouse modifier reset and flag modes, marker lookup by index, and boolean marker properties. Account separately for synchronous host work when recording Undo, changing transport or solo state, copying FX, and opening or docking native windows.
-- Fix PCM source ownership when releasing a native peak builder and support feeding sample planes to a builder created without a source.
-- Account for host time when instantiating ReaEQ, opening the Crossfade Editor or action selector, activating a docked window, or starting and stopping audio and MIDI devices. Use the same entry-local Docker identifier for preference reads and writes. Accept either a track or an item in MarkTrackItemsDirty.
-- Complete an authorized project switch normally and invalidate previous project handles before subsequent SDK requests.
-- Expand SDK type adapters for DSP interfaces, PCM sinks, themed backgrounds, keyboard accelerators and host configuration. Add preview offsets and routing, owned-window Docker operations, and named action-section menus. Return the SDK sentinel for an out-of-range joystick POV index.
-- Apply the shared Native payload limits to process commands, script paths and process results.
-- Support stable `__mergesort` ordering by typed fields or a synchronous JavaScript comparator, with up to 256 KiB of managed record data. Document buffers hold up to 1 MiB and support ranged access, packed MIDI replacement and PCM or peak output.
-- Support PCM sink completion with optional metadata, MIDI quantization settings and synchronous track hints on encoders that implement the corresponding operations.
-- Reopen encoder dialogs with configurations read from the host. Raise the PCM sink format limits to 64 channels and 768 kHz.
-- Add rectangular LICE pixel access and managed glyph alpha masks. Expand drawing and blit coordinates to 1024 pixels, and expand peak cache formats, normalization targets and playback block sizes.
-- Add managed DSP blocks, paged MIDI events and synchronized preview updates. Preview borrowed WAVE, AIFF, FLAC, MP3 and Ogg Vorbis sources through independent copies. Support integer, float and extensible WAV snapshots.
-- Add dual managed peak extras for spectral peaks, raw loudness, multichannel spectrograms and MIDI display text. Support empty slots and fractional peak rates. Add item context, editor description, lapping and optional `NOAUDIO` queries, plus MIDI lyric and tempo-override writes.
-- Copy PNG and JPEG source bitmaps into document-owned handles. Add suggested source labels, notation key maps, transposition and clef queries, and metadata save-as.
-- Support querying and closing PCM source editors, attaching, moving, replacing and clearing secondary MIDI take sources in the current project, setting MIDI editor grid and swing, and reading and writing MIDI channel filters. Windows can move a secondary source to an open inactive editor.
-- Add scoped audition for native sources that declare synchronous copying or acknowledged asynchronous retention of MIDI event lists.
-- Add managed file-backed MIDI attachment with temporary take cleanup on release, document close, project switch and confirmed Save or Save As.
-- Activate a verified open MIDI editor on Windows without moving the pointer. Attach in-memory MIDI to an open editor and include it in managed save cleanup.
-- Copy or move WAVE, AIFF, FLAC, MP3 and Ogg Vorbis media, including single SECTION sources. Retry removal of retained originals. Windows moves can opt in to releasing REAPER's cached file handles.
-- Query PCM slice offsets, export MIDI sources, read raw MIDI by channel, and append events, resize sources or remove short MIDI notes.
-- Add MIDI overdub, replacement, configurable quantization and append with optional default CC curves. Support explicit shared-pool edits, including quantized channel-targeted replacement and all or trailing-only short-note deletion.
-- Add a block-relative MIDI quantization cutoff and staged multi-block MIDI replacement with managed note and controller state, seek, reset and one Undo entry. Support adjusted take timing, gradual tempo changes, pooled cycle writes and boundary retriggering. Overlapping writes can preserve note portions outside the winning interval and replace CC by channel and controller.
-- Pair notes spanning blocks within a source cycle before merging overlapping MIDI writes. Opt in to boundary restoration for square and exactly splittable linear CC segments, including complete square 14-bit CC pairs.
-- Sample crossing linear or Bézier CC segments with explicit value and timing tolerances. Interpolate complete 14-bit CC pairs across blocks, including one wrap between adjacent source cycles, and append uniquely paired held notes across the wrap.
-- Fit editable 7-bit and paired 14-bit Bézier curves across retained-anchor joins. Preserve fragmented CC ranges at fractional PPQ joins and subframe loop seams while keeping source notes intact. Compact ordered sparse CC writes across gaps and overlaps. Support subframe retriggering with editable CC and later-write precedence. Add ordered Bank Select, Program Change, RPN and NRPN writes.
-- Replace complete MIDI state groups in place, preserving per-event selection for explicit matches and supporting selected Bank/Program or RPN/NRPN groups at one tick with interleaved pressure or pitch bend, and preserve same-channel notes within matched Bank/Program groups. Write relative parameter steps with explicit selector restoration.
-- Configure the verification range for long editable CC fits, prepare them across host tasks, and commit them in one undoable write, including subframe note and CC writes. Draw and resample source peaks, with optional mirrored minima or extrema decoded from PCM. Scan longer audio ranges across host tasks with optional source data verification. Reuse prepared controller fits across tasks.
-- Follow nested CLAP FX across same-track reordering and release registered notes when a parent container is bypassed or taken offline.
-- Validate initial MIDI endpoint publications against live outputs and invalidate staged handoffs if the target first publishes or retires a receiver instance.
-- Update cooperative MIDI channels atomically, with optional preflight and voice-release receipts. Both staged and one-step updates validate target outputs and can bind to a verified receiver instance. REX tempo queues can wait for another batch or recover confirmed seeks and loop wraps within retained history.
-- Add transactional raw MIDI stream replacement, including shared sources, with exact readback and rollback verification.
-- Add explicit conversion from file-backed MIDI to an in-project source, with Undo and preservation of the original file.
-- Play and stop managed MIDI previews at a fixed BPM. Decode and release independent PCM slices from source instances that declare ownership transfer.
-- Follow live project tempo with `SetSliceTempo(0)`, including automatic ramp subdivision. Confirm short REX preview seeks when both host playback positions reach the target.
-- Retain one original MIDI Bank/Program group when the same pooled edit explicitly moves every competing group to later ticks.
-- Support synchronous item-context reads by native PCM source instances that declare the contract.
-- Render peak, waveform and mono MIDI bitmaps up to 1024 × 1024. Support signed SMPTE divisions and up to 2,400 BPM in MIDI file sinks. Expand section rendering to 0.0025×–128×.
+- Read nested commands from owned menu copies. Return typed spectral values after take-property writes and execute read-triggered spectral commands once per call.
+- Expand Native SDK parameter support for optional outputs, typed object properties, MIDI color indices, metronome skip beats and document-owned control surfaces.
+- Accept 1 MiB document buffers for MIDI event I/O and managed sorting. Support byte offsets for sorting data and scratch buffers.
+- Handle signed and reversed geometry in additional LICE operations. Add integer overflow checks to clipping and fixed-point blending.
+- Expand source fractions and playback rates for media section rendering. Accept managed PCM input in both peak calculators.
+- Fix short output buffers for authorized path resolution and empty-buffer reads of legacy project state APIs.
+- Complete authorized project loads and switches before invalidating prior project handles. Validate linked subproject handles against their current source.

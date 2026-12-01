@@ -1,5 +1,6 @@
 import settings from './settings.js';
 import { observerValue, projectSwitchCase, remainingCases } from './native_sdk_remaining.js';
+import { windowsAuditCases } from './native_sdk_windows_audit.js';
 
 const api = reaper.native;
 const cases=[];
@@ -19,6 +20,18 @@ const normalize=value=>Array.isArray(value) ? value.map(normalize) :
   value && typeof value==='object' ? (value.handle ? {handle:true} :
     Object.fromEntries(Object.entries(value).map(([key,item])=>[key,normalize(item)]))) : value;
 
+async function writeProgress(path,value) {
+  for(let retry=0;;++retry) {
+    try {
+      await reaper.fs.writeText(path,value,{overwrite:true});
+      return;
+    } catch(error) {
+      if(retry===7 || !error.message.includes('Cannot commit file')) throw error;
+      await delay(30);
+    }
+  }
+}
+
 async function probe(name, targets, signal, verify, modes=['call','run']) {
   if(settings.cases.length && !selected.has(name)) return;
   selected.delete(name);
@@ -26,8 +39,8 @@ async function probe(name, targets, signal, verify, modes=['call','run']) {
   if(requested) targets=targets.filter(apiName=>requested.includes(apiName));
   for(const mode of modes) {
     if(settings.mode && mode!==settings.mode) continue;
-    await reaper.fs.writeText('sdk-current.txt',name+' '+mode,{overwrite:true});
-    await reaper.fs.writeText('sdk-active.json',JSON.stringify({name,mode,targets,signal}),{overwrite:true});
+    await writeProgress('sdk-current.txt',name+' '+mode);
+    await writeProgress('sdk-active.json',JSON.stringify({name,mode,targets,signal}));
     const operations=[];
     const record=(apiName,args,result)=>{
       if(targets.includes(apiName)) operations.push({api:apiName,args:normalize(args),result:normalize(result)});
@@ -47,7 +60,7 @@ async function probe(name, targets, signal, verify, modes=['call','run']) {
         error:[error.code,error.details?.api,error.message].filter(Boolean).join(' '),
         context:error.details?.execution??null});
     }
-    await reaper.fs.writeText('sdk-progress.json',JSON.stringify(cases),{overwrite:true});
+    await writeProgress('sdk-progress.json',JSON.stringify(cases));
   }
 }
 
@@ -86,6 +99,13 @@ async function primary() {
   const item=await native('GetTrackMediaItem',track,0);
   const take=await native('GetActiveTake',item);
   check(track && target && item && take,'seeded project objects');
+  if ([...selected].some(name => name.startsWith('windows-audit-'))) {
+    const reference = settings.surface ? operation => observerValue(operation,until) : null;
+    await windowsAuditCases({track,target,item,take}, {probe,native,check,near,same,until,blocked,audioTake,reference,
+      directory:settings.directory, messageCases:settings.messageCases, inputDialogTitle:settings.inputDialogTitle,
+      menuPrefixes:settings.menuPrefixes, midiLoopback:settings.midiLoopback, resourceMethod});
+    if (!selected.size) return;
+  }
   if(selected.has('sdk-optional-output-pointers')) {
     await probe('sdk-optional-output-pointers',[
       'CountTracks','EnumProjExtState','EnumThemeColors','GetItemFromPoint','GetTakeMarker',
@@ -12752,7 +12772,7 @@ async function primary() {
         near(await native('GetMediaTrackInfo_Value',track,'D_VOL'),before,'volume read after Undo');
         return {after,restored:before,label};
       } finally { await native('SetMediaTrackInfo_Value',track,'D_VOL',before); }
-    },['run']);
+    });
 
   await probe('write-track-volume',['SetMediaTrackInfo_Value'],
     'Writes the official D_VOL property and independently reads the resulting track gain.',
@@ -13835,7 +13855,7 @@ async function mediaCases({track,target,take,stop}) {
         same(await method('ReadBytes',count*width,1),[103],'untouched tail');
         same(await method('WriteBytes',capacity,[1]).then(()=>null,e=>e.code),'INVALID_ARGUMENT','overflow rejected');
         if(limit) {
-          same(await sdk('__mergesort',base,count+1,width,sort,scratch).then(()=>null,e=>e.code),'INVALID_ARGUMENT','sort extent at limit');
+          same(await sdk('__mergesort',base,capacity/width+1,width,sort,scratch).then(()=>null,e=>e.code),'INVALID_ARGUMENT','sort extent at limit');
           same(await sdk('realloc_cmd_ptr',base,capacity,capacity+1).then(()=>null,e=>e.code),'INVALID_ARGUMENT','resize beyond limit');
         }
         return {capacity,bytesSorted:count*width,count,tail:103};

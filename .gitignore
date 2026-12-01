@@ -99,6 +99,7 @@ Thumbs.db
 !/tests/fixtures/native_bridge.js
 !/tests/fixtures/native_sdk_cases.js
 !/tests/fixtures/native_sdk_remaining.js
+!/tests/fixtures/native_sdk_windows_audit.js
 !/tests/fixtures/realtime_fx.js
 !/tests/fixtures/realtime_fx.lua
 node_modules/

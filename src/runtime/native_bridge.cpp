@@ -243,18 +243,19 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
   task.defer_midi_cleanup = [&](auto attachment) { midi_cleanup_.push_back(std::move(attachment)); };
   task.prepare_midi_save = [&] { release_midi_for_save(runtime,task.project,[&] { task.check(); }); };
   task.select_project = [&](void* target, const std::function<void()>& select) {
-    const bool switching = target != expected_project;
-    if (switching) {
+    if (!target || target != expected_project) {
       if (runtime.undo_owner_) throw Error("UNDO_BUSY", "Finish the managed Undo gesture before switching projects");
       handles->finish_edits();
       task.check();
     }
     select();
-    if (host.current_project() != target) throw Error("PROJECT_SWITCH_FAILED", "The host did not select the requested project");
-    if (switching) {
-      expected_project = target;
-      if (host.project_generation) expected_generation = host.project_generation();
-    }
+    auto current = host.current_project();
+    if (target && current != target) throw Error("PROJECT_SWITCH_FAILED", "The host did not select the requested project");
+    const auto generation = host.project_generation ? host.project_generation() : expected_generation;
+    const bool switched = current != expected_project || generation != expected_generation;
+    expected_project = current;
+    expected_generation = generation;
+    return switched;
   };
   task.own_window = [&]() -> void* { return session.jsfx ? nullptr : session.window->native_handle(); };
   task.dock_window = [&](bool docked, const std::function<void(void*)>& add, bool show) {

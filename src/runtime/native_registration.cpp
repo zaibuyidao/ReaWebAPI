@@ -57,6 +57,47 @@ void audio_block(bool post,int frames,double rate,audio_hook_register_t* hook) {
   slot->rate.store(static_cast<unsigned>(rate),std::memory_order_relaxed);
   slot->blocks.fetch_add(1,std::memory_order_relaxed);
 }
+
+class ControlSurfaceStats final : public IReaperControlSurface {
+public:
+  const char* GetTypeString() override { return "REAWEBNATIVESTATS"; }
+  const char* GetDescString() override { return "ReaWebAPI control surface statistics"; }
+  const char* GetConfigString() override { return ""; }
+
+  void SetAutoMode(int value) override { record(Automation,value); }
+  void SetPlayState(bool play,bool pause,bool rec) override { record(PlayState,int(play)|int(pause)<<1|int(rec)<<2); }
+  void SetRepeatState(bool value) override { record(Repeat,value); }
+  void SetSurfaceMute(MediaTrack*,bool value) override { record(Mute,value); }
+  void SetSurfacePan(MediaTrack*,double value) override { record(Pan,value); }
+  void SetSurfaceRecArm(MediaTrack*,bool value) override { record(RecArm,value); }
+  void SetSurfaceSelected(MediaTrack*,bool value) override { record(Selected,value); }
+  void SetSurfaceSolo(MediaTrack*,bool value) override { record(Solo,value); }
+  void SetSurfaceVolume(MediaTrack*,double value) override { record(Volume,value); }
+
+  Json read() const {
+    static constexpr const char* names[]={"automation","playstate","repeat","mute","pan","arm","selected","solo","volume"};
+    static_assert(std::size(names)==Count);
+    Json result=Json::object();
+    for (size_t i=0;i<Count;++i) {
+      const auto count=stats_[i].count.load(std::memory_order_acquire);
+      result[names[i]]={{"count",count},{"value",count ? Json(stats_[i].value.load(std::memory_order_relaxed)) : Json(nullptr)}};
+    }
+    return result;
+  }
+
+private:
+  enum Event { Automation, PlayState, Repeat, Mute, Pan, RecArm, Selected, Solo, Volume, Count };
+  struct Stat { std::atomic<unsigned> count{0}; std::atomic<double> value{0}; };
+  static_assert(std::atomic<double>::is_always_lock_free);
+  std::array<Stat,Count> stats_{};
+
+  void record(Event event,double value) noexcept {
+    auto& stat=stats_[event];
+    stat.value.store(value,std::memory_order_relaxed);
+    stat.count.fetch_add(1,std::memory_order_release);
+  }
+};
+
 struct OscQueue {
   struct Packet { std::array<unsigned char,1024> data; int size; };
   std::mutex mutex;
@@ -1893,8 +1934,33 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     return result;
   }
   if (api=="plugin_register") {
+    const auto registration=reinterpret_cast<decltype(sdk_plugin_register)>(address);
+    if (args[0]=="csurf_inst") {
+      if (args[1]!="stats") invalid("Expected the native control-surface statistics mode");
+      auto reg=create("control-surface");
+      auto surface=std::make_shared<ControlSurfaceStats>();
+      auto* instance=static_cast<IReaperControlSurface*>(surface.get());
+      reg->read=[surface]{return surface->read();};
+      reg->close=[surface,instance,registration,reg_ptr=reg.get()] {
+        if (reg_ptr->address) registration("-csurf_inst",instance);
+      };
+      auto token=publish(reg);
+      if (registration("csurf_inst",instance)) {
+        reg->address=instance;
+        return token;
+      }
+      entries.erase(token.at("handle").get_ref<const std::string&>());
+      return nullptr;
+    }
+    if (args[0]=="-csurf_inst") {
+      const auto entry=find(args[1],"control-surface");
+      const auto result=registration("-csurf_inst",entry->second->address);
+      entry->second->address=nullptr;
+      entries.erase(entry);
+      return result;
+    }
     const bool create_id=args[0]=="command_id";
-    if (!create_id && args[0]!="command_id_lookup") invalid("Expected command_id or command_id_lookup");
+    if (!create_id && args[0]!="command_id_lookup") invalid("Unsupported native registration type");
     auto name=local_name(args[1]);
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=name.npos) invalid("Expected an alphanumeric action name");
     if (create_id) {
@@ -1904,7 +1970,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       if (!reserved.count(name) && reserved.size()>=256) throw Error("HANDLE_LIMIT","Host action ID limit reached");
       reserved.insert(name);
     }
-    return reinterpret_cast<decltype(sdk_plugin_register)>(address)(create_id?"command_id":"command_id_lookup",name.data());
+    return registration(create_id?"command_id":"command_id_lookup",name.data());
   }
   if (api=="Audio_RegHardwareHook") {
     auto fn=reinterpret_cast<decltype(sdk_Audio_RegHardwareHook)>(address);

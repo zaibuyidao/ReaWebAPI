@@ -56,7 +56,7 @@ def answer(pid, title, cancel, *, body=None, button_id=None, filename=None):
             user.GetClassNameW(hwnd,kind,len(kind))
             if kind.value == "Button" and user.IsWindowVisible(hwnd) and user.IsWindowEnabled(hwnd):
                 buttons.append((user.GetDlgCtrlID(hwnd),hwnd))
-            elif filename is not None and kind.value == "Edit" and user.IsWindowVisible(hwnd):
+            elif filename is not None and kind.value == "Edit" and user.IsWindowVisible(hwnd) and user.IsWindowEnabled(hwnd):
                 edits.append((user.GetDlgCtrlID(hwnd),hwnd))
             return True
         user.EnumChildWindows(wintypes.HWND(hits[0]),button,0)

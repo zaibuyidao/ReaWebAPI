@@ -426,7 +426,9 @@ export async function projectSwitchCase({probe,native,check,same,until}) {
       const stillActive=await reaper.native.run('SelectProjectInstance(0); return GetTrack(0,0)');
       same(stillActive?.handle,stale.handle,'selecting the current project preserves the request');
     }
-    same(await sdk('SelectProjectInstance',{projectIndex:index}),null,'normal void completion');
+    const project=(await native('EnumProjects',index,null,0)).returnValue;
+    check(project?.handle,'SDK project handle from EnumProjects');
+    same(await sdk('SelectProjectInstance',project),null,'normal void completion from SDK handle');
     const mark=await until(()=>reaper.fs.readText('sdk-project-switch.txt').catch(()=>''),Boolean,'alternate project selected in REAPER');
     same(mark,other[2],'active project track');
     const trackName=async track=> (await native('GetTrackName',track,null,256)).out.bufOut;
@@ -549,7 +551,8 @@ async function lifecycleCases({track,target,item,stop}, {probe,native,check,near
       return {idleBlocks:stopped.blocks,runningBlocks:running.blocks,finalBlocks:final.blocks};
     } finally { if(!released) await native('PluginWantsAlwaysRunFx',-1); }
   });
-  await probe('reduce_open_files',['reduce_open_files'],'Forces actual PCM reads through REAPER, trims the idle file pool and verifies media can be read again.',async(sdk,mode)=>{
+  const reduceOpenFiles = (caseName,flags) => probe(caseName,['reduce_open_files'],
+    'Forces actual PCM reads through REAPER, trims the idle file pool and verifies media can be read again.',async(sdk,mode)=>{
     const bytes=await reaper.fs.readBinary('streamed.wav');
     const items=[];
     const sample=async clip=>{
@@ -579,14 +582,18 @@ async function lifecycleCases({track,target,item,stop}, {probe,native,check,near
         await sample(clip);
       }
       await delay(350);
-      const closed=await sdk('reduce_open_files',2);
+      const closed=flags===3
+        ? await until(()=>sdk('reduce_open_files',flags),count=>count>0,'incremental release of cached files')
+        : await sdk('reduce_open_files',flags);
       check(closed>0,'host reports closing cached files '+closed);
       await sample(await native('GetActiveTake',items[0]));
-      return {closed,force:true,reopened:true};
+      return {closed,flags,reopened:true};
     } finally {
       for(const mediaItem of items) await native('DeleteTrackMediaItem',target,mediaItem);
     }
   });
+  await reduceOpenFiles('reduce_open_files',2);
+  if (settings.cases.includes('reduce_open_files-incremental')) await reduceOpenFiles('reduce_open_files-incremental',3);
   if(settings.cases.includes('ClearPeakCache-generation')) await probe('ClearPeakCache-generation',['ClearPeakCache'],
     'Reads the host peak-cache invalidation generation across idle controls, bridge calls, and a native C++ call.',
     async sdk=>{

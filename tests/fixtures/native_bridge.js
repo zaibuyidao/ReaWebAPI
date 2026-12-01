@@ -462,7 +462,7 @@ async function verifyFixture() {
       report.sdk.unavailable.push(name);
     } else report.sdk.available++;
   }
-  if(fxContract || mediaContract) {
+  if(fxContract || mediaContract || projectContract) {
     report.verifiedScenarios={call:[],run:[]};
     report.readbacks=[];
     await api.direct('OnStopButton');
@@ -471,9 +471,15 @@ async function verifyFixture() {
       if(fxContract) {
         await verifyFXRouting(invoke,mode);
         report.verifiedScenarios[mode].push('trackAndTakeFXRouting');
-      } else {
+      } else if (mediaContract) {
         await verifyMediaObjects(invoke,mode,track);
         report.verifiedScenarios[mode].push('mediaObjectsSourcesAndAccessors');
+      } else {
+        const envelope=await api.direct('GetFXEnvelope',track,0,0,true);
+        await verifyBitmapOperations(invoke);
+        report.verifiedScenarios[mode].push('bitmapPixelsAndBlitFlags');
+        await verifyProjectModes(invoke,track,envelope);
+        report.verifiedScenarios[mode].push('projectMetadataGridMarkersRenderMatrixAndEnvelopes');
       }
     }
     await switchProject(track,project);
@@ -518,7 +524,7 @@ async function verifyFixture() {
   assert((await api.direct('GetTrackInfo',0,null)).out.flags === (await api.run('return GetTrackInfo(input,null)',track)).out.flags, 'track index or handle');
   await reject(()=>api.direct('TrackFX_AddByName',track,'../outside',false,-1),'INVALID_ARGUMENT');
   assert(await api.direct('ValidatePtr2',0,track,'MediaTrack*'), 'validated typed pointer');
-  await reject(()=>api.direct('ValidatePtr',track,'PCM_source*'),'INVALID_HANDLE');
+  assert(await api.direct('ValidatePtr',track,'PCM_source*')===false, 'mismatched pointer type returns false');
   assert(await api.run("return GetSetMediaTrackInfo(input,'D_VOL',null)", track) === await api.direct('GetMediaTrackInfo_Value',track,'D_VOL'),'typed property');
   const theme = await api.direct('GetColorTheme',0,0);
   assert(Number.isInteger(theme),'legacy theme color');

@@ -101,16 +101,20 @@ MODAL_TESTS = {
     "ViewPrefs": (r"preferences", "close"),
     "PitchShiftSubModeMenu": (r"", "menu"),
     "ShowPopupMenu": (r"", "menu"),
+    "windows-audit-sdk-item-popup": (r"", "menu"),
+    "windows-audit-sdk-custom-context-use": (r"", "menu"),
     "CalcMediaSrcLoudness": (r"^finished in", "close"),
     "CSurf_OnRecord": (r"^select files to save or delete$", "save"),
     "StuffMIDIMessage": (r"^select files to save or delete$", "save"),
     "MIDI_GetRecentInputEvent": (r"^select files to save or delete$", "save"),
     "CrossfadeEditor_OnCommand": (r"^actions\b", "close"),
     "screenset_updateLastFocus": (r"^save windows screenset #1$", "save-screenset"),
+    "windows-audit-sdk-screenset-state": (r"^save windows screenset #1$", "save-screenset"),
     "custom-menu-named-section": (r"customiz.*(?:menu|toolbar)|menu.*toolbar", "close"),
 }
 DIRTY_CACHE_CASES = {"track-item-dirty-native-cache", "track-item-dirty-native-cache-item"}
-OSC_LEARN_CASES = {"osc-action-shortcut", "osc-action-shortcut2", "osc-track-mute-shortcut", "osc-track-mute-shortcut2"}
+OSC_LEARN_CASES = {"osc-action-shortcut", "osc-action-shortcut2", "osc-track-mute-shortcut", "osc-track-mute-shortcut2",
+                   "windows-audit-osc-optional"}
 CACHE_STATE_CASES = {"ClearPeakCache-generation", "screenset-registered-focus", "mac-live-cursor-context",
                      "DockWindowRefresh-cocoa"} | DIRTY_CACHE_CASES
 # The state readbacks are valid for these REAPER 7.86 binaries.
@@ -295,6 +299,26 @@ def observe_windows(pid, path, step, events):
                 yes = user.GetDlgItem(wintypes.HWND(hwnd),6)
                 if yes:
                     user.PostMessageW(yes,0x00f5,0,0)
+        if name in {"windows-audit-sdk-render-context","windows-audit-sdk-script-context"} and cls.value=="#32770":
+            messages = []
+
+            @callback
+            def collect_diagnostic(child, _):
+                value = contents(child)
+                if value and ("SDK audit " in value or
+                              (name=="windows-audit-sdk-render-context" and caption.value=="Render Error")):
+                    messages.append(value)
+                return True
+
+            user.EnumChildWindows(wintypes.HWND(hwnd),collect_diagnostic,0)
+            if messages:
+                diagnostics = events.setdefault(step+":diagnostics",[])
+                diagnostics.extend(value for value in messages if value not in diagnostics)
+                button = user.GetDlgItem(wintypes.HWND(hwnd),1)
+                if button and user.IsWindowEnabled(button):
+                    user.PostMessageW(button,0x00f5,0,0)
+                else:
+                    user.PostMessageW(wintypes.HWND(hwnd),0x0010,0,0)
         if name in MODAL_TESTS and step not in events:
             title, operation = MODAL_TESTS[name]
             is_target = cls.value == "#32768" if operation == "menu" else \
@@ -337,7 +361,7 @@ def observe_windows(pid, path, step, events):
         return True
 
     user.EnumWindows(visit, 0)
-    if step.startswith("screenset_updateLastFocus ") and not any(
+    if step.startswith(("screenset_updateLastFocus ", "windows-audit-sdk-screenset-state ")) and not any(
         re.fullmatch(r"save windows screenset #1", row["title"], re.I) for row in windows
     ):
         events.pop(step, None)
@@ -523,7 +547,7 @@ local function launch()
   save("App/sdk-host.txt",reaper.GetAppVersion())
   local function openSdkEntry()
     local entry=root.."/App/index.html"
-    assert(reaper.ReaWeb_GrantNative(entry,32767),reaper.ReaWeb_GetLastError())
+    assert(reaper.ReaWeb_GrantNative(entry,nativeAccess),reaper.ReaWeb_GetLastError())
     assert(reaper.ReaWeb_Open(entry)>0,reaper.ReaWeb_GetLastError())
   end
   local function startPreviewMonitor()
@@ -631,6 +655,11 @@ local function launch()
   assert(reaper.TrackFX_AddByName(first,"SDKFocus/tone.jsfx",false,-1)>=0)
   assert(reaper.TakeFX_AddByName(take,"SDKFocus/tone.jsfx",-1)>=0)
   assert(reaper.CreateTrackSend(first,second)==0)
+  if pointerPropertyFixture then
+    assert(reaper.GetFXEnvelope(first,0,0,true))
+    assert(reaper.SetMediaTrackInfo_Value(first,"I_FOLDERDEPTH",1))
+    assert(reaper.SetMediaTrackInfo_Value(second,"I_FOLDERDEPTH",-1))
+  end
   if probeRunFx then
     reaper.gmem_attach("ReaWebSDKFxAcceptance")
     reaper.gmem_write(0,0)
@@ -767,6 +796,40 @@ local function launch()
     end
     openSdkEntry()
   end
+  if subprojectSource then
+    local child=root.."/App/sdk-299-child.rpp"
+    local tracks=reaper.CountTracks(0)
+    reaper.Main_SaveProjectEx(0,child,8)
+    reaper.Main_OnCommand(40859,0)
+    reaper.defer(function()
+      local parent=reaper.EnumProjects(-1,"")
+      local inserted=reaper.InsertMedia(child,0)
+      save("App/sdk-subproject-insert.txt",("%d %d"):format(inserted,tracks))
+      if inserted>0 then
+        for i=0,reaper.CountMediaItems(parent)-1 do
+          local item=reaper.GetMediaItem(parent,i)
+          local take=reaper.GetActiveTake(item)
+          local source=take and reaper.GetMediaItemTake_Source(take)
+          if source and reaper.GetMediaSourceType(source,"")=="RPP_PROJECT" then
+            reaper.SelectAllMediaItems(parent,false)
+            reaper.SetMediaItemSelected(item,true)
+            reaper.Main_OnCommand(40109,0)
+            break
+          end
+        end
+      end
+      reaper.defer(function()
+        local active,path=reaper.EnumProjects(-1,"")
+        save("App/sdk-subproject-open.txt",path)
+        if active~=parent then reaper.SelectProjectInstance(parent) end
+        local index=0
+        while reaper.EnumProjects(index,"") and reaper.EnumProjects(index,"")~=parent do index=index+1 end
+        save("App/sdk-subproject-parent.txt",tostring(index))
+        reaper.defer(open)
+      end)
+    end)
+    return
+  end
   if midiEditorLifetime then
     reaper.defer(function()
       local original=reaper.EnumProjects(-1,"")
@@ -793,6 +856,17 @@ local function launch()
       if not probeSliceClock and not probeChaseLifecycle then
         assert(reaper.TrackFX_AddByName(reaper.GetTrack(other,1),"SDKFocus/midi_preview.jsfx",false,-1)>=0)
       end
+      reaper.SelectProjectInstance(original)
+      reaper.defer(open)
+    end)
+    return
+  end
+  if validateProjectTabs then
+    reaper.defer(function()
+      local original=reaper.EnumProjects(-1,"")
+      reaper.Main_OnCommand(40859,0)
+      assert(reaper.EnumProjects(-1,"")~=original,"new project tab for pointer validation")
+      reaper.InsertTrackAtIndex(0,false)
       reaper.SelectProjectInstance(original)
       reaper.defer(open)
     end)
@@ -873,6 +947,11 @@ def prepare(args):
 
     ini = ("[reaper]\nloadlastproj=0\nnewprojdo=0\nshowlastproj=0\nsplash=0\nverchk=0\n"
            "errnowarn=5\nhasrecentlyopened=1\nvst_scan=0\n")
+    if args.vst_fixture:
+        vst = profile / 'VstFixture'
+        vst.mkdir()
+        shutil.copy2(args.vst_fixture, vst)
+        ini = ini.replace('vst_scan=0\n', f'vst_scan=1\nvstpath64={vst}\n')
     if args.midi_chase_fx:
         fx_directory=profile/"ClapFixture"
         fx_directory.mkdir()
@@ -994,6 +1073,13 @@ def prepare(args):
         menus.append("[Main toolbar]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\nicon_0=text_wide\n")
     if "kbd_ProcessActionsMenu" in args.case:
         menus.append("[Track control panel context]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\n")
+    if "windows-audit-sdk-custom-context-use" in args.case:
+        entry = profile/"App/index.html"
+        prefixes = {"ReaWebNative_"+hashlib.sha256(value.encode()).hexdigest()
+                    for value in (str(entry),entry.as_posix())}
+        ids = [f"sdk-audit-context-native-{mode}" for mode in ("call","run")]
+        ids.extend(f"{prefix}_audit-context-{mode}" for prefix in sorted(prefixes) for mode in ("call","run"))
+        menus.extend(f"[{ident}]\nitem_0=40001 SDK audit customized command\n" for ident in ids)
     if menus:
         (profile/"reaper-menu.ini").write_text("\n".join(menus))
     effect = profile / "Effects" / "SDKFocus"
@@ -1233,7 +1319,8 @@ gmem[1800]=frame_index+1;
                 for i in range(25440)))
     if args.midi_source_project:
         shutil.copyfile(args.midi_source_project, app/"sdk-mutations.rpp")
-    if {"sink-derived-source", "sink-finish", "sink-quantization", "sink-track-hint", "sink-track-hint-borrowed"}.intersection(args.case):
+    if {"sink-derived-source", "sink-finish", "sink-quantization", "sink-track-hint", "sink-track-hint-borrowed",
+        "windows-audit-sdk-render-context"}.intersection(args.case):
         (app/"sdk-derived-sink.txt").touch()
     if (PEAK_SNAPSHOT_FILE_CASES | {"midi-second-slot-provider","source-lapping","peak-bitmap-source-mirror","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","peak-bitmap-source-revision","peak-bitmap-source-aba","peak-bitmap-source-segmented","peak-bitmap-source-segmented-tail","peak-bitmap-source-segmented-three","peak-bitmap-source-file-snapshot","source-label-typed","midi-source-editor-provider",
         "midi-source-context-fixture","midi-source-context-sync","source-remaining-direct","source-remaining-bridge",
@@ -1264,7 +1351,21 @@ gmem[1800]=frame_index+1;
     with wave.open(str(app / "source.wav"),"wb") as source:
         source.setparams((1,2,48000,24000,"NONE",""))
         source.writeframes(samples)
+    if "windows-audit-sdk-preview-fade-nonloop" in args.case:
+        with wave.open(str(app / "sdk-audit-sustained.wav"),"wb") as source:
+            source.setparams((1,2,48000,480000,"NONE",""))
+            period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
+            source.writeframes(period*4000)
     wav_path = app / "source.wav"
+    if "windows-audit-accessor-stereo" in args.case:
+        with wave.open(str(app / "sdk-audit-stereo.wav"),"wb") as source:
+            source.setparams((2,2,48000,24000,"NONE",""))
+            source.writeframes(struct.pack("<hh",8192,-16384)*24000)
+    normalization_cases = {"windows-audit-normalization-ranges", "windows-audit-normalization-empty"}
+    if normalization_cases.intersection(args.case):
+        with wave.open(str(app / "sdk-normalization.wav"),"wb") as source:
+            source.setparams((1,2,48000,24000,"NONE",""))
+            source.writeframes(b"".join(struct.pack("<h",level)*6000 for level in (1024,8192,4096,16384)))
     if ({"project-save-media-copy","project-save-media-move"}|cache_move_cases).intersection(args.case):
         shutil.copy2(wav_path,app/"sdk-relocate.wav")
         pcm=b"\x20\x00"*24000
@@ -1534,7 +1635,7 @@ gmem[1800]=frame_index+1;
         with wave.open(str(app/"loopback-tone.wav"),"wb") as source:
             source.setparams((2,2,48000,48000,"NONE",""))
             source.writeframes(tone)
-    if "reduce_open_files" in args.case:
+    if {"reduce_open_files", "reduce_open_files-incremental"}.intersection(args.case):
         with wave.open(str(app/"streamed.wav"),"wb") as source:
             source.setparams((1,2,48000,1440000,"NONE",""))
             source.writeframes(b"\x00\x20"*1440000)
@@ -1584,6 +1685,36 @@ gmem[1800]=frame_index+1;
             samples=pair*12000
             body=b"WAVEfmt "+struct.pack("<I",len(fmt))+fmt+b"data"+struct.pack("<I",len(samples))+samples
             (app/f"extensible-{name}.wav").write_bytes(b"RIFF"+struct.pack("<I",len(body))+body)
+    if {"windows-audit-paths", "windows-audit-png", "windows-audit-media-reader",
+        "windows-audit-sdk-image", "windows-audit-sdk-image-scoped"}.intersection(args.case):
+        import zlib
+        folder = app / "sdk-332"
+        folder.mkdir()
+        (folder / "nested").mkdir()
+        (folder / "entry.txt").write_text("isolated fixture", encoding="utf-8")
+        shutil.copyfile(app / "source.wav", folder / "probe.wav")
+        def png_chunk(tag, payload):
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
+        (folder / "probe.png").write_bytes(b"\x89PNG\r\n\x1a\n" +
+            png_chunk(b"IHDR", struct.pack(">2I5B", 1, 1, 8, 2, 0, 0, 0)) +
+            png_chunk(b"IDAT", zlib.compress(bytes([0, 255, 0, 0]))) + png_chunk(b"IEND", b""))
+        events = bytes.fromhex("00 90 3C 64 83 60 80 3C 00 00 FF 2F 00")
+        (folder / "probe.mid").write_bytes(b"MThd" + struct.pack(">IHHH", 6, 0, 1, 480) +
+                                           b"MTrk" + struct.pack(">I", len(events)) + events)
+    if "windows-audit-sdk-midisupport" in args.case:
+        import base64
+        (app / "sdk175-colormap.png").write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA2kAAAAASUVORK5CYII="))
+        for suffix in ("track", "default"):
+            (app / f"sdk175-{suffix}.reabank").write_text("Bank 0 0 SDK175\n0 Test program\n",encoding="utf-8")
+    if "windows-audit-load-save-context" in args.case:
+        (app / "sdk-332-context.txt").touch()
+    if "windows-audit-sdk-active-save" in args.case:
+        (app / "sdk-save-callbacks.txt").touch()
+    if "windows-audit-sdk-custom-context-use" in args.case:
+        (app / "sdk-named-section.txt").touch()
+    if {"windows-audit-sdk-render-context","windows-audit-sdk-script-context"}.intersection(args.case):
+        (app / "sdk-audit-diagnostic.txt").touch()
     settings = {"cases":args.case, "directory":str(app), "surface":bool(args.surface), "observeUI":args.observe_ui,
                 "mode":args.mode, "platform":sys.platform, "audioLoopback":args.wasapi_loopback is not None}
     if args.midi_drag_point:
@@ -1656,6 +1787,18 @@ gmem[1800]=frame_index+1;
         settings["scripts"] = [str(script) for script in scripts]
         prompts += [("ReaWebAPI",f"{action} ReaScript?\n\n"+json.dumps(str(script)),6)
                     for _ in range(1 if args.mode else 2) for action in ("Add","Remove") for script in scripts]
+    if can_answer and "windows-audit-script-midi" in args.case:
+        (app/"sdk-midi-direct.lua").write_text("return 0\n")
+        for mode in ((args.mode,) if args.mode else ("call","run")):
+            script=app/f"sdk-midi-{mode}.lua"
+            script.write_text("return 0\n")
+            for action in ("Add","Remove"):
+                prompts.append(("ReaWebAPI",f"{action} ReaScript?\n\n"+json.dumps(script.as_posix()),6))
+    if {"windows-audit-menu-context", "windows-audit-dock-preference-read",
+        "windows-audit-sdk-custom-context-use"}.intersection(args.case):
+        entry=app/"index.html"
+        settings["menuPrefixes"]=["ReaWebNative_"+hashlib.sha256(path.encode()).hexdigest()
+                                  for path in {str(entry),entry.as_posix()}]
     if can_answer and "modal-file-cancel" in args.case:
         titles = [f"{profile.name} file mode {mode}" for mode in range(4)] + [f"{profile.name} legacy file"]
         settings["fileTitles"] = titles
@@ -1678,6 +1821,22 @@ gmem[1800]=frame_index+1;
     if can_answer and "modal-message" in args.case:
         settings["messageTitle"] = f"{profile.name} message"
         prompts += [(settings["messageTitle"],None,1)]*(1 if args.mode else 2)
+    if sys.platform == "win32" and "windows-audit-message-modes" in args.case:
+        replies = (1, 2, 4, 7, 7, 4)
+        settings["messageCases"] = [
+            (api, kind, replies[kind], f"{profile.name} {api} {kind}")
+            for api, kinds in (("MB", range(1, 6)), ("ShowMessageBox", range(6)))
+            for kind in kinds
+        ]
+        prompts += [(title, None, reply) for _ in range(1 if args.mode else 2)
+                    for _, _, reply, title in settings["messageCases"]]
+    if sys.platform == "win32" and "windows-audit-input-dialog" in args.case:
+        settings["inputDialogTitle"] = f"{profile.name} input fields"
+        prompts += [(settings["inputDialogTitle"], None, reply)
+                    for _ in range(1 if args.mode else 2) for reply in (1, 2)]
+    if sys.platform == "win32" and "windows-audit-force-save-as" in args.case:
+        prompts += [("Save Project", None, 1, str(app / f"sdk-332-save-{mode}.rpp"), f"windows-audit-force-save-as {mode}")
+                    for mode in ([args.mode] if args.mode else ["call", "run"])]
     (app / "settings.js").write_text("export default "+json.dumps(settings)+";\n")
     title = "<title>REAPER 手柄验收</title>" if "joystick-physical" in args.case else ""
     (app / "index.html").write_text(
@@ -1780,6 +1939,7 @@ try {
 """)
     shutil.copy2(Path(__file__).with_name("fixtures") / "native_sdk_cases.js",app / "cases.js")
     shutil.copy2(Path(__file__).with_name("fixtures") / "native_sdk_remaining.js",app / "native_sdk_remaining.js")
+    shutil.copy2(Path(__file__).with_name("fixtures") / "native_sdk_windows_audit.js", app / "native_sdk_windows_audit.js")
     probe_hash = "true" if "accessor-hash" in args.case else "false"
     theme_flag = "true" if (app/"sdk-default.ReaperThemeZip").is_file() else "false"
     project_flag = "true" if "SelectProjectInstance" in args.case else "false"
@@ -1787,9 +1947,20 @@ try {
     point_flag = "true" if any(name in point_case for name in args.case) else "false"
     dirty_point = "true" if "track-item-dirty-hit-test" in args.case else "false"
     dirty_cache = "true" if DIRTY_CACHE_CASES.intersection(args.case) else "false"
-    (profile / "launch.lua").write_text("local root=[=[" + profile.as_posix() + "]=]\nlocal probeHash="+probe_hash+
+    native_access = 32767
+    if (normalization_cases | {"windows-audit-sdk-image-scoped", "windows-audit-sdk-resolve-scoped"}).intersection(args.case):
+        native_access &= ~4096
+    state_read_only = "windows-audit-sdk-state-read-only" in args.case
+    if state_read_only:
+        native_access &= ~(2 | 1024)
+    (profile / "launch.lua").write_text("local root=[=[" + profile.as_posix() + "]=]\nlocal nativeAccess="+str(native_access)+"\nlocal probeHash="+probe_hash+
                                        "\nlocal seedTheme="+theme_flag+"\nlocal projectTabs="+project_flag+
+                                       "\nlocal validateProjectTabs="+
+                                       ("true" if "windows-audit-validate-pointers" in args.case else "false")+
+                                       "\nlocal pointerPropertyFixture="+
+                                       ("true" if "windows-audit-numeric-pointer-properties" in args.case or state_read_only else "false")+
                                        "\nlocal pointCases="+point_flag+"\nlocal dirtyPointCase="+dirty_point+
+                                       "\nlocal subprojectSource="+("true" if "windows-audit-subproject-source" in args.case else "false")+
                                        "\nlocal dirtyCacheCase="+dirty_cache+"\nlocal discoverMidi="+
                                        ("true" if args.discover_midi else "false")+"\nlocal discoverJack="+
                                        ("true" if args.jack_fixture is not None else "false")+"\nlocal probeRunFx="+
@@ -1894,6 +2065,7 @@ def main():
                      help="Select the isolated Linux audio driver while testing JACK connectivity.")
     cli.add_argument("--surface", type=Path, help="Native control-surface observer module for surface notification cases.")
     cli.add_argument("--midi-chase-fx", type=Path, help="Native CLAP MIDI chase fixture for the isolated Windows profile.")
+    cli.add_argument("--vst-fixture", type=Path, help="Put one VST2 test plug-in in a private Windows scan path.")
     cli.add_argument("--video-decoder", choices=("ffmpeg","vlc","dshow"), help="Select an isolated Windows video decoder.")
     cli.add_argument("--decoder-dll-dir", type=Path, help="Copy FFmpeg shared libraries into the isolated UserPlugins directory.")
     cli.add_argument("--video-fixtures", type=Path, help="Reuse identical H.264 fixtures across decoder runs.")
@@ -2158,7 +2330,9 @@ def main():
                 if prompts and sys.platform=="win32":
                     from native_dialog_driver import answer
                     title,body,button,*extra = prompts[0]
-                    if answer(process.pid,title,False,body=body,button_id=button,filename=extra[0] if extra else None):
+                    prompt_step = extra[1] if len(extra) > 1 else None
+                    if (prompt_step is None or step == prompt_step) and answer(
+                            process.pid,title,False,body=body,button_id=button,filename=extra[0] if extra else None):
                         prompts.pop(0)
                 for error in (profile/"error.txt",profile/"App/fatal.txt"):
                     if error.is_file(): raise RuntimeError(error.read_text())
@@ -2185,8 +2359,11 @@ def main():
                         "runtimeDialogs":events["runtime-dialogs"],"runtimeStack":stack},ensure_ascii=False),flush=True)
                     return 0
                 result = profile/"App/sdk-cases.json"
-                if result.is_file():
+                try:
                     report = json.loads(result.read_bytes())
+                except (FileNotFoundError, PermissionError, json.JSONDecodeError):
+                    report = None
+                if report is not None:
                     if prompts and all(case["status"]=="pass" for case in report["cases"]):
                         raise RuntimeError("One or more expected host confirmations did not open")
                     report["extensionSha256"]=digest

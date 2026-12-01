@@ -77,7 +77,7 @@ struct NativeTask {
   std::function<void(bool, const std::string&, int)> undo_block;
   std::function<void(bool,const std::function<void(void*)>&,bool)> dock_window;
   std::function<void*()> own_window;
-  std::function<void(void*,const std::function<void()>&)> select_project;
+  std::function<bool(void*,const std::function<void()>&)> select_project;
   std::function<void(std::shared_ptr<NativeMidiAttachment>)> defer_midi_cleanup;
   std::function<void()> prepare_midi_save;
   std::function<bool(std::function<void()>)> submit_file_job;
@@ -129,6 +129,7 @@ Json manage_midi_note_release(NativeTask&,const Json&);
 Json reconnect_midi_group(NativeTask&,const Json&);
 Json native_peak_adapter(NativeTask&, const Json&, const Json&, void*);
 Json native_menu_adapter(NativeTask&, const Json&, const Json&, void*);
+Json native_menu_snapshot(NativeTask&, const Json&);
 int declare_sink_track_hint(void*, int);
 int declare_source_item_context(void*, int);
 int declare_source_slices(void*, int);

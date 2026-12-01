@@ -20,6 +20,7 @@ int expected_timeout=-2;
 int script_changes=0;
 bool legacy_timestamp=true;
 int undo_notices=0;
+int cursor_context=-1;
 const auto script_path=fs::canonical(fs::path(__FILE__).parent_path()/"fixtures"/"native_bridge.lua");
 _REAPER_KbdSectionInfo* section_from_id(int id) {
   static char main_section;
@@ -446,12 +447,37 @@ int main(int argc,char** argv) {
       });
     if (std::string(name)=="GetAppVersion") return reinterpret_cast<void*>(+[](){return legacy_timestamp ? "7.86/x64" : "7.87/x64";});
     if (std::string(name)=="Undo_OnStateChangeEx2") return reinterpret_cast<void*>(undo_notice);
+    if (std::string_view(name)=="SetCursorContext")
+      return reinterpret_cast<void*>(+[](int mode, TrackEnvelope* envelope) {
+        if (envelope) throw std::runtime_error("Expected no envelope");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        cursor_context=mode;
+      });
+    if (std::string_view(name)=="GetSetEnvelopeInfo_String")
+      return reinterpret_cast<void*>(+[](TrackEnvelope*,const char*,char*,bool) { return false; });
+    if (std::string_view(name)=="ValidatePtr2")
+      return reinterpret_cast<void*>(+[](ReaProject*,void*,const char*) { return false; });
     if (std::string(name)=="Undo_GetEntryTime") {
       if (legacy_timestamp) return reinterpret_cast<void*>(+[](ReaProject*,int i)->std::time_t {return 1795798200+i;});
       return reinterpret_cast<void*>(+[](ReaProject*,int i)->double {return 1795798200.5+i;});
     }
     if (std::string(name) == "ShowMessageBox") return reinterpret_cast<void*>(confirm_program);
     if (std::string(name) == "SectionFromUniqueID") return reinterpret_cast<void*>(section_from_id);
+    if (std::string_view(name)=="GetPreferredDiskWriteMode")
+      return reinterpret_cast<void*>(+[](int* mode,int* counts,int* size) {
+        *mode=2;
+        counts[0]=5;
+        counts[1]=17;
+        *size=65536;
+      });
+    if (std::string_view(name)=="kbd_RunCommandThroughHooks")
+      return reinterpret_cast<void*>(+[](_REAPER_KbdSectionInfo* section,const int* command,
+                                         const int* value,const int* hardware,const int* relative,HWND window) {
+        check(section==section_from_id(0) && command && *command==40000 && *value==66 &&
+              *hardware==27 && *relative==2 && !window);
+        *const_cast<int*>(command)=40001;
+        return true;
+      });
     if (std::string(name) == "AddRemoveReaScript") return reinterpret_cast<void*>(mock_script);
     if (std::string(name) == "ExecProcess") return reinterpret_cast<void*>(mock_process);
     if (std::string(name)=="GetSetProjectInfo_String") return reinterpret_cast<void*>(+[](ReaProject*,const char*,char*,bool)->bool { throw std::runtime_error("Unexpected statistics dispatch"); });
@@ -479,13 +505,23 @@ int main(int argc,char** argv) {
     throw std::runtime_error("Accepted invalid native job: " + src);
   };
   try {
+    const Json disk_mode={{"returnValue",nullptr},{"out",{{"mode",2},{"nb",5},{"nbMax",17},{"bs",65536}}}};
+    check(task.call("GetPreferredDiskWriteMode",Json::array({nullptr,nullptr,nullptr}),false)==disk_mode);
+    check(run("const result=GetPreferredDiskWriteMode(null,null,null); return result")==disk_mode);
     rejects("return Undo_OnStateChangeEx2(0,'SDK snapshot',1,3)","PERMISSION_DENIED");
     task.access=7;
     check(run("Undo_OnStateChangeEx2(0,'SDK snapshot',1,3);return 17")==17 && undo_notices==1);
     rejects("Undo_OnStateChangeEx2(0,'SDK snapshot',1,3);while(true){}","NATIVE_TIMEOUT");
     check(undo_notices==2);
+    check(run("return SetCursorContext(1,null)").is_null() && cursor_context==1);
+    check(run("SetCursorContext(0,null);return 17")==17 && cursor_context==0);
     rejects("return GetSetProjectInfo_String(0,'RENDER_STATS','42437',false)","PERMISSION_DENIED");
     task.access=279;
+    const auto section=task.call("SectionFromUniqueID",Json::array({0}),false);
+    const Json remapped={{"returnValue",true},{"out",{{"actionCommandID",40001}}}};
+    check(task.call("kbd_RunCommandThroughHooks",Json::array({section,Json{{"value",40000}},66,27,2,nullptr}),false)==remapped);
+    check(run("const section=SectionFromUniqueID(0); return kbd_RunCommandThroughHooks(section,{value:40000},66,27,2,null)")==remapped);
+    check(task.call("kbd_RunCommandThroughHooks",Json::array({section,40000,66,27,2,nullptr}),false)==true);
     auto needed=task.call("ResolveRenderPattern",Json::array({0,nullptr,"$track",nullptr,0}),false);
     check(needed["returnValue"]==22 && needed["out"]["targets"].is_null());
     check(run("return ResolveRenderPattern(0,null,'$track',null,22).out.targets")==Json::array({"first.wav","second.wav"}));

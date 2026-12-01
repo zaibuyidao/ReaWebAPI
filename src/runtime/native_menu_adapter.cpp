@@ -12,6 +12,31 @@
 #include <reaper_plugin_functions.h>
 
 namespace reaweb {
+Json native_menu_snapshot(NativeTask& task, const Json& handle) {
+  const auto menu=static_cast<HMENU>(task.resolve(handle,"HMENU"));
+  size_t remaining=1024;
+  const auto snapshot=[&](auto&& self,HMENU current,int depth) -> Json {
+    const int count=GetMenuItemCount(current);
+    if (count<0) throw Error("INVALID_HANDLE","Menu is no longer available");
+    if (depth>16 || static_cast<size_t>(count)>remaining)
+      throw Error("NATIVE_RESULT","Menu snapshot exceeds the supported size");
+    remaining-=count;
+    auto items=Json::array();
+    for (int index=0;index<count;++index) {
+      task.check();
+      MENUITEMINFO item{};
+      item.cbSize=sizeof(item);
+      item.fMask=MIIM_ID | MIIM_SUBMENU;
+      if (!GetMenuItemInfo(current,index,TRUE,&item))
+        throw Error("NATIVE_RESULT","Could not read a menu item");
+      if (item.hSubMenu) items.push_back(Json{{"children",self(self,item.hSubMenu,depth+1)}});
+      else items.push_back(Json{{"command",item.wID}});
+    }
+    return items;
+  };
+  return snapshot(snapshot,menu,0);
+}
+
 Json native_menu_adapter(NativeTask& task, const Json& args, const Json&, void* address) {
   task.check();
   if (!args.is_array() || args.size() != 2)

@@ -84,6 +84,12 @@ def constrained_contract(e):
             if p["type"] == "MIDI_event_t*":
                 p["encoding"] = "midi-event"
             if p["type"]=="MSG*": p["encoding"]="keyboard-message"
+        if name in {"CSurf_OnOscControlMessage", "CSurf_OnOscControlMessage2"}:
+            ps[1]["nullable"] = True
+        if name == "CSurf_OnOscControlMessage2":
+            ps[2]["nullable"] = True
+        if name == "kbd_RunCommandThroughHooks":
+            ps[1].update(direction="inout", optionalWriteback=True)
         if name in {"ShowMessageBox","MB"}:
             ps[2]["bounds"] = [0,5]
         if name == "GetUserInputs":
@@ -103,7 +109,7 @@ def constrained_contract(e):
         return limit("Opens REAPER's native UI on the main thread and returns its SDK result. User interaction is outside the JavaScript execution budget.", grant=16, read=name not in {"EditTempoTimeSigMarker","DoActionShortcutDialog","ViewPrefs"})
     if name == "plugin_getapi":
         e["returnEncoding"] = "sdk-function"
-        return limit("Returns the official SDK function name for call() or r[name] when the resolved export matches. Invocation checks the current grant.")
+        return limit("Returns the SDK function name when the export matches an available bridge API. Invoke the name inside reaper.native.run(), where the current grant applies.")
     if name == "Undo_GetEntryTime":
         e["adapterRequires"]=["GetAppVersion"]
         return limit("Converts the REAPER 7.86 native time_t result to SDK seconds. Other host versions use the declared double ABI.")
@@ -116,8 +122,8 @@ def constrained_contract(e):
         return limit("Uses typed marker properties. Null reads the current value. A supplied value requires write access.")
     if name == "RecursiveCreateDirectory":
         ps[0]["encoding"] = "app-path"
-        ps[1].update(constant=0, encoding="zero-size")
-        return limit("Creates an entry-relative directory. Pass zero for the SDK's reserved argument.", grant=1024, read=False)
+        ps[1]["encoding"] = "size-t"
+        return limit("Creates an entry-relative directory or forwards a native path with host file access. Accepts an unsigned size_t for the SDK's ignored argument.", grant=1024, read=False)
     if name in {"Undo_BeginBlock", "Undo_BeginBlock2", "Undo_EndBlock", "Undo_EndBlock2"}:
         e["undoMode"] = "begin" if "Begin" in name else "end"
         e["adapterRequires"] = ["Undo_BeginBlock2","Undo_EndBlock2","ValidatePtr2"]
@@ -132,7 +138,9 @@ def constrained_contract(e):
                 "OnPauseButton", "OnPauseButtonEx", "CSurf_OnPlay", "CSurf_OnStop", "CSurf_OnPause",
                 "CSurf_OnSoloChange", "CSurf_OnSoloChangeEx", "TrackFX_CopyToTrack", "TrackFX_CopyToTake",
                 "TakeFX_CopyToTrack", "TakeFX_CopyToTake", "TrackFX_Show", "TrackFX_SetOpen",
-                "TakeFX_Show", "TakeFX_SetOpen", "TrackFX_GetEQ", "CrossfadeEditor_Show"}:
+                "TakeFX_Show", "TakeFX_SetOpen", "TrackFX_GetEQ", "CrossfadeEditor_Show", "SetCursorContext",
+                "CreateNewMIDIItemInProj", "TrackFX_AddByName", "TakeFX_AddByName", "TrackFX_Delete", "TakeFX_Delete",
+                "TrackFX_SetEnabled", "TrackFX_SetOffline", "TrackFX_SetNamedConfigParm", "TakeFX_SetNamedConfigParm"}:
         e["hostInteraction"] = True
         return limit("Forwards SDK arguments on the main thread. Time spent synchronizing the host is accounted for separately.", read=False)
     if name == "PreventUIRefresh":
@@ -188,7 +196,7 @@ def constrained_contract(e):
         return limit("Opens an enumerated device. "+detail,grant=512,read=False)
     if name == "MarkTrackItemsDirty":
         ps[0]["nullable"] = ps[1]["nullable"] = True
-        return limit("Accepts a track or item. When a track is supplied, the host ignores the item.", read=False)
+        return limit("Accepts SDK track and item arguments, including two nulls. When a track is supplied, the host ignores the item.", read=False)
     if name in {"PeakBuild_Create","PeakBuild_CreateEx","PeakGet_Create"}:
         e["virtualDestructor"] = True
         for p in ps:
@@ -233,11 +241,10 @@ def constrained_contract(e):
         for p in ps:
             if p["type"] == "const char*":
                 p["encoding"] = "app-path"
-        if name == "InsertMediaSection":
-            ps[2]["bounds"] = ps[3]["bounds"] = [0,1]
+        if name in {"InsertMediaSection", "RenderFileSection"}:
+            ps[2]["bounds"] = ps[3]["bounds"] = [-0.5,1.5]
         if name == "RenderFileSection":
-            ps[2]["bounds"] = ps[3]["bounds"] = [0,1]
-            ps[4]["bounds"] = [0.0025,128]
+            ps[4]["bounds"] = [0.00125,512]
         e["hostInteraction"] = True
         if name == "Main_SaveProjectEx":
             return limit("Uses project I/O access. An optional fourth argument releases managed MIDI attachments with host UI access and can relocate WAVE, AIFF, FLAC, MP3 or Ogg Vorbis media, including single SECTION wrappers, with host file access. Moves can return a document-owned retry handle. Windows moves can opt in to releasing shared cached files with grant 512.", grant=1024, read=False)
@@ -247,9 +254,11 @@ def constrained_contract(e):
         return limit("Copies the SDK double-NUL-terminated filter list into an array of strings.")
     if name in {"ValidatePtr", "ValidatePtr2"}:
         allowed = ["MediaTrack*", "MediaItem*", "MediaItem_Take*", "ReaProject*", "TrackEnvelope*", "PCM_source*"]
-        ps[-2].update(encoding="typed-handle", typeArg=len(ps)-1)
+        ps[-2].update(encoding="typed-handle", typeArg=len(ps)-1, nullable=True)
         ps[-1]["values"] = allowed
-        return limit("Only live document handles of the supplied SDK type are accepted.")
+        if name == "ValidatePtr2":
+            ps[0]["nullable"] = True
+        return limit("Accepts null or a document handle. Null, stale and wrong-type object handles return false.")
     if name in {"GetSetMediaItemInfo", "GetSetMediaItemTakeInfo", "GetSetMediaTrackInfo", "GetSetTrackSendInfo"}:
         ps[-1]["encoding"]="property-value"
         e.update(returnEncoding="property-value", adapterRequires=["guidToString","stringToGuid","ValidatePtr2",
@@ -260,7 +269,7 @@ def constrained_contract(e):
     if name in {"GetSetTrackState", "GetSetTrackState2", "GetSetItemState", "GetSetItemState2", "GetSetEnvelopeState", "GetSetEnvelopeState2"}:
         ps[1].update(encoding="state-chunk",direction="inout",capacity=ps[2]["name"])
         ps[2]["capacityFor"]=1
-        return limit("Pass empty text or null to read. A nonempty state chunk requires write and project I/O access.", grant=8)
+        return limit("Pass null, empty text or a document buffer starting with NUL to read. A nonempty state chunk requires write and project I/O access.", grant=8)
     if name == "GetSetObjectState" or name == "GetSetObjectState2":
         ps[0].update(encoding="object-handle", allowedTypes=["MediaTrack*", "MediaItem*", "TrackEnvelope*"])
         ps[1]["encoding"] = "heap-query"
@@ -270,6 +279,9 @@ def constrained_contract(e):
         ps[-2].update(encoding="sdk-string", direction="inout")
         e.update(writeWhen=len(ps)-1, adapterRequires=["realloc_cmd_register_buf","realloc_cmd_clear"])
         return limit("The last argument selects read or write. Reads use a host-registered NeedBig buffer.", read=False)
+    if name == "GetTrackMIDILyrics":
+        e["adapterRequires"] = ["realloc_cmd_register_buf","realloc_cmd_clear"]
+        return limit("The host can grow the initial lyric buffer. An explicit document buffer retains its handle and receives the grown bytes.")
     if name == "GetSetTrackMIDISupportFile":
         ps[-1].update(encoding="optional-path", nullable=True)
         return limit("Pass null to query, or a filename with write and host file access to set it.")
@@ -300,7 +312,7 @@ def constrained_contract(e):
             if p["type"] == "PCM_source_peaktransfer_t*": p.update(encoding="peak-block", direction="inout")
         detail = ("Reads a bounded peak block from a short WAV snapshot or an authorized host decoder source."
                   if name == "HiresPeaksFromSource"
-                  else "Interleaved PCM and peak buffers use matching channels and time spans.")
+                  else "Interleaved PCM and peak buffers use matching channels and time spans. Samples accept an array or {buffer, frames} with up to 1 MiB of native PCM values.")
         return limit(detail+" Peak blocks accept a sample-rate hint, optional minima and up to two managed peak extras.")
     if name in {"ReaperGetPitchShiftAPI", "Resampler_Create"}:
         if ps: ps[0]["constant"] = 20
@@ -321,7 +333,7 @@ def constrained_contract(e):
     if name in {"SetThemeColor", "ThemeLayout_SetParameter", "ThemeLayout_SetLayout", "Dock_UpdateDockID"}:
         if name == "Dock_UpdateDockID":
             ps[0]["scope"] = "entry"
-            ps[1]["bounds"] = [0, 15]
+            ps[1]["bounds"] = [-1, 15]
         return limit("Requires explicit host UI settings and write grants. Docker identifiers are entry-scoped.", grant=16, read=False)
     if name == "GetConfigWantsDock":
         ps[0]["scope"] = "entry"
@@ -340,7 +352,9 @@ def constrained_contract(e):
     if name in {"resolve_fn", "resolve_fn2", "image_resolve_fn"}:
         ps[0]["encoding"] = "existing-app-file"
         if name == "resolve_fn2": ps[-1].update(encoding="search-subdir", nullable=True)
-        return limit("Without host file access the resolved file must remain inside the entry directory.")
+        if name == "image_resolve_fn":
+            return limit("Without host file access, validates the full entry-local path before writing bounded output.")
+        return limit("Without host file access, validates the full entry-local path before writing bounded output. Optional search directories require host file access.")
     if name in {"PCM_Source_CreateFromFile", "PCM_Source_CreateFromFileEx", "LICE_LoadPNG"}:
         ps[0]["encoding"] = "png-snapshot" if name == "LICE_LoadPNG" else "wav-snapshot"
         if name == "LICE_LoadPNG":
@@ -351,14 +365,15 @@ def constrained_contract(e):
         return limit(detail, grant=64)
     if name == "CalculateNormalization":
         ps[1]["bounds"] = [0,5]
-        return limit("Snapshot mode accepts WAV sources of at most 250 ms. Host file access also accepts validated host decoder sources.")
+        return limit("Snapshot mode accepts an interval of at most 250 ms within a WAV snapshot. Passing both bounds as zero scans the entire source. Host file access also accepts validated host decoder sources.")
     if name == "SetMediaItemTake_Source":
         e["adapterRequires"] = ["GetMediaItemTake_Source", "PCM_Source_Destroy","EnumProjects","CountMediaItems","GetMediaItem","CountTakes","GetTake"]
         return limit("Transfers an exclusive owned source. Host file access also allows replacement and copying of borrowed sources. Shared project sources remain live.", read=False)
     if name == "GetItemEditingTime2":
-        ps[0].update(encoding="edit-source", direction="out")
+        ps[0].update(encoding="edit-source", direction="out", omitOutput=True)
+        ps[1]["omitOutput"] = True
         e["adapterRequires"] = ["GetProjectStateChangeCount","ValidatePtr2"]
-        return limit("A returned source is bound to the current live edit and project revision.")
+        return limit("Either output may be omitted. A returned source is bound to the current live edit and project revision.")
     if name in {"GetContextMenu","kbd_reprocessMenu"}:
         if name == "GetContextMenu":
             e["returnEncoding"] = "menu-role"
@@ -367,7 +382,7 @@ def constrained_contract(e):
         e["adapterRequires"] = ["GetContextMenu"]
         return limit("Only the four documented host menu roles can be retained and are re-resolved before use.", read=name == "GetContextMenu", grant=0 if name == "GetContextMenu" else 16)
     if name == "GetColorTheme":
-        ps[0]["values"] = [0,1,2,4,5,6,24,25,28,29,35,36,37,38,40,61,100,*range(66,80)]
+        ps[0]["values"] = [0,1,2,4,5,6,24,25,28,29,35,36,37,38,40,61,*range(66,82),100,103,104]
         e["returnEncoding"] = "theme-color"
         return limit("Only documented integer color indices are accepted. LOGFONT pointer indices are excluded.")
     if name == "AddExtensionsMainMenu":
@@ -392,7 +407,7 @@ def classify(e):
         "screenset_unregister": (16,"Removes this document's screenset registration by its local name."),
         "screenset_unregisterByParam": (16,"Removes this document's screenset registration by its opaque registration handle."),
         "PromptForAction": (16,"Opens, polls and closes a document-owned action-selection session. Teardown closes the session."),
-        "plugin_register": (256,"Supports command_id_lookup for existing action names and command_id for entry-scoped action IDs. Native pointer and code registrations require a compiled extension."),
+        "plugin_register": (256,"Supports command_id_lookup, entry-scoped command_id, csurf_inst with 'stats', and -csurf_inst with an owned surface handle."),
     }
     for key in ("DockWindowAdd", "DockWindowAddEx", "DockWindowRemove"):
         registrations[key] = (16,"Pass 'self' for the standalone document window. Docker ownership, visibility and restoration are managed by the host. Custom identifiers are entry-scoped.")
@@ -503,10 +518,11 @@ def classify(e):
     for i, p in enumerate(args):
         typ, key = p["type"], p["name"]
         nxt = args[i + 1] if i + 1 < len(args) else {}
-        if "capacityFor" in p or "fixedCapacity" in p or p.get("encoding") in {"typed-handle", "object-handle", "null", "input-text", "sdk-string", "midi-delay", "state-chunk", "property-value", "peak-block", "audio-block", "edit-source", "menu-role", "midi-event", "zero-size", "bitmap-background", "keyboard-message", "pcm-decoder", "pcm-decoder-filename"} or "windowRole" in p:
+        if "capacityFor" in p or "fixedCapacity" in p or p.get("optionalWriteback") or p.get("encoding") in {"typed-handle", "object-handle", "null", "input-text", "sdk-string", "midi-delay", "state-chunk", "property-value", "peak-block", "audio-block", "edit-source", "menu-role", "midi-event", "size-t", "bitmap-background", "keyboard-message", "pcm-decoder", "pcm-decoder-filename"} or "windowRole" in p:
             continue
         if typ == "IReaperControlSurface*" and key == "ignoresurf":
-            p["nullOnly"] = True
+            p.update(nullable=True, encoding="owned-control-surface")
+            e["constraint"] = "Pass null for all surfaces or a live document-owned control-surface handle to exclude that instance."
             continue
         if typ == "INT_PTR" and name == "GetTrackInfo":
             p["encoding"] = "track-or-index"
@@ -525,15 +541,57 @@ def classify(e):
             if key in {"npos", "loopcnt", "max_spls", "sflags"}:
                 p["direction"] = "inout"
                 continue
-            if key == "srate":
-                p["bounds"] = [1, 768000]
         if typ in {"RECT*", "const RECT*"}:
             direction = ("out" if typ == "RECT*" else "in") if name == "my_getViewport" else "inout"
             p.update(direction=direction, encoding="rect")
+            if typ == "const RECT*" and name == "my_getViewport":
+                p.update(nullable=True, fullWindowsCoordinates=True)
+            if name == "EnsureNotCompletelyOffscreen":
+                p["fullWindowsCoordinates"] = True
+                e["constraint"] = "On Windows, accepts signed SDK coordinates for saved rectangles with representable extents."
             continue
         if name.startswith("LICE_"):
+            if name == "LICE_ClipLine" and typ == "int":
+                e["constraint"] = "Accepts signed SDK coordinates when the host clipping arithmetic is representable."
+                continue
+            if name == "LICE_Blit":
+                e["constraint"] = "Unscaled bitmaps accept signed integer geometry and are clipped before calling the SDK. Scaled geometry keeps its bounded range."
+                if typ == "LICE_IBitmap*":
+                    p["nullable"] = True
+                if key in {"dstx","dsty","srcx","srcy","srcw","srch"}:
+                    continue
+            if name == "LICE_Blur":
+                e["constraint"] = "Accepts signed SDK geometry. Clips to the source and destination before calling the host. Null bitmaps and clipped regions smaller than 2 by 2 leave pixels unchanged."
+                if typ == "LICE_IBitmap*":
+                    p["nullable"] = True
+                if typ == "int":
+                    continue
+            if name in {"LICE_BorderedRect", "LICE_DrawRect", "LICE_FillRect"} and key in {"x", "y", "w", "h"}:
+                continue
+            if name == "LICE_FillRect" and typ == "LICE_IBitmap*":
+                p["nullable"] = True
+            if name == "LICE_CombinePixels" and key == "alpha":
+                e["constraint"] = "Additive blend mode accepts signed alpha when the SDK fixed-point arithmetic fits. Other modes accept alpha from 0 to 1."
+                continue
+            if name in {"LICE_SimpleFill", "LICE_ClearRect", "LICE_MultiplyAddRect"}:
+                if typ == "LICE_IBitmap*":
+                    p["nullable"] = True
+                if key in {"x", "y", "w", "h"}:
+                    continue
+                if name == "LICE_MultiplyAddRect" and key.endswith(("sc", "add")):
+                    e["constraint"] = "Coefficients must keep WDL fixed-point conversion, multiplication and addition in signed int range."
+                    continue
+            if name in {"LICE_GetPixel", "LICE_PutPixel"}:
+                if key in {"x", "y"}:
+                    continue
+                if typ == "LICE_IBitmap*":
+                    p["nullable"] = True
+                    deps.update({"LICE__GetWidth", "LICE__GetHeight"})
             if name == "LICE_FillConvexPolygon" and key in {"x", "y"}:
                 p.update(encoding="coordinates", count=3)
+                continue
+            if name in {"LICE_CreateBitmap", "LICE__resize"} and key in {"w", "h"}:
+                p["bounds"] = [0, 1024]
                 continue
             if typ == "LICE_pixel_chan*":
                 p["encoding"] = "glyph"
@@ -549,11 +607,16 @@ def classify(e):
                     "LICE_CreateBitmap", "LICE__resize", "LICE_GetPixel", "LICE_PutPixel", "LICE_FillRect", "LICE_Blit",
                     "LICE_DrawRect", "LICE_Line", "LICE_LineInt", "LICE_ScaledBlit", "LICE_RotatedBlit", "LICE_ClipLine",
                     "LICE_DrawChar", "LICE_FillCircle", "LICE_RoundRect", "LICE_Circle", "LICE_Arc", "LICE_DrawGlyph",
-                    "LICE_DrawCBezier", "LICE_FillCBezier", "LICE_FillTriangle", "LICE_FillTrapezoid", "LICE_DrawText", "LICE_Blur",
+                    "LICE_DrawCBezier", "LICE_FillCBezier", "LICE_FillTriangle", "LICE_FillTrapezoid", "LICE_DrawText",
                 }
                 extent = 1024 if wide_geometry and key not in {"angle", "minAngle", "maxAngle"} else 512
+                if name == "LICE_ThickFLine" and key in {"x1","y1","x2","y2"}:
+                    extent = 1024
                 if name=="LICE_GradRect" and key in {"dstx", "dsty", "dstw", "dsth"}:
                     extent = 1024
+                if name == "LICE_ScaledBlit" and key in {"srcw", "srch", "dstw", "dsth"}:
+                    p["bounds"] = [-extent, extent]
+                    continue
                 p["bounds"] = ([1, extent]
                                if key in {"w", "h", "srcw", "srch", "dstw", "dsth", "glyph_w", "glyph_h", "wid"}
                                else [3, 64] if key == "npoints" else [0.1, 16] if key == "tol"
@@ -571,8 +634,12 @@ def classify(e):
             if sized:
                 p["capacity"] = nxt["name"]
                 nxt["capacityFor"] = i
+                if binary:
+                    p["documentBuffer"] = True
                 if nxt["type"] == "int*":
                     nxt["direction"] = "inout"
+                    if binary:
+                        nxt["documentBuffer"] = True
             elif name in {"GetSetMediaItemInfo_String", "GetSetMediaItemTakeInfo_String", "GetSetMediaTrackInfo_String",
                           "GetSetEnvelopeInfo_String", "GetSetRegionOrMarkerInfo_String"}:
                 args[i-1]["values"] = ["GUID"]
@@ -605,10 +672,14 @@ def classify(e):
             p["direction"] = "in"
         elif "out" in key.lower() or name.startswith("GetPreferredDisk") or name in {"GetPlayLoopCnt", "GetTrackInfo", "LICE_MeasureText"}:
             p["direction"] = "out"
+            if name == "GetPreferredDiskWriteMode" and key == "nb":
+                p["secondOutput"] = "nbMax"
+                e["constraint"] = "Returns the SDK's initial and maximum write buffer counts in out.nb and out.nbMax."
         else:
             return exclude("POINTER_EXTENT", f"{key} ({typ}) has no scalar direction or bounded array extent in the declaration.")
     if name == "TimeMap_GetMetronomePattern":
         args[2]["writePrefix"] = "SET:"
+        e["constraint"] = "Reads a plain or EXTENDED metronome pattern. SET: requires write access and one A-D or skipped beat (.) per numerator unit."
         deps.add("TimeMap_GetTimeSigAtTime")
     if name == "ResolveRenderPattern":
         args[1]["nullable"] = True
@@ -616,12 +687,33 @@ def classify(e):
     if name == "EnumProjects":
         args[1]["nullable"] = True
         deps.update({"GetMasterTrack","GetTrackGUID","ValidatePtr2"})
+    if name == "MIDI_GetTextSysexEvt":
+        args[6].update(nullable=True, nullableCapacity=True)
+        args[7]["nullable"] = True
     if name == "GetRegionOrMarker":
         args[2]["nullable"] = True
+    if name == "GetTakeMarker":
+        args[2]["nullable"] = True
+    if name == "GetTrackMIDILyrics":
+        args[3]["textCapacity"] = True
+    if name == "GetArmedCommand":
+        args[0]["nullable"] = True
+    if name in {"GetTrackName", "GetTrackSendName", "GetTrackReceiveName"}:
+        args[-2]["nullable"] = True
     if name.endswith("Info_Value") and ("Media" in name or "TrackSend" in name):
-        # The SDK numeric accessor can reinterpret a P_ property as a pointer.
+        # Never expose the SDK's numeric encoding of a native address.
         for p in args:
             if p["type"] == "const char*": p["encoding"] = "numeric-property"
+        readers = {
+            "GetMediaItemInfo_Value": ("GetSetMediaItemInfo", ["P_TRACK"]),
+            "GetMediaItemTakeInfo_Value": ("GetSetMediaItemTakeInfo", ["P_TRACK", "P_ITEM", "P_SOURCE"]),
+            "GetMediaTrackInfo_Value": ("GetSetMediaTrackInfo", ["P_PARTRACK", "P_PROJECT", "P_ENV:"]),
+            "GetTrackSendInfo_Value": ("GetSetTrackSendInfo", ["P_DESTTRACK", "P_SRCTRACK", "P_ENV:"]),
+        }
+        if name in readers:
+            reader, properties = readers[name]
+            e.update(pointerPropertyReader=reader, pointerProperties=properties,
+                     constraint="Documented object properties return a typed document handle or null. Numeric properties return numbers.")
     for p in args:
         if p["type"] in OBJECTS and p["name"].endswith("InOptional"):
             p["nullable"] = True
@@ -635,12 +727,20 @@ def classify(e):
     if name == "MIDI_SetAllEvts":
         args[1]["encoding"] = "bytes-or-document-buffer"
         e["constraint"] = "Accepts a validated packed MIDI byte array (up to 64 KiB) or a complete record prefix in a document buffer (up to 1 MiB)."
+    elif any(p.get("encoding") == "bytes" and p.get("documentBuffer") for p in args):
+        e["constraint"] = "Accepts an inline byte array or output placeholder up to 64 KiB, or a document buffer up to 1 MiB. A successful read writes the returned byte prefix and returns the buffer handle in the output field."
     if name == "MIDI_eventlist_Create":
         e["constraint"] = "Creates an owned MIDI event list. ReadRange copies bounded pages from an SDK byte cursor."
     if name in {"GetAudioAccessorSamples", "GetMediaItemTake_Peaks", "PCM_Source_GetPeaks"}:
         e["constraint"] = "Pass null for up to 8192 inline output values or a document buffer for up to 131072 native double values. Read the buffer in ranges with ReadDoubles."
     if name == "AdvancePlaybackPosition":
-        e["constraint"] = "Accepts a positive SDK int for max_spls and returns the updated transport block state."
+        e["constraint"] = "Accepts a positive sample rate and SDK frame count. The predicted interval must fit in a signed SDK sample count."
+    if name == "GetSetProjectNotes":
+        e["constraint"] = "Read mode uses the supplied byte capacity. Write mode ignores it and accepts bounded text or a NUL-terminated document buffer."
+    if name == "LICE_FillConvexPolygon":
+        e["constraint"] = "Accepts 3–64 vertices with coordinate arrays matching npoints and values from -1024 to 1024."
+    if name == "LICE_ThickFLine":
+        e["constraint"] = "Accepts fractional endpoint coordinates from -1024 to 1024 and line widths from 1 to 512 physical pixels."
     e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
 
     if constrained:

@@ -60,6 +60,8 @@ def inventory(header):
                     fields[key.rstrip(":")] = typ
                 if name == "GetSetMediaItemTakeInfo":
                     fields.update(P_TRACK="MediaTrack", P_ITEM="MediaItem")
+                if name == "GetSetMediaTrackInfo" and "B_HEIGHTLOCK : bool * :" in block:
+                    fields["B_HEIGHTLOCK"] = "bool"
                 if name in {"GetSetMediaTrackInfo","GetSetTrackSendInfo"}:
                     fields["P_ENV"] = "TrackEnvelope"
                 args[-1]["properties"] = fields
@@ -70,7 +72,7 @@ def inventory(header):
                       ("int (*)(const void*,const void*)","cmpfunc"), ("void*","tmpspace")]
             entry.update(reason=None,write=False,run=True,requires=[],returnType="void",
                          parameters=[dict(type=t,name=k,direction="inout" if k=="base" else "in") for t,k in params],
-                         constraint="Stable sort of fixed-width records by whole bytes ('asc' or 'desc'), up to 16 typed fields, or a synchronous JavaScript comparator defined inside run(). The comparator receives two byte-array copies and returns a finite number. SDK calls from the comparator are disallowed. Pass a byte array (up to 64 KiB) or a managed buffer (up to 256 KiB) as base. Scratch accepts null or a separate managed buffer. out.base returns the sorted copy or original handle. Native comparator pointers are unavailable.")
+                         constraint="Stable sort of fixed-width records by whole bytes ('asc' or 'desc'), up to 16 typed fields, or a synchronous JavaScript comparator defined inside run(). The comparator receives two byte-array copies and returns a finite number. SDK calls from the comparator are disallowed. Base accepts a byte array up to 64 KiB or a managed buffer or {buffer, offset} range up to 1 MiB. Pass null for host-owned scratch or a managed buffer or range disjoint from base. out.base returns the sorted copy, original handle or original range. Native comparator pointers are unavailable.")
         entry["sdkLine"] = source.count("\n", 0, source.index("#if defined(REAPERAPI_WANT_" + name + ")")) + 1
     return result
 

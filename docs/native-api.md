@@ -13,27 +13,71 @@ Local Web and JSFX WebUI pages can embed same-app files with `iframe` and `objec
 
 Optional grants use bit 8 for reading serialized project state, 16 for host UI settings, 32 for joystick input, 64 for entry-local media snapshots, 128 for hardware MIDI notes, 256 for host actions, 512 for shared devices and configuration, 1024 for project file I/O, 2048 for shared script and render diagnostics, 4096 for SDK file paths and host media decoders, 8192 for MIDI messages beyond notes, and 16384 for shared extension namespaces and configuration strings. Hardware output also requires bit 128 and MIDI action dispatch requires bit 256. UI changes and hardware sends also require write access. Reducing a grant invalidates existing document resources. `describe()` reports `extraGrant`, the supported mode in `constraint`, and the declaration line in `sdkLine`.
 
-Without bit 4096, media snapshots accept a canonical integer PCM WAV or an 8-bit RGB/RGBA PNG with image-data chunks only, up to 2 MiB. WAV sources read the private copy until destruction. PNG dimensions are limited to 512 × 512. In snapshot mode, normalization and high-resolution peak reads require a WAV snapshot of at most 250 ms. PCM-to-peak conversion accepts `{channels, rate, samples, start?}` and `{channels, rate, points, start?}` with matching channels and time spans. The peak rate can be fractional. Bitmap reads copy up to 8192 pixels. DSP interfaces with virtual destructors are released on document teardown.
+Without bit 4096, media snapshots accept a canonical integer PCM WAV or an 8-bit RGB/RGBA PNG with image-data chunks only, up to 2 MiB. WAV sources read the private copy until destruction. PNG dimensions are limited to 512 × 512. Snapshot normalization can scan up to 250 ms within a WAV snapshot. High-resolution peak reads in snapshot mode require a WAV of at most 250 ms. Bitmap reads copy up to 8192 pixels. DSP interfaces with virtual destructors are released on document teardown.
 
 `await reaper.native.has(name)` checks the host export and SDK-specific grants. `describe(name)` reports the SDK signature, parameter directions, allowed keys, numeric write ranges and any reason for an unavailable call. `runAvailable` also checks the execution grant required by `run()`. The offline reference lists every SDK declaration and the technical basis for each exclusion. The platform package includes the generated inventory at `ReaWebAPI/native-api.json`.
 
 Use the official SDK function names and argument order inside `run()`. Use `()` for a function with no arguments and integer 0 for the current project. Object returns are document-owned handles or null. Keep handles opaque. A project change, a deleted object or a different document invalidates them. A document can retain 4096 identities per project. Enumerate project tabs by index, or pass −1 for the current project. A null filename and zero capacity skip the filename output. Pass the SDK-typed initial value for each `inout` parameter and null for each `out` pointer. For a string buffer, pass its capacity in bytes as the next argument (up to 262144 for text, including the terminating NUL). Scalar returns are direct, void returns null, and output parameters produce `{returnValue, out}`. Signed 64-bit values use `{int64: "decimal"}`.
 
+`ValidatePtr` and `ValidatePtr2` return `false` for null, stale or wrong-type object handles. For `ValidatePtr2`, use `0` or `null` for the active project, or pass a live project handle.
+
+`GetMediaItemInfo_Value`, `GetMediaItemTakeInfo_Value`, `GetMediaTrackInfo_Value` and `GetTrackSendInfo_Value` return a typed handle or `null` for documented object properties such as `P_TRACK`, `P_SOURCE` and `P_DESTTRACK`. Numeric properties return numbers. A source returned by `P_SOURCE` is borrowed from its take.
+
 The SDK registry is generated from the official headers. Static exclusions have an `exclusionCode` and `exclusionDetail`. Where present, `writeWhen` identifies the zero-based boolean argument that selects write mode.
 
-For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` passes a C++ null pointer and returns `null` for that field. Passing `null` alone still allocates an output slot. To omit an optional text buffer such as either `EnumProjExtState` output, pass `null` with capacity `0`. `CountTracks(null)` also selects the current project.
+For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` passes a C++ null pointer and returns `null` for that field. Passing `null` alone still allocates an output slot. Use `null` with capacity `0` to omit either text output of `EnumProjExtState` or the filename from `EnumProjects`. For `EnumProjExtState`, either text output can write into a document buffer of the supplied capacity. `CountTracks(null)` also selects the current project.
 
-The host UI grant opens native REAPER dialogs. Pass initial text and byte capacity to `GetUserInputs` and read `out.retvals_csv`. The action grant can dispatch installed scripts and custom actions. Project file I/O can import media, save projects and replace serialized object state. A project switch invalidates the active request. Authorized synchronous interactions charge up to 1 ms of host time to the execution budget and check cancellation on return. Release document-owned resources with `reaper.native.release(handle)` or `release(handle)` inside `run()`.
+`GetTakeMarker(take, index, null, 0, null)` reads the source position and color with the name buffer omitted. Pass `{omit: true}` as the last argument to read only the position.
+
+`GetArmedCommand(null, 0)` reads the currently armed action ID with the section-name buffer omitted.
+
+`GetTrackName`, `GetTrackSendName` and `GetTrackReceiveName` return `false` on Windows when the name buffer is omitted with `null, 0`, including for an existing track or route. If a fixed UTF‑8 text buffer splits the last character, the text contains only the complete characters. A document buffer retains the SDK's original bytes.
+
+On Windows, `EnsureNotCompletelyOffscreen` accepts signed SDK coordinates for saved rectangles. Extended coordinates require ordered edges and dimensions that fit in signed SDK integers.
+
+`GetItemEditingTime2` accepts `{omit: true}` for either output. A returned source handle remains valid only for the current edit and project revision.
+
+Pass a null output placeholder or a document buffer to `GetTrackMIDILyrics`. REAPER can grow either buffer. A document buffer keeps its handle and receives the SDK bytes. Read the text and SDK-reported size from `out`. Lyric output is limited to 256 KiB.
+
+The host UI grant opens native REAPER dialogs. Pass initial text and byte capacity to `GetUserInputs` and read `out.retvals_csv`. The action grant can dispatch installed scripts and custom actions. Project file I/O can import media, save projects and replace serialized object state. Project changes invalidate pending requests and existing object handles. Authorized synchronous interactions charge up to 1 ms of host time to the execution budget and check cancellation on return. Release document-owned resources with `reaper.native.release(handle)` or `release(handle)` inside `run()`.
+
+The legacy `GetSetTrackState*`, `GetSetItemState*` and `GetSetEnvelopeState*` APIs read into document buffers that begin with a NUL byte. Nonempty input requires write and project file I/O access.
+
+`GetSetMediaTrackInfo` accepts indexed fixed-lane playback properties such as `C_LANEPLAYS:0` and the boolean `B_HEIGHTLOCK` property. Set `I_HEIGHTOVERRIDE` before locking the track height.
+
+`GetSetProjectNotes` uses the byte capacity when reading. When writing, the SDK ignores it. Pass UTF-8 text or a NUL-terminated document buffer.
+
+Without host file access, `image_resolve_fn`, `resolve_fn`, and `resolve_fn2` validate the full entry-local path before writing to the supplied buffer. The byte capacity includes the terminator. `resolve_fn2` requires host file access to use an optional search directory.
 
 Native callbacks run in C++. Audio hooks expose block statistics, local OSC callbacks collect bounded packets, and screenset callbacks save and restore bytes. Use `reaper.native.read(handle)` or `read(handle)` inside `run()` for these registrations and preview state. Preview playback pins its source until the host confirms a stop.
 
+`DuplicateCustomizableMenu` returns an owned menu in `out.destmenu`. Call `read(handle)` for its nested command structure. Leaf items contain `command` and submenus contain `children`. Release the copy when finished.
+
+`AddCustomizableMenu(id, null, null, false)` registers a context menu under a document-scoped identifier. `kbd_reprocessMenu(menu, section)` refreshes shortcut labels for commands in the selected action section, including nested menu items.
+
+`GetCurrentProjectInLoadSave()` returns the project active in the host's load or save context. It returns `null` outside that context.
+
+Typed spectral fields written through `GetSetMediaItemTakeInfo` return the SDK value after the write. Boolean fields accept and return booleans. Read-triggered spectral commands run once per call.
+
+`plugin_register('csurf_inst', 'stats')` registers a document-owned control surface. Pass its handle as `ignoresurf` to `CSurf_Set*` broadcasts. `null` includes all surfaces. `read(handle)` returns the count and most recent value for each supported event. For `playstate`, bits 1, 2 and 4 represent play, pause and record. Remove the surface with `plugin_register('-csurf_inst', handle)` or `reaper.native.release(handle)`.
+
+`CreateLocalOscHandler(null, 'queue')` creates a document-owned handler for sending OSC to REAPER and receiving host feedback. `read(handle)` drains up to 16 packets of at most 1,024 bytes each. `DestroyLocalOscHandler(handle)` closes the handler and invalidates its token.
+
+Open a device with `CreateMIDIInput(device)` or `CreateMIDIOutput(device, streamMode, delay)`. REAPER recommends using devices that are closed in MIDI preferences. Output `delay` is an initial value in hundredths of a millisecond and is retained for the output's lifetime. Use `BeginBlock` and `EndBlock` around timed stream sends. Release device handles when finished.
+
 `PeakBuild_Create` and `PeakBuild_CreateEx` consume the idle owned PCM source on success. Its handle expires immediately. Pass `null` as the source to feed planes through `method(builder, 'ProcessSamples', planes, frames, channels, offset, stride)`. Release a finished builder to flush its cache before opening a reader. The two builders and `PeakGet_Create` accept up to 64 channels and 768 kHz.
 
-`CalculateNormalization` accepts finite dBFS or LUFS targets. `AdvancePlaybackPosition` accepts a positive SDK `int` for `max_spls` and returns the updated block length in `out.max_spls`.
+`CalculateNormalization` accepts finite dBFS or LUFS targets. `AdvancePlaybackPosition` accepts a positive sample rate and SDK `int` frame count. The predicted step must fit in a signed SDK sample count. Read the updated block length from `out.max_spls`.
 
-`Dock_UpdateDockID`, `GetConfigWantsDock`, and `DockWindowAddEx` resolve Docker identifiers within the same entry.
+`CalculatePeaks` and `CalculatePeaksFloatSrcPtr` accept `{channels, rate, samples, start?}` and `{channels, rate, points, start?}` with matching channels and time spans. The peak rate can be fractional. `samples` accepts up to 8,192 inline values or `{buffer, frames}` for up to 1 MiB of interleaved PCM. Encode managed samples as little-endian float64 for `CalculatePeaks` and float32 for `CalculatePeaksFloatSrcPtr`.
+
+`ClearPeakCache()` invalidates REAPER's global peak caches. Open readers may retain their existing peak data until the last reader of that cache is released.
+
+`Dock_UpdateDockID`, `GetConfigWantsDock`, and `DockWindowAddEx` resolve Docker identifiers within the same entry. Set the preference before opening the named window. `DockWindowAdd` and `DockWindowAddEx` still register the window when `allowShow` is `false`. `DockWindowActivate` and `DockWindowRefreshForHWND` accept `'self'` or a live host-window handle. Obtain a fresh handle if a host window closes and reopens.
 
 Inline MIDI data uses arrays of bytes (0–255) with an exact input length. Inline audio output returns up to 8,192 interleaved values. GUIDs use brace-delimited strings. Each document can own 16 resources including audio accessors and bitmaps. Release them with the corresponding SDK destructor. Borrowed media sources depend on their owner and project revision. Window handles are checked against their live host role. Active MIDI editor handles also require the same take. A metronome pattern beginning with `SET:` requires write access. Full access uses shared extension-state sections. A mask without bit 16384 scopes sections to the entry and limits names and keys to 96 ASCII letters, digits, underscores, periods or hyphens. Changing projects, revoking access or closing the document releases owned resources.
+
+`TimeMap_GetMetronomePattern` accepts `.` for a skipped beat in `SET:` patterns. Supply one symbol per beat in the active time signature.
 
 ```js
 const trackCount = await reaper.native.run('return CountTracks(0);');
@@ -60,19 +104,45 @@ const result = await reaper.native.run(`
 
 With bit 4096, file arguments are forwarded to REAPER, including absolute paths and project prefixes. Relative paths then follow host resolution. `GetSet_ArrangeView2` accepts SDK screen coordinates and finite time values. FX lookup accepts installed names and relative JSFX identifiers. `TrackFX_AddByName` and `TakeFX_AddByName` accept SDK insertion positions. `TrackFX_SetParamNormalized` accepts 0–1. `describe()` lists permitted attribute and named-configuration keys.
 
-`SelectProjectInstance` returns normally after selecting another tab. Make it the last SDK call in a `run()` and obtain new object handles in the next request. Finish any managed Undo gesture before switching.
+`SelectProjectInstance` and `Main_openProject` return normally after changing the active project or loading a replacement. Make the project change the last SDK call in a `run()` and obtain new object handles in the next request. Finish any managed Undo gesture before changing projects.
 
-Each script task allows 32 KiB of source, 256 KiB each of input and result, 8 MiB of engine allocations, 192 KiB of JS stack, 2048 SDK calls and a 25 ms cooperative deadline. The bridge queues at most 256 requests per window. An executing host call can overrun the deadline. An exception, cancellation or timeout leaves completed writes in place. Errors include a code and, for execution failures, phase, last API, call count and execution status. A task never opens an Undo block or retries a write. Split long jobs or use ReaScript. Use the Realtime Service for subscriptions and high-frequency controls.
+`GetSubProjectFromSource` returns a handle for the open project linked to a subproject media source. Pass the handle to `SelectProjectInstance` before accessing objects in that project. Removing the originating media source invalidates the handle.
+
+`RecursiveCreateDirectory` accepts a nonnegative safe integer or `{uint64: "decimal"}` for the SDK's ignored `size_t` parameter.
+
+For the last two arguments of `MIDI_GetTextSysexEvt`, pass `null, 0` to omit the message buffer and keep the length output, or `null, null` to omit both. Windows REAPER 7.86 returned type `-2` for the tested text event when the buffer was omitted. Supply a positive capacity to read the event type and bytes together.
+
+Pass a document buffer and a byte capacity of up to 1 MiB to `MIDI_GetAllEvts`, `MIDI_GetEvt`, `MIDI_GetTextSysexEvt`, or `MIDI_GetRecentInputEvent`. A successful read returns the same handle in the output field and the SDK byte count in the paired size field. Only the returned byte range is replaced. Read it with `ReadBytes`. On Windows REAPER 7.86, `MIDI_GetAllEvts` could return success with a truncated stream when given a small buffer.
+
+`MIDI_GetHash` and `MIDI_GetTrackHash` return the hash in `out.hashOut`. Setting `notesonly` to `true` excludes CC edits from the hash. In the MIDI editor's event-list view, pass `list_cnt` to `MIDIEditor_GetSetting_int` for the row count and `list_X` to `MIDIEditor_GetSetting_str` for the description of row `X`, starting at zero.
+
+`MIDI_InsertEvt`, `MIDI_SetEvt`, `MIDI_InsertTextSysexEvt`, and `MIDI_SetTextSysexEvt` also accept a document buffer and a byte count of up to 1 MiB. Inline MIDI buffers keep their 64 KiB capacity limit.
+
+Each script task allows 32 KiB of source, 256 KiB each of input and result, 8 MiB of engine allocations, 192 KiB of JS stack, 2048 SDK calls and a 25 ms cooperative deadline. The bridge queues at most 256 requests per window. An executing host call can overrun the deadline. Host synchronization for focus changes, MIDI item creation and FX changes marked as host interactions is accounted for separately. An exception, cancellation or timeout leaves completed writes in place. Errors include a code and, for execution failures, phase, last API, call count and execution status. A task never opens an Undo block or retries a write. Split long jobs or use ReaScript. Use the Realtime Service for subscriptions and high-frequency controls.
 
 The local Web example uses `ReaWeb_Open` and filters selected tracks by volume. For the JSFX demo, copy the SDK’s `jsfx/examples/native-api` directory under `Effects` and open the effect editor. Its toggle changes the first FX on the first selected track.
 
 Docking accepts `"self"` for the standalone document window. `OpenMediaExplorer` accepts an entry-local file or, with host file access, an SDK path. Its return value indicates whether a window opened. `LICE__SetFromHFont` accepts `{family,height,weight?,italic?}` and transfers font ownership to LICE. `kbd_getCommandName` returns the first assigned shortcut in `out.s`. Custom menu IDs are entry-scoped and persist for the host session.
 
-Use `realloc_cmd_register_buf(bytes, capacity)` for a document-owned buffer of up to 1 MiB. Supply up to 64 KiB of initial bytes and resize with `realloc_cmd_ptr(handle, capacity, newSize)`. For ranges, use `method(buffer, 'WriteBytes', byteOffset, bytes)` or `method(buffer, 'ReadBytes', byteOffset, byteCount)` with up to 16,384 bytes per call. `native.read(handle)` reads the whole buffer up to 64 KiB. `realloc_cmd_clear(handle)` releases it. Supported text output parameters also accept the handle and their documented capacity. Native realloc registrations are balanced before returning to the host. `GetColorThemeStruct(null)` copies enumerable integer theme colors and reports the native structure size.
+`Dock_UpdateDockID(id, -1)` resets the Docker preference for the entry-scoped identifier. `my_getViewport(null, null, wantWorkArea)` queries the default monitor. On Windows, a reference rectangle can use signed 32-bit coordinates.
+
+`GetPreferredDiskWriteMode` returns the initial write buffer count in `out.nb` and the maximum in `out.nbMax`. The SDK mode and block size are in `out.mode` and `out.bs`.
+
+Pass `{value: commandId}` as the second argument to `kbd_RunCommandThroughHooks` to read the final SDK command ID in `out.actionCommandID` and the hook result in `returnValue`. Passing the command ID as an integer returns the hook result directly.
+
+`MarkTrackItemsDirty` forwards both SDK arguments. If a track is supplied, REAPER uses it. Passing `null, null` leaves the project's dirty state and revision unchanged on Windows REAPER 7.86.
+
+`InsertMediaSection` and `RenderFileSection` accept source fractions from -0.5 to 1.5. REAPER determines the resulting section. Call `RenderFileSection` with playback inactive and a rate from 0.00125 to 512.
+
+Use `realloc_cmd_register_buf(bytes, capacity)` for a document-owned buffer of up to 1 MiB. Supply up to 64 KiB of initial bytes and resize with `realloc_cmd_ptr(handle, capacity, newSize)`. For ranges, use `method(buffer, 'WriteBytes', byteOffset, bytes)` or `method(buffer, 'ReadBytes', byteOffset, byteCount)` with up to 16,384 bytes per call. `native.read(handle)` reads the whole buffer up to 64 KiB. `realloc_cmd_clear(handle)` releases it. Supported text output parameters also accept the handle and their documented capacity. Native realloc registrations are balanced before returning to the host.
 
 Use `method(buffer, 'WriteDoubles', byteOffset, values)` to fill up to 8,192 finite double values at an eight-byte aligned offset.
 
-`__mergesort(base, count, recordSize, comparator, scratch)` sorts fixed-width records stably. Pass a byte array of up to 64 KiB for a sorted copy in `out.base`, or a document buffer handle to sort up to 256 KiB of its record prefix in place. Scratch takes `null` or a separate document buffer of at least `count * recordSize` bytes.
+`GetColorTheme(index, defaultValue)` accepts the integer color indices in the SDK, including the MIDI piano-key and off-screen note colors. `GetColorThemeStruct(null)` returns enumerable integer colors by name and the native structure size in `out.szOut`.
+
+`GetIconThemeStruct(null)` returns toolbar bitmap dimensions and the native structure size. `GetIconThemePointer(name)` reports presence and includes a sampled bitmap preview for recognized toolbar icons. `GetIconThemePointerForDPI(name, scale)` uses SDK scale units, with `256` representing 1:1. Pass `null` for the toolbar snapshot at that scale.
+
+`__mergesort(base, count, recordSize, comparator, scratch)` sorts fixed-width records stably. Pass a byte array of up to 64 KiB for a sorted copy in `out.base`. To sort up to 1 MiB in place, pass a document buffer handle or `{buffer, offset}` with a byte offset. `out.base` returns the original handle or range. Pass `null` to let REAPER allocate scratch, or supply a managed range of at least `count * recordSize` bytes. Base and scratch can share a buffer when their byte ranges are disjoint.
 
 Define a synchronous JavaScript comparator inside `run()` to use a custom ordering. It receives two byte-array copies and returns a finite negative number, zero, or a positive number. Comparisons must be consistent and cannot call the SDK. If the comparator throws, returns an invalid result, or exceeds the execution budget, staged writes to managed `base` and `scratch` are discarded.
 
@@ -120,11 +190,29 @@ Set `resample: 'envelope'` to fit the available audio peaks to the bitmap width.
 
 To draw MIDI directly from a live PCM source, pass `{source, channels: 1, rate, points, mode, start?, sampleRate?, includeMin?}`. The bridge queries the source and draws in the same host task to preserve REAPER's MIDI drawing context. `includeMin` defaults to `true`. The draw width must fit the point count returned by the source.
 
-`LICE_GetPixel`, `LICE_PutPixel`, `LICE_FillRect`, `LICE_DrawRect`, `LICE_Line`, `LICE_LineInt`, `LICE_Blit`, `LICE_ScaledBlit`, and `LICE_RotatedBlit` accept coordinates up to 1024 in magnitude on supported bitmaps.
+`LICE_GetPixel` and `LICE_PutPixel` accept signed SDK integer coordinates. For an out-of-bounds coordinate or a null bitmap, a read returns zero and a write leaves the bitmap unchanged.
 
-`LICE_ClipLine`, `LICE_DrawChar`, `LICE_GradRect`, `LICE_RoundRect`, `LICE_FillCircle`, `LICE_Arc`, `LICE_Circle`, and `LICE_DrawGlyph` also accept geometry up to 1024 pixels. Pass a document buffer to `LICE_DrawGlyph` with one alpha byte per glyph pixel.
+`LICE_CreateBitmap` and `LICE__resize` accept zero dimensions for an empty bitmap. Resize it to a nonempty extent before drawing pixels.
 
-The same coordinate range applies to `LICE_DrawCBezier`, `LICE_FillCBezier`, `LICE_FillTriangle`, `LICE_FillTrapezoid`, `LICE_DrawText`, and `LICE_Blur`.
+`LICE_SimpleFill`, `LICE_ClearRect` and `LICE_MultiplyAddRect` accept signed SDK integer coordinates and a null bitmap. A seed outside the bitmap or an empty rectangle leaves pixels unchanged. On scaled bitmaps, the scaled rectangle dimensions must fit in a signed SDK integer. `LICE_MultiplyAddRect` checks that WDL's fixed-point conversion and arithmetic fit in a signed SDK integer for the affected pixels.
+
+`LICE_FillRect` accepts signed SDK integer geometry and a null bitmap. A nonpositive width or height leaves pixels unchanged. `LICE_DrawRect` and `LICE_BorderedRect` accept signed geometry on unscaled bitmaps when the endpoints and clipping differences fit in SDK integers. On scaled bitmaps, their coordinate limits are ±1024 and ±512, respectively, with positive dimensions up to the same limit. The three rectangle functions accept alpha from 0 to 1.
+
+`LICE_CombinePixels` accepts negative alpha and alpha above 1 in additive mode, including source alpha. The SDK's fixed-point intermediates must fit in signed integers. Other blend modes accept alpha from 0 to 1.
+
+`LICE_Blit` accepts signed SDK integer geometry on unscaled bitmaps and clips to both bitmaps. An empty copy or null bitmap leaves pixels unchanged. Scaled bitmaps accept coordinates from −1024 to 1024 and positive dimensions up to 1024.
+
+`LICE_Line`, `LICE_LineInt`, `LICE_ScaledBlit` and `LICE_RotatedBlit` accept coordinates up to 1024 in magnitude on supported bitmaps. In `LICE_ScaledBlit`, a negative source or destination dimension flips that axis.
+
+`LICE_ClipLine` accepts signed integer coordinates, including empty or reversed clipping rectangles. The intermediate values used by the SDK and its written endpoints must fit in a signed SDK integer. Read the output endpoints even when the SDK returns `false`.
+
+`LICE_Blur` accepts signed SDK integer coordinates and clips the request to both bitmaps before calling the host. An overlapping source and destination retains the SDK's in-place behavior. A null bitmap or a clipped region smaller than 2 × 2 leaves pixels unchanged.
+
+`LICE_DrawChar`, `LICE_GradRect`, `LICE_RoundRect`, `LICE_FillCircle`, `LICE_Arc`, `LICE_Circle`, and `LICE_DrawGlyph` also accept geometry up to 1024 pixels. On Windows, `LICE_DrawChar` accepts signed character values. Negative values produce no glyph. Pass a document buffer to `LICE_DrawGlyph` with one alpha byte per glyph pixel.
+
+`LICE_FillConvexPolygon` accepts 3–64 vertices, with both coordinate arrays matching `npoints`. Polygon coordinates and the fractional endpoints of `LICE_ThickFLine` range from −1024 to 1024. Thick line widths range from 1 to 512 physical pixels.
+
+The same coordinate range applies to `LICE_DrawCBezier`, `LICE_FillCBezier`, `LICE_FillTriangle`, `LICE_FillTrapezoid`, and `LICE_DrawText`.
 
 ```javascript
 const samples = await reaper.native.run('return realloc_cmd_register_buf([], 80000)');
@@ -142,11 +230,11 @@ try {
 
 The icon theme queries copy toolbar metadata from the published IconTheme prefix. Named entries report presence, with sampled pixels for recognized toolbar bitmaps. Drawing-context handles can target LICE operations while their system bitmap is live. The legacy screenset name uses the typed state callback. `LICE_LoadPNG` and `LICE_LoadPNGFromResource` accept a destination bitmap and return the same handle on reuse. The resource loader accepts a host resource name or ID on Windows. `ShowPopupMenu` accepts a track or item handle when the menu name specifies that context.
 
-Use `method(bitmap, 'ReadPixels', x, y, width, height)` or `method(bitmap, 'WritePixels', x, y, width, height, pixels)` for rectangular regions of an owned LICE bitmap. Coordinates start at the top left. Rows contain packed SDK pixel integers and each call handles up to 8,192 pixels. Writing requires Native write access.
+`LICE__GetBits` returns `{width, height, pixels}` for up to 8,192 pixels, or `null` when the bitmap has no pixel storage. Use `method(bitmap, 'ReadPixels', x, y, width, height)` or `method(bitmap, 'WritePixels', x, y, width, height, pixels)` for rectangular regions of an owned LICE bitmap. Coordinates start at the top left. Rows contain packed SDK pixel integers and each call handles up to 8,192 pixels. Writing requires Native write access.
 
 `PCM_Sink_ShowConfig(config, size, parent)` accepts an installed encoder's four-byte tag or the complete configuration returned by a dialog in the same document. Pass the exact byte count and use `'self'` or a verified host window handle as parent. Use `native.read(handle)` to copy the configuration and `native.release(handle)` to close the dialog. `PCM_Sink_Create` and `PCM_Sink_CreateEx` accept up to 64 channels and 768 kHz, subject to encoder support.
 
-The registry contains 879 REAPER 7.86 declarations. `describe(name).constraint` documents parameter and platform limits. `AddRemoveReaScript(add, section, path, commit)` and `ExecProcess(cmdline, timeoutmsec)` forward the supplied SDK arguments after confirmation in REAPER. Both require host UI and action grants. Commands, paths and process results share the Native payload limits. `ReaScriptError` appends to shared script output and `SetRenderLastError` replaces the shared render diagnostic. REAPER determines which script or render consumes the message. Lua's termination prefix belongs to the Lua wrapper.
+The registry contains 879 REAPER 7.86 declarations. `describe(name).constraint` documents parameter and platform limits. `AddRemoveReaScript(add, section, path, commit)` and `ExecProcess(cmdline, timeoutmsec)` forward the supplied SDK arguments after confirmation in REAPER. Both require host UI and action grants. Commands, paths and process results share the Native payload limits. REAPER displays a `ReaScriptError` diagnostic after the active ReaScript exits. Lua's termination prefix belongs to the Lua wrapper. `SetRenderLastError` supplies a diagnostic for REAPER to consume during output sink creation.
 
 LICE blits accept WDL blend modes and the bilinear, source-alpha, and ignore-scaling flags. Channel-copy modes apply to `LICE_Blit`. `SetMouseModifier` accepts the SDK's reset value `-1` and the `1024` bit for command selection and movement flags. Pass a Boolean to write a `B_*` property through `GetSetRegionOrMarkerInfo`.
 
@@ -400,13 +488,15 @@ An explicit raw stream can represent a Note On at the loop tail and its Note Off
 
 `ENUMSLICES(index, true)` returns an owned decoder only when the exact source instance declares `ReaWeb_DeclareSourceSlices` during its native factory call. `method(decoder, 'GetSamples', sampleRate, channels, start, frames)` copies up to 8,192 interleaved samples. `start` is in seconds. The decoder survives parent release. Release it with `reaper.native.release`.
 
-`PCM_Sink_CreateMIDIFile` and `PCM_Sink_CreateMIDIFileEx` accept up to 2,400 BPM and a `div` of 1–32,767 for PPQ. For SMPTE, pass the signed division word as `-frameCode * 256 + ticksPerFrame`. Use frame codes 24, 25, 29 (29.97 drop-frame), or 30 and 1–255 ticks per frame. For example, `-6360` sets 25 fps with 40 ticks per frame. `RenderFileSection` accepts playback rates from 0.0025× to 128×.
+`PCM_Sink_CreateMIDIFile` and `PCM_Sink_CreateMIDIFileEx` accept up to 2,400 BPM and a `div` of 1–32,767 for PPQ. For SMPTE, pass the signed division word as `-frameCode * 256 + ticksPerFrame`. Use frame codes 24, 25, 29 (29.97 drop-frame), or 30 and 1–255 ticks per frame. For example, `-6360` sets 25 fps with 40 ticks per frame.
 
-Preview descriptors accept `position` in seconds and `outputChannel`. Hardware output uses the SDK channel index and optional `1024` mono bit. Track output uses a project track index or a `track` handle with `outputChannel: -1`. `DockWindowActivate` and `DockWindowRefreshForHWND` accept `'self'` for an owned Web window.
+Preview descriptors accept `position` in seconds and `outputChannel`. Hardware output uses the SDK channel index and optional `1024` mono bit. Track output uses a project track index or a `track` handle with `outputChannel: -1`.
 
 With host file access, a preview can take a file-backed WAVE, AIFF, FLAC, MP3, or Ogg Vorbis source borrowed from a project take. The preview owns an independent duplicate until playback stops.
 
 `method(preview, 'Update', {position?, volume?, loop?})` updates a running owned preview under the SDK lock and requires Native write access. The result and `native.read(preview)` report its current position, volume, loop setting, peak and output channel.
+
+`PlayPreview` routes to a device output and `PlayTrackPreview2` can route to a project track. Read the preview handle for its current position. Use `Track_GetPeakInfo` for the destination track's meter. Stop with `StopPreview` or `StopTrackPreview2`, respectively, or release the handle.
 
 `PlayTrackPreview2Ex` accepts `midiTempo` from 1 to 2,400 BPM with a project MIDI take source and a destination track handle. The bridge sets the tempo on a private copy before playback. Use `StopTrackPreview2` or release the preview handle to stop. Start a new preview to change its BPM.
 
@@ -466,4 +556,6 @@ An encoder opts in from its native factory through `ReaWeb_DeclareSinkTrackHint`
 
 Pass the name returned by `GetEnvelopeName` to `GetTakeEnvelopeByName` for an existing take envelope. This also works with localized names.
 
-`OscLocalMessageToHost` dispatches addresses through REAPER's default OSC patterns. Use the `CSurf_OnOscControlMessage` variants for learned action bindings. On Windows REAPER 7.86, `StartPreviewFade` accepts a `PlayTrackPreview2Ex` preview. A legacy `PlayTrackPreview` can play successfully and still return zero from the fade request. The deprecated `GetAudioAccessorHash` can return empty for both track and take accessors that read audio successfully. Use `AudioAccessorStateChanged` for change detection.
+`OscLocalMessageToHost` dispatches addresses through REAPER's default OSC patterns. Use the `CSurf_OnOscControlMessage` variants for learned action bindings. Both accept `null` for the numeric argument pointer. `CSurf_OnOscControlMessage2` also accepts `null` for the string pointer.
+
+On Windows REAPER 7.86, `StartPreviewFade` accepts a `PlayTrackPreview2Ex` preview. A legacy `PlayTrackPreview` can play successfully and still return zero from the fade request. The deprecated `GetAudioAccessorHash` can return empty for both track and take accessors that read audio successfully. Use `AudioAccessorStateChanged` for change detection.

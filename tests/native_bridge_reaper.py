@@ -21,6 +21,7 @@ def main():
     suites = cli.add_mutually_exclusive_group()
     suites.add_argument("--fx-contract", action="store_true", help="Exercise isolated track/take FX routing in both entrypoints")
     suites.add_argument("--media-contract", action="store_true", help="Exercise media objects, sources and accessors in both entrypoints")
+    suites.add_argument("--project-contract", action="store_true", help="Exercise project editing and bitmap operations in both entrypoints")
     cli.add_argument("--wdl",type=Path,help="WDL include directory for the macOS dialog test extension")
     cli.add_argument("--batch-size", type=int, choices=(10, 20, 50, 100),
                      default=20 if sys.platform == "win32" else 100)
@@ -135,8 +136,9 @@ def main():
             readbacks[name]=[argument(p) for p in entry["parameters"]]
     settings = dict(repeats=args.repeats, batchSize=args.batch_size, matrix=matrix,readbacks=readbacks,
                     swapEntrypoints=args.swap_entrypoints, fxContract=args.fx_contract, mediaContract=args.media_contract,
+                    projectContract=args.project_contract,
                     dialogTitle=profile.name if args.dialogs else None)
-    (app / "test.js").write_text("const {repeats,batchSize,matrix,readbacks,swapEntrypoints,fxContract,mediaContract,dialogTitle}="+json.dumps(settings)+";\n" + fixture.read_text(encoding="utf-8"), encoding="utf-8")
+    (app / "test.js").write_text("const {repeats,batchSize,matrix,readbacks,swapEntrypoints,fxContract,mediaContract,projectContract,dialogTitle}="+json.dumps(settings)+";\n" + fixture.read_text(encoding="utf-8"), encoding="utf-8")
     effect = profile / "Effects" / "NativeAcceptance"
     effect.mkdir(parents=True)
     (effect / "tone.jsfx").write_text("desc:Native Acceptance Tone\nslider1:0.5<0,1>Gain\n@sample\nspl0*=slider1; spl1*=slider1;\n")
