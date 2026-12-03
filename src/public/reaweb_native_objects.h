@@ -26,7 +26,8 @@ enum ReaWeb_NativeObjectKind {
   REAWEB_NATIVE_TOGGLE_ACTION = 17,
   REAWEB_NATIVE_ACCELERATOR = 18,
   REAWEB_NATIVE_ENCODER_CONFIG = 19,
-  REAWEB_NATIVE_PROJECT_CONFIG = 20
+  REAWEB_NATIVE_PROJECT_CONFIG = 20,
+  REAWEB_NATIVE_ENCODER_PROFILE = 21
 };
 
 typedef struct ReaWeb_NativeComparator {
@@ -83,6 +84,13 @@ typedef struct ReaWeb_NativeEncoderConfig {
   int size;
 } ReaWeb_NativeEncoderConfig;
 
+typedef struct ReaWeb_NativeEncoderProfile {
+  ReaWeb_NativeEncoderConfig config;
+  int channels;
+  int sample_rate;
+  int build_peaks;
+} ReaWeb_NativeEncoderProfile;
+
 /* Resolve ReaWeb_PublishNativeObject through REAPER's GetFunc. Use REAPER's
    main thread for publication, unpublication, and native object teardown.
    The ID is case sensitive and can contain up to 64 ASCII letters, digits,
@@ -121,6 +129,10 @@ typedef struct ReaWeb_NativeEncoderConfig {
    unpublication succeeds. Register it only through the bridge while retained.
    An encoder configuration must be valid for its installed encoder. Retain
    the immutable descriptor and data until withdrawal. The bridge copies it.
+   An encoder profile attests that the installed factory accepts its exact
+   configuration, channel count, sample rate and build_peaks flag (0 or 1).
+   Use it with PCM_Sink_CreateEx. Keep the immutable descriptor and data until
+   withdrawal. Keep the factory implementation loaded while any sink is live.
    A native API descriptor binds the exact address returned by GetFunc to a
    synchronous JSON adapter. The adapter receives an array of arguments as
    UTF-8 and writes one UTF-8 JSON value. Return its byte length, or a negative

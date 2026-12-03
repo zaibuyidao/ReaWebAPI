@@ -171,10 +171,10 @@ def constrained_contract(e):
         ps[10]["bounds"]=[-16,16]
         ps[11]["values"]=[(skip<<28)|flags|mode for skip in range(8) for mode in range(6)
                           for flags in (0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100)]
-        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags.")
+        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags. Large sliced destinations redistribute inner margins before advisory scaling and clip visible bands, including overlapping inner margins. The blits and coordinates must fit signed arithmetic limits.")
     if name == "PCM_Source_BuildPeaks":
         ps[1]["bounds"] = [0,2]
-        return limit("Builds peaks for an owned source. With host file access, borrowed WAVE, AIFF, FLAC, MP3 and Ogg Vorbis sources use independent decoders. Finish or document teardown releases an active borrowed build.", grant=64)
+        return limit("Builds peaks for an owned source. With host file access, supported borrowed audio sources and validated MIDI take sources use independent decoders. Up to nineteen SECTION layers retain their bounds and reverse state. Finalize with mode 2 or release the active build. Stale borrowed builds are reclaimed before a new borrowed build starts.", grant=64)
     if name == "PCM_Source_CreateFromSimple":
         ps[0]["encoding"]="pcm-decoder"
         ps[1]["encoding"]="pcm-decoder-filename"
@@ -187,6 +187,8 @@ def constrained_contract(e):
         e["destroy"]=True
         return limit("Releases only this document's allocation returned by GetSetObjectState or GetSetObjectState2.")
     if name in {"SetTrackStateChunk","SetItemStateChunk","SetEnvelopeStateChunk"}:
+        if name == "SetItemStateChunk":
+            e["hostInteraction"] = True
         return limit("Replaces the validated object's serialized project state under the project I/O and write grants. State may reference media and plug-ins.",grant=1024,read=False)
     if name in {"CreateMIDIInput","CreateMIDIOutput"}:
         output = name == "CreateMIDIOutput"
@@ -223,7 +225,9 @@ def constrained_contract(e):
             if p["name"] == "bpm": p["bounds"] = [1,2400]
             if p["name"] == "div": p.update(bounds=[-7679,32767],encoding="midi-division")
         detail="Accepts an installed encoder tag, a configuration read from its host dialog, or {nativeEncoderConfig:id} published by a native encoder extension."
-        if name=="PCM_Sink_CreateEx": detail+=" Rates outside 1000–1536000 Hz and sizes above 128 channels require explicit WAVE configuration and a signed 32-bit byte rate. Rates outside that range also require buildpeaks=false."
+        if name=="PCM_Sink_CreateEx":
+            e["adapterRequires"].append("PCM_Sink_GetExtension")
+            detail+=" Within a signed 32-bit byte rate, extended rates or more than 128 channels accept explicit WAVE, AIFF, CAF or WavPack, a matching {nativeEncoderProfile:id}, or an empty configuration for a .wav file when the host defaults to WAVE. Explicit FLAC supports 1–999 Hz and up to eight channels. Four-byte default MP3 and Opus configurations accept 800–999 Hz with up to two channels and retain host resampling. A published profile matches the exact channel count, rate, and buildpeaks flag."
         if name in {"PCM_Sink_CreateMIDIFile","PCM_Sink_CreateMIDIFileEx"}:
             detail+=" Accepts positive PPQ or a sign-extended SMPTE division word."
         if name=="PCM_Sink_GetExtension":
@@ -323,7 +327,7 @@ def constrained_contract(e):
     if name in {"ReaperGetPitchShiftAPI", "Resampler_Create"}:
         if ps: ps[0]["constant"] = 20
         e["virtualDestructor"] = True
-        detail=("Extended accepts channel-limit and output tempo operations." if ps else
+        detail=("Extended accepts the minimum and maximum product query, channel-limit and output tempo operations." if ps else
                 "Extended accepts mode selection, feed direction, preallocation and fractional reset.")
         return limit("Returns an owned DSP interface with array or document buffer block processing and release on teardown. " + detail)
     if name == "joystick_enum":
@@ -449,7 +453,7 @@ def classify(e):
                  constraint="Play accepts {source,track?,volume?,loop?,position?,outputChannel?} with an owned PCM source or an authorized copy of a file-backed WAVE, AIFF, FLAC, MP3 or Ogg Vorbis source. Output previews accept the SDK channel and mono flag. Track previews accept a track index or -1 with a validated track handle. Use out.preview for read, synchronized Update, fade or stop.",
                  requires=["StopPreview","StopTrackPreview2","ValidatePtr2"])
         if name == "PlayTrackPreview2Ex":
-            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source. Use midiTempo for a fixed BPM. Pass null for the hosting project."
+            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source and signed volume from -64 to 64. Use midiTempo for a fixed BPM. Pass null for the hosting project."
         if name.startswith("Play"):
             next(p for p in args if p["name"]=="preview")["direction"]="inout"
         return
@@ -770,13 +774,13 @@ def classify(e):
         e["constraint"] = "Accounts for retained bitmap storage under a shared 64 MiB budget, or 256 MiB with host configuration access."
     if name == "LICE_FillConvexPolygon":
         args[0]["nullable"] = True
-        e["constraint"] = "Coordinate arrays or document buffers match npoints. Large polygons are checked for WDL edge-search work. Counts below three have no effect."
+        e["constraint"] = "Coordinate arrays or document buffers match npoints. Small clipped polygons validate physical edge slopes. Large polygons can use physical scanline extremes or the convex hull within the exact-slope range. The WDL edge-search budget still applies. Counts below three have no effect."
     if name == "LICE_ScaledBlit":
         args[0]["nullable"] = args[1]["nullable"] = True
-        e["constraint"] = "Supports signed destination extents and fractional source geometry within WDL fixed-point arithmetic."
+        e["constraint"] = "Supports signed destination extents and fractional source geometry within WDL fixed-point arithmetic, including near-limit advances that sample only one pixel on an axis after clipping. Channel copies can use different bitmap scales, including flipped sources, when matching physical extents permit WDL's integer blit and the visible source rectangle after destination clipping fits pixel storage."
     if name == "LICE_ThickFLine":
         args[0]["nullable"] = True
-        e["constraint"] = "Accepts fractional endpoints and physical line widths within WDL clipping arithmetic and the drawing-work limit."
+        e["constraint"] = "Accepts fractional endpoints and physical line widths within WDL clipping arithmetic and the drawing-work limit. Fully covered opaque-copy or additive strokes can fill a rectangle after clipping endpoints within the fixed-point bounds."
     e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
 
     if constrained:

@@ -5,8 +5,11 @@
 #include "reaweb_pcm_source.h"
 #include "reaweb_midi_endpoint.h"
 #include "reaweb_native_objects.h"
+#include <chrono>
 #include <set>
+#include <thread>
 #ifdef _WIN32
+#include "runtime/native_api.hpp"
 #include <audioclient.h>
 #include <commctrl.h>
 #include <dshow.h>
@@ -17,7 +20,6 @@
 #include <psapi.h>
 #include <wrl/client.h>
 #include <fstream>
-#include <thread>
 #else
 #include <dlfcn.h>
 #ifdef __APPLE__
@@ -156,13 +158,15 @@ bool updateHookRegistered=false;
 bool fixtureEncoderRegistered=false;
 constexpr char sinkTag[]={'f','s','w','r'};
 unsigned fixtureSinks=0, fixtureSources=0, destroyedSinks=0;
+unsigned fixtureProfileCalls=0;
 std::string fixtureWave;
 PCM_source* (*openFixtureSource)(const char*)=nullptr;
 void* (*fixtureGetFunc)(const char*)=nullptr;
 
 class FixtureSink final : public PCM_sink {
 public:
-  explicit FixtureSink(const char* path,int configByte=-1) : path(path ? path : ""),configByte(configByte) { ++fixtureSinks; }
+  explicit FixtureSink(const char* path,int configByte=-1,int writeDelay=0)
+    : path(path ? path : ""),configByte(configByte),writeDelay(writeDelay) { ++fixtureSinks; }
   ~FixtureSink() override {
     if (finished) log_metadata("destroyed");
     ++destroyedSinks;
@@ -192,7 +196,14 @@ public:
       std::fclose(file);
     }
   }
-  void WriteDoubles(ReaSample**,int,int,int,int) override {}
+  void WriteDoubles(ReaSample** samples,int frames,int channels,int offset,int spacing) override {
+    if (!writeDelay) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(writeDelay));
+    if (auto file=std::fopen(path.c_str(),"ab")) {
+      std::fprintf(file,"%d %d %.3f %.3f\n",frames,channels,samples[0][offset],samples[0][offset+spacing*(frames-1)]);
+      std::fclose(file);
+    }
+  }
   int Extended(int operation,void* out,void* data,void* source_hint) override {
     if (operation==PCM_SINK_EXT_GIVE_TRACK_HINT) {
       const auto get=reinterpret_cast<bool(*)(MediaTrack*,char*,int)>(fixtureGetFunc("GetTrackName"));
@@ -233,6 +244,7 @@ private:
   }
   std::string path;
   int configByte;
+  int writeDelay;
   const midi_quantize_mode_t* quant=nullptr;
   char** metadata=nullptr;
   bool finished=false;
@@ -253,8 +265,13 @@ pcmsink_register_t fixtureEncoder{
     return cfg && size>=4 && !std::memcmp(cfg,sinkTag,4) ? "rwfixture" : nullptr;
   },
   [](const void*,int,HWND) -> HWND { return nullptr; },
-  [](const char* path,void* cfg,int size,int,int,bool) -> PCM_sink* {
+  [](const char* path,void* cfg,int size,int channels,int rate,bool peaks) -> PCM_sink* {
     if (!cfg || size<4 || std::memcmp(cfg,sinkTag,4)) return nullptr;
+    if (size==6 && static_cast<const unsigned char*>(cfg)[5]==29) {
+      ++fixtureProfileCalls;
+      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(fixtureGetFunc("PCM_Sink_Create"));
+      return create && path ? create(path,"evaw",4,channels,rate,peaks) : nullptr;
+    }
 #ifdef _WIN32
     if (auditRenderDiagnostic(path)) return nullptr;
 #endif
@@ -1442,6 +1459,8 @@ public:
     if (moveFixtureLock!=INVALID_HANDLE_VALUE) CloseHandle(moveFixtureLock);
     if (const auto base=guardedSecondaryList.exchange(0))
       VirtualFree(reinterpret_cast<void*>(base),0,MEM_RELEASE);
+#else
+    stopPortableAuditPreview();
 #endif
     if (const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
         publish && surface)
@@ -1695,7 +1714,14 @@ private:
         GUID guid{};
         toGuid(id.c_str(),&guid);
         std::unique_ptr<joystick_device,decltype(destroy)> device(create(&guid),destroy);
-        if (device && update(device.get())) {
+        const bool sampleAxes=target.rfind("state joystick-modes axes ",0)==0;
+        bool ready=device && update(device.get());
+        if (ready && sampleAxes) {
+          // The first poll immediately after opening can precede the initial hardware report.
+          std::this_thread::sleep_for(std::chrono::milliseconds(70));
+          ready=update(device.get());
+        }
+        if (ready) {
           const auto live=device.get();
           int axes=0,povs=0;
           const int buttons=info(live,&axes,&povs);
@@ -5725,18 +5751,23 @@ private:
           if (dst) modeProbeResult=std::to_string(meter(dst,0));
         }
       } else if ((action=="background" || action=="hardware-mono" || action=="legacy-track" ||
-                   action.rfind("aligned ",0)==0) && !auditPreview) {
+                   action.rfind("aligned ",0)==0 || action.rfind("track-aligned ",0)==0) && !auditPreview) {
         const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
         const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
         const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
         const auto playGlobal=reinterpret_cast<int(*)(preview_register_t*)>(sdkFunction("PlayPreview"));
         const auto playEx=reinterpret_cast<int(*)(preview_register_t*,int,double)>(sdkFunction("PlayPreviewEx"));
+        const auto playTrackEx=reinterpret_cast<int(*)(ReaProject*,preview_register_t*,int,double)>(sdkFunction("PlayTrackPreview2Ex"));
         const auto playTrack=reinterpret_cast<int(*)(ReaProject*,preview_register_t*)>(sdkFunction("PlayTrackPreview2"));
         const auto legacy=reinterpret_cast<int(*)(preview_register_t*)>(sdkFunction("PlayTrackPreview"));
         if (!open || !destroy || !list || !playGlobal || !playEx || !playTrack || !legacy) return true;
         const bool background=action=="background";
-        const auto project=background ? list(1,nullptr,0) : nullptr;
-        if (background && !project) return true;
+        const bool alignedTrack=action.rfind("track-aligned ",0)==0;
+        const auto project=background ? list(1,nullptr,0) : alignedTrack ? list(-1,nullptr,0) : nullptr;
+        const auto track=alignedTrack ? fixtureTrack(1) : nullptr;
+        double trackAlignment=0;
+        if ((background && !project) || (alignedTrack && (!project || !track || !playTrackEx ||
+            std::sscanf(std::string(action.substr(sizeof("track-aligned ")-1)).c_str(),"%lf",&trackAlignment)!=1))) return true;
         const auto path=request.substr(0,request.find_last_of("/\\")+1)+"sdk-audit-sustained.wav";
         auto source=open(path.c_str());
         if (!source) return true;
@@ -5745,9 +5776,11 @@ private:
         preview->src=source;
         preview->loop=true;
         preview->volume=.125;
-        preview->m_out_chan=action=="hardware-mono" ? 1024 : action=="legacy-track" ? 1 : 0;
+        preview->m_out_chan=track ? -1 : action=="hardware-mono" ? 1024 : action=="legacy-track" ? 1 : 0;
+        preview->preview_track=track;
         int status=0;
-        if (background) status=playTrack(project,preview.get());
+        if (track) status=playTrackEx(project,preview.get(),3,trackAlignment);
+        else if (background) status=playTrack(project,preview.get());
         else if (action=="legacy-track") status=legacy(preview.get());
         else if (action=="hardware-mono") status=playGlobal(preview.get());
         else {
@@ -5779,6 +5812,7 @@ private:
         }
         modeProbeResult=std::to_string(position)+" "+std::to_string(peak);
       } else if ((action=="output" || action=="track" || action=="track-ex" || action=="track-ex-immediate" ||
+                  action=="track-positive" || action=="track-negative" ||
                   action=="track-ex-section" ||
                   action=="track-ex-nonloop") && !auditPreview) {
         const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
@@ -5813,8 +5847,8 @@ private:
         preview->preview_track=track;
         preview->curpos=.125;
         preview->loop=action!="track-ex-nonloop";
-        preview->volume=.01;
-        const auto status=action=="track-ex-section" ? playEx(nullptr,preview.get(),0,-1) :
+        preview->volume=action=="track-negative" ? -.125 : action=="track-positive" ? .125 : .01;
+        const auto status=(action=="track-ex-section" || action=="track-positive" || action=="track-negative") ? playEx(nullptr,preview.get(),0,-1) :
             action=="track-ex-immediate" ? playEx(nullptr,preview.get(),3,-4) :
             (action=="track-ex" || action=="track-ex-nonloop") ? playEx(nullptr,preview.get(),1,-1) :
             track ? playTrack(nullptr,preview.get()) : playGlobal(preview.get());
@@ -5834,6 +5868,45 @@ private:
       if (extension && tag.size()==4) {
         const auto result=extension(tag.data(),static_cast<int>(tag.size()));
         modeProbeResult=result ? result : "none";
+      }
+      return true;
+    }
+    if (command.rfind("probe-audit-encoder-profile ",0)==0) {
+      const auto input=command.substr(sizeof("probe-audit-encoder-profile ")-1);
+      const auto split=input.find(' ');
+      if (split==input.npos || !fixtureEncoderRegistered) return true;
+      const auto variant=input.substr(0,split),action=input.substr(split+1);
+      if (variant!="low" && variant!="wide") return true;
+      const auto offer=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+      const auto create=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_CreateEx"));
+      if (!offer || !create) return true;
+      static const char config[]={'f','s','w','r',73,29};
+      static ReaWeb_NativeEncoderProfile low{{config,sizeof(config)},2,800,0};
+      static ReaWeb_NativeEncoderProfile wide{{config,sizeof(config)},129,48000,1};
+      static ReaWeb_NativeEncoderProfile overflow{{config,sizeof(config)},129,4000000,1};
+      const bool isWide=variant=="wide";
+      auto& profile=isWide ? wide : low;
+      const std::string id="sdk-audit-encoder-profile-"+std::string(variant);
+      if (action=="publish" || action=="withdraw")
+        modeProbeResult=std::to_string(offer(REAWEB_NATIVE_ENCODER_PROFILE,id.c_str(),&profile,action=="publish"));
+      else if (action=="overflow")
+        modeProbeResult=std::to_string(offer(REAWEB_NATIVE_ENCODER_PROFILE,"sdk-audit-overflow-profile",&overflow,1));
+      else if (action=="calls") modeProbeResult=std::to_string(fixtureProfileCalls);
+      else if (action=="direct") {
+        const auto path=fixtureWave.substr(0,fixtureWave.find_last_of("/\\")+1)+"sdk-direct-profile-"+std::string(variant)+".wav";
+        const auto calls=fixtureProfileCalls;
+        std::unique_ptr<PCM_sink> sink(create(nullptr,path.c_str(),config,sizeof(config),profile.channels,profile.sample_rate,profile.build_peaks!=0));
+        if (!sink || fixtureProfileCalls!=calls+1 || sink->GetNumChannels()!=profile.channels) return true;
+        constexpr int frames=32;
+        std::vector<std::array<ReaSample,frames>> samples(profile.channels);
+        std::vector<ReaSample*> planes(profile.channels);
+        for (int channel=0;channel<profile.channels;++channel) {
+          planes[channel]=samples[channel].data();
+          for (int i=0;i<frames;++i) samples[channel][i]=(i%2 ? .25 : -.125)-channel/4096.;
+        }
+        for (int block=0;block<4;++block) sink->WriteDoubles(planes.data(),frames,profile.channels,0,1);
+        sink.reset();
+        modeProbeResult="written";
       }
       return true;
     }
@@ -7013,92 +7086,56 @@ private:
       return true;
     }
 #endif
-    if (target.rfind("probe-audit-drawing-scale ",0)==0) {
+    if (target.rfind("probe-audit-wide-axis-stroke ",0)==0) {
       const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
       const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
-      if (!make || !destroy || !resize || !clear) return true;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(1,12,8),destroy);
-      const bool unscaled=target.find(" resize-unscaled ")!=std::string::npos;
-      const bool down=target.find(" line-down ")!=std::string::npos;
-      int scale=unscaled ? 256 : down ? 128 : 384;
-      if (!bitmap || !bitmap->Extended(LICE_EXT_SET_SCALING,&scale) || !bitmap->getBits()) return true;
-      const auto physical_hash=[&] {
-        const int height=bitmap->getHeight()*scale/256,width=bitmap->getWidth()*scale/256;
-        const int stride=bitmap->getRowSpan();
-        uint32_t result=2166136261u;
-        for (int row=0;row<height;++row) {
-          const auto line=bitmap->getBits()+(bitmap->isFlipped() ? height-1-row : row)*stride;
-          for (int x=0;x<width;++x) result=(result^line[x])*16777619u;
-        }
-        return result;
-      };
-      clear(bitmap.get(),0xff102030u);
-      if (unscaled || target.find(" resize ")!=std::string::npos) {
-        const auto initial=bitmap->getBits();
-        const bool changed=resize(bitmap.get(),-4,-3);
-        const auto w=bitmap->getWidth(),h=bitmap->getHeight(),stride=bitmap->getRowSpan();
-        const bool retained=bitmap->getBits()==initial;
-        const bool restored=resize(bitmap.get(),12,8);
-        std::ostringstream out;
-        out << changed << ' ' << w << ' ' << h << ' ' << stride << ' ' << retained << ' ' << restored << ' '
-            << physical_hash();
-        modeProbeResult=out.str();
-        return true;
+      const auto get=reinterpret_cast<uint32_t(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !get || !line) return true;
+      const bool clipLeft=target.find(" clip-left ")!=std::string::npos;
+      const bool clipRight=target.find(" clip-right ")!=std::string::npos;
+      const bool clipBoth=target.find(" clip-both ")!=std::string::npos;
+      const bool clipScaled=target.find(" clip-scaled ")!=std::string::npos;
+      const bool verticalEdge=target.find(" vertical-edge ")!=std::string::npos;
+      const bool verticalScaled=clipScaled || target.find(" vertical-scaled ")!=std::string::npos;
+      const bool horizontalEdge=target.find(" horizontal-edge ")!=std::string::npos;
+      const bool horizontalAdd=target.find(" horizontal-add ")!=std::string::npos;
+      const bool vertical=clipBoth || verticalEdge || verticalScaled || target.find(" vertical ")!=std::string::npos;
+      constexpr int length=4128,cross=2048;
+      constexpr uint32_t background=0xff102030u,stroke=0xffd08040u;
+      const int divisor=verticalScaled?2:1;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(verticalScaled,
+        (vertical?cross:length)/divisor,(vertical?length:cross)/divisor),destroy);
+      int scale=512;
+      if (!bitmap || (verticalScaled && !bitmap->Extended(LICE_EXT_SET_SCALING,&scale)) || !bitmap->getBits()) return true;
+      clear(bitmap.get(),background);
+      if (clipLeft) line(bitmap.get(),-34.25,.25,4119.5,.25,0x80d08040u,1.f,LICE_BLIT_MODE_COPY,8193);
+      else if (clipRight) line(bitmap.get(),8.5,2046.5,4127.,2046.5,0x80d08040u,.5f,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,8193);
+      else if (clipBoth) line(bitmap.get(),.25,4241.25,.25,-5.5,0x80d08040u,1.f,LICE_BLIT_MODE_COPY,8193);
+      else if (verticalScaled) line(bitmap.get(),1023.25,clipScaled?2120.625:2059.75,1023.25,4.25,
+        0x80d08040u,.5f,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,8193);
+      else if (verticalEdge) line(bitmap.get(),.25,4119.5,.25,8.5,0x80d08040u,1.f,LICE_BLIT_MODE_COPY,8193);
+      else if (horizontalAdd) line(bitmap.get(),8.5,2046.5,4119.5,2046.5,0x80d08040u,.5f,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,8193);
+      else if (vertical) line(bitmap.get(),1024.25,4119.5,1024.25,8.5,stroke,.5f,LICE_BLIT_MODE_ADD,8193);
+      else {
+        const double y=horizontalEdge?.25:1023.5;
+        line(bitmap.get(),8.5,y,4119.5,y,0x80d08040u,1.f,LICE_BLIT_MODE_COPY,8193);
       }
-      if (down || target.find(" line ")!=std::string::npos || target.find(" line-thin ")!=std::string::npos) {
-        const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
-        if (!line) return true;
-        line(bitmap.get(),1,2,9,5,0xffdc9118u,1,0,target.find(" line-thin ")!=std::string::npos ? 1 : 3);
-      } else if (target.find(" polygon ")!=std::string::npos || target.find(" polygon-buffer ")!=std::string::npos ||
-                 target.find(" polygon-wide-rect ")!=std::string::npos ||
-                 target.find(" polygon-wide-slope ")!=std::string::npos ||
-                 target.find(" polygon-negative-clipped ")!=std::string::npos ||
-                 target.find(" polygon-short ")!=std::string::npos) {
-        const auto polygon=reinterpret_cast<void(*)(LICE_IBitmap*,int*,int*,int,uint32_t,float,int)>(sdkFunction("LICE_FillConvexPolygon"));
-        if (!polygon) return true;
-        int x[]={1,9,7,2},y[]={1,2,6,5};
-        if (target.find(" polygon-buffer ")!=std::string::npos) {
-          x[0]=-7; x[3]=-4;
-          y[0]=-3; y[1]=1;
+      std::ostringstream out;
+      for (const int stripe:{0,cross/2,cross-1}) {
+        uint32_t hash=2166136261u;
+        int painted=0;
+        for (int i=0;i<length;++i) {
+          const int x=vertical?stripe:i,y=vertical?i:stripe;
+          const auto color=verticalScaled ? bitmap->getBits()[(bitmap->isFlipped()?length-1-y:y)*bitmap->getRowSpan()+x]
+                                          : get(bitmap.get(),x,y);
+          painted+=color!=background;
+          hash=(hash^color)*16777619u;
         }
-        if (target.find(" polygon-wide-rect ")!=std::string::npos) {
-          x[0]=x[3]=-20000000;
-          x[1]=x[2]=20000000;
-          y[0]=y[1]=2;
-          y[2]=y[3]=6;
-        }
-        if (target.find(" polygon-wide-slope ")!=std::string::npos) {
-          int wide_x[]={-20000000,20000000,6};
-          int wide_y[]={1,1,6};
-          polygon(bitmap.get(),wide_x,wide_y,3,0xffdc9118u,1,0);
-        } else if (target.find(" polygon-negative-clipped ")!=std::string::npos) {
-          int clipped_x[]={-10000,2,8},clipped_y[]={-9000000,4,6};
-          polygon(bitmap.get(),clipped_x,clipped_y,3,0xffdc9118u,1,0);
-        } else if (target.find(" polygon-short ")!=std::string::npos) {
-          for (const int count:{-1,0,1,2}) polygon(bitmap.get(),nullptr,nullptr,count,0xffdc9118u,1,0);
-        } else polygon(bitmap.get(),x,y,4,0xffdc9118u,1,0);
-      } else {
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> source(make(0,12,8),destroy);
-        if (!source || !source->getBits()) return true;
-        clear(source.get(),0xff336699u);
-        const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
-        if (!fill) return true;
-        fill(source.get(),4,1,4,6,0xff993366u,1,0);
-        if (target.find(" blit ")!=std::string::npos) {
-          const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
-          if (!blit) return true;
-          blit(bitmap.get(),source.get(),1,1,10,6,0,0,12,8,1,0);
-        } else {
-          const auto bg=reinterpret_cast<bool(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
-          if (!bg) return true;
-          WDL_VirtualWnd_BGCfg cfg{};
-          cfg.bgimage=source.get();
-          bg(bitmap.get(),&cfg,1,1,10,6,0,0,12,8,1,0);
-        }
+        out << hash << ' ' << painted << ' ';
       }
-      modeProbeResult=std::to_string(physical_hash());
+      modeProbeResult=out.str();
       return true;
     }
     if (target.rfind("probe-audit-graphics-edge ",0)==0) {
@@ -7193,164 +7230,6 @@ private:
       uint32_t digest=2166136261u;
       for (int row=0;row<16;++row) for (int col=0;col<32;++col) digest=(digest^get(bitmap.get(),col,row))*16777619u;
       modeProbeResult=std::to_string(digest);
-      return true;
-    }
-    if (target.rfind("probe-audit-wide-sampling ",0)==0 || target.rfind("probe-audit-large-bitmap ",0)==0) {
-      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
-      const auto get=reinterpret_cast<uint32_t(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
-      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,uint32_t,float,int)>(sdkFunction("LICE_PutPixel"));
-      const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
-      const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
-      const auto scaled=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
-      const auto bg=reinterpret_cast<bool(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
-      if (!make || !destroy || !clear || !get || !put || !fill || !resize || !scaled || !bg) return true;
-      if (target.rfind("probe-audit-large-bitmap ",0)==0) {
-        const bool growth=target.find("resize")!=std::string::npos;
-        const bool system=target.find("system-")!=std::string::npos;
-        const int height=system ? 6656 : 2049;
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(system,growth?8:8192,growth?8:height),destroy);
-        if (!bitmap || (growth && !resize(bitmap.get(),8192,height)) || !bitmap->getBits()) return true;
-        put(bitmap.get(),8191,height-1,0xff346712u,1,0);
-        modeProbeResult=std::to_string(bitmap->getWidth())+" "+std::to_string(bitmap->getHeight())+" "+
-          std::to_string(bitmap->getRowSpan())+" "+std::to_string(get(bitmap.get(),8191,height-1));
-        return true;
-      }
-      if (target.find(" margins ")!=std::string::npos) {
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,64,8),destroy),dst(make(0,32,2),destroy);
-        if (!src || !dst) return true;
-        clear(src.get(),0xff336699u);
-        fill(src.get(),61,0,3,8,0xff993366u,1,0);
-        clear(dst.get(),0xff001122u);
-        WDL_VirtualWnd_BGCfg config{};
-        config.bgimage=src.get();
-        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
-        config.bgimage_lt[1]=config.bgimage_rb[1]=2;
-        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=1;
-        bg(dst.get(),&config,-39968,0,40000,2,0,0,32,2,1,0);
-        uint32_t digest=2166136261u;
-        for (int y=0;y<2;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
-        modeProbeResult=std::to_string(digest);
-        return true;
-      }
-      if (target.find(" polygon ")!=std::string::npos || target.find(" polygon-suffix ")!=std::string::npos ||
-          target.find(" polygon-repeated ")!=std::string::npos || target.find(" polygon-larger ")!=std::string::npos ||
-          target.find(" polygon-budget ")!=std::string::npos) {
-        const auto polygon=reinterpret_cast<void(*)(LICE_IBitmap*,int*,int*,int,uint32_t,float,int)>(sdkFunction("LICE_FillConvexPolygon"));
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> dst(make(0,32,16),destroy);
-        if (!dst || !polygon) return true;
-        const bool suffix=target.find(" polygon-suffix ")!=std::string::npos;
-        const bool repeated=target.find(" polygon-repeated ")!=std::string::npos;
-        const bool budget=target.find(" polygon-budget ")!=std::string::npos;
-        const bool larger=budget || target.find(" polygon-larger ")!=std::string::npos;
-        const int count=budget ? 532480 : larger ? 270336 : repeated ? 32768 : suffix ? 18000 : 20000;
-        std::vector<int> x(count),y(count);
-        for (int i=0;i<count;++i) {
-          x[i]=larger || repeated ? 4+(i%2)*18 : suffix ? (i<16600 ? 3+(i%2)*21 : 16) : 2+(i%20);
-          y[i]=larger ? std::min(i/128,63) : repeated ? i/16 : suffix ? std::max(0,i-16599) : i<count/2 ? 3 : 13;
-        }
-        clear(dst.get(),0xff102030u);
-        polygon(dst.get(),x.data(),y.data(),count,0xffdc9118u,1,0);
-        uint32_t digest=2166136261u;
-        for (int row=0;row<16;++row) for (int col=0;col<32;++col) digest=(digest^get(dst.get(),col,row))*16777619u;
-        modeProbeResult=std::to_string(digest);
-        return true;
-      }
-      if (target.find(" margin-outside-wide ")!=std::string::npos || target.find(" margin-advisory ")!=std::string::npos) {
-        const bool advisory=target.find(" margin-advisory ")!=std::string::npos;
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,40128,8),destroy),dst(make(advisory,32,4),destroy);
-        if (!src || !dst) return true;
-        int scale=384;
-        if (advisory && !dst->Extended(LICE_EXT_SET_ADVISORY_SCALING,&scale)) return true;
-        clear(src.get(),0xff336699u);
-        fill(src.get(),0,1,40128,1,0xffeeaa11u,1,0);
-        fill(src.get(),0,6,40128,1,0xff224466u,1,0);
-        clear(dst.get(),0xff001122u);
-        WDL_VirtualWnd_BGCfg config{};
-        config.bgimage=src.get();
-        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
-        config.bgimage_lt[1]=config.bgimage_rb[1]=2;
-        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=2;
-        const bool result=bg(dst.get(),&config,-20000,1,20064,2,0,1,32,2,1,0);
-        uint32_t digest=2166136261u;
-        for (int y=0;y<4;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
-        modeProbeResult=std::to_string(result)+" "+std::to_string(digest);
-        return true;
-      }
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,40128,2),destroy), dst(make(0,32,2),destroy);
-      if (!src || !dst) return true;
-      clear(src.get(),0xff102030u);
-      fill(src.get(),40000,0,32,2,0xff336699u,1,0);
-      fill(src.get(),40032,0,32,2,0xff993366u,1,0);
-      const auto hash=[&] {
-        uint32_t digest=2166136261u;
-        for (int y=0;y<2;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
-        return digest;
-      };
-      if (target.find(" reversed ")!=std::string::npos) {
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),0,0,32,2,40064,0,-64,2,1,0);
-        const auto source_flip=hash();
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),32,0,-32,2,40000,0,64,2,1,0);
-        modeProbeResult=std::to_string(source_flip)+" "+std::to_string(hash());
-        return true;
-      }
-      if (target.find(" clipped ")!=std::string::npos) {
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),-20000,0,20032,2,0,0,40064,2,1,0);
-        modeProbeResult=std::to_string(hash());
-        return true;
-      }
-      if (target.find(" clipped-reverse ")!=std::string::npos) {
-        fill(src.get(),0,0,32,2,0xff336699u,1,0);
-        fill(src.get(),32,0,40,2,0xff993366u,1,0);
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),-20000,0,20032,2,40064,0,-40064,2,1,0);
-        modeProbeResult=std::to_string(hash());
-        return true;
-      }
-      if (target.find(" clipped-negative ")!=std::string::npos) {
-        fill(src.get(),0,0,32,2,0xff336699u,1,0);
-        fill(src.get(),32,0,32,2,0xff993366u,1,0);
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),-20000,0,20032,2,-40000,0,40064,2,1,0);
-        modeProbeResult=std::to_string(hash());
-        return true;
-      }
-      if (target.find(" reverse-edge ")!=std::string::npos) {
-        fill(src.get(),0,0,24,2,0xff336699u,1,0);
-        fill(src.get(),24,0,32,2,0xff993366u,1,0);
-        clear(dst.get(),0xff001122u);
-        scaled(dst.get(),src.get(),-20000,0,20064,2,40048,0,-40128,2,1,0);
-        modeProbeResult=std::to_string(hash());
-        return true;
-      }
-      if (target.find(" margin-wide-source ")!=std::string::npos) {
-        src.reset(make(0,40128,8));
-        if (!src) return true;
-        fill(src.get(),0,0,40128,8,0xff102030u,1,0);
-        fill(src.get(),39600,0,432,8,0xff336699u,1,0);
-        fill(src.get(),40032,0,96,8,0xff993366u,1,0);
-        clear(dst.get(),0xff001122u);
-        WDL_VirtualWnd_BGCfg config{};
-        config.bgimage=src.get();
-        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
-        config.bgimage_lt[1]=config.bgimage_rb[1]=1;
-        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=1;
-        bg(dst.get(),&config,-20000,0,20064,2,0,0,32,2,1,0);
-        modeProbeResult=std::to_string(hash());
-        return true;
-      }
-      clear(dst.get(),0xff001122u);
-      scaled(dst.get(),src.get(),0,0,32,2,40000,0,64,2,1,0);
-      const auto direct=hash();
-      clear(dst.get(),0xff001122u);
-      WDL_VirtualWnd_BGCfg config{};
-      config.bgimage=src.get();
-      bg(dst.get(),&config,-20000,0,20064,2,0,0,32,2,1,0);
-      modeProbeResult=std::to_string(direct)+" "+std::to_string(hash());
       return true;
     }
     if (target.rfind("probe-audit-lice-handles ",0)==0) {
@@ -13684,6 +13563,97 @@ private:
       char result[128];
       std::snprintf(result,sizeof(result),"%d %.12g %.12g",samples,energy,fingerprint);
       modeProbeResult=result;
+    } else if (target.rfind("probe-pitch-products-storage ",0)==0) {
+      const auto create=reinterpret_cast<IReaperPitchShift*(*)(int)>(sdkFunction("ReaperGetPitchShiftAPI"));
+      if (!create) return;
+      SYSTEM_INFO system{};
+      GetSystemInfo(&system);
+      const size_t page=system.dwPageSize;
+      constexpr size_t capacity=64;
+      struct Slots {
+        void* allocation;
+        ~Slots() { if (allocation) VirtualFree(allocation,0,MEM_RELEASE); }
+      } slots{VirtualAlloc(nullptr,9*page,MEM_RESERVE,PAGE_NOACCESS)};
+      if (!slots.allocation || page<capacity) return;
+      std::array<unsigned char*,3> args{};
+      auto* base=static_cast<unsigned char*>(slots.allocation);
+      for (size_t i=0;i<args.size();++i) {
+        auto* start=base+(3*i+1)*page;
+        if (!VirtualAlloc(start,page,MEM_COMMIT,PAGE_READWRITE)) return;
+        args[i]=start+page-capacity;
+      }
+      std::ostringstream data;
+      data << '[';
+      bool first=true;
+      for (const int quality:{-1,0,2<<16,6<<16,13<<16,14<<16}) {
+        for (const int mask:{1,2,3,4,7}) {
+          std::unique_ptr<IReaperPitchShift> pitch(create(REAPER_PITCHSHIFT_API_VER));
+          if (!pitch) return;
+          configurePitch(*pitch,quality);
+          for (auto* slot:args) std::memset(slot,0,capacity);
+          const size_t offset=mask==3 ? capacity-sizeof(double) : 0;
+          int result=0;
+          const bool valid=probePitchProducts(*pitch,result,mask&1?args[0]+offset:nullptr,
+            mask&2?args[1]+offset:nullptr,mask&4?args[2]:nullptr);
+          if (!first) data << ',';
+          first=false;
+          data << '[' << quality << ',' << mask << ',';
+          if (valid) data << result;
+          else data << "null";
+          for (const auto* slot:args) {
+            char hex[capacity*2+1]{};
+            for (size_t i=0;i<capacity;++i) std::snprintf(hex+i*2,3,"%02x",unsigned(slot[i]));
+            data << ",\"" << hex << '"';
+          }
+          data << ']';
+        }
+      }
+      data << ']';
+      modeProbeResult=data.str();
+    } else if (target.rfind("probe-pitch-products ",0)==0) {
+      const auto create=reinterpret_cast<IReaperPitchShift*(*)(int)>(sdkFunction("ReaperGetPitchShiftAPI"));
+      const auto enumerate=reinterpret_cast<bool(*)(int,const char**)>(sdkFunction("EnumPitchShiftModes"));
+      const auto submode=reinterpret_cast<const char*(*)(int,int)>(sdkFunction("EnumPitchShiftSubModes"));
+      if (!create || !enumerate || !submode) return;
+      std::ostringstream data;
+      data << '[';
+      bool first=true;
+      const auto probe=[&](int quality) {
+        std::unique_ptr<IReaperPitchShift> pitch(create(REAPER_PITCHSHIFT_API_VER));
+        if (!pitch) return;
+        configurePitch(*pitch,quality);
+        if (!first) data << ',';
+        first=false;
+        const auto channelLimit=pitch->Extended(REAPER_PITCHSHIFT_EXT_GET_CHAN_LIMIT,nullptr,nullptr,nullptr);
+        int initial=0,active=0;
+        const bool initialValid=probePitchProducts(*pitch,initial);
+        bool activeValid=false;
+        if (initialValid) {
+          constexpr int frames=2048;
+          if (auto* samples=pitch->GetBuffer(frames)) {
+            for (int i=0;i<frames;++i) samples[i]=i%32<16 ? .125 : -.125;
+            pitch->BufferDone(frames);
+            activeValid=probePitchProducts(*pitch,active);
+          }
+        }
+        data << '[' << quality << ',' << channelLimit << ',';
+        if (initialValid) data << initial;
+        else data << "null";
+        data << ',';
+        if (activeValid) data << active;
+        else data << "null";
+        data << ']';
+      };
+      probe(-1);
+      for (int mode=0;mode<64;++mode) {
+        const char* label=nullptr;
+        if (!enumerate(mode,&label)) break;
+        if (!label) continue;
+        probe(mode<<16);
+        for (int sub=1;sub<128 && submode(mode,sub);++sub) probe((mode<<16)|sub);
+      }
+      data << ']';
+      modeProbeResult=data.str();
     } else if (target.rfind("probe-pitch ",0)==0) {
       const auto create=reinterpret_cast<IReaperPitchShift*(*)(int)>(sdkFunction("ReaperGetPitchShiftAPI"));
       const auto enumerate=reinterpret_cast<bool(*)(int,const char**)>(sdkFunction("EnumPitchShiftModes"));
@@ -13719,10 +13689,421 @@ private:
     pitch.set_tempo(0.8);
     pitch.set_shift(1.1);
   }
+
+  static bool probePitchProducts(IReaperPitchShift& pitch,int& result,void* first=nullptr,void* second=nullptr,void* third=nullptr) {
+    __try {
+      result=pitch.Extended(REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS,first,second,third);
+      return true;
+    } __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+      return false;
+    }
+  }
+#endif
+
+#ifndef _WIN32
+  bool stopPortableAuditPreview() {
+    if (!portableAuditPreview) return true;
+    const auto stop=reinterpret_cast<int(*)(ReaProject*,preview_register_t*)>(sdkFunction("StopTrackPreview2"));
+    if (!stop || !stop(nullptr,portableAuditPreview)) return false;
+    delete portableAuditPreview->src;
+    pthread_mutex_destroy(&portableAuditPreview->mutex);
+    delete std::exchange(portableAuditPreview,nullptr);
+    return true;
+  }
 #endif
 
   bool probePortableValueAdapters() {
     const auto command=std::string_view(target).substr(0,target.rfind(' '));
+#ifndef _WIN32
+    if (command=="probe-audit-preview stop") {
+      modeProbeResult=stopPortableAuditPreview() ? "1" : "0";
+      return true;
+    }
+    if (command=="probe-audit-preview track-positive" || command=="probe-audit-preview track-negative") {
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto play=reinterpret_cast<int(*)(ReaProject*,preview_register_t*,int,double)>(sdkFunction("PlayTrackPreview2Ex"));
+      const auto track=fixtureTrack(1);
+      if (portableAuditPreview || !open || !play || !track) return true;
+      const auto path=request.substr(0,request.rfind('/'))+"/source.wav";
+      std::unique_ptr<PCM_source> source(open(path.c_str()));
+      if (!source) return true;
+      auto preview=std::make_unique<preview_register_t>();
+      if (pthread_mutex_init(&preview->mutex,nullptr)) return true;
+      preview->src=source.get();
+      preview->preview_track=track;
+      preview->m_out_chan=-1;
+      preview->curpos=.125;
+      preview->loop=true;
+      preview->volume=command=="probe-audit-preview track-negative" ? -.125 : .125;
+      const int status=play(nullptr,preview.get(),0,-1);
+      if (status>0) {
+        source.release();
+        portableAuditPreview=preview.release();
+      } else pthread_mutex_destroy(&preview->mutex);
+      modeProbeResult=std::to_string(status);
+      return true;
+    }
+#endif
+    if (command=="probe-audit-pitch-products-pair") {
+      const auto create=reinterpret_cast<IReaperPitchShift*(*)(int)>(sdkFunction("ReaperGetPitchShiftAPI"));
+      const auto enumerate=reinterpret_cast<bool(*)(int,const char**)>(sdkFunction("EnumPitchShiftModes"));
+      if (!create || !enumerate) return true;
+      std::ostringstream rows;
+      rows << '[' << std::setprecision(17);
+      bool first=true;
+      for (int mode=-1;mode<64;++mode) {
+        const char* name=nullptr;
+        if (mode>=0 && !enumerate(mode,&name)) break;
+        if (mode>=0 && !name) continue;
+        const int quality=mode<0 ? -1 : mode<<16;
+        std::unique_ptr<IReaperPitchShift> pitch(create(REAPER_PITCHSHIFT_API_VER));
+        if (!pitch) continue;
+        pitch->SetQualityParameter(quality);
+        pitch->set_srate(48000);
+        pitch->set_nch(1);
+        pitch->set_tempo(.8);
+        pitch->set_shift(1.1);
+        std::array<double,8> minimum{},maximum{};
+        minimum.fill(-1);
+        maximum.fill(-1);
+        const int result=pitch->Extended(REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS,minimum.data(),maximum.data(),nullptr);
+        const auto intact=[](const auto& output) {
+          return std::all_of(output.begin()+1,output.end(),[](double value){return value==-1;});
+        };
+        if (!first) rows << ',';
+        first=false;
+        rows << '[' << quality << ',' << result << ',' << (intact(minimum) && intact(maximum)) << ',';
+        if (result>0 && std::isfinite(minimum[0]) && std::isfinite(maximum[0])) rows << minimum[0] << ',' << maximum[0];
+        else rows << "null,null";
+        rows << ']';
+      }
+      rows << ']';
+      modeProbeResult=rows.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-drawing-scale ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      if (!make || !destroy || !resize || !clear) return true;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(1,12,8),destroy);
+      const bool unscaled=target.find(" resize-unscaled ")!=std::string::npos;
+      const bool down=target.find(" line-down ")!=std::string::npos;
+      int scale=unscaled ? 256 : down ? 128 : 384;
+      if (!bitmap || !bitmap->Extended(LICE_EXT_SET_SCALING,&scale) || !bitmap->getBits()) return true;
+      const auto physical_hash=[&] {
+        const int height=bitmap->getHeight()*scale/256,width=bitmap->getWidth()*scale/256;
+        const int stride=bitmap->getRowSpan();
+        uint32_t result=2166136261u;
+        for (int row=0;row<height;++row) {
+          const auto line=bitmap->getBits()+(bitmap->isFlipped() ? height-1-row : row)*stride;
+          for (int x=0;x<width;++x) result=(result^line[x])*16777619u;
+        }
+        return result;
+      };
+      clear(bitmap.get(),0xff102030u);
+      if (unscaled || target.find(" resize ")!=std::string::npos) {
+        const auto initial=bitmap->getBits();
+        const bool changed=resize(bitmap.get(),-4,-3);
+        const auto w=bitmap->getWidth(),h=bitmap->getHeight(),stride=bitmap->getRowSpan();
+        const bool retained=bitmap->getBits()==initial;
+        const bool restored=resize(bitmap.get(),12,8);
+        std::ostringstream out;
+        out << changed << ' ' << w << ' ' << h << ' ' << stride << ' ' << retained << ' ' << restored << ' '
+            << physical_hash();
+        modeProbeResult=out.str();
+        return true;
+      }
+      if (down || target.find(" line ")!=std::string::npos || target.find(" line-thin ")!=std::string::npos) {
+        const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+        if (!line) return true;
+        line(bitmap.get(),1,2,9,5,0xffdc9118u,1,0,target.find(" line-thin ")!=std::string::npos ? 1 : 3);
+      } else if (target.find(" polygon ")!=std::string::npos || target.find(" polygon-buffer ")!=std::string::npos ||
+                 target.find(" polygon-wide-rect ")!=std::string::npos ||
+                 target.find(" polygon-wide-slope ")!=std::string::npos ||
+                 target.find(" polygon-wide-clipped-edge ")!=std::string::npos ||
+                 target.find(" polygon-negative-clipped ")!=std::string::npos ||
+                 target.find(" polygon-short ")!=std::string::npos) {
+        const auto polygon=reinterpret_cast<void(*)(LICE_IBitmap*,int*,int*,int,uint32_t,float,int)>(sdkFunction("LICE_FillConvexPolygon"));
+        if (!polygon) return true;
+        int x[]={1,9,7,2},y[]={1,2,6,5};
+        if (target.find(" polygon-buffer ")!=std::string::npos) {
+          x[0]=-7; x[3]=-4;
+          y[0]=-3; y[1]=1;
+        }
+        if (target.find(" polygon-wide-rect ")!=std::string::npos) {
+          x[0]=x[3]=-20000000;
+          x[1]=x[2]=20000000;
+          y[0]=y[1]=2;
+          y[2]=y[3]=6;
+        }
+        if (target.find(" polygon-wide-slope ")!=std::string::npos) {
+          int wide_x[]={-20000000,20000000,6};
+          int wide_y[]={1,1,6};
+          polygon(bitmap.get(),wide_x,wide_y,3,0xffdc9118u,1,0);
+        } else if (target.find(" polygon-wide-clipped-edge ")!=std::string::npos) {
+          int clipped_x[]={1,12,6000000},clipped_y[]={-2,10,1000000};
+          polygon(bitmap.get(),clipped_x,clipped_y,3,0xffdc9118u,1,0);
+        } else if (target.find(" polygon-negative-clipped ")!=std::string::npos) {
+          int clipped_x[]={-10000,2,8},clipped_y[]={-9000000,4,6};
+          polygon(bitmap.get(),clipped_x,clipped_y,3,0xffdc9118u,1,0);
+        } else if (target.find(" polygon-short ")!=std::string::npos) {
+          for (const int count:{-1,0,1,2}) polygon(bitmap.get(),nullptr,nullptr,count,0xffdc9118u,1,0);
+        } else polygon(bitmap.get(),x,y,4,0xffdc9118u,1,0);
+      } else {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> source(make(0,12,8),destroy);
+        if (!source || !source->getBits()) return true;
+        clear(source.get(),0xff336699u);
+        const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
+        if (!fill) return true;
+        fill(source.get(),4,1,4,6,0xff993366u,1,0);
+        if (target.find(" blit ")!=std::string::npos) {
+          const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+          if (!blit) return true;
+          blit(bitmap.get(),source.get(),1,1,10,6,0,0,12,8,1,0);
+        } else {
+          const auto bg=reinterpret_cast<bool(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+          if (!bg) return true;
+          WDL_VirtualWnd_BGCfg cfg{};
+          cfg.bgimage=source.get();
+          bg(bitmap.get(),&cfg,1,1,10,6,0,0,12,8,1,0);
+        }
+      }
+      modeProbeResult=std::to_string(physical_hash());
+      return true;
+    }
+    if (target.rfind("probe-audit-wide-diagonal-stroke ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !line) return true;
+      const bool clipLeft=target.find(" clip-left ")!=std::string::npos;
+      const bool clipRight=target.find(" clip-right ")!=std::string::npos;
+      const bool clipTop=target.find(" clip-top ")!=std::string::npos;
+      const bool clipBottom=target.find(" clip-bottom ")!=std::string::npos;
+      const bool clipCorner=target.find(" clip-corner ")!=std::string::npos;
+      const bool clipBoth=target.find(" clip-two-ends ")!=std::string::npos;
+      const bool clipTwoCorners=target.find(" clip-two-corners ")!=std::string::npos;
+      const bool axisChange=target.find(" axis-change ")!=std::string::npos;
+      const bool axisChangeSteep=target.find(" axis-change-steep ")!=std::string::npos;
+      const bool steep=axisChangeSteep || clipBottom || target.find(" steep ")!=std::string::npos;
+      const bool add=axisChangeSteep || clipRight || clipBoth || target.find(" reverse-add ")!=std::string::npos;
+      constexpr int length=2320,cross=4099,stroke=2*cross+4;
+      constexpr uint32_t background=0xff102030u,color=0x80d08040u;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,steep?cross:length,steep?length:cross),destroy);
+      if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+      clear(bitmap.get(),background);
+      if (clipLeft) line(bitmap.get(),-10.25,1380.25,2311.5,3011.5,color,1,0,stroke);
+      else if (clipRight) line(bitmap.get(),2390.5,3011.5,4.5,1380.25,color,.5,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,stroke);
+      else if (clipTop) line(bitmap.get(),4.5,-5.5,2311.5,1200.25,color,1,0,stroke);
+      else if (clipBottom) line(bitmap.get(),2011.5,4.5,380.25,2382.5,color,1,0,stroke);
+      else if (clipCorner) line(bitmap.get(),-20,-35,2311.5,1100.25,color,1,0,stroke);
+      else if (clipBoth) line(bitmap.get(),2430.75,3080.25,-120.5,1020.75,color,.5,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,stroke);
+      else if (clipTwoCorners) line(bitmap.get(),-4000,-20,6500,4120,color,1,0,stroke);
+      else if (axisChange) line(bitmap.get(),0,.25,2320,2320.24,color,1,0,stroke);
+      else if (axisChangeSteep) line(bitmap.get(),2320.24,2320,.25,0,color,.5,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,stroke);
+      else if (steep) line(bitmap.get(),2011.5,4.5,380.25,2311.5,color,1,0,stroke);
+      else if (add) line(bitmap.get(),2311.5,3011.5,4.5,1380.25,color,.5,LICE_BLIT_MODE_ADD|LICE_BLIT_USE_ALPHA,stroke);
+      else line(bitmap.get(),4.5,1380.25,2311.5,3011.5,color,1,0,stroke);
+      std::ostringstream out;
+      for (const int stripe:{0,1,cross/2,cross-2,cross-1}) {
+        uint32_t hash=2166136261u;
+        int painted=0;
+        for (int i=0;i<length;++i) {
+          const int x=steep?stripe:i,y=steep?i:stripe;
+          const auto value=bitmap->getBits()[y*bitmap->getRowSpan()+x];
+          painted+=value!=background;
+          hash=(hash^value)*16777619u;
+        }
+        out << hash << ' ' << painted << ' ';
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-wide-sampling ",0)==0 || target.rfind("probe-audit-large-bitmap ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto get=reinterpret_cast<uint32_t(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,uint32_t,float,int)>(sdkFunction("LICE_PutPixel"));
+      const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
+      const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
+      const auto scaled=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      const auto bg=reinterpret_cast<bool(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+      if (!make || !destroy || !clear || !get || !put || !fill || !resize || !scaled || !bg) return true;
+      if (target.rfind("probe-audit-large-bitmap ",0)==0) {
+        const bool growth=target.find("resize")!=std::string::npos;
+        const bool system=target.find("system-")!=std::string::npos;
+        const int height=system ? 6656 : 2049;
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(system,growth?8:8192,growth?8:height),destroy);
+        if (!bitmap || (growth && !resize(bitmap.get(),8192,height)) || !bitmap->getBits()) return true;
+        put(bitmap.get(),8191,height-1,0xff346712u,1,0);
+        modeProbeResult=std::to_string(bitmap->getWidth())+" "+std::to_string(bitmap->getHeight())+" "+
+          std::to_string(bitmap->getRowSpan())+" "+std::to_string(get(bitmap.get(),8191,height-1));
+        return true;
+      }
+      if (target.find(" margins ")!=std::string::npos) {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,64,8),destroy),dst(make(0,32,2),destroy);
+        if (!src || !dst) return true;
+        clear(src.get(),0xff336699u);
+        fill(src.get(),61,0,3,8,0xff993366u,1,0);
+        clear(dst.get(),0xff001122u);
+        WDL_VirtualWnd_BGCfg config{};
+        config.bgimage=src.get();
+        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
+        config.bgimage_lt[1]=config.bgimage_rb[1]=2;
+        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=1;
+        bg(dst.get(),&config,-39968,0,40000,2,0,0,32,2,1,0);
+        uint32_t digest=2166136261u;
+        for (int y=0;y<2;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
+        modeProbeResult=std::to_string(digest);
+        return true;
+      }
+      if (target.find(" polygon ")!=std::string::npos || target.find(" polygon-suffix ")!=std::string::npos ||
+          target.find(" polygon-repeated ")!=std::string::npos || target.find(" polygon-larger ")!=std::string::npos ||
+          target.find(" polygon-budget ")!=std::string::npos || target.find(" polygon-dense-rows ")!=std::string::npos ||
+          target.find(" polygon-hull-single ")!=std::string::npos || target.find(" polygon-hull-paired ")!=std::string::npos ||
+          target.find(" polygon-hull-half ")!=std::string::npos || target.find(" polygon-hull-fractional ")!=std::string::npos ||
+          target.find(" polygon-hull-double ")!=std::string::npos) {
+        const auto polygon=reinterpret_cast<void(*)(LICE_IBitmap*,int*,int*,int,uint32_t,float,int)>(sdkFunction("LICE_FillConvexPolygon"));
+        const bool half=target.find(" polygon-hull-half ")!=std::string::npos;
+        const bool fractional=target.find(" polygon-hull-fractional ")!=std::string::npos;
+        const bool doubled=target.find(" polygon-hull-double ")!=std::string::npos;
+        int scale=half?128:fractional?384:doubled?512:0;
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> dst(make(scale!=0,32,16),destroy);
+        if (!dst || !polygon || (scale && !dst->Extended(LICE_EXT_SET_SCALING,&scale))) return true;
+        const bool suffix=target.find(" polygon-suffix ")!=std::string::npos;
+        const bool repeated=target.find(" polygon-repeated ")!=std::string::npos;
+        const bool budget=target.find(" polygon-budget ")!=std::string::npos;
+        const bool dense=target.find(" polygon-dense-rows ")!=std::string::npos;
+        const bool single=half || fractional || target.find(" polygon-hull-single ")!=std::string::npos;
+        const bool paired=doubled || target.find(" polygon-hull-paired ")!=std::string::npos;
+        const bool larger=budget || target.find(" polygon-larger ")!=std::string::npos;
+        const int count=budget ? 532480 : larger ? 270336 : repeated ? 32768 : suffix ? 18000 : 20000;
+        std::vector<int> x(count),y(count);
+        for (int i=0;i<count;++i) {
+          if (dense) {
+            y[i]=i/10-8;
+            x[i]=4+std::min(i/10,32)/4+(i%10)*2;
+          } else if (single || paired) {
+            const int row=paired?i/2:i;
+            y[i]=row-8;
+            x[i]=i%2 ? 27-std::min(row,64)/8 : 2+std::min(row,32)/4;
+          } else {
+            x[i]=larger || repeated ? 4+(i%2)*18 : suffix ? (i<16600 ? 3+(i%2)*21 : 16) : 2+(i%20);
+            y[i]=larger ? std::min(i/128,63) : repeated ? i/16 : suffix ? std::max(0,i-16599) : i<count/2 ? 3 : 13;
+          }
+        }
+        clear(dst.get(),0xff102030u);
+        polygon(dst.get(),x.data(),y.data(),count,0xffdc9118u,paired?.5f:1.f,0);
+        uint32_t digest=2166136261u;
+        const int width=scale ? 32*scale/256 : 32, height=scale ? 16*scale/256 : 16;
+        for (int row=0;row<height;++row) for (int col=0;col<width;++col) {
+          const auto pixel=scale ? dst->getBits()[(dst->isFlipped()?height-1-row:row)*dst->getRowSpan()+col]
+                                 : get(dst.get(),col,row);
+          digest=(digest^pixel)*16777619u;
+        }
+        modeProbeResult=std::to_string(digest);
+        return true;
+      }
+      if (target.find(" margin-outside-wide ")!=std::string::npos || target.find(" margin-advisory ")!=std::string::npos) {
+        const bool advisory=target.find(" margin-advisory ")!=std::string::npos;
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,40128,8),destroy),dst(make(advisory,32,4),destroy);
+        if (!src || !dst) return true;
+        int scale=384;
+        if (advisory && !dst->Extended(LICE_EXT_SET_ADVISORY_SCALING,&scale)) return true;
+        clear(src.get(),0xff336699u);
+        fill(src.get(),0,1,40128,1,0xffeeaa11u,1,0);
+        fill(src.get(),0,6,40128,1,0xff224466u,1,0);
+        clear(dst.get(),0xff001122u);
+        WDL_VirtualWnd_BGCfg config{};
+        config.bgimage=src.get();
+        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
+        config.bgimage_lt[1]=config.bgimage_rb[1]=2;
+        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=2;
+        const bool result=bg(dst.get(),&config,-20000,1,20064,2,0,1,32,2,1,0);
+        uint32_t digest=2166136261u;
+        for (int y=0;y<4;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
+        modeProbeResult=std::to_string(result)+" "+std::to_string(digest);
+        return true;
+      }
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,40128,2),destroy), dst(make(0,32,2),destroy);
+      if (!src || !dst) return true;
+      clear(src.get(),0xff102030u);
+      fill(src.get(),40000,0,32,2,0xff336699u,1,0);
+      fill(src.get(),40032,0,32,2,0xff993366u,1,0);
+      const auto hash=[&] {
+        uint32_t digest=2166136261u;
+        for (int y=0;y<2;++y) for (int x=0;x<32;++x) digest=(digest^get(dst.get(),x,y))*16777619u;
+        return digest;
+      };
+      if (target.find(" reversed ")!=std::string::npos) {
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),0,0,32,2,40064,0,-64,2,1,0);
+        const auto source_flip=hash();
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),32,0,-32,2,40000,0,64,2,1,0);
+        modeProbeResult=std::to_string(source_flip)+" "+std::to_string(hash());
+        return true;
+      }
+      if (target.find(" clipped ")!=std::string::npos) {
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),-20000,0,20032,2,0,0,40064,2,1,0);
+        modeProbeResult=std::to_string(hash());
+        return true;
+      }
+      if (target.find(" clipped-reverse ")!=std::string::npos) {
+        fill(src.get(),0,0,32,2,0xff336699u,1,0);
+        fill(src.get(),32,0,40,2,0xff993366u,1,0);
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),-20000,0,20032,2,40064,0,-40064,2,1,0);
+        modeProbeResult=std::to_string(hash());
+        return true;
+      }
+      if (target.find(" clipped-negative ")!=std::string::npos) {
+        fill(src.get(),0,0,32,2,0xff336699u,1,0);
+        fill(src.get(),32,0,32,2,0xff993366u,1,0);
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),-20000,0,20032,2,-40000,0,40064,2,1,0);
+        modeProbeResult=std::to_string(hash());
+        return true;
+      }
+      if (target.find(" reverse-edge ")!=std::string::npos) {
+        fill(src.get(),0,0,24,2,0xff336699u,1,0);
+        fill(src.get(),24,0,32,2,0xff993366u,1,0);
+        clear(dst.get(),0xff001122u);
+        scaled(dst.get(),src.get(),-20000,0,20064,2,40048,0,-40128,2,1,0);
+        modeProbeResult=std::to_string(hash());
+        return true;
+      }
+      if (target.find(" margin-wide-source ")!=std::string::npos) {
+        src.reset(make(0,40128,8));
+        if (!src) return true;
+        fill(src.get(),0,0,40128,8,0xff102030u,1,0);
+        fill(src.get(),39600,0,432,8,0xff336699u,1,0);
+        fill(src.get(),40032,0,96,8,0xff993366u,1,0);
+        clear(dst.get(),0xff001122u);
+        WDL_VirtualWnd_BGCfg config{};
+        config.bgimage=src.get();
+        config.bgimage_lt[0]=config.bgimage_rb[0]=3;
+        config.bgimage_lt[1]=config.bgimage_rb[1]=1;
+        config.bgimage_lt_out[0]=config.bgimage_lt_out[1]=config.bgimage_rb_out[0]=config.bgimage_rb_out[1]=1;
+        bg(dst.get(),&config,-20000,0,20064,2,0,0,32,2,1,0);
+        modeProbeResult=std::to_string(hash());
+        return true;
+      }
+      clear(dst.get(),0xff001122u);
+      scaled(dst.get(),src.get(),0,0,32,2,40000,0,64,2,1,0);
+      const auto direct=hash();
+      clear(dst.get(),0xff001122u);
+      WDL_VirtualWnd_BGCfg config{};
+      config.bgimage=src.get();
+      bg(dst.get(),&config,-20000,0,20064,2,0,0,32,2,1,0);
+      modeProbeResult=std::to_string(direct)+" "+std::to_string(hash());
+      return true;
+    }
     if (target.rfind("probe-source-typed-optional ",0)==0) {
       const auto getSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
       const auto take=fixtureTake(1);
@@ -13987,6 +14368,259 @@ private:
       auto plane=samples;
       sink->WriteDoubles(&plane,32,1,0,1);
       modeProbeResult=std::to_string(sink->GetNumChannels());
+      return true;
+    }
+    if (command.rfind("probe-audit-sink-rate-peaks ",0)==0) {
+      const auto create=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_CreateEx"));
+      if (!create) return true;
+      constexpr char tag[]={'e','v','a','w'};
+      const auto example=command.substr(sizeof("probe-audit-sink-rate-peaks ")-1);
+      int rate=0,channels=1,frames=16384;
+      if (example=="low") rate=800;
+      else if (example=="ultra") rate=3072000;
+      else if (example=="subkilohertz") rate=600;
+      else if (example=="maximum") rate=4000000;
+      else if (example=="stereo") { rate=3072000; channels=2; }
+      else if (example=="wide") { rate=800; channels=160; frames=64; }
+      else if (example=="minwave") { rate=1; frames=512; }
+      else if (example=="lowstereo") { rate=599; channels=2; frames=1024; }
+      else if (example=="wide-minimum") { rate=1; channels=512; frames=64; }
+      else if (example=="wide-high") { rate=2000000; channels=129; frames=64; }
+      else if (example=="wide-high-edge") { rate=1536001; channels=174; frames=64; }
+      if (!rate) return true;
+      const auto file=request.substr(0,request.rfind('/'))+"/sdk-direct-"+std::string(example)+"-peaks.wav";
+      std::unique_ptr<PCM_sink> sink(create(nullptr,file.c_str(),tag,sizeof(tag),channels,rate,true));
+      if (!sink) { modeProbeResult="unavailable"; return true; }
+      const int block=channels>128 ? 16 : 512;
+      std::vector<std::vector<ReaSample>> samples(channels,std::vector<ReaSample>(block));
+      std::vector<ReaSample*> planes(channels);
+      for (int channel=0;channel<channels;++channel) {
+        planes[channel]=samples[channel].data();
+        for (int i=0;i<block;++i) samples[channel][i]=(i%2 ? .25 : -.125)/(channel+1);
+      }
+      for (int position=0;position<frames;position+=block)
+        sink->WriteDoubles(planes.data(),block,channels,0,1);
+      sink.reset();
+      modeProbeResult="written";
+      return true;
+    }
+    if (command.rfind("probe-audit-sink-flac-low-peaks ",0)==0 || command.rfind("probe-audit-sink-codec-edge ",0)==0) {
+      const auto create=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_CreateEx"));
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      if (!create || !open) return true;
+      const bool extended=command.rfind("probe-audit-sink-codec-edge ",0)==0;
+      const auto args=command.substr(extended?sizeof("probe-audit-sink-codec-edge ")-1:sizeof("probe-audit-sink-flac-low-peaks ")-1);
+      const auto split=args.find(' ');
+      if (split==args.npos) return true;
+      const auto variant=args.substr(0,split), input=args.substr(split+1);
+      int rate=variant=="low" ? 800 : variant=="floor" ? 600 : variant=="edge" ? 999 :
+        variant=="subfloor" ? 599 : variant=="threehundred" ? 300 : variant=="hundred" ? 100 :
+        variant=="minflac" ? 1 : 0;
+      int channels=variant=="floor" || variant=="threehundred" ? 2 : variant=="edge" ? 8 : 1;
+      std::string_view extension="flac";
+      char tag[]={'c','a','l','f'};
+      if (extended) {
+        const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
+        if (!enumerate) return true;
+        const auto separator=variant.find('-');
+        if (separator==variant.npos) return true;
+        extension=variant.substr(0,separator);
+        const auto endpoint=variant.substr(separator+1);
+        if (extension!="aiff" && extension!="caf" && extension!="wv") return true;
+        const auto codec=extension=="wv" ? std::string_view("wavpack") : extension;
+        channels=2;
+        if (endpoint=="low") rate=1;
+        else if (endpoint=="high") rate=4000000;
+        else if (endpoint=="wide") {rate=2000000;channels=129;}
+        else if (endpoint=="midwide") {rate=48000;channels=256;}
+        else if (endpoint=="maxwide") {rate=48000;channels=512;}
+        else return true;
+        unsigned int type=0;
+        for (int i=0;i<128;++i) {
+          const char* description=nullptr;
+          const auto candidate=enumerate(i,&description);
+          if (!candidate) break;
+          std::string name=description ? description : "";
+          std::transform(name.begin(),name.end(),name.begin(),[](unsigned char ch){return std::tolower(ch);});
+          if (name.find(codec)!=name.npos) {type=candidate;break;}
+        }
+        if (!type) {modeProbeResult="null";return true;}
+        std::memcpy(tag,&type,sizeof(tag));
+      }
+      if (!rate) return true;
+      const auto filename=input=="direct" ? "sdk-direct-"+std::string(variant)+"-peaks."+std::string(extension) : std::string(input);
+      if (filename.find_first_not_of("abcdefghijklmnopqrstuvwxyz-.")!=filename.npos) return true;
+      const auto file=request.substr(0,request.rfind('/'))+"/"+std::string(filename);
+      if (input=="direct") {
+        std::unique_ptr<PCM_sink> sink(create(nullptr,file.c_str(),tag,sizeof(tag),channels,rate,true));
+        if (!sink) { modeProbeResult="null"; return true; }
+        if (channels>128 && sink->GetNumChannels()!=channels) {
+          modeProbeResult="{\"writerChannels\":"+std::to_string(sink->GetNumChannels())+"}";
+          return true;
+        }
+        const int block=channels>128?16:128;
+        std::vector<ReaSample> values(channels*block);
+        std::vector<ReaSample*> planes(channels);
+        for (int channel=0;channel<channels;++channel) {
+          planes[channel]=values.data()+channel*block;
+          for (int i=0;i<block;++i) {
+            const double value=i%2 ? .25 : -.125;
+            planes[channel][i]=channels>128 ? value-channel/4096. : value/(channel+1);
+          }
+        }
+        for (int i=0;i<(channels>128 ? 4 : rate==1 ? 1 : 32);++i) sink->WriteDoubles(planes.data(),block,channels,0,1);
+      }
+      const auto write_tag=[&](std::ostream& out) {
+        out << '[' << int(static_cast<unsigned char>(tag[0])) << ',' << int(static_cast<unsigned char>(tag[1]))
+          << ',' << int(static_cast<unsigned char>(tag[2])) << ',' << int(static_cast<unsigned char>(tag[3])) << ']';
+      };
+      if (extension=="caf" && channels>128) {
+        // The caller checks the PCM container directly when the host cannot read wide CAF samples.
+        std::ostringstream out;
+        write_tag(out);
+        modeProbeResult=out.str();
+        return true;
+      }
+      std::unique_ptr<PCM_source> source(open(file.c_str()));
+      if (!source || !source->IsAvailable()) { modeProbeResult="null"; return true; }
+      PCM_source_transfer_t block{};
+      block.samplerate=source->GetSampleRate();
+      block.nch=source->GetNumChannels();
+      if (block.nch<1 || block.nch>512) { modeProbeResult="null"; return true; }
+      block.length=channels>128?2:16;
+      std::vector<ReaSample> samples(block.nch*block.length);
+      block.samples=samples.data();
+      source->GetSamples(&block);
+      const auto type=source->GetType();
+      std::ostringstream out;
+      out << '[' << std::quoted(type ? type : "") << ',' << block.samplerate << ',' << block.nch << ','
+          << source->GetLength() << ",[";
+      for (int i=0;i<std::clamp(block.samples_out,0,block.length)*block.nch;++i) {
+        if (i) out << ',';
+        out << std::setprecision(17) << samples[i];
+      }
+      out << ']';
+      if (extended) {out << ',';write_tag(out);}
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command=="probe-audit-lossy-encoder-limits" || command.rfind("probe-audit-lossy-encoder-readback ",0)==0) {
+      const auto create=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_CreateEx"));
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
+      const auto peak_name=reinterpret_cast<void(*)(const char*,char*,int,bool)>(sdkFunction("GetPeakFileNameEx"));
+      if (!create || !open || !enumerate || !peak_name) return true;
+      unsigned int opus=0;
+      for (int i=0;i<128;++i) {
+        const char* description=nullptr;
+        const auto id=enumerate(i,&description);
+        if (!id) break;
+        if (description && std::string_view(description).find("Opus")!=std::string_view::npos) { opus=id; break; }
+      }
+      char opus_tag[4]{};
+      std::memcpy(opus_tag,&opus,sizeof(opus_tag));
+      const bool suite=command=="probe-audit-lossy-encoder-limits";
+      std::string_view selected,filename;
+      if (!suite) {
+        const auto args=command.substr(sizeof("probe-audit-lossy-encoder-readback ")-1);
+        const auto space=args.find(' ');
+        if (space==args.npos) return true;
+        selected=args.substr(0,space);
+        filename=args.substr(space+1);
+        if (filename.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.")!=filename.npos) return true;
+      }
+      struct Format { const char* name; const char* suffix; const char* tag; int rate; int channels; };
+      const Format formats[]={{"mp3-low","mp3","l3pm",800,2},{"vorbis-low","ogg","ggov",800,2},
+        {"opus-low","opus",opus?opus_tag:nullptr,800,2},{"vorbis-wide","ogg","ggov",48000,129},
+        {"mp3-edge","mp3","l3pm",999,1},{"opus-edge","opus",opus?opus_tag:nullptr,999,1}};
+      std::ostringstream out;
+      out << '[';
+      bool first=true;
+      for (const auto& format:formats) {
+        if (!suite && selected!=format.name) continue;
+        if (!first) out << ',';
+        first=false;
+        const bool write=suite || filename=="direct";
+        const auto name=write ? std::string("sdk-lossy-")+format.name+"."+format.suffix : std::string(filename);
+        const auto file=request.substr(0,request.rfind('/'))+"/"+name;
+        int writer_channels=0;
+        if (write && format.tag) {
+          std::unique_ptr<PCM_sink> sink(create(nullptr,file.c_str(),format.tag,4,format.channels,format.rate,true));
+          if (sink) {
+            writer_channels=sink->GetNumChannels();
+            if (writer_channels==format.channels) {
+              constexpr int frames=256;
+              std::array<ReaSample,frames> samples{};
+              for (int i=0;i<frames;++i) samples[i]=i%32<16?.25:-.125;
+              std::vector<ReaSample*> planes(format.channels,samples.data());
+              for (int i=0;i<16;++i) sink->WriteDoubles(planes.data(),frames,format.channels,0,1);
+            }
+          }
+        }
+        std::unique_ptr<PCM_source> decoder(!write || writer_channels==format.channels?open(file.c_str()):nullptr);
+        char peak[4096]{};
+        peak_name(file.c_str(),peak,sizeof(peak),true);
+        std::error_code error;
+        const auto bytes=std::filesystem::file_size(std::filesystem::u8path(peak),error);
+        out << '[' << std::quoted(format.name) << ',' << format.rate << ',' << format.channels << ',' << writer_channels << ',';
+        if (decoder && decoder->IsAvailable()) {
+          PCM_source_transfer_t block{};
+          block.samplerate=decoder->GetSampleRate();
+          block.nch=decoder->GetNumChannels();
+          block.length=256;
+          std::vector<ReaSample> buffer(std::clamp(block.nch,1,512)*block.length);
+          block.samples=buffer.data();
+          if (block.nch>0 && block.nch<=512) decoder->GetSamples(&block);
+          uint32_t digest=2166136261u;
+          for (double sample:buffer) {
+            if (!std::isfinite(sample)) sample=0;
+            digest=(digest^static_cast<uint32_t>(std::lround(std::clamp(sample,-16.,16.)*1000000)))*16777619u;
+          }
+          out << '[' << std::quoted(decoder->GetType()) << ',' << block.samplerate << ',' << block.nch << ','
+              << block.samples_out << ',' << int(std::any_of(buffer.begin(),buffer.end(),[](double sample){return std::abs(sample)>.005;}))
+              << ',' << digest << ']';
+        } else out << "null";
+        out << ',' << (error ? 0 : bytes) << ",[";
+        if (format.tag)
+          for (int i=0;i<4;++i) out << (i?",":"") << unsigned(static_cast<unsigned char>(format.tag[i]));
+        out << "]]";
+      }
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-sink-empty-extended ",0)==0) {
+      const auto create=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_CreateEx"));
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
+      if (!create || !open || !extension) return true;
+      const auto variant=command.substr(sizeof("probe-audit-sink-empty-extended ")-1);
+      if (variant!="low" && variant!="wide" && variant!="flac") return true;
+      const int rate=variant=="wide"?48000:800;
+      const int channels=variant=="wide"?129:1;
+      const std::string file=request.substr(0,request.rfind('/'))+"/sdk-direct-default-"+std::string(variant)+
+        (variant=="flac"?".flac":".wav");
+      {
+        std::unique_ptr<PCM_sink> sink(create(nullptr,file.c_str(),nullptr,0,channels,rate,true));
+        if (!sink) { modeProbeResult="null"; return true; }
+        if (sink->GetNumChannels()!=channels) { modeProbeResult="null"; return true; }
+        const int block=variant=="wide"?16:128;
+        std::vector<ReaSample> samples(channels*block);
+        std::vector<ReaSample*> planes(channels);
+        for (int channel=0;channel<channels;++channel) {
+          planes[channel]=samples.data()+channel*block;
+          for (int i=0;i<block;++i) planes[channel][i]=(i%2?.25:-.125)/(channel+1);
+        }
+        for (int i=0;i<(variant=="wide"?4:32);++i) sink->WriteDoubles(planes.data(),block,channels,0,1);
+      }
+      std::unique_ptr<PCM_source> source(open(file.c_str()));
+      if (!source || !source->IsAvailable()) { modeProbeResult="null"; return true; }
+      const auto selected=extension(nullptr,0);
+      std::ostringstream out;
+      out << '[' << std::quoted(source->GetType()) << ',' << source->GetSampleRate() << ',' << source->GetNumChannels()
+          << ',' << std::quoted(selected?selected:"") << ']';
+      modeProbeResult=out.str();
       return true;
     }
     if (command.rfind("probe-audit-sink-empty ",0)==0) {
@@ -14295,6 +14929,137 @@ private:
       modeProbeResult=std::to_string(digest);
       return true;
     }
+    if (target.rfind("probe-audit-background-redistributed ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
+      const auto draw=reinterpret_cast<void(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+      if (!make || !destroy || !clear || !fill || !draw) return true;
+      const bool add=target.find(" overlap-columns-add ")!=std::string::npos;
+      const bool outside=target.find(" overlap-rows-outside ")!=std::string::npos;
+      const bool overlap=add || outside || target.find(" overlap-rows ")!=std::string::npos;
+      const bool scaled=add || target.find(" scaled-exterior ")!=std::string::npos;
+      const bool columns=scaled || target.find(" columns ")!=std::string::npos;
+      const bool half=target.find(" advisory-half ")!=std::string::npos;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,16,16),destroy),dst(make(scaled || half || overlap,32,16),destroy);
+      int scale=384,advisory=half?128:384;
+      if (!src || !dst || (scaled && !dst->Extended(LICE_EXT_SET_SCALING,&scale)) ||
+          ((half || overlap) && !dst->Extended(LICE_EXT_SET_ADVISORY_SCALING,&advisory))) return true;
+      clear(src.get(),0xff335577u);
+      fill(src.get(),1,0,4,16,0xffda6020u,1,0);
+      fill(src.get(),12,0,3,16,0xff5836e0u,1,0);
+      fill(src.get(),0,1,16,4,0xff209060u,1,0);
+      fill(src.get(),0,12,16,3,0xffcf3050u,1,0);
+      clear(dst.get(),0xff102030u);
+      WDL_VirtualWnd_BGCfg spec{};
+      spec.bgimage=src.get();
+      for (int axis=0;axis<2;++axis) {
+        const bool squeezed=axis==(columns?0:1);
+        spec.bgimage_lt[axis]=squeezed?5:3;
+        spec.bgimage_rb[axis]=squeezed?4:3;
+        spec.bgimage_lt_out[axis]=spec.bgimage_rb_out[axis]=(scaled && axis==0) || (outside && axis==1) ? 2 : 1;
+      }
+      const int narrow=overlap?5:half?4:3;
+      const int mode=add?LICE_BLIT_MODE_ADD:outside?WDL_VWND_SCALEDBLITBG_IGNORE_INSIDE:0;
+      draw(dst.get(),&spec,columns?4:-1000000000,columns?-900000000:4,
+        columns?narrow:2000000032,columns?1800000016:narrow,4,columns?3:4,columns?narrow:20,columns?9:narrow,add?0.5f:1,mode);
+      const int width=scaled?48:32,height=scaled?24:16;
+      uint32_t digest=2166136261u,changed=0;
+      for (int row=0;row<height;++row) for (int col=0;col<width;++col) {
+        const auto pixel=dst->getBits()[(dst->isFlipped()?height-1-row:row)*dst->getRowSpan()+col];
+        digest=(digest^pixel)*16777619u;
+        changed+=pixel!=0xff102030u;
+      }
+      modeProbeResult=std::to_string(digest)+" "+std::to_string(changed);
+      return true;
+    }
+    if (target.rfind("probe-audit-background-extreme-bands ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
+      const auto draw=reinterpret_cast<void(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+      if (!make || !destroy || !clear || !fill || !draw) return true;
+      const bool skipSides=target.find(" skip-sides ")!=std::string::npos;
+      const bool trailing=skipSides || target.find(" trailing ")!=std::string::npos;
+      const bool outsideOnly=target.find(" outside-only ")!=std::string::npos;
+      const bool insideOnly=target.find(" inside-only ")!=std::string::npos;
+      const int mode=skipSides?WDL_VWND_SCALEDBLITBG_IGNORE_LR:outsideOnly?WDL_VWND_SCALEDBLITBG_IGNORE_INSIDE:
+        insideOnly?WDL_VWND_SCALEDBLITBG_IGNORE_OUTSIDE:0;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,16,16),destroy),dst(make(0,32,16),destroy);
+      if (!src || !dst || !dst->getBits()) return true;
+      clear(src.get(),0xff335577u);
+      fill(src.get(),1,0,1,16,0xffda6020u,1,0);
+      fill(src.get(),14,0,1,16,0xff5836e0u,1,0);
+      fill(src.get(),0,1,16,1,0xff209060u,1,0);
+      fill(src.get(),0,14,16,1,0xffcf3050u,1,0);
+      clear(dst.get(),0xff102030u);
+      WDL_VirtualWnd_BGCfg spec{};
+      spec.bgimage=src.get();
+      for (int axis=0;axis<2;++axis) {
+        spec.bgimage_lt[axis]=spec.bgimage_rb[axis]=3;
+        spec.bgimage_lt_out[axis]=spec.bgimage_rb_out[axis]=2;
+      }
+      draw(dst.get(),&spec,trailing?-2000000000:4,trailing?-1800000000:4,
+        trailing?2000000024:2000000032,trailing?1800000012:12,trailing?6:4,trailing?5:4,trailing?18:20,trailing?7:9,1,mode);
+      const auto at=[&](int x,int y) {return dst->getBits()[(dst->isFlipped()?15-y:y)*dst->getRowSpan()+x];};
+      uint32_t digest=2166136261u,changed=0;
+      for (int row=0;row<16;++row) for (int col=0;col<32;++col) {
+        const auto pixel=at(col,row);
+        digest=(digest^pixel)*16777619u;
+        changed+=pixel!=0xff102030u;
+      }
+      modeProbeResult=std::to_string(digest)+" "+std::to_string(changed)+" "+std::to_string(at(3,7))+" "+
+        std::to_string(at(8,3))+" "+std::to_string(at(24,7))+" "+std::to_string(at(8,12))+" "+std::to_string(at(8,7));
+      return true;
+    }
+    if (target.rfind("probe-audit-background-extreme-center ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto fill=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,uint32_t,float,int)>(sdkFunction("LICE_FillRect"));
+      const auto draw=reinterpret_cast<void(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+      if (!make || !destroy || !clear || !fill || !draw) return true;
+      const bool vertical=target.find(" vertical ")!=std::string::npos;
+      const bool both=target.find(" both ")!=std::string::npos;
+      const bool left=target.find(" left-edge ")!=std::string::npos;
+      const bool bottom=target.find(" bottom-edge ")!=std::string::npos;
+      const bool corner=target.find(" corner ")!=std::string::npos;
+      const bool scaledCorner=target.find(" scaled-corner ")!=std::string::npos;
+      const bool scaled=scaledCorner || target.find(" scaled ")!=std::string::npos;
+      const bool farX=!vertical && !bottom, farY=vertical || both || bottom || corner || scaledCorner;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,16,16),destroy),dst(make(scaled,32,16),destroy);
+      int scale=384;
+      if (!src || !dst || (scaled && !dst->Extended(LICE_EXT_SET_SCALING,&scale))) return true;
+      clear(src.get(),0xff335577u);
+      fill(src.get(),4,4,8,8,0xffa14264u,1,0);
+      fill(src.get(),7,7,3,3,0xff8080ccu,1,0);
+      if (left || bottom || corner || scaledCorner) {
+        fill(src.get(),1,0,2,16,0xffda6020u,1,0);
+        fill(src.get(),0,bottom?14:13,16,bottom?1:2,0xff209060u,1,0);
+        fill(src.get(),0,1,16,2,0xff5836e0u,1,0);
+      }
+      clear(dst.get(),0xff102030u);
+      WDL_VirtualWnd_BGCfg spec{};
+      spec.bgimage=src.get();
+      for (int axis=0;axis<2;++axis) {
+        spec.bgimage_lt[axis]=spec.bgimage_rb[axis]=3;
+        spec.bgimage_lt_out[axis]=spec.bgimage_rb_out[axis]=1;
+      }
+      draw(dst.get(),&spec,farX && !left && !corner && !scaledCorner?-1000000000:0,
+        farY && !corner && !scaledCorner?(bottom?-1800000000:-900000000):0,farX?2000000032:32,farY?1800000016:16,
+        left || corner || scaledCorner?0:4,bottom?11:corner||scaledCorner?0:3,20,bottom?5:9,1,0);
+      const int width=scaled?48:32,height=scaled?24:16;
+      uint32_t digest=2166136261u,changed=0;
+      for (int row=0;row<height;++row) for (int col=0;col<width;++col) {
+        const auto pixel=dst->getBits()[(dst->isFlipped()?height-1-row:row)*dst->getRowSpan()+col];
+        digest=(digest^pixel)*16777619u;
+        changed+=pixel!=0xff102030u;
+      }
+      modeProbeResult=std::to_string(digest)+" "+std::to_string(changed);
+      return true;
+    }
     if (target.rfind("probe-audit-background-result ",0)==0) {
       const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -14464,6 +15229,280 @@ private:
         changed+=color!=0xff705038u;
       }
       modeProbeResult=std::to_string(hash)+" "+std::to_string(changed);
+      return true;
+    }
+#ifdef _WIN32
+    if (target.rfind("probe-audit-slow-lossy-write ",0)==0) {
+      const auto file=request.substr(0,request.rfind('/'))+"/sdk-slow-lossy.txt";
+      std::remove(file.c_str());
+      reaweb::Host host;
+      host.native_function=[this](const char* name) -> void* {
+        if (std::strcmp(name,"PCM_Sink_CreateEx")==0)
+          return reinterpret_cast<void*>(+[](ReaProject*,const char* path,const char*,int,int,int,bool)->PCM_sink* {
+            return new FixtureSink(path,-1,60);
+          });
+        return sdkFunction(name);
+      };
+      reaweb::NativeHandles handles;
+      reaweb::NativeTask task{host,handles,nullptr,reaweb::native_host_files|1024|7,[]{return false;}};
+      std::string error;
+      const auto start=std::chrono::steady_clock::now();
+      try {
+        const auto config=reaweb::Json::array({83,103,103,79});
+        const auto sink=task.call("PCM_Sink_CreateEx",reaweb::Json::array({0,file,config,4,1,800,false}),false);
+        const auto data=reaweb::Json::array({reaweb::Json::array({.125,-.25})});
+        const auto args=reaweb::Json::array({sink,"WriteDoubles",data,2,1,0,1});
+        if (target.find(" run ")!=std::string::npos) reaweb::native_run(task,"return globalThis.method(...input)",args);
+        else task.call("method",args,false);
+      } catch (const reaweb::Error& e) { error=e.code; }
+      std::ifstream output(std::filesystem::u8path(file),std::ios::binary);
+      const std::string text{std::istreambuf_iterator<char>(output),std::istreambuf_iterator<char>()};
+      const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+      modeProbeResult=reaweb::Json{{"error",error},{"text",text},{"elapsed",elapsed}}.dump();
+      return true;
+    }
+#endif
+    if (target.rfind("probe-audit-blit-large-step ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> source(make(0,32772,2),destroy),direct(make(0,4,4),destroy);
+      if (!source || !direct || !source->getBits() || !direct->getBits() || source->isFlipped() || direct->isFlipped()) return true;
+      for (int y=0;y<2;++y)
+        for (int x=0;x<source->getWidth();++x)
+          source->getBits()[y*source->getRowSpan()+x]=0xff304500u+static_cast<unsigned>(x%127+y*128);
+      struct Case { const char* name; int x,w; float sx,sw; int mode=0; bool sdk_safe=true; float gain=1; };
+      const Case cases[]={
+        {"forward",1,1,0,32760}, {"reverse",1,1,32761,-32760},
+        {"bilinear",1,1,.5f,32760,LICE_BLIT_FILTER_BILINEAR},
+        {"bilinear-reverse",1,1,32760.5f,-32760,LICE_BLIT_FILTER_BILINEAR},
+        {"destination-clipped",-1,2,-32759,65520},
+        {"near-signed-max",1,1,.25f,32767}, {"source-clipped-stride",1,2,-.5f,65520},
+        {"overflow-step",1,1,0,32768,0,false},
+        {"overflow-cursor",1,1,.75f,32767.5f,0,false},
+        {"overflow-two-pixels",1,2,0,65520,0,false},
+        {"channel-gain",1,2,0,2,LICE_BLIT_MODE_CHANCOPY|1,true,3}
+      };
+      constexpr auto background=0xff061234u;
+      std::ostringstream results;
+      results << '[';
+      for (const auto& c:cases) {
+        clear(direct.get(),background);
+        if (c.sdk_safe) blit(direct.get(),source.get(),c.x,1,c.w,1,c.sx,0,c.sw,1,c.gain,c.mode);
+        if (&c!=cases) results << ',';
+        results << '[' << std::quoted(c.name) << ',' << c.x << ',' << c.w << ',' << c.sx << ',' << c.sw
+                << ',' << c.gain << ',' << c.mode << ",[";
+        for (int i=0;i<16;++i) {
+          if (i) results << ',';
+          results << direct->getBits()[(i/4)*direct->getRowSpan()+i%4];
+        }
+        results << "]]";
+      }
+      results << ']';
+      modeProbeResult=results.str();
+      return true;
+    }
+#ifdef _WIN32
+    if (target.rfind("probe-audit-flipped-scaled-bridge ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      struct ScaledBitmap final : LICE_WrapperBitmap {
+        ScaledBitmap(LICE_pixel* pixels,int factor) : LICE_WrapperBitmap(pixels,8,12,8*factor/256,true),scale(factor) {}
+        INT_PTR Extended(int id,void* data) override {
+          return id==LICE_EXT_GET_SCALING ? scale : LICE_WrapperBitmap::Extended(id,data);
+        }
+        int scale;
+      };
+      std::array<LICE_pixel,16*24> pixels{};
+      for (int y=0;y<24;++y) for (int x=0;x<16;++x)
+        pixels[y*16+x]=0xff42001cu | (uint32_t(1+y*9+x)<<8);
+      std::array<LICE_pixel,4*6> reduced_pixels{};
+      auto source=std::make_shared<ScaledBitmap>(pixels.data(),512);
+      auto reduced=std::make_shared<ScaledBitmap>(reduced_pixels.data(),128);
+      const bool mixed=target.find(" mixed ")!=std::string::npos;
+      const int extent=mixed?15:10;
+      auto dst=std::shared_ptr<LICE_IBitmap>(make(mixed,10,10),destroy);
+      auto expected=std::shared_ptr<LICE_IBitmap>(make(mixed,10,10),destroy);
+      int scale=384;
+      if (mixed && (!dst || !expected || !dst->Extended(LICE_EXT_SET_SCALING,&scale) ||
+                    !expected->Extended(LICE_EXT_SET_SCALING,&scale))) return true;
+      if (!dst || !expected || !dst->getBits() || !expected->getBits() || dst->isFlipped() || expected->isFlipped()) return true;
+      reaweb::Host host;
+      host.native_function=[this](const char* name){ return sdkFunction(name); };
+      reaweb::NativeHandles handles;
+      handles.objects["src"]={source.get(),"LICE_IBitmap*","src"};
+      handles.objects["small"]={reduced.get(),"LICE_IBitmap*","small"};
+      handles.objects["dst"]={dst.get(),"LICE_IBitmap*","dst"};
+      handles.resources["src"]=source;
+      handles.resources["small"]=reduced;
+      handles.resources["dst"]=dst;
+      const bool script=target.find(" run ")!=std::string::npos;
+      auto results=reaweb::Json::array();
+      struct Case { const char* name; int x,y,w,h; float sx,sy,sw,sh; int flags=0; bool reject=false; bool reduced_source=false; };
+      const Case destination_clips[]={
+        {"full",2,2,6,6,1,1,3,3},{"left",-2,2,6,6,1,1,3,3},{"right",7,2,6,6,1,1,3,3},
+        {"top",2,-2,6,6,1,1,3,3},{"bottom",2,7,6,6,1,1,3,3},
+        {"bottom-window",2,7,6,6,1,4,3,3},{"physical",2,2,6,6,2,2,6,6,LICE_BLIT_IGNORE_SCALING},
+        {"row-underflow",2,2,6,6,1,4,3,3,0,true},{"row-overflow",2,2,2,2,0,0,4,4,0,true,true}
+      };
+      const Case source_clips[]={
+        {"source-left",2,2,6,6,-2,1,3,3},{"source-top",2,2,6,6,1,-2,3,3},
+        {"source-right-window",8,2,6,6,7,1,3,3},{"source-bottom-window",2,8,6,18,1,5,3,9},
+        {"source-right-overflow",7,2,6,6,7,1,3,3,0,true},{"source-bottom-underflow",2,7,6,18,1,5,3,9,0,true}
+      };
+      const Case mixed_clips[]={
+        {"bilinear-aligned",2,2,4,4,1,1,3,3,LICE_BLIT_FILTER_BILINEAR},
+        {"bilinear-near",2,2,4,4,1.01f,1.01f,3,3,LICE_BLIT_FILTER_BILINEAR},
+        {"bilinear-near-clipped",-1,7,4,4,1.01f,1.01f,3,3,LICE_BLIT_FILTER_BILINEAR},
+        {"bilinear-off-grid",2,2,4,4,1.02f,1.02f,3,3,LICE_BLIT_FILTER_BILINEAR,true}
+      };
+      const auto tests=mixed?std::vector<Case>(std::begin(mixed_clips),std::end(mixed_clips)):
+        target.find(" source ")!=std::string::npos ?
+        std::vector<Case>(std::begin(source_clips),std::end(source_clips)) :
+        std::vector<Case>(std::begin(destination_clips),std::end(destination_clips));
+      for (const Case& c:tests) {
+        constexpr uint32_t background=0xff705038u;
+        const int mode=LICE_BLIT_MODE_CHANCOPY|1|c.flags;
+        clear(dst.get(),background);
+        clear(expected.get(),background);
+        // A fractional origin outside the bilinear tolerance takes the SDK's non-channel-copy path.
+        if (!c.reject || mixed) blit(expected.get(),source.get(),c.x,c.y,c.w,c.h,c.sx,c.sy,c.sw,c.sh,.5f,mode);
+        const auto args=reaweb::Json::array({{{"handle","dst"}},{{"handle",c.reduced_source?"small":"src"}},
+          c.x,c.y,c.w,c.h,c.sx,c.sy,c.sw,c.sh,.5f,mode});
+        reaweb::NativeTask task{host,handles,nullptr,23,[]{return false;}};
+        std::string error;
+        try {
+          if (script) reaweb::native_run(task,"return globalThis.LICE_ScaledBlit(...input)",args);
+          else task.call("LICE_ScaledBlit",args,false);
+        } catch (const reaweb::Error& e) { error=e.code; }
+        bool equal=true;
+        unsigned changed=0;
+        uint32_t hash=2166136261u;
+        for (int y=0;y<extent;++y) for (int x=0;x<extent;++x) {
+          const auto pixel=dst->getBits()[y*dst->getRowSpan()+x];
+          equal=equal && pixel==expected->getBits()[y*expected->getRowSpan()+x];
+          changed+=pixel!=background;
+          hash=(hash^pixel)*16777619u;
+        }
+        results.push_back({{"name",c.name},{"equal",equal},{"changed",changed},{"hash",hash},{"error",error}});
+      }
+      modeProbeResult=results.dump();
+      return true;
+    }
+#endif
+    if (target.rfind("probe-audit-flipped-scaled-channels ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      struct FlippedBitmap final : LICE_WrapperBitmap {
+        explicit FlippedBitmap(LICE_pixel* pixels) : LICE_WrapperBitmap(pixels,8,12,16,true) {}
+        INT_PTR Extended(int id,void* data) override {
+          return id==LICE_EXT_GET_SCALING ? 512 : LICE_WrapperBitmap::Extended(id,data);
+        }
+      };
+      std::array<LICE_pixel,16*24> pixels{};
+      for (int y=0;y<24;++y) for (int x=0;x<16;++x)
+        pixels[y*16+x]=0xff42001cu | (uint32_t(1+y*9+x)<<8);
+      FlippedBitmap source(pixels.data());
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> dst(make(0,10,10),destroy), system(make(1,8,12),destroy);
+      if (!dst || !dst->getBits() || !system) return true;
+      int scale=512;
+      if (!system->Extended(LICE_EXT_SET_SCALING,&scale)) return true;
+      std::ostringstream out;
+      out << '[' << int(system->isFlipped());
+      for (const int y:{2,-2}) {
+        clear(dst.get(),0xff705038u);
+        blit(dst.get(),&source,2,y,6,6,1,1,3,3,.5f,LICE_BLIT_MODE_CHANCOPY|1);
+        const int top=std::max(y,0), bottom=y+6-1;
+        const auto values=dst->getBits();
+        out << ",[" << (values[top*dst->getRowSpan()+2]&255u) << ','
+            << (values[bottom*dst->getRowSpan()+2]&255u) << ']';
+      }
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-scaled-source-clip ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      const bool enlarged=target.find(" enlarged-left ")!=std::string::npos;
+      const bool left=target.find(" reduced-left ")!=std::string::npos;
+      const bool right=target.find(" reduced-right ")!=std::string::npos;
+      const bool top=target.find(" reduced-top ")!=std::string::npos;
+      const bool bottom=target.find(" reduced-bottom ")!=std::string::npos;
+      const bool mixed=target.find(" mixed-right ")!=std::string::npos;
+      if (!enlarged && !left && !right && !top && !bottom && !mixed) return true;
+      int scale=enlarged?384:128, destScale=mixed?384:0;
+      const int w=enlarged?6:mixed?2:4, h=enlarged?6:mixed?2:3;
+      const float sx=enlarged?-2:left?-4:right||mixed?4:0, sy=top?-3:bottom?4:0;
+      const float sw=enlarged?4:mixed?6:8, sh=enlarged?4:6;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(1,12,12),destroy),dst(make(1,16,16),destroy);
+      if (!src || !dst || !src->Extended(LICE_EXT_SET_SCALING,&scale) || src->isFlipped() ||
+          (destScale && !dst->Extended(LICE_EXT_SET_SCALING,&destScale))) return true;
+      const int sourceExtent=12*scale/256, destExtent=destScale?16*destScale/256:16;
+      auto* source=src->getBits();
+      if (!source || src->getRowSpan()<sourceExtent) return true;
+      for (int y=0;y<sourceExtent;++y) for (int x=0;x<sourceExtent;++x)
+        source[y*src->getRowSpan()+x]=0xff42001cu|uint32_t(17+(y*sourceExtent+x)%211)*256;
+      clear(dst.get(),0xff705038u);
+      blit(dst.get(),src.get(),3,5,w,h,sx,sy,sw,sh,.5f,LICE_BLIT_MODE_CHANCOPY|1);
+      uint32_t digest=2166136261u,changed=0;
+      for (int y=0;y<destExtent;++y) for (int x=0;x<destExtent;++x) {
+        const auto value=dst->getBits()[(dst->isFlipped()?destExtent-1-y:y)*dst->getRowSpan()+x];
+        digest=(digest^value)*16777619u;
+        changed+=value!=0xff705038u;
+      }
+      modeProbeResult=std::to_string(digest)+" "+std::to_string(changed);
+      return true;
+    }
+    if (target.rfind("probe-audit-mixed-scale-channels ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      const bool half=target.find(" reduced ")!=std::string::npos;
+      const bool equal=target.find(" rounded ")!=std::string::npos;
+      const bool bilinear=equal || target.find(" bilinear ")!=std::string::npos;
+      const bool left=target.find(" clipped-left ")!=std::string::npos;
+      const bool right=target.find(" clipped-right ")!=std::string::npos;
+      const bool top=target.find(" clipped-top ")!=std::string::npos;
+      const bool bottom=target.find(" clipped-bottom ")!=std::string::npos;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(1,12,12),destroy),dst(make(1,16,16),destroy);
+      if (!src || !dst) return true;
+      int srcScale=bilinear?384:0, dstScale=half?128:equal?384:bilinear?0:512;
+      if ((srcScale && !src->Extended(LICE_EXT_SET_SCALING,&srcScale)) ||
+          (dstScale && !dst->Extended(LICE_EXT_SET_SCALING,&dstScale))) return true;
+      clear(src.get(),0xff42301cu);
+      clear(dst.get(),0xff705038u);
+      if (left || right || top || bottom) {
+        const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,uint32_t,float,int)>(sdkFunction("LICE_PutPixel"));
+        if (!put) return true;
+        for (int y=0;y<12;++y) for (int x=0;x<12;++x)
+          put(src.get(),x,y,0xff42001cu|uint32_t(17+y*12+x)*256,1,0);
+      }
+      blit(dst.get(),src.get(),3,5,half?9:equal?4:bilinear?6:4,half?11:equal?4:bilinear?6:3,
+        left?-2.f:right?9.f:bilinear?2.01f:1.f,top?-3.f:bottom?9.f:2.f,
+        bilinear?4.f:half?4.f:8.f,bilinear?4.f:half?5.f:6.f,
+        .5f,LICE_BLIT_MODE_CHANCOPY|1|(bilinear?LICE_BLIT_FILTER_BILINEAR:0));
+      uint32_t digest=2166136261u,changed=0;
+      const int extent=dstScale?16*dstScale/256:16;
+      for (int y=0;y<extent;++y) for (int x=0;x<extent;++x) {
+        const auto value=dst->getBits()[(dst->isFlipped()?extent-1-y:y)*dst->getRowSpan()+x];
+        digest=(digest^value)*16777619u;
+        changed+=value!=0xff705038u;
+      }
+      modeProbeResult=std::to_string(digest)+" "+std::to_string(changed);
       return true;
     }
     if (target.rfind("probe-audit-physical-channels",0)==0) {
@@ -14639,9 +15678,134 @@ private:
     if (target.rfind("probe-audit-build-borrowed ",0)==0) {
       const auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
       const auto build=reinterpret_cast<int(*)(PCM_source*,int)>(sdkFunction("PCM_Source_BuildPeaks"));
+      if (target.rfind("probe-audit-build-borrowed discard ",0)==0) {
+        const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+        const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
+        const auto track=fixtureTrack(1);
+        if (getItem && remove && track) {
+          const auto item=getItem(track,0);
+          modeProbeResult=!item || remove(track,item) ? "1" : "0";
+        }
+        return true;
+      }
+      if (target.rfind("probe-audit-build-borrowed prepare ",0)==0) {
+        int depth=0;
+        if (!source || std::sscanf(target.c_str(),"probe-audit-build-borrowed prepare %d",&depth)!=1 || depth<13 || depth>20)
+          return true;
+        const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+        const auto getChunk=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetItemStateChunk"));
+        const auto setChunk=reinterpret_cast<bool(*)(MediaItem*,const char*,bool)>(sdkFunction("SetItemStateChunk"));
+        const auto track=fixtureTrack(1);
+        const auto item=getItem && track ? getItem(track,0) : nullptr;
+        std::vector<char> text(65536);
+        if (!item || !getChunk || !setChunk || !getChunk(item,text.data(),static_cast<int>(text.size()),false)) return true;
+        std::string chunk=text.data();
+        const auto begin=chunk.find("<SOURCE WAVE\n");
+        if (begin==std::string::npos) return true;
+        size_t end=begin;
+        while ((end=chunk.find('\n',end))!=std::string::npos) {
+          const auto line=chunk.find_first_not_of(" \t",++end);
+          if (line!=std::string::npos && chunk[line]=='>') { end=line+1; break; }
+        }
+        if (end==std::string::npos) return true;
+        std::string nested=chunk.substr(begin,end-begin);
+        const char* overlap=depth>=19 ? "0" : "0.01";
+        for (int layer=0;layer<depth;++layer) {
+          const char* length=layer==0 ? "0.375" : "0.25";
+          const char* offset=layer<2 ? "0.0625" : "0";
+          const bool reverse=layer==0 || (layer>=2 && (layer-2)%3==0);
+          nested="<SOURCE SECTION\nLENGTH "+std::string(length)+"\nSTARTPOS "+offset+"\nMODE "+
+            (reverse?"2":"0")+"\nOVERLAP "+overlap+"\n"+nested+"\n>";
+        }
+        chunk.replace(begin,end-begin,nested);
+        const bool written=setChunk(item,chunk.c_str(),false);
+        const auto active=fixtureTake(1);
+        auto* layer=active ? source(active) : nullptr;
+        int count=0;
+        while (layer && count<=depth && layer->GetType() && !std::strcmp(layer->GetType(),"SECTION")) {
+          ++count;
+          layer=layer->GetSource();
+        }
+        modeProbeResult=std::to_string(written)+" "+std::to_string(count);
+        return true;
+      }
       const auto take=fixtureTake(1);
       const auto decoder=source && take ? source(take) : nullptr;
       if (!decoder || !build) return true;
+      if (target.rfind("probe-audit-build-borrowed midi ",0)==0) {
+        const auto* type=decoder->GetType();
+        if (!type || std::strcmp(type,"MIDI")) return true;
+        const auto* path=decoder->GetFileName();
+        const bool file_backed=path && *path;
+        auto* duplicate=decoder->Duplicate();
+        if (!duplicate || duplicate==decoder) return true;
+        std::unique_ptr<PCM_source> copy(duplicate);
+        const auto measure=[](PCM_source* item) {
+          double highs[128]{}, lows[128]{};
+          PCM_source_peaktransfer_t block{};
+          block.peakrate=32;
+          block.samplerate=48000;
+          block.nchpeaks=1;
+          block.numpeak_points=32;
+          block.peaks=highs;
+          block.peaks_minvals=lows;
+          item->GetPeakInfo(&block);
+          return std::array<int,3>{block.output_mode,block.peaks_out,
+            static_cast<int>(std::count_if(std::begin(highs),std::end(highs),[](double n){return n!=0;}))};
+        };
+        const auto phase=[&](PCM_source* item) {
+          const int begin=build(item,0);
+          if (begin) {
+            for (int i=0;i<32 && build(item,1);++i) {}
+            build(item,2);
+          }
+          return begin;
+        };
+        const auto before=measure(decoder);
+        const auto original=phase(decoder);
+        const auto copied=phase(copy.get());
+        const auto copy_peaks=measure(copy.get());
+        copy.reset();
+        const auto after=measure(decoder);
+        std::ostringstream out;
+        out << '[' << file_backed << ',' << original << ',' << copied;
+        for (const auto values:{before,copy_peaks,after}) out << ",[" << values[0] << ',' << values[1] << ',' << values[2] << ']';
+        out << ']';
+        modeProbeResult=out.str();
+        return true;
+      }
+      const bool details=target.rfind("probe-audit-build-borrowed details ",0)==0;
+      std::unique_ptr<PCM_source> copy;
+      std::vector<std::tuple<double,double,bool>> layers;
+      double offset=0,length=0;
+      bool reversed=false,section=false,independent=false;
+      if (details) {
+        if (auto* duplicate=decoder->Duplicate(); duplicate && duplicate!=decoder) copy.reset(duplicate);
+        const auto getSection=reinterpret_cast<bool(*)(PCM_source*,double*,double*,bool*)>(sdkFunction("PCM_Source_GetSectionInfo"));
+        section=getSection && getSection(decoder,&offset,&length,&reversed);
+        auto* child=decoder->GetSource();
+        auto* duplicateChild=copy ? copy->GetSource() : nullptr;
+        if (section) {
+          auto* from=decoder;
+          auto* to=copy.get();
+          independent=true;
+          while (from && from->GetSource() && layers.size()<19) {
+            double start=0,span=0,copyStart=0,copySpan=0;
+            bool reverse=false,copyReverse=false;
+            if (!to || from==to || !getSection(from,&start,&span,&reverse) ||
+                !getSection(to,&copyStart,&copySpan,&copyReverse) ||
+                std::tie(start,span,reverse)!=std::tie(copyStart,copySpan,copyReverse)) {
+              independent=false;
+              break;
+            }
+            layers.emplace_back(start,span,reverse);
+            from=from->GetSource();
+            to=to->GetSource();
+          }
+          independent=independent && from && to && from!=to && !from->GetSource() && !to->GetSource();
+        } else independent=copy && !child && !duplicateChild;
+        if (copy && !independent) copy.reset();
+      }
       const int begin=build(decoder,0);
       int finish=0;
       if (begin) {
@@ -14654,7 +15818,35 @@ private:
       block.nchpeaks=1;
       block.peakrate=40;
       block.peaks=samples;
+      ReaSample minima[8]{};
+      if (details && !section) block.peaks_minvals=minima;
       decoder->GetPeakInfo(&block);
+      if (details) {
+        std::ostringstream out;
+        const auto format=decoder->GetType();
+        out << '[' << begin << ',' << finish << ',' << std::quoted(format ? format : "") << ',' << independent << ','
+            << section << ',' << offset << ',' << length << ',' << reversed << ",[";
+        for (int i=0;i<std::clamp(block.peaks_out,0,8);++i) {
+          if (i) out << ',';
+          out << std::setprecision(17) << samples[i];
+        }
+        out << "],[";
+        if (block.peaks_minvals && block.peaks_minvals_used) {
+          for (int i=0;i<std::clamp(block.peaks_out,0,8);++i) {
+            if (i) out << ',';
+            out << std::setprecision(17) << minima[i];
+          }
+        }
+        out << "],[";
+        for (size_t i=0;i<layers.size();++i) {
+          const auto& [start,span,reverse]=layers[i];
+          if (i) out << ',';
+          out << '[' << start << ',' << span << ',' << reverse << ']';
+        }
+        out << "]]";
+        modeProbeResult=out.str();
+        return true;
+      }
       modeProbeResult=std::to_string(begin)+" "+std::to_string(block.peaks_out);
       if (target.rfind("probe-audit-build-borrowed phases ",0)==0) modeProbeResult+=" "+std::to_string(finish);
       return true;
@@ -14995,7 +16187,20 @@ private:
       std::vector<char> message;
       field(message,"/track/1/name"); field(message,",s");
       field(message,std::string(extent,'x'));
-      if (!std::strcmp(shape,"bundle") || !std::strcmp(shape,"bundle-pair")) {
+      if (!std::strcmp(shape,"nested")) {
+        if (extent>32) return;
+        field(packet,"/track/1/mute");
+        field(packet,",f");
+        packet.insert(packet.end(),{0x3f,static_cast<char>(0x80),0,0});
+        for (int i=0;i<extent;++i) {
+          auto element=std::move(packet);
+          packet.clear();
+          field(packet,"#bundle");
+          packet.insert(packet.end(),{0,0,0,0,0,0,0,1,0,0,
+            static_cast<char>(element.size()>>8),static_cast<char>(element.size())});
+          packet.insert(packet.end(),element.begin(),element.end());
+        }
+      } else if (!std::strcmp(shape,"bundle") || !std::strcmp(shape,"bundle-pair")) {
         field(packet,"#bundle");
         packet.insert(packet.end(),{0,0,0,0,0,0,0,1});
         const auto append=[&packet](const std::vector<char>& element) {
@@ -15513,6 +16718,9 @@ private:
   std::string modeProbeResult;
   HWND explorerWindow=nullptr;
   int observedMidiTrack=0;
+#ifndef _WIN32
+  preview_register_t* portableAuditPreview=nullptr;
+#endif
 #ifdef _WIN32
   std::vector<HWND> windows;
   preview_register_t* auditPreview=nullptr;

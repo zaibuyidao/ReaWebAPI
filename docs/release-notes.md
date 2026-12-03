@@ -2,59 +2,20 @@
 
 ## Release Notes
 
-- Support arcs, rounded rectangles, text, glyphs, gradients and blits on scaled system bitmaps. Match WDL clipping for arcs and rounded rectangles on reduced bitmaps. Extend clipping for disjoint whole-image and sliced backgrounds. Expose the typed `undomask` configuration value.
-- Build peak caches for borrowed WAVE, AIFF, FLAC, MP3 and Ogg Vorbis sources through independent decoders.
-- Fix reads of the one-byte `__linux_rt_prio` configuration field on Linux.
-- Accept finite media section fractions and SDK null take sources. Expand preview alignment and fade duration ranges and support authorized track preview in inactive projects.
-- Account for host processing separately when writing project string settings or running render statistics actions.
-- Support authorized inactive-project metadata and extension state, WDL font layout flags, optional Media Explorer outputs, and native encoder extension fallbacks.
-- Support scaled system bitmap drawing for pixels, lines, rectangles, circles, cubic Bézier curves, trapezoids, and triangles.
-- Match SDK results for a null editor in `MIDIEditor_GetMode`, `MIDIEditor_GetTake`, and `MIDIEditor_OnCommand`.
-- Return `null` for out-of-range MIDI input IDs, matching the REAPER SDK.
-- Register published C++ control surfaces, write project time offsets, and copy the transport BPM background. Extend WDL additive drawing gains and explicit WAVE sample rates.
-- Add batched indexed theme reads, inline MIDI graphics, managed planar PCM writes, and ripple editing configuration. Permit current-document export invocation and extend polygon clipping, scaled channel copying, and sliced background margins.
-- Copy verified FX and send backgrounds and support physical-pixel channel blits. Add native project configuration callbacks, bound SDK export invocation, and metronome flag writes. Support peak building for wide WAVE, aligned OSC tails, and whole-image drawing with negative margins.
-- Add verified theme bitmap and scalar field snapshots. Support 512-channel WAVE output, unscaled channel copying, wider background clipping and zero-padded OSC messages.
-- Support explicit wide-channel WAVE sinks, additional verified theme backgrounds and legacy colors, and more SDK drawing cases involving clipping and empty backgrounds. Accept a null project for `PlayTrackPreview2Ex`.
-- Expose verified envelope backgrounds and the Windows transport status font. Support front-of-list `hookcommand2` registration, UTF-8 OSC packet strings, zero-margin backgrounds and offscreen drawing geometry.
-- Support verified render setting writes, lower-rate WAVE sinks, MIDI take previews at the host's default tempo, and exact UTF-8 export registration. Extend WDL blend alpha, expose more Windows theme fields and accept OSC string padding consistent with the host.
-- Copy verified theme backgrounds and expose additional Windows theme fields. Support project-rate activation, grid swing and front-of-list native action hooks. Match SDK drawing behavior for null bitmaps and backgrounds.
-- Support literal host action IDs, more verified Windows theme fields, higher icon scaling and higher PCM sink rates where the encoder supports them. Match SDK opacity handling for scaled blits, thick lines and sliced backgrounds.
-- Resolve native exports by their exact UTF-8 names. Add verified single-state icon skin queries and extend safe polygon clipping above the bitmap.
-- Register published `API_` exports and look up punctuated symbol names. Forward UTF-8 icon names, default sink configurations and zero project sample-rate requests to the host.
-- Expand reverse source clipping, wide sloped polygons and scaled background source bounds.
-- Update MIDI stream delay on live outputs and protect delayed storage during asynchronous destruction. Support wider PCM sinks and previews from independent file-backed sections.
-- Bound off-bitmap brush work without changing visible pixels for oversized thick lines.
-- Support published encoder configurations, typed project sample-rate edits and the SDK's negative immediate-preview argument. Accept valid OSC address-only packets.
-- Expand verified mixer icons and support clipped wide rectangles, far single-column blits and off-screen thick lines.
-- Support published SDK accelerators and use the document buffer budget for validated OSC sends. Fix scaled polygons with fewer than three vertices and forward blits that cross the source edge.
-- Expose additional verified theme colors and track and item icons.
-- Support published `toggleaction` callbacks, larger validated OSC sends and scaled rectangle fills. Correct reverse scaled blits and steep thick-line validation.
-- Expose verified Windows theme fields for marquee, muted MIDI notes, drawing modes and ruler lanes.
-- Support control surfaces and dockable windows published by their native owners, and literal host identifiers for Docker preferences and customizable menus.
-- Support full-source and longer interval normalization for entry-local WAV snapshots.
-- On Windows, expose theme font fields and borrowed Media Explorer window handles. Copy native extension fonts for use by LICE.
-- Validate managed MIDI, PCM and text extents against the caller's buffer under a shared 16 MiB document budget. Support long notes through buffer handles.
-- On Windows, load PNG resources from native modules and resource mappings published by their owners.
-- Use published native comparators for stable sorting and native decoder factories to create PCM sources.
-- Continue SDK calls in the same script after selecting another project. Invalidate handles from the previous project.
-- Read and write live bitmap pixels through managed views. Support larger bitmap sizes, blit regions, polygons and thick lines.
-- Write triplet click patterns through `TimeMap_GetMetronomePattern`.
-- Accept native extension callbacks for audio hooks, local OSC and typed screensets.
-- Access physical bitmap rows and their initialized padding. Borrow a native Windows font for the lifetime of a LICE font assignment.
-- Build peaks from independent copies of file-backed sources. Register empty buffers or initialize them from existing ranges.
-- Normalize immutable PCM sources created from managed sample buffers.
-- Stream entry-local integer, floating-point and extensible PCM WAV snapshots up to 64 MiB.
-- Transfer ownership of published Windows fonts and copy full toolbar bitmaps and typed theme fields.
-- Extend wide blits, clipped backgrounds, thick strokes and polygon coordinate buffers.
-- Detect external native exports, register post-command and typed screenset callbacks, and read documented project configuration fields.
-- Support wide source sampling and a larger authorized bitmap budget. Allow nested Native Undo across project tabs and balance signed SDK UI refresh deltas.
-- Expand verified theme fields and icon previews, reverse wide blits, and support wider clipped backgrounds with margins, more polygon vertices and larger system-bitmap resizes.
-- Match SDK behavior for empty memory bitmaps and degenerate polygon counts. Use visible bounds for eligible thick lines and expose additional verified theme color arrays.
-- Allow separate documents to maintain Undo in separate projects. Expose verified theme button states and support additional empty system-bitmap and clipped wide-blit modes.
-- Add document-scoped SDK NeedBig resizing, published `hookpostcommand2` callbacks and three project configuration fields. Expand verified MIDI theme colors and support more empty bitmap, reverse blit, wide background and thick line modes.
-- Preserve SDK-scoped lyric buffers across host growth and later resizing. Expose more verified theme fields, button states and project settings. Extend empty system bitmaps, large polygons and vertical thick strokes.
-- Support published native timers, theme skin metadata and additional project settings. Extend clipped blits, background exterior margins, repeated polygon vertices and diagonal thick lines.
-- Support published native action hooks, typed grid division writes and theme skin previews. Extend reverse source clipping, advisory margin scaling, polygon buffers and thick-line endpoint ranges.
-- Support system bitmap drawing scale, retained negative resize on Windows, extended action callbacks and bounded OSC buffer sends. Expand verified theme and project editing fields.
-- Call declared native extension exports, copy full theme layers and read verified label fonts. Extend physically scaled clipping and managed polygon coordinate ranges.
+- Build the matching Linux WebView helper when building the extension target.
+
+- Make WAVE peak generation in `PCM_Sink_CreateEx` available within the same limits as WAVE creation.
+- Accept an empty `PCM_Sink_CreateEx` configuration for extended WAVE settings when WAVE is the host default.
+- Support extended sample rates, up to 512 channels, and peak generation for explicit AIFF, CAF and WavPack configurations in `PCM_Sink_CreateEx`.
+- Accept extended `PCM_Sink_CreateEx` settings declared by installed native encoders for an exact configuration, channel count, rate and peak flag.
+- Build peak caches for borrowed WavPack and up to 19 `SECTION` layers, and reclaim stale decoder copies.
+- Support `PCM_Source_BuildPeaks` on validated MIDI take copies.
+- Support FLAC output with peak generation at 1–999 Hz.
+- Accept 800–999 Hz input with default MP3 and Opus configurations and preserve native encoder resampling. Charge native write time separately from the script budget.
+- Draw larger polygons with `LICE_FillConvexPolygon` by reducing scanline points or retaining the convex hull in physical coordinates within WDL's edge-search budget. Validate the physical edge slopes of small clipped polygons.
+- Support `LICE_ScaledBlit` channel copies across bitmap scales, including flipped sources when the visible rectangle fits physical storage after destination clipping. Accept near-limit source advances for a single visible sample.
+- Fix `LICE_ThickFLine` work-limit rejections for fully covered opaque-copy and additive strokes, including corner clipping, clipping both endpoints and short cross-axis excess from inward rounding.
+- Expose the minimum and maximum product outputs of the native pitch shifter.
+- Support margin redistribution, overlapping scaled margins, clipped bands and region flags on large sliced backgrounds in `WDL_VirtualWnd_ScaledBlitBG`.
+- Prevent false timeouts when REAPER completes a slow `SetItemStateChunk` load.
+- Support inverted gain on `PlayTrackPreview2Ex`, including gain updates during playback.

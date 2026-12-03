@@ -67,9 +67,12 @@ bool valid_published_object(int kind,void* object) {
     const auto& binding=*static_cast<const gaccel_register_t*>(object);
     return binding.accel.cmd && binding.desc;
   }
-  if (kind==REAWEB_NATIVE_ENCODER_CONFIG) {
-    const auto& config=*static_cast<const ReaWeb_NativeEncoderConfig*>(object);
-    return config.data && config.size>=4 && config.size<=65536;
+  if (kind==REAWEB_NATIVE_ENCODER_CONFIG || kind==REAWEB_NATIVE_ENCODER_PROFILE) {
+    const auto* profile=kind==REAWEB_NATIVE_ENCODER_PROFILE ? static_cast<const ReaWeb_NativeEncoderProfile*>(object) : nullptr;
+    const auto& config=profile ? profile->config : *static_cast<const ReaWeb_NativeEncoderConfig*>(object);
+    return config.data && config.size>=4 && config.size<=65536 &&
+      (!profile || (profile->channels>=1 && profile->channels<=512 && profile->sample_rate>=1 && profile->sample_rate<=4000000 &&
+        (profile->build_peaks==0 || profile->build_peaks==1) && int64_t(profile->channels)*profile->sample_rate*8<=INT32_MAX));
   }
   if (kind==REAWEB_NATIVE_API) {
     const auto& api=*static_cast<const ReaWeb_NativeApi*>(object);

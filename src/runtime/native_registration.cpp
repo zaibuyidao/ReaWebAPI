@@ -266,6 +266,7 @@ struct Preview {
   double parked_beat=0;
   bool parked=false;
   bool track=false;
+  bool signed_volume=false;
   std::vector<TempoPoint> tempo_points;
   std::size_t next_tempo=0;
   std::size_t tempo_window_end=0;
@@ -341,7 +342,7 @@ struct Preview {
     std::optional<bool> loop;
     for (auto it=fields.begin();it!=fields.end();++it) {
       if (it.key()=="position") position=finite_range(*it,0,std::numeric_limits<double>::max());
-      else if (it.key()=="volume") volume=finite_range(*it,0,64);
+      else if (it.key()=="volume") volume=finite_range(*it,signed_volume ? -64 : 0,64);
       else if (it.key()=="loop" && it->is_boolean()) loop=it->get<bool>();
       else invalid("Invalid preview update field");
     }
@@ -1602,7 +1603,7 @@ std::shared_ptr<void> retain_published_native_object(NativeTask& task,const Json
      kind==REAWEB_NATIVE_OSC_RECEIVER || kind==REAWEB_NATIVE_POST_COMMAND || kind==REAWEB_NATIVE_POST_COMMAND2 ||
      kind==REAWEB_NATIVE_TIMER || kind==REAWEB_NATIVE_ACTION_HOOK || kind==REAWEB_NATIVE_ACTION_HOOK2 ||
      kind==REAWEB_NATIVE_API || kind==REAWEB_NATIVE_TOGGLE_ACTION || kind==REAWEB_NATIVE_ACCELERATOR) ? 256 :
-    kind==REAWEB_NATIVE_ENCODER_CONFIG ? native_host_files :
+    (kind==REAWEB_NATIVE_ENCODER_CONFIG || kind==REAWEB_NATIVE_ENCODER_PROFILE) ? native_host_files :
     (kind==REAWEB_NATIVE_RESOURCE_MODULE || kind==REAWEB_NATIVE_DECODER_FACTORY) ? 64 : 16;
   if (!(task.access & permission)) throw Error("PERMISSION_DENIED","Published native object requires host access");
   const auto id=local_name(argument.at(field));
@@ -2534,8 +2535,9 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       }
       p->project=project;
       p->track=api.find("Track")!=std::string::npos;
+      p->signed_volume=api=="PlayTrackPreview2Ex";
       p->sdk.src=src;
-      p->sdk.volume=finite_range(descriptor.value("volume",Json(1)),0,64);
+      p->sdk.volume=finite_range(descriptor.value("volume",Json(1)),p->signed_volume ? -64 : 0,64);
       p->sdk.curpos=finite_range(descriptor.value("position",Json(0)),0,std::numeric_limits<double>::max());
       p->sdk.loop=descriptor.value("loop",false);
       p->sdk.m_out_chan=p->track?-1:0;

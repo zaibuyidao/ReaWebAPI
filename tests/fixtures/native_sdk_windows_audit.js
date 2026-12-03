@@ -6,6 +6,181 @@ export async function windowsAuditCases({track, target, item, take},
   const bitmapDigest=pixels=>pixels.reduce((hash,pixel)=>Math.imul(hash^pixel,16777619)>>>0,2166136261);
 
   const omit={omit:true};
+  await probe('windows-audit-polygon-wide-clipped-edge',['LICE_FillConvexPolygon'],
+    'Matches the native raster for a large triangle whose actual edge slopes survive scaling and clipping.',async sdk=>{
+      const expected=Number(await reference('probe-audit-drawing-scale polygon-wide-clipped-edge'));
+      const bitmap=await native('LICE_CreateBitmap',1,12,8);
+      const base=0xff102030;
+      try {
+        same(await native('method',bitmap,'SetDrawingScale',384),384,'physical scale');
+        await native('LICE_Clear',bitmap,base);
+        await sdk('LICE_FillConvexPolygon',bitmap,[1,12,6000000],[-2,10,1000000],3,0xffdc9118,1,0);
+        const pixels=await native('method',bitmap,'ReadPixels',0,0,18,12);
+        const painted=pixels.filter(pixel=>pixel!==base).length;
+        check(painted>0 && painted<pixels.length,'large triangle draws a clipped shape');
+        same(bitmapDigest(pixels),expected,'each band matches the C++ raster');
+        const unsafe=await sdk('LICE_FillConvexPolygon',bitmap,[1,12,6000000],[-20000,10,20],3,0xffdc9118,1,0)
+          .then(()=>null,error=>error);
+        check(unsafe?.code==='INVALID_ARGUMENT','an overflowing clipped edge is rejected');
+        same(bitmapDigest(await native('method',bitmap,'ReadPixels',0,0,18,12)),expected,'rejection leaves the bitmap intact');
+        return {painted,digest:expected,guarded:true};
+      } finally { await native('LICE__Destroy',bitmap); }
+    });
+
+  await probe('windows-audit-sink-lossy-delayed-write',['PCM_Sink_CreateEx'],
+    'Separates encoder latency from the JavaScript budget and records exactly one native write.',async(_sdk,mode,record)=>{
+      const result=JSON.parse(await reference('probe-audit-slow-lossy-write '+mode));
+      check(result.error==='' && result.elapsed>=60,'finished the native encode after the script deadline interval');
+      same(result.text,'2 1 0.125 -0.250\n','wrote the requested frames once');
+      record('PCM_Sink_CreateEx',[],{comparison:'delayed host write'});
+      return result;
+    });
+
+  await probe('windows-audit-scaled-blit-large-step',['LICE_ScaledBlit'],
+    'Compares near-limit source steps in both directions and verifies that overflowing cursors leave the target intact.',async(sdk,_mode,record)=>{
+      const comparisons=JSON.parse(await reference('probe-audit-blit-large-step'));
+      const source=await native('LICE_CreateBitmap',0,32772,2), dst=await native('LICE_CreateBitmap',0,4,4);
+      const base=0xff061234, results=[];
+      try {
+        await native('LICE_Clear',source,0xff304500);
+        for (const first of [0,32758]) {
+          const pixels=Array.from({length:24},(_,i)=>0xff304500+(first+i%12)%127+128*Math.floor(i/12));
+          await native('method',source,'WritePixels',first,0,12,2,pixels);
+        }
+        for (const [name,x,width,sx,sw,gain,flags,expected] of comparisons) {
+          await native('LICE_Clear',dst,base);
+          const error=await sdk('LICE_ScaledBlit',dst,source,x,1,width,1,sx,0,sw,1,gain,flags)
+            .then(()=>'',problem=>problem.code);
+          const pixels=await native('method',dst,'ReadPixels',0,0,4,4);
+          results.push({name,error,equal:pixels.every((pixel,i)=>pixel===expected[i]),
+            native:expected.filter(pixel=>pixel!==base).length,bridge:pixels.filter(pixel=>pixel!==base).length});
+        }
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',source);
+      }
+      const [copies,guards,last]=[results.slice(0,7),results.slice(7,10),results[10]];
+      check(copies.length===7 && copies.every(row=>row.equal && row.native===(row.name==='reverse'?0:1) && !row.error),
+        'large single-pixel source advances match all native pixels: '+JSON.stringify(results));
+      check(guards.every(row=>row.equal && row.bridge===0 && row.error==='INVALID_ARGUMENT'),'overflow guards preserve the destination');
+      check(last.name==='channel-gain' && last.native===2 && last.bridge===0 && last.error==='INVALID_ARGUMENT',
+        'an extended channel copy gain still has a bridge-only restriction: '+JSON.stringify(last));
+      record('LICE_ScaledBlit',[],{comparison:'C++ SDK',copies:copies.length,guards:guards.length,remainingDifference:last.name});
+      return {results};
+    });
+
+  await probe('windows-audit-flipped-scaled-mixed-bilinear',['LICE_ScaledBlit'],
+    'Compares integer channel copies from a 2x flipped source to a 1.5x destination under bilinear filtering.',async(_sdk,mode,record)=>{
+      const results=JSON.parse(await reference('probe-audit-flipped-scaled-bridge '+mode+' mixed'));
+      const expected=[36,36,25,0];
+      same(results.map(item=>item.changed),expected,'aligned, near-integer and clipped physical extents');
+      check(results.every(item=>item.equal),'every destination pixel matches the native SDK');
+      same(results.map(item=>item.error),['','','','INVALID_ARGUMENT'],'off-grid origin cannot use the SDK channel copy');
+      record('LICE_ScaledBlit',[],{comparison:'C++ SDK',variants:results.length});
+      return {results};
+    });
+
+  for(const source of [false,true]) await probe(
+    source?'windows-audit-flipped-scaled-source-bridge':'windows-audit-flipped-scaled-channels-bridge',['LICE_ScaledBlit'],
+    'Compares full bitmaps through the bridge and C++ SDK using a test-owned scaled and flipped source.',async(_sdk,mode,record)=>{
+      const results=JSON.parse(await reference('probe-audit-flipped-scaled-bridge '+mode+(source?' source':'')));
+      const expected=source?[23,24,12,12,0,0]:[36,24,18,24,18,18,36,0,0];
+      same(results.map(item=>item.changed),expected,'full and clipped bitmap coverage');
+      check(results.every(item=>item.equal),'every destination pixel matches the SDK or stays intact after rejection');
+      same(results.map(item=>item.error),expected.map(n=>n?'':'INVALID_ARGUMENT'),'guard both ends of flipped row storage');
+      record('LICE_ScaledBlit',[],{comparison:'C++ SDK',variants:results.length});
+      return {results};
+    });
+
+  await probe('windows-audit-flipped-scaled-channels-native',['LICE_ScaledBlit'],
+    'Measures the native integer path row origin with an asymmetric flipped bitmap.',async(_sdk,_mode,record)=>{
+      const [systemFlipped,full,clipped]=JSON.parse(await reference('probe-audit-flipped-scaled-channels'));
+      check(full.length===2&&clipped.length===2&&full[0]!==full[1]&&clipped[1]===full[1],
+        'C++ resolves distinct top and bottom physical rows across destination clipping');
+      record('LICE_ScaledBlit',[],{cppOnly:true});
+      return {systemFlipped:Boolean(systemFlipped),full,clipped};
+    });
+
+  await probe('windows-audit-evidence-pitch-products-pair',['ReaperGetPitchShiftAPI'],
+    'Compares the SDK product selector using paired native storage on this host.',async(sdk,mode)=>{
+      const rows=JSON.parse(await reference('probe-audit-pitch-products-pair'));
+      if(!rows.some(([,status,intact,minimum,maximum])=>status>0 && intact && minimum<maximum))
+        blocked('The installed pitch shifters did not report a positive product interval.');
+      const pitch=await sdk('ReaperGetPitchShiftAPI',20);
+      const method=(...args)=>resourceMethod(mode,pitch,...args);
+      const checked=[];
+      try {
+        for(const [quality,status,intact,minimum,maximum] of rows) {
+          check(intact,'native product outputs leave adjacent storage intact');
+          if(status>0 && (minimum===null || maximum===null)) continue;
+          await method('SetQualityParameter',quality);
+          await method('set_srate',48000);
+          await method('set_nch',1);
+          await method('set_tempo',.8);
+          await method('set_shift',1.1);
+          const outputs=async(...args)=>{
+            const {returnValue,out}=await method('Extended',1,...args);
+            return [returnValue,out.minimum,out.maximum];
+          };
+          same(await outputs(),[status,minimum,maximum],'matching native products');
+          same(await outputs(null,omit),[status,minimum,null],'matching minimum only');
+          same(await outputs(omit,null),[status,null,maximum],'matching maximum only');
+          checked.push({quality,status,minimum,maximum});
+        }
+        return {checked};
+      } finally { await reaper.native.release(pitch); }
+    });
+
+  await probe('windows-audit-evidence-pitch-products',['ReaperGetPitchShiftAPI'],
+    'Compares managed product bounds, omitted outputs and SDK statuses with native pitch shifters.',async(sdk,mode)=>{
+      const readings=JSON.parse(await reference('probe-pitch-products'));
+      const storage=JSON.parse(await reference('probe-pitch-products-storage'));
+      check(readings.length>1 && readings[0][0]===-1,'C++ SDK returned the default and installed pitch modes');
+      const pitch=await sdk('ReaperGetPitchShiftAPI',20);
+      check(pitch,'pitch-shifter handle');
+      const method=(...args)=>resourceMethod(mode,pitch,...args);
+      const outputs=async(...args)=>{
+        const {returnValue,out}=await method('Extended',1,...args);
+        return [returnValue,out.minimum,out.maximum];
+      };
+      const number=(hex,last=false)=>{
+        const word=last?hex.slice(-16):hex.slice(0,16);
+        return new DataView(Uint8Array.from(word.match(/../g),byte=>parseInt(byte,16)).buffer).getFloat64(0,true);
+      };
+      const verified=[];
+      try {
+        for(const [quality,mask,status,low,high] of storage) {
+          if(mask!==3) continue;
+          const referenceRow=readings.find(row=>row[0]===quality);
+          check(referenceRow && referenceRow[2]===status,'native status for the selected mode');
+          await method('SetQualityParameter',quality);
+          await method('set_srate',48000);
+          await method('set_nch',1);
+          await method('set_tempo',.8);
+          await method('set_shift',1.1);
+          const minimum=status?number(low,true):null,maximum=status?number(high,true):null;
+          same(await outputs(),[status,minimum,maximum],'default product outputs');
+          same(await outputs(null,omit),[status,minimum,null],'minimum only');
+          same(await outputs(omit,null),[status,null,maximum],'maximum only');
+          same(await outputs(omit,omit),[referenceRow[2],null,null],'native status without outputs');
+          verified.push({quality,status,minimum,maximum});
+        }
+        const error=await method('Extended',1,null,null,{}).then(()=>null,e=>e);
+        same(error?.code,'INVALID_ARGUMENT','reject the untyped third argument');
+        check(verified.some(item=>item.status===1&&item.minimum<item.maximum) && verified.some(item=>item.status===0),
+          'the native fixture includes supported and unsupported modes');
+        return {verified,selector:1,thirdArgument:error.code};
+      } finally { await reaper.native.release(pitch); }
+    });
+  await probe('windows-audit-evidence-pitch-products-storage',['ReaperGetPitchShiftAPI'],
+    'Observes writes to guarded native storage for the products selector.',async(_sdk,_mode,record)=>{
+      const readings=JSON.parse(await reference('probe-pitch-products-storage'));
+      check(readings.length===30 && readings.every(row=>row.length===6 && row.slice(3).every(hex=>/^[0-9a-f]{128}$/.test(hex))),
+        'C++ SDK reported guarded storage for each argument combination');
+      record('ReaperGetPitchShiftAPI',[20],{cppExtended:1,combinations:readings.length});
+      return {readings};
+    });
+
   await probe('windows-audit-evidence-joystick-enum-omit',['joystick_enum'],
     'Compares SDK enumeration with and without the optional controller name.',async sdk=>{
       const expected=JSON.parse(await reference('state joystick-modes enum'));
@@ -39,17 +214,25 @@ export async function windowsAuditCases({track, target, item, take},
             return {connected:true,buttons,axes,povs,variants:values};
           }
           if(!expected.ends) blocked('Online controller has no axes.');
-          const samples=[];
-          for(const index of [0,axes-1]) samples.push(await sdk(api,device,index));
-          for(const [i,value] of samples.entries()) {
-            check(value>=-1 && value<=1,'axis value within SDK range');
-            check(Math.abs(value-expected.ends[i])<.03,'axis agrees with the C++ position in adjoining snapshots');
+          let before=expected, after, samples, matched=false;
+          for(let attempt=0;attempt<4&&!matched;++attempt) {
+            check(await native('joystick_update',device),'refresh the attached controller');
+            samples=[await sdk(api,device,0),await sdk(api,device,axes-1)];
+            after=JSON.parse(await reference('state joystick-modes axes'));
+            same(after.id,expected.id,'compare the same physical device');
+            same(after.counts,expected.counts,'device layout stayed the same');
+            check(after.ends?.length===2,'two C++ endpoint samples');
+            check(samples.every(value=>value>=-1&&value<=1),'axis values within SDK range');
+            matched=samples.every((value,i)=>Math.abs(before.ends[i]-after.ends[i])<.03 &&
+              Math.abs(value-before.ends[i])<.03 && Math.abs(value-after.ends[i])<.03);
+            if(!matched && attempt<3) before=after;
           }
+          check(matched,`axis snapshots differ (bridge ${samples}, C++ before ${before.ends}, after ${after.ends})`);
           for(const index of [-1,axes]) {
             const code=await sdk(api,device,index).then(()=>null,error=>error.code);
             same(code,'INVALID_ARGUMENT','bridge rejects outside the actual axis count');
           }
-          return {connected:true,axes,ends:samples};
+          return {connected:true,axes,ends:samples,referenceBefore:before.ends,referenceAfter:after.ends};
         } finally { await native('joystick_destroy',device); }
       });
   }
@@ -777,6 +960,146 @@ export async function windowsAuditCases({track, target, item, take},
         const actual=[bitmapDigest(pixels),pixels[5*20+2]];
         same(actual,expected,'same outer band and drawing pixels');
         return {digest:actual[0],leftOutside:actual[1]};
+      } finally {await native('LICE__Destroy',src);await native('LICE__Destroy',dst);}
+    });
+
+  for(const variant of ['horizontal','vertical','both','scaled','left-edge','bottom-edge','corner','scaled-corner',
+    'span-guard']) await probe(
+    `windows-audit-background-extreme-center-${variant}`,['WDL_VirtualWnd_ScaledBlitBG'],
+    'Compares visible interior slices of very large backgrounds with native WDL pixels.',async(sdk,mode,record)=>{
+      const limited=variant.endsWith('-guard'), scaled=variant==='scaled'||variant==='scaled-corner';
+      const left=variant==='left-edge', bottom=variant==='bottom-edge';
+      const corner=variant==='corner'||variant==='scaled-corner', spanGuard=variant==='span-guard';
+      const farX=variant!=='vertical'&&!bottom, farY=variant==='vertical'||variant==='both'||bottom||corner;
+      const expected=limited?null:(await reference('probe-audit-background-extreme-center '+variant)).trim().split(/\s+/).map(Number);
+      if(!limited) check(expected.length===2 && expected[1]>0,'C++ drew the center');
+      const src=await native('LICE_CreateBitmap',0,16,16),dst=await native('LICE_CreateBitmap',scaled?1:0,32,16);
+      try {
+        if(scaled) same(await native('method',dst,'SetDrawingScale',384),384,'destination scale');
+        await native('LICE_Clear',src,0xff335577);
+        await native('LICE_FillRect',src,4,4,8,8,0xffa14264,1,0);
+        await native('LICE_FillRect',src,7,7,3,3,0xff8080cc,1,0);
+        if(left||bottom||corner) {
+          await native('LICE_FillRect',src,1,0,2,16,0xffda6020,1,0);
+          await native('LICE_FillRect',src,0,bottom?14:13,16,bottom?1:2,0xff209060,1,0);
+          await native('LICE_FillRect',src,0,1,16,2,0xff5836e0,1,0);
+        }
+        await native('LICE_Clear',dst,0xff102030);
+        const spec={bitmap:src,margins:[3,3,3,3],outside:[1,1,1,1]};
+        const args=[dst,spec,farX&&!left&&!corner?-1000000000:0,farY&&!corner?(bottom?-1800000000:-900000000):0,
+          farX?2000000032:32,farY?1800000016:16,spanGuard?-1500000000:left||corner?0:4,bottom?11:corner?0:3,
+          spanGuard?1500000024:20,bottom?5:9,1,0];
+        if(limited) {
+          const error=await sdk('WDL_VirtualWnd_ScaledBlitBG',...args).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('destination exceeds WDL arithmetic'),
+            'exterior or unrepresentable clipping remains guarded');
+          record('WDL_VirtualWnd_ScaledBlitBG',args,error.code);
+        } else await sdk('WDL_VirtualWnd_ScaledBlitBG',...args);
+        const pixels=await native('method',dst,'ReadPixels',0,0,scaled?48:32,scaled?24:16);
+        const changed=pixels.filter(pixel=>pixel!==0xff102030).length;
+        if(limited) same(changed,0,'rejected background did not draw');
+        else {
+          same([bitmapDigest(pixels),changed],expected,'matching rendered and surrounding SDK pixels');
+          if(left||bottom||corner) check(pixels.includes(bottom?0xff209060:0xffda6020) && pixels.includes(0xff335577),
+            'interior margin and center both rendered');
+        }
+        return {variant,changed,digest:bitmapDigest(pixels)};
+      } finally {await native('LICE__Destroy',src);await native('LICE__Destroy',dst);}
+    });
+
+  for(const variant of [
+    'rows','columns','advisory-half','scaled-exterior',
+    'overlap-rows','overlap-columns-add','overlap-rows-outside','overlap-int-guard'
+  ]) await probe(
+    `windows-audit-background-redistributed-${variant}`,['WDL_VirtualWnd_ScaledBlitBG'],
+    'Compares WDL margin redistribution when one background dimension is narrower than its margins.',async(sdk,mode,record)=>{
+      const limited=variant==='overlap-int-guard', overlap=variant.startsWith('overlap-');
+      const add=variant==='overlap-columns-add', outside=variant==='overlap-rows-outside';
+      const half=variant==='advisory-half', scaled=add||variant==='scaled-exterior';
+      const columns=scaled||variant==='columns';
+      const expected=limited?null:(await reference('probe-audit-background-redistributed '+variant)).trim().split(/\s+/).map(Number);
+      if(!limited) check(expected.length===2 && expected[1]>0,'C++ drew after redistribution');
+      const src=await native('LICE_CreateBitmap',0,16,16),dst=await native('LICE_CreateBitmap',scaled||half||overlap?1:0,32,16);
+      const base=0xff102030, center=0xff335577,left=0xffda6020,right=0xff5836e0,top=0xff209060,bottom=0xffcf3050;
+      try {
+        if(scaled) same(await native('method',dst,'SetDrawingScale',384),384,'drawing scale');
+        if(half||overlap) {
+          const advisory=half?128:384;
+          same(await native('method',dst,'SetAdvisoryScaling',advisory),advisory,'advisory scale');
+        }
+        await native('LICE_Clear',src,center);
+        await native('LICE_FillRect',src,1,0,4,16,left,1,0);
+        await native('LICE_FillRect',src,12,0,3,16,right,1,0);
+        await native('LICE_FillRect',src,0,1,16,4,top,1,0);
+        await native('LICE_FillRect',src,0,12,16,3,bottom,1,0);
+        await native('LICE_Clear',dst,base);
+        const spec={bitmap:src,margins:columns?[5,3,4,3]:[3,5,3,4],
+          outside:scaled||limited?[2,1,2,1]:outside?[1,2,1,2]:[1,1,1,1]};
+        const narrow=overlap?5:half?4:3;
+        const blend=add?1:outside?0x20000000:0;
+        const args=[dst,spec,limited?-2147483648:columns?4:-1000000000,columns?-900000000:4,
+          limited?2147483647:columns?narrow:2000000032,columns?1800000016:narrow,
+          limited?-5:4,columns?3:4,limited?4:columns?narrow:20,columns?9:narrow,add?0.5:1,blend];
+        if(limited) {
+          const error=await sdk('WDL_VirtualWnd_ScaledBlitBG',...args).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('destination exceeds WDL arithmetic'),
+            'signed overflow of exterior coordinates remains guarded');
+          record('WDL_VirtualWnd_ScaledBlitBG',args,error.code);
+        } else await sdk('WDL_VirtualWnd_ScaledBlitBG',...args);
+        const pixels=await native('method',dst,'ReadPixels',0,0,scaled?48:32,scaled?24:16);
+        const changed=pixels.filter(pixel=>pixel!==base).length;
+        const digest=bitmapDigest(pixels);
+        if(limited) same(changed,0,'overlap guard left the bitmap intact');
+        else {
+          same([digest,changed],expected,'matching native redistribution raster');
+          if(!add&&!outside)
+            check((columns?[left,right]:[top,bottom]).every(color=>pixels.includes(color)),'both redistributed margins visible');
+          if(outside)
+            check(pixels.slice(4*32,9*32).every(pixel=>pixel===base),'outside-only leaves the interior untouched');
+          if(half) check(pixels.includes(center),'advisory scale leaves a visible center');
+        }
+        return {variant,changed,digest};
+      } finally {await native('LICE__Destroy',src);await native('LICE__Destroy',dst);}
+    });
+
+  for(const variant of ['leading','trailing','outside-only','inside-only','skip-sides','overflow-guard']) await probe(
+    `windows-audit-background-extreme-bands-${variant}`,['WDL_VirtualWnd_ScaledBlitBG'],
+    'Matches exterior band colors, region flags, and integer bounds with the C++ SDK.',async(sdk,mode,record)=>{
+      const limited=variant==='overflow-guard', trailing=variant==='trailing'||variant==='skip-sides';
+      const flags={'outside-only':0x20000000,'inside-only':0x10000000,'skip-sides':0x40000000}[variant]||0;
+      const expected=limited?null:(await reference('probe-audit-background-extreme-bands '+variant)).trim().split(/\s+/).map(Number);
+      if(!limited) check(expected.length===7 && expected[1]>0,'C++ drew the expected bands');
+      const src=await native('LICE_CreateBitmap',0,16,16),dst=await native('LICE_CreateBitmap',0,32,16);
+      const base=0xff102030, left=0xffda6020, top=0xff209060,right=0xff5836e0,bottom=0xffcf3050;
+      try {
+        await native('LICE_Clear',src,0xff335577);
+        await native('LICE_FillRect',src,1,0,1,16,left,1,0);
+        await native('LICE_FillRect',src,14,0,1,16,right,1,0);
+        await native('LICE_FillRect',src,0,1,16,1,top,1,0);
+        await native('LICE_FillRect',src,0,14,16,1,bottom,1,0);
+        await native('LICE_Clear',dst,base);
+        const spec={bitmap:src,margins:[3,3,3,3],outside:[2,2,2,2]};
+        const args=[dst,spec,trailing?-2000000000:4,trailing?-1800000000:4,
+          limited?2147483643:trailing?2000000024:2000000032,trailing?1800000012:12,
+          trailing?6:4,trailing?5:4,trailing?18:20,trailing?7:9,1,flags];
+        if(limited) {
+          const error=await sdk('WDL_VirtualWnd_ScaledBlitBG',...args).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('destination exceeds WDL arithmetic'),
+            'the exterior plus destination endpoint must fit in a signed integer');
+          record('WDL_VirtualWnd_ScaledBlitBG',args,error.code);
+        } else await sdk('WDL_VirtualWnd_ScaledBlitBG',...args);
+        const pixels=await native('method',dst,'ReadPixels',0,0,32,16);
+        const changed=pixels.filter(pixel=>pixel!==base).length;
+        const samples=[[3,7],[8,3],[24,7],[8,12],[8,7]].map(([x,y])=>pixels[y*32+x]);
+        const digest=bitmapDigest(pixels);
+        if(limited) same(changed,0,'overflow guard left the bitmap intact');
+        else {
+          same([digest,changed,...samples],expected,'pixel comparison against the native bands');
+          if(trailing) same(samples.slice(2,4),[variant==='skip-sides'?base:right,bottom],'right and bottom band flags');
+          else same(samples.slice(0,2),variant==='inside-only'?[base,base]:[left,top],'left and top band flags');
+          same(samples[4]===base,variant==='outside-only','interior drawing flag');
+        }
+        return {variant,changed,digest,samples};
       } finally {await native('LICE__Destroy',src);await native('LICE__Destroy',dst);}
     });
 
@@ -2475,6 +2798,94 @@ export async function windowsAuditCases({track, target, item, take},
       } finally { await native('LICE__Destroy',bitmap); }
     });
 
+  for(const variant of ['horizontal','vertical','horizontal-edge','vertical-edge','horizontal-add','vertical-scaled','partial-edge-guard',
+    'clip-left','clip-right','clip-both','clip-scaled','partial-clipped-guard']) await probe(
+    'windows-audit-saturated-axis-stroke-'+variant,['LICE_ThickFLine'],
+    'Checks full coverage across a saturated axis-aligned stroke and preserves the off-center work guard.',async (sdk,mode,record)=>{
+      const scaled=variant==='vertical-scaled'||variant==='clip-scaled';
+      const vertical=scaled||variant==='clip-both'||variant.startsWith('vertical');
+      const limited=variant.startsWith('partial-'), add=scaled||variant==='clip-right'||variant==='horizontal-add'||variant==='vertical';
+      const length=4128,cross=2048,background=0xff102030;
+      const expected=limited?null:(await reference('probe-audit-wide-axis-stroke '+variant)).trim().split(/\s+/).map(Number);
+      if(!limited) check(expected.length===6 && expected[1]>0,'native SDK drew across the bitmap');
+      const divisor=scaled?2:1;
+      const bitmap=await native('LICE_CreateBitmap',scaled?1:0,(vertical?cross:length)/divisor,(vertical?length:cross)/divisor);
+      try {
+        if(scaled) same(await native('method',bitmap,'SetDrawingScale',512),512,'destination scale');
+        await native('LICE_Clear',bitmap,background);
+        const center={'horizontal-edge':.25,'vertical-edge':.25,'horizontal-add':2046.5,
+          'vertical-scaled':2046.5,vertical:1024.25,'partial-edge-guard':.25,'partial-clipped-guard':.25,
+          'clip-left':.25,'clip-right':2046.5,'clip-both':.25,'clip-scaled':2046.5}[variant]??1023.5;
+        const [start,end]=({'clip-left':[-34.25,4119.5],'clip-right':[8.5,length-1],
+          'clip-both':[4241.25,-5.5],'clip-scaled':[4241.25,8.5],'partial-clipped-guard':[-34.25,4119.5]})[variant]
+          ?? (vertical?[4119.5,8.5]:[8.5,4119.5]);
+        const points=(vertical?[center,start,center,end]:[start,center,end,center]).map(value=>value/divisor);
+        const flags=add?(variant==='vertical'?1:0x10001):0;
+        const args=[bitmap,...points,variant==='vertical'?0xffd08040:0x80d08040,add?.5:1,flags,limited?4094:8193];
+        if(limited) {
+          const error=await sdk('LICE_ThickFLine',...args).then(()=>null,error=>error);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('work budget'),'off-center work budget retained');
+          record('LICE_ThickFLine',args,error.code);
+        } else await sdk('LICE_ThickFLine',...args);
+        const stripes=[];
+        for (const row of [0,cross/2,cross-1]) {
+          const pixels=await native('method',bitmap,'ReadPixels',vertical?row:0,vertical?0:row,vertical?1:length,vertical?length:1);
+          stripes.push(bitmapDigest(pixels),pixels.filter(color=>color!==background).length);
+        }
+        if(limited) {
+          check([1,3,5].every(i=>stripes[i]===0),'rejected stroke left the destination untouched');
+          return {limited:true};
+        }
+        same(stripes,expected,'first, middle and last pixel stripes match the C++ SDK');
+        return {orientation:variant,length,cross,painted:[stripes[1],stripes[3],stripes[5]],digests:[stripes[0],stripes[2],stripes[4]]};
+      } finally { await native('LICE__Destroy',bitmap); }
+    });
+
+  for(const variant of ['shallow','steep','reverse-add','partial-guard','clip-left','clip-right','clip-top','clip-bottom',
+    'clip-corner','clip-two-ends','clip-two-corners','axis-change','axis-change-steep']) await probe(
+    'windows-audit-saturated-diagonal-'+variant,['LICE_ThickFLine'],
+    'Compares saturated diagonal strokes against five native pixel stripes.',async(sdk,_mode,record)=>{
+      const steep=variant==='steep'||variant==='clip-bottom'||variant==='axis-change-steep';
+      const add=variant==='reverse-add'||variant==='clip-right'||variant==='clip-two-ends'||variant==='axis-change-steep';
+      const guard=variant.endsWith('-guard');
+      const pointsByClip={
+        'clip-left':[-10.25,1380.25,2311.5,3011.5],
+        'clip-right':[2390.5,3011.5,4.5,1380.25],
+        'clip-top':[4.5,-5.5,2311.5,1200.25],
+        'clip-bottom':[2011.5,4.5,380.25,2382.5],
+        'clip-corner':[-20,-35,2311.5,1100.25],
+        'clip-two-ends':[2430.75,3080.25,-120.5,1020.75],
+        'clip-two-corners':[-4000,-20,6500,4120],
+        'axis-change':[0,.25,2320,2320.24],
+        'axis-change-steep':[2320.24,2320,.25,0],
+        'partial-guard':[4.5,.25,2311.5,1600.5]
+      };
+      const length=2320,cross=4099,background=0xff102030;
+      const expected=guard?null:(await reference('probe-audit-wide-diagonal-stroke '+variant)).trim().split(/\s+/).map(Number);
+      if(!guard) check(expected.length===10 && expected[1]>0 && [3,5,7,9].every(i=>expected[i]===expected[1]),
+        'native stroke spans every visible band');
+      const bitmap=await native('LICE_CreateBitmap',0,steep?cross:length,steep?length:cross);
+      try {
+        await native('LICE_Clear',bitmap,background);
+        const points=pointsByClip[variant]??(steep?[2011.5,4.5,380.25,2311.5]:add?[2311.5,3011.5,4.5,1380.25]:
+          [4.5,1380.25,2311.5,3011.5]);
+        const args=[bitmap,...points,0x80d08040,add?.5:1,add?0x10001:0,variant==='partial-guard'?7400:2*cross+4];
+        if(guard) {
+          const error=await sdk('LICE_ThickFLine',...args).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('work budget'),'retain the partial-coverage work budget');
+          record('LICE_ThickFLine',args,error.code);
+        } else await sdk('LICE_ThickFLine',...args);
+        const stripes=[];
+        for(const stripe of [0,1,Math.floor(cross/2),cross-2,cross-1]) {
+          const pixels=await native('method',bitmap,'ReadPixels',steep?stripe:0,steep?0:stripe,steep?1:length,steep?length:1);
+          stripes.push(bitmapDigest(pixels),pixels.filter(color=>color!==background).length);
+        }
+        if(guard) check([1,3,5,7,9].every(index=>stripes[index]===0),'rejected diagonal left the sampled pixels unchanged');
+        else same(stripes,expected,'all sampled stripes match native SDK pixels');
+        return {variant,painted:stripes.filter((_,i)=>i%2)};
+      } finally {await native('LICE__Destroy',bitmap);}
+    });
+
   await probe('windows-audit-thick-diagonal-clip',['LICE_ThickFLine'],
     'Matches a clipped diagonal 32,768-pixel stroke rather than estimating the full canvas width.',async sdk=>{
       const expected=Number(await reference('probe-audit-graphics-edge diagonal'));
@@ -2653,6 +3064,58 @@ export async function windowsAuditCases({track, target, item, take},
         check(pixels.some(value=>value===0xffdc9118),'polygon affects the raster');
         same(bitmapDigest(pixels),expected,'matching native 20,000-vertex raster');
         return {count,levels:2,digest:expected};
+      } finally {
+        await reaper.native.release(buffer);
+        await native('LICE__Destroy',dst);
+      }
+    });
+
+  for (const variant of ['dense-rows','hull-single','hull-paired','hull-range-limit','hull-clipping-limit',
+    'hull-half','hull-fractional','hull-double','hull-scaled-range-limit']) await probe(
+    'windows-audit-polygon-'+variant,['LICE_FillConvexPolygon'],
+    variant.endsWith('range-limit')?'Rejects out-of-range coordinates before simplifying the hull.':
+      variant==='hull-clipping-limit'?'Rejects a hull edge whose advance to the first visible row exceeds signed arithmetic.':
+      'Compares C++ SDK pixels for 20,000 vertices spread across many scanlines.',async (sdk,mode,record)=>{
+      const dense=variant==='dense-rows', paired=variant==='hull-paired'||variant==='hull-double';
+      const scale={'hull-half':128,'hull-fractional':384,'hull-double':512,'hull-scaled-range-limit':512}[variant]||0;
+      const clipping=variant==='hull-clipping-limit', limited=clipping||variant.endsWith('range-limit');
+      const expected=limited?0:Number(await reference('probe-audit-wide-sampling polygon-'+variant));
+      if(!limited) check(expected>0,'C++ SDK bitmap digest');
+      const count=20000,axisBytes=count*4;
+      const buffer=await native('realloc_cmd_register_buf',null,axisBytes*2);
+      const dst=await native('LICE_CreateBitmap',scale?1:0,32,16);
+      try {
+        if(scale) same(await native('method',dst,'SetDrawingScale',scale),scale,'destination scale');
+        const chunk=new DataView(new ArrayBuffer(4000));
+        for(let axis=0;axis<2;++axis) for(let i=0;i<count;i+=1000) {
+          for(let j=0;j<1000;++j) {
+            const v=i+j,row=Math.floor(v/(dense?10:paired?2:1));
+            const x=dense?4+Math.floor(Math.min(row,32)/4)+v%10*2:
+              v%2?27-Math.floor(Math.min(row,64)/8):2+Math.floor(Math.min(row,32)/4);
+            const y=clipping?(v===0?-1000000:v+1):row*(limited?(scale?32:128):1)-8;
+            chunk.setInt32(j*4,axis?y:clipping&&v===0?-40000:x,true);
+          }
+          await native('method',buffer,'WriteBytes',axis*axisBytes+i*4,Array.from(new Uint8Array(chunk.buffer)));
+        }
+        await native('LICE_Clear',dst,0xff102030);
+        const args=[dst,{buffer,offset:0},{buffer,offset:axisBytes},count,0xffdc9118,paired?.5:1,0];
+        if(!limited) await sdk('LICE_FillConvexPolygon',...args);
+        else {
+          const error=await sdk('LICE_FillConvexPolygon',...args).then(()=>null,e=>e);
+          const reason=clipping?'WDL clipping arithmetic':'edge-search work limit';
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes(reason),'arithmetic or work limit retained');
+          record('LICE_FillConvexPolygon',args,error.code);
+        }
+        const pixels=scale?await native('method',dst,'ReadPixels',0,0,32*scale/256,16*scale/256)
+          :(await native('LICE__GetBits',dst)).pixels;
+        if(limited) {
+          check(pixels.every(pixel=>pixel===0xff102030),'destination was not changed');
+          return {vertices:count,rows:count,limited:clipping?'clipping':'range'};
+        }
+        const painted=pixels.filter(pixel=>pixel!==0xff102030).length;
+        check(painted>0 && painted<pixels.length,'polygon visibly fills a clipped region');
+        same(bitmapDigest(pixels),expected,'same C++ SDK raster');
+        return {vertices:count,rows:dense?2000:paired?10000:20000,painted,digest:expected};
       } finally {
         await reaper.native.release(buffer);
         await native('LICE__Destroy',dst);
@@ -10549,6 +11012,131 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
+  for (const [variant,srcScale,dstScale,geometry] of [
+    ['enlarged',0,512,[4,3,1,2,8,6,0xf1]],
+    ['reduced',0,128,[9,11,1,2,4,5,0xf1]],
+    ['bilinear',384,0,[6,6,2.01,2,4,4,0x1f1]],
+    ['rounded',384,384,[4,4,2.01,2,4,4,0x1f1]],
+    ['clipped-left',0,512,[4,3,-2,2,8,6,0xf1]],
+    ['clipped-right',0,512,[4,3,9,2,8,6,0xf1]],
+    ['clipped-top',0,512,[4,3,1,-3,8,6,0xf1]],
+    ['clipped-bottom',0,512,[4,3,1,9,8,6,0xf1]],
+  ]) await probe('windows-audit-mixed-scale-channels-'+variant,['LICE_ScaledBlit'],
+    'Compares native integer channel copy with scaled geometry or near-integer source coordinates.',async sdk=>{
+      const expected=(await reference('probe-audit-mixed-scale-channels '+variant)).trim().split(/\s+/).map(Number);
+      check(expected.length===2 && expected[1]>0,'C++ changed channel bytes');
+      const src=await native('LICE_CreateBitmap',1,12,12),dst=await native('LICE_CreateBitmap',1,16,16);
+      try {
+        if(srcScale) same(await native('method',src,'SetDrawingScale',srcScale),srcScale,'source scale');
+        if(dstScale) same(await native('method',dst,'SetDrawingScale',dstScale),dstScale,'destination scale');
+        if(variant.startsWith('clipped-')) {
+          const pixels=Array.from({length:144},(_,i)=>(0xff42001c|((17+i)<<8))>>>0);
+          await native('method',src,'WritePixels',0,0,12,12,pixels);
+        } else await native('LICE_Clear',src,0xff42301c);
+        await native('LICE_Clear',dst,0xff705038);
+        const [dw,dh,sx,sy,sw,sh,flags]=geometry;
+        await sdk('LICE_ScaledBlit',dst,src,3,5,dw,dh,sx,sy,sw,sh,.5,flags);
+        const extent=dstScale?16*dstScale/256:16;
+        const pixels=await native('method',dst,'ReadPixels',0,0,extent,extent);
+        const changed=pixels.filter(pixel=>pixel!==0xff705038).length;
+        same([bitmapDigest(pixels),changed],expected,'matching C++ channel and unchanged bytes');
+        return {variant,changed,digest:expected[0]};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
+  });
+
+  for(const [variant,srcScale,dstScale,geometry] of [
+    ['reduced-left',128,0,[4,3,-4,0,8,6]],
+    ['reduced-right',128,0,[4,3,4,0,8,6]],
+    ['reduced-top',128,0,[4,3,0,-3,8,6]],
+    ['reduced-bottom',128,0,[4,3,0,4,8,6]],
+    ['mixed-right',128,384,[2,2,4,0,6,6]],
+    ['enlarged-left',384,0,[6,6,-2,0,4,4]],
+  ]) await probe('windows-audit-scaled-source-clip-'+variant,['LICE_ScaledBlit'],
+    'Compares channel copy pixels when the scaled source rectangle is clipped.',async sdk=>{
+      const expected=(await reference('probe-audit-scaled-source-clip '+variant)).trim().split(/\s+/).map(Number);
+      check(expected.length===2 && expected[1]>0,'C++ changed channel bytes');
+      const src=await native('LICE_CreateBitmap',1,12,12),dst=await native('LICE_CreateBitmap',1,16,16);
+      try {
+        same(await native('method',src,'SetDrawingScale',srcScale),srcScale,'source scale');
+        if(dstScale) same(await native('method',dst,'SetDrawingScale',dstScale),dstScale,'destination scale');
+        const sourceExtent=12*srcScale/256,destExtent=dstScale?16*dstScale/256:16;
+        const pattern=Array.from({length:sourceExtent**2},(_,i)=>(0xff42001c|((17+i%211)<<8))>>>0);
+        await native('method',src,'WritePixels',0,0,sourceExtent,sourceExtent,pattern);
+        await native('LICE_Clear',dst,0xff705038);
+        await sdk('LICE_ScaledBlit',dst,src,3,5,...geometry,.5,0xf1);
+        const pixels=await native('method',dst,'ReadPixels',0,0,destExtent,destExtent);
+        const changed=pixels.filter(pixel=>pixel!==0xff705038).length;
+        same([bitmapDigest(pixels),changed],expected,'matching C++ channel and unchanged bytes');
+        return {variant,changed,digest:expected[0]};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
+    });
+
+  await probe('windows-audit-scaled-source-clip-storage-guard',['LICE_ScaledBlit'],
+    'Rejects an enlarged source rectangle whose projected right edge exceeds physical storage.',async (sdk,mode,record)=>{
+      const src=await native('LICE_CreateBitmap',1,12,12),dst=await native('LICE_CreateBitmap',1,16,16);
+      try {
+        same(await native('method',src,'SetDrawingScale',384),384,'source scale');
+        await native('LICE_Clear',dst,0xff705038);
+        const args=[dst,src,3,5,6,6,11,0,4,4,.5,0xf1];
+        const error=await sdk('LICE_ScaledBlit',...args).then(()=>null,error=>error);
+        check(error?.code==='INVALID_ARGUMENT' && error.message.includes('integer blit path'),'source footprint rejected');
+        record('LICE_ScaledBlit',args,error.code);
+        const pixels=await native('method',dst,'ReadPixels',0,0,16,16);
+        check(pixels.every(pixel=>pixel===0xff705038),'rejected copy did not draw');
+        return {changed:0};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
+    });
+
+  await probe('windows-audit-mixed-scale-channels-limit',['LICE_ScaledBlit'],
+    'Rejects mixed-scale channel copies when the host integer branch cannot be used.',async (sdk,mode,record)=>{
+      const src=await native('LICE_CreateBitmap',1,12,12),dst=await native('LICE_CreateBitmap',1,16,16);
+      try {
+        same(await native('method',src,'SetDrawingScale',384),384,'source scale');
+        await native('LICE_Clear',src,0xff42301c);
+        await native('LICE_Clear',dst,0xff705038);
+        for(const [dw,sx,flags] of [[5,2,0xf1],[6,2.08,0x1f1]]) {
+          const args=[dst,src,3,5,dw,6,sx,2,4,4,.5,flags];
+          const error=await sdk('LICE_ScaledBlit',...args).then(()=>null,error=>error);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('integer blit path'),'unsupported branch rejected');
+          record('LICE_ScaledBlit',args,error.code);
+        }
+        const pixels=await native('method',dst,'ReadPixels',0,0,16,16);
+        check(pixels.every(pixel=>pixel===0xff705038),'rejected copies did not draw');
+        return {guarded:2,changed:0};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
+    });
+
+  await probe('windows-audit-mixed-scale-channels-clip-guard',['LICE_ScaledBlit'],
+    'Preserves destination pixels when source clipping would overflow the scaled integer origin.',async (sdk,mode,record)=>{
+      const src=await native('LICE_CreateBitmap',1,12,12),dst=await native('LICE_CreateBitmap',1,16,16);
+      try {
+        same(await native('method',dst,'SetDrawingScale',512),512,'destination scale');
+        await native('LICE_Clear',dst,0xff705038);
+        const args=[dst,src,-1,5,4194303,3,-8388605,2,8388606,6,.5,0xf1];
+        const error=await sdk('LICE_ScaledBlit',...args).then(()=>null,error=>error);
+        check(error?.code==='INVALID_ARGUMENT' && error.message.includes('integer blit path'),'scaled origin overflow rejected');
+        record('LICE_ScaledBlit',args,error.code);
+        const pixels=await native('method',dst,'ReadPixels',0,0,32,32);
+        check(pixels.every(pixel=>pixel===0xff705038),'rejected copy did not draw');
+        return {changed:0};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
+    });
+
   await probe('windows-audit-evidence-preview-align-large',['PlayPreviewEx'],
     'Compares a positive alignment beyond the former bridge limit on a rolling project.',async sdk=>{
       const ref=step=>reference('probe-audit-preview '+step);
@@ -11087,6 +11675,204 @@ export async function windowsAuditCases({track, target, item, take},
         return {suffix,began,finished,points:peaks.points};
       } finally {
         if(media) await native('DeleteTrackMediaItem',target,media.item);
+        await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',shown);
+      }
+    });
+
+  for (const fileBacked of [false,true]) await probe(
+    'windows-audit-borrowed-midi-peaks-'+(fileBacked?'file':'embedded'),['PCM_Source_BuildPeaks'],
+    'Compares native peak-build return values and MIDI note peaks before and after releasing a duplicate.',async (sdk,mode,record)=>{
+      let item;
+      try {
+        if (fileBacked) {
+          const bytes=[77,84,104,100,0,0,0,6,0,0,0,1,0,96,77,84,114,107,0,0,0,12,
+            0,144,60,100,96,128,60,0,0,255,47,0];
+          await reaper.fs.writeBinary('peak-note.mid',Uint8Array.from(bytes),{overwrite:true});
+          ({item}=await audioTake(target,false,'peak-note.mid',1,
+            (_,path)=>native('PCM_Source_CreateFromFileEx',path,true)));
+        } else {
+          item=await native('CreateNewMIDIItemInProj',target,0,1,false);
+          const take=await native('GetActiveTake',item);
+          check(await native('MIDI_InsertNote',take,false,false,0,480,0,60,100,false),'created a MIDI note');
+        }
+        const take=await native('GetActiveTake',item);
+        const source=await native('GetMediaItemTake_Source',take);
+        const result=await reference('probe-audit-build-borrowed midi');
+        if(!result.startsWith('[')) blocked('Could not open the stock MIDI source and an independent SDK duplicate.');
+        const [file,original,duplicate,before,copied,after]=JSON.parse(result);
+        const evidence={file,original,duplicate,before,copied,after};
+        if(Boolean(file)!==fileBacked || before[1]===0 || before[2]===0)
+          blocked('C++ fixture did not expose the requested MIDI source and note peaks: '+JSON.stringify(evidence));
+        same(after,before,'original MIDI note peaks survive the build and copy release');
+        if(original!==0 || duplicate!==0 || JSON.stringify(copied)!==JSON.stringify(before))
+          blocked('C++ MIDI behavior needs a different lifetime contract: '+JSON.stringify(evidence));
+        try { same(await sdk('PCM_Source_BuildPeaks',source,0),original,'same no-build return'); }
+        catch(error) { throw Error('C++ MIDI result '+JSON.stringify(evidence)+'. Bridge '+error.code+' '+error.message); }
+        const current=(await native('GetMediaItemTake_Source',take));
+        same(current,source,'bridge preserves the original take source');
+        return evidence;
+      } finally { if(item) await native('DeleteTrackMediaItem',target,item); }
+    });
+
+  for (const variant of ['section','section-reverse','section-nested','section-deep','section-nine','section-twelve','section-thirteen','section-sixteen',
+    'section-seventeen','section-seventeen-release','section-eighteen','section-eighteen-release',
+    'section-nineteen','section-nineteen-release','section-overdepth','section-state-write','wavpack']) await probe(
+    'windows-audit-evidence-borrowed-peak-'+variant,[variant==='section-state-write'?'SetItemStateChunk':'PCM_Source_BuildPeaks'],
+    variant==='section-state-write'?'Checks the SDK return value and nine resulting SECTION layers.':
+      'Checks SECTION depth or compares a cold peak build and actual waveform with the C++ SDK.',async (sdk,mode,record)=>{
+      const section=variant!=='wavpack', reversed=variant==='section-reverse';
+      const checkState=variant==='section-state-write';
+      const overdepth=variant==='section-overdepth'||checkState;
+      const extendedDepth={'section-nine':9,'section-twelve':12,'section-thirteen':13,'section-sixteen':16,
+        'section-seventeen':17,'section-seventeen-release':17,'section-eighteen':18,'section-eighteen-release':18,
+        'section-nineteen':19,'section-nineteen-release':19}[variant];
+      const depth=extendedDepth??(checkState?9:overdepth?20:variant==='section-deep'?8:variant==='section-nested'?2:section?1:0);
+      const nested=depth>1;
+      const extraLayers=Array.from({length:Math.max(0,depth-2)},(_,i)=>[0,.25,Number(Boolean(extendedDepth)&&i%3===0)]);
+      const original=section?await reaper.fs.readBinary('sdk-peak-section.wav'):null;
+      const shown=await native('GetMediaTrackInfo_Value',target,'B_SHOWINTCP');
+      let media;
+      const deleteMedia=async()=>{
+        if(!media) return;
+        if(depth>=13) same(await reference('probe-audit-build-borrowed discard'),'1','clean up the deep fixture item');
+        else if(await native('ValidatePtr2',0,media.item,'MediaItem*')) await native('DeleteTrackMediaItem',target,media.item);
+        media=null;
+      };
+      const make=async label=>{
+        const name=`sdk-peaks-${variant}-${mode}-${label}.${section?'wav':'wv'}`;
+        if(original) await reaper.fs.writeBinary(name,original,{overwrite:true});
+        media=await audioTake(target,false,name,.5);
+        if(depth>=13) {
+          const installed=(await reference('probe-audit-build-borrowed prepare '+depth)).trim().split(/\s+/).map(Number);
+          if(installed[1]!==depth || (installed[0]!==1 && depth<16))
+            blocked('C++ could not load all SECTION layers: '+JSON.stringify(installed));
+          if(label==='direct') return null;
+          const owner=await native('GetTrack',0,1);
+          media.item=await native('GetTrackMediaItem',owner,0);
+          media.take=await native('GetActiveTake',media.item);
+          return native('GetMediaItemTake_Source',media.take);
+        }
+        if (section) {
+          const data=(await native('GetItemStateChunk',media.item,null,65536,false)).out.strNeedBig;
+          const wrap=(source,offset,length,reverse)=>
+            `<SOURCE SECTION\nLENGTH ${length}\nSTARTPOS ${offset}\nMODE ${reverse?2:0}\nOVERLAP 0.01\n${source}\n>`;
+          const chunk=data.replace(/([ \t]*)(<SOURCE WAVE[\s\S]*?\n[ \t]*>)/,(_,indent,wav)=>{
+            let wrapped=nested?wrap(wrap(wav,.0625,.375,true),.0625,.25,false):wrap(wav,.125,.25,reversed);
+            for(const [offset,length,reverse] of extraLayers) wrapped=wrap(wrapped,offset,length,reverse);
+            return indent+wrapped;
+          });
+          check(chunk!==data,'built SECTION fixture');
+          check(await (checkState?sdk:native)('SetItemStateChunk',media.item,chunk,false),'actual SECTION source');
+          if (overdepth || extendedDepth) {
+            const actual=(await native('GetItemStateChunk',media.item,null,65536,false)).out.strNeedBig;
+            same((actual.match(/<SOURCE SECTION/g)||[]).length,depth,'REAPER loaded all nesting layers before the guard check');
+          }
+          media.take=await native('GetActiveTake',media.item);
+        }
+        return native('GetMediaItemTake_Source',media.take);
+      };
+      try {
+        await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',0);
+        if(overdepth) {
+          const source=await make('bridge');
+          if(checkState) return {depth,applied:true};
+          const error=await sdk('PCM_Source_BuildPeaks',source,0).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('SECTION chain'),
+            'bridge applies the SECTION depth limit before starting a build');
+          record('PCM_Source_BuildPeaks',[source,0],error.code);
+          return {depth,limited:true};
+        }
+        if(variant.endsWith('-release')) {
+          const source=await make('bridge');
+          check(await sdk('PCM_Source_BuildPeaks',source,0)>0,'deep cold build is active');
+          const release=()=>mode==='call'?reaper.native.release(source):reaper.native.run('return globalThis.release(input)',source);
+          await release();
+          const error=await sdk('PCM_Source_BuildPeaks',source,1).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('peak build phase'),'released copy has no active build');
+          same((await native('GetMediaSourceType',source,null,64)).out.typebufOut,'SECTION','original section is still available');
+          return {depth,released:true,original:'SECTION'};
+        }
+        await make('direct');
+        const expected=JSON.parse(await reference('probe-audit-build-borrowed details'));
+        const [begin,finish,format,independent,hasSection,offset,length,reverse,expectedPeaks,expectedMin,layers]=expected;
+        if(!(begin>0 && expectedPeaks.some(value=>value>.01) && independent))
+          blocked('C++ cold build or independent duplicate unavailable: '+JSON.stringify(expected));
+        same(Boolean(hasSection),section,'C++ source variant');
+        if(section) {
+          const expectedLayers=nested?extraLayers.slice().reverse().concat([[.0625,.25,0],[.0625,.375,1]]):
+            [[.125,.25,Number(reversed)]];
+          same(layers,expectedLayers,'C++ section layers');
+          const descending=expectedLayers.reduce((sum,layer)=>sum+layer[2],0)%2===1;
+          check(descending ? expectedPeaks[0]>expectedPeaks.at(-1) : expectedPeaks[0]<expectedPeaks.at(-1),
+            'C++ waveform follows the section direction');
+        }
+        await deleteMedia();
+        const source=await make('bridge');
+        let started;
+        try { started=await sdk('PCM_Source_BuildPeaks',source,0); }
+        catch(error) {
+          throw Error('C++ cold build returned '+JSON.stringify(expected)+'. Bridge '+error.code+' '+error.message);
+        }
+        same(started,begin,'cold build starts like C++');
+        const phase=async value=>{
+          try { return await sdk('PCM_Source_BuildPeaks',source,value); }
+          catch(error) { throw Error(`Bridge mode ${value} ${error.code} ${error.message}`); }
+        };
+        await until(()=>phase(1),result=>result===0,'peak build finished');
+        same(await phase(2),finish,'same finalization result');
+        const peaks=await resourceMethod(mode,source,'GetPeakInfo',{channels:1,rate:40,points:8,includeMin:!section});
+        same(peaks.points,expectedPeaks.length,'matching waveform extent');
+        for(const [i,peak] of expectedPeaks.entries()) near(peaks.max[i],peak,'same waveform peak',2e-6);
+        for(const [i,peak] of expectedMin.entries()) near(peaks.min[i],peak,'same waveform minimum',2e-6);
+        return {format,begin,finish,independent:Boolean(independent),offset,length,reversed:Boolean(reverse),layers,peaks:peaks.max};
+      } finally {
+        await deleteMedia();
+        await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',shown);
+      }
+    });
+
+  for (const reclaim of [false,true]) await probe(
+    reclaim?'windows-audit-borrowed-peak-reclaim':'windows-audit-borrowed-peak-release',['PCM_Source_BuildPeaks'],
+    reclaim?'Removes seventeen take owners and checks that stale builds do not consume the live quota.':
+      'Releases an active peak build with a live and a stale borrowed source.',async(sdk,mode)=>{
+      const original=await reaper.fs.readBinary('source.wav');
+      const shown=await native('GetMediaTrackInfo_Value',target,'B_SHOWINTCP');
+      const release=source=>mode==='call'?reaper.native.release(source):reaper.native.run('return globalThis.release(input)',source);
+      let media,source;
+      const start=async index=>{
+        const filename=`sdk-peak-lifecycle-${mode}-${index}.wav`;
+        await reaper.fs.writeBinary(filename,original,{overwrite:true});
+        media=await audioTake(target,false,filename,.5);
+        source=await native('GetMediaItemTake_Source',media.take);
+        check(await sdk('PCM_Source_BuildPeaks',source,0)>0,'started a cold borrowed build');
+      };
+      const remove=async()=>{
+        check(await native('DeleteTrackMediaItem',target,media.item),'removed the take owner');
+        media=null;
+      };
+      try {
+        await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',0);
+        if(reclaim) {
+          for(let index=0;index<17;++index) {
+            await start(index);
+            await remove();
+          }
+          await release(source);
+          return {started:17,releasedLast:true};
+        }
+        await start('live');
+        await release(source);
+        same((await native('GetMediaSourceType',source,null,64)).out.typebufOut,'WAVE','live source remains available');
+        await remove();
+        await start('stale');
+        await remove();
+        await release(source);
+        same(await native('GetMediaSourceType',source,null,64).then(()=>null,error=>error.code),'INVALID_HANDLE','borrowed source is stale');
+        same(await release(source).then(()=>null,error=>error.code),'INVALID_HANDLE','released build is gone');
+        return {releasedLive:true,releasedStale:true};
+      } finally {
+        if(source) await release(source).catch(()=>{});
+        if(media && await native('ValidatePtr2',0,media.item,'MediaItem*')) await remove();
         await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',shown);
       }
     });
@@ -11783,6 +12569,272 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
+  for(const [variant,rate,channels] of [['low',800,1],['floor',600,2],['edge',999,8],
+    ['subfloor',599,1],['threehundred',300,2],['hundred',100,1],['minflac',1,1]]) await probe(
+    `windows-audit-sink-flac-${variant}-peaks`,['PCM_Sink_CreateEx'],
+    'Checks an explicit sub-kilohertz FLAC configuration and peak sidecar against the native encoder.',async(sdk,mode)=>{
+      const inspect=async name=>JSON.parse(await reference(`probe-audit-sink-flac-low-peaks ${variant} ${name}`));
+      const direct=await inspect('direct');
+      const peek=async path=>Number(await reference('probe-audit-wide-peaks-size '+path));
+      const nativePeaks=await peek(`sdk-direct-${variant}-peaks.flac`);
+      if (!direct || direct[0]!=='FLAC' || direct[1]!==rate || direct[2]!==channels || direct[4].length!==16*channels || nativePeaks===0)
+        blocked('C++ FLAC encoder did not provide the requested audio with peaks: '+JSON.stringify({direct,nativePeaks}));
+      check(direct[4].some(sample=>sample>.2),'native samples are present');
+      const filename=`sdk-bridge-flac-${variant}-peaks-${mode}.flac`;
+      let sink;
+      try { sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,[99,97,108,102],4,channels,rate,true); }
+      catch(error) { throw Error('C++ FLAC result '+JSON.stringify({direct,nativePeaks})+'. Bridge '+error.code+' '+error.message); }
+      check(sink?.handle,'FLAC sink opened');
+      try {
+        const block=Array.from({length:channels},(_,channel)=>Array.from({length:128},(_,i)=>(i%2?.25:-.125)/(channel+1)));
+        for(let i=0;i<(rate===1?1:32);++i) await resourceMethod(mode,sink,'WriteDoubles',block,128,channels,0,1);
+      } finally { await reaper.native.release(sink); }
+      const actual=await inspect(filename);
+      same(actual,direct,'same FLAC format and decoded PCM');
+      const peakBytes=await peek(filename);
+      same(peakBytes,nativePeaks,'same peak sidecar length');
+      const [type,sampleRate,channelCount,length,samples]=actual;
+      return {type,rate:sampleRate,channels:channelCount,length,peakBytes,samples:samples.length};
+    });
+
+  for(const [codec,ext] of [['aiff','aiff'],['caf','caf'],['wv','wv']]) for(const [endpoint,rate,channels] of [
+    ['low',1,2],['high',4000000,2],['wide',2000000,129],['midwide',48000,256],['maxwide',48000,512]]) {
+    const variant=`${codec}-${endpoint}`;
+    await probe(`windows-audit-sink-codec-${variant}`,['PCM_Sink_CreateEx'],
+      'Compares the installed C++ SDK encoder, decoded samples, and peak sidecar at an extended rate or channel count.',async(sdk,mode)=>{
+        const nativeName=`sdk-direct-${variant}-peaks.${ext}`;
+        const wideCaf=codec==='caf' && channels>128;
+        let cafTag,cafPayload;
+        const inspect=async name=>{
+          if(!wideCaf) return JSON.parse(await reference(`probe-audit-sink-codec-edge ${variant} ${name}`));
+          if(name==='direct') {
+            cafTag=JSON.parse(await reference(`probe-audit-sink-codec-edge ${variant} direct`));
+            if(!Array.isArray(cafTag)) return cafTag;
+          }
+          const bytes=Uint8Array.from(await reaper.fs.readBinary(name==='direct'?nativeName:name));
+          const view=new DataView(bytes.buffer);
+          const text=at=>String.fromCharCode(...bytes.subarray(at,at+4));
+          same(text(0),'caff','CAF header');
+          let sampleRate=0, numChannels=0, data;
+          for(let offset=8;offset+12<=bytes.length;) {
+            const start=offset+12, size=view.getBigUint64(offset+4);
+            check(size<=BigInt(bytes.length-start),'CAF chunk size is inside the file');
+            const end=start+Number(size);
+            if(text(offset)==='desc') {
+              check(size>=32n,'complete CAF audio description');
+              sampleRate=view.getFloat64(start);
+              numChannels=view.getUint32(start+24);
+              same([text(start+8),view.getUint32(start+12),view.getUint32(start+16),view.getUint32(start+20),view.getUint32(start+28)],
+                ['lpcm',2,numChannels*3,1,24],'interleaved little-endian 24-bit PCM');
+            }
+            if(text(offset)==='data' && size>=4n) data=bytes.subarray(start+4,end);
+            offset=end;
+          }
+          check(numChannels===channels && sampleRate>0 && data?.length===64*numChannels*3,'CAF channel count and complete 64-frame PCM payload');
+          if(name==='direct') cafPayload=data;
+          else check(data.every((byte,i)=>byte===cafPayload[i]),'every CAF PCM byte matches the C++ output');
+          const samples=Array.from({length:numChannels*2},(_,i)=>{
+            const p=i*3;
+            return ((data[p]|data[p+1]<<8|data[p+2]<<16)<<8>>8)/8388608;
+          });
+          return ['CAF',sampleRate,numChannels,64/sampleRate,samples,cafTag,hashBytes(data)];
+        };
+        const peek=async name=>Number(await reference('probe-audit-wide-peaks-size '+name));
+        const magic=async name=>String.fromCharCode(...Uint8Array.from(await reaper.fs.readBinary(name)).subarray(0,4));
+        const direct=await inspect('direct');
+        if(!direct) blocked(`C++ SDK could not create or decode ${codec} at ${rate} Hz with ${channels} channels.`);
+        if(!Array.isArray(direct)) blocked('C++ writer did not accept the requested channel count: '+JSON.stringify(direct));
+        const nativePeaks=await peek(nativeName);
+        const signature=await magic(nativeName);
+        const expectedRate=codec==='aiff' && rate===1?2:rate;
+        if(direct[1]!==expectedRate || direct[2]!==channels || direct[4].length!==channels*(channels>128?2:16) || !nativePeaks)
+          blocked('C++ output did not match the request: '+JSON.stringify({decoded:direct.slice(0,4),samples:direct[4].length,nativePeaks}));
+        same(signature,{aiff:'FORM',caf:'caff',wv:'wvpk'}[codec],'direct SDK wrote the requested container');
+        check(direct[4].some(value=>value>.2) && direct[4].some(value=>value<-.1),'decoded test signal is present');
+        if(channels>128) check(direct[4][channels-1]<direct[4][0]-.02,'decoded high-numbered channels preserve distinct samples');
+        const filename=`sdk-bridge-${variant}-${mode}.${ext}`;
+        let sink;
+        try { sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,direct[5],4,channels,rate,true); }
+        catch(error) { throw Error('C++ encoder result '+JSON.stringify({decoded:direct.slice(0,4),nativePeaks})+'. Bridge '+error.code+' '+error.message); }
+        check(sink?.handle,'opened the requested encoder');
+        let buffer;
+        try {
+          const frames=channels>128?16:128;
+          const block=Array.from({length:channels},(_,channel)=>Array.from({length:frames},(_,i)=>{
+            const value=i%2?.25:-.125;
+            return channels>128?value-channel/4096:value/(channel+1);
+          }));
+          let input=block;
+          if(channels>128 && mode==='run') {
+            const samples=channels*frames;
+            const bytes=new Uint8Array(samples*8), view=new DataView(bytes.buffer);
+            for(let channel=0;channel<channels;++channel) for(let i=0;i<frames;++i)
+              view.setFloat64((channel*frames+i)*8,block[channel][i],true);
+            buffer=await native('realloc_cmd_register_buf',null,bytes.length);
+            for(let offset=0;offset<bytes.length;offset+=4096)
+              await native('method',buffer,'WriteBytes',offset,Array.from(bytes.subarray(offset,offset+4096)));
+            input={buffer,samples};
+          }
+          for(let i=0;i<(channels>128?4:rate===1?1:32);++i) await resourceMethod(mode,sink,'WriteDoubles',input,frames,channels,0,1);
+        } finally {
+          if(buffer) await reaper.native.release(buffer);
+          await reaper.native.release(sink);
+        }
+        const actual=await inspect(filename);
+        same(actual,direct,wideCaf?'same CAF descriptor and PCM payload':'same decoded format, duration and samples');
+        same(await magic(filename),signature,'bridge wrote the same container');
+        const peakBytes=await peek(filename);
+        same(peakBytes,nativePeaks,'same generated peak file length');
+        return {codec,type:actual[0],rate:actual[1],requestedRate:rate,channels,frames:wideCaf?64:actual[4].length/channels,
+          peakBytes,signature,tag:String.fromCharCode(...direct[5]),verification:wideCaf?'pcm-container':'sdk-decoder'};
+      });
+  }
+
+  for(const [variant,encoders] of [
+    ['extension-limit',[['mp3','l3pm',2]]],
+    ['wide-byte-limit',[['aiff','ffia',129],['caf','ffac',129],['wv','kpvw',129]]],
+  ]) await probe('windows-audit-sink-codec-'+variant,['PCM_Sink_CreateEx'],
+    'Preserves the guards on unsupported encoder rates and signed byte rates.',async(sdk,mode,record)=>{
+      for(const [ext,tag,channels] of encoders) {
+        const filename=`sdk-codec-limit-${mode}.${ext}`;
+        const config=Array.from(new TextEncoder().encode(tag));
+        const args=[0,directory+'/'+filename,config,config.length,channels,4000000,true];
+        const error=await sdk('PCM_Sink_CreateEx',...args).then(async sink=>{
+          if(sink) await reaper.native.release(sink);
+          return null;
+        },error=>error);
+        check(error?.code==='INVALID_ARGUMENT' && error.message.includes('Extended encoder settings'),'encoder guard retained');
+        record('PCM_Sink_CreateEx',args,error.code);
+        same(await reaper.fs.readBinary(filename).then(()=>true,()=>false),false,'no unsupported output created');
+      }
+      return {guarded:encoders.length};
+    });
+
+  const readAuditWave=async path=>{
+    const bytes=Uint8Array.from(await reaper.fs.readBinary(path));
+    const view=new DataView(bytes.buffer);
+    const tag=at=>String.fromCharCode(...bytes.subarray(at,at+4));
+    check(tag(0)==='RIFF' && tag(8)==='WAVE','WAVE file signature');
+    const result={};
+    for(let at=12;at+8<=bytes.length;) {
+      const size=view.getUint32(at+4,true);
+      check(at+8+size<=bytes.length,'valid WAVE chunk');
+      if(tag(at)==='fmt ') {
+        result.channels=view.getUint16(at+10,true);
+        result.rate=view.getUint32(at+12,true);
+        result.frameBytes=view.getUint16(at+20,true);
+      }
+      if(tag(at)==='data') {
+        result.samples=size/result.frameBytes;
+        result.data=bitmapDigest(bytes.subarray(at+8,at+8+size));
+        check(bytes.subarray(at+8,at+8+size).some(value=>value!==0),'actual nonzero PCM samples');
+      }
+      at+=8+size+(size&1);
+    }
+    return result;
+  };
+
+  for(const [variant,rate,channels=1,frames=16384] of [
+    ['low',800],['ultra',3072000],['subkilohertz',600],['maximum',4000000],['stereo',3072000,2],['wide',800,160,64],
+    ['minwave',1,1,512],['lowstereo',599,2,1024],
+    ['wide-minimum',1,512,64],['wide-high',2000000,129,64],['wide-high-edge',1536001,174,64],
+  ]) await probe(`windows-audit-sink-${variant}-peaks`,['PCM_Sink_CreateEx'],
+    'Compares WAVE samples and generated peak files at an explicit extended sample rate.',async (sdk,mode)=>{
+      const direct=`sdk-direct-${variant}-peaks.wav`;
+      const output=`sdk-bridge-${variant}-peaks-${mode}.wav`;
+      const peek=async path=>Number(await reference('probe-audit-wide-peaks-size '+path));
+      same(await reference(`probe-audit-sink-rate-peaks ${variant}`),'written','direct SDK wrote WAVE');
+      const expected=await readAuditWave(direct);
+      same([expected.rate,expected.channels,expected.samples],[rate,channels,frames],'sample rate, channels and frame count');
+      const nativePeaks=await peek(direct);
+      check(nativePeaks>0,`native SDK wrote WAVE at ${rate} Hz without a peak sidecar`);
+      let sink;
+      try { sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+output,[101,118,97,119],4,channels,rate,true); }
+      catch(error) { throw Error(`Native SDK produced ${nativePeaks} peak bytes at ${rate} Hz. Bridge: ${error.code} ${error.message}`); }
+      check(sink?.handle,'bridge sink opened');
+      try {
+        const block=channels>128 ? 16 : 512;
+        const planes=Array.from({length:channels},(_,channel)=>Array.from({length:block},(_,i)=>(i%2?.25:-.125)/(channel+1)));
+        for(let position=0;position<frames;position+=block)
+          await resourceMethod(mode,sink,'WriteDoubles',planes,block,channels,0,1);
+      } finally { await reaper.native.release(sink); }
+      const actual=await readAuditWave(output);
+      same(actual,expected,'same C++ PCM data');
+      const peakBytes=await peek(output);
+      same(peakBytes,nativePeaks,'same SDK peak sidecar length');
+      return {...actual,peakBytes};
+    });
+
+  for(const [variant,channels,rate,buildPeaks] of [['low',2,800,false],['wide',129,48000,true]]) await probe(
+    `windows-audit-published-sink-profile-${variant}`,['PCM_Sink_CreateEx'],
+    'Compares a native encoder profile with C++ PCM output and rejects mismatched dimensions before creating a sink.',async(sdk,mode)=>{
+      const ref=action=>reference(`probe-audit-encoder-profile ${variant} ${action}`);
+      const peakBytes=async name=>Number(await reference('probe-audit-wide-peaks-size '+name));
+      const direct=`sdk-direct-profile-${variant}.wav`;
+      same(await ref('direct'),'written','C++ encoder wrote the reference file');
+      const expected=await readAuditWave(direct);
+      same([expected.channels,expected.rate,expected.samples],[channels,rate,128],'native PCM geometry');
+      const expectedPeaks=await peakBytes(direct);
+      check(buildPeaks ? expectedPeaks>0 : expectedPeaks===0,'native peak sidecar matches the flag');
+      const output=`sdk-profile-${variant}-${mode}.wav`;
+      const config={nativeEncoderProfile:`sdk-audit-encoder-profile-${variant}`};
+      const rejected=`sdk-profile-rejected-${variant}-${mode}.wav`;
+      let sink,buffer;
+      try {
+        same(await ref('publish'),'1','published an exact encoder profile');
+        same(await ref('overflow'),'0','signed byte rate is enforced at publication');
+        const before=Number(await ref('calls'));
+        for(const [n,sr,peaks] of [[channels+1,rate,buildPeaks],[channels,rate+1,buildPeaks],[channels,rate,!buildPeaks]]) {
+          const error=await sdk('PCM_Sink_CreateEx',0,directory+'/'+rejected,config,6,n,sr,peaks).then(()=>null,e=>e);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('published profile'),'profile rejects a mismatched combination');
+        }
+        same(await sdk('PCM_Sink_CreateEx',0,directory+'/'+rejected,config,5,channels,rate,buildPeaks)
+          .then(()=>null,error=>error.code),'INVALID_ARGUMENT','configuration byte count must match');
+        same(Number(await ref('calls')),before,'factory never sees the rejected combinations');
+        same(await reaper.fs.readBinary(rejected).then(()=>true,()=>false),false,'no output for rejected requests');
+        sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+output,config,6,channels,rate,buildPeaks);
+        check(sink?.handle,'profile opened the sink');
+        same(Number(await ref('calls')),before+1,'SDK used the configured native encoder');
+        same(await ref('withdraw'),'1','profile can be withdrawn while the constructed sink remains live');
+        same(await sdk('PCM_Sink_CreateEx',0,directory+'/'+rejected,config,6,channels,rate,buildPeaks)
+          .then(()=>null,error=>error.code),'INVALID_HANDLE','withdrawn profile cannot start another sink');
+        const frames=32;
+        const planes=Array.from({length:channels},(_,c)=>Array.from({length:frames},(_,i)=>(i%2?.25:-.125)-c/4096));
+        let input=planes;
+        if(channels>128) {
+          const samples=channels*frames;
+          const bytes=new Uint8Array(samples*8),view=new DataView(bytes.buffer);
+          for(let c=0;c<channels;++c) for(let i=0;i<frames;++i) view.setFloat64((c*frames+i)*8,planes[c][i],true);
+          buffer=await native('realloc_cmd_register_buf',null,bytes.length);
+          for(let offset=0;offset<bytes.length;offset+=4096)
+            await native('method',buffer,'WriteBytes',offset,Array.from(bytes.subarray(offset,offset+4096)));
+          input={buffer,samples};
+        }
+        for(let block=0;block<4;++block) await resourceMethod(mode,sink,'WriteDoubles',input,frames,channels,0,1);
+      } finally {
+        if(buffer) await reaper.native.release(buffer);
+        if(sink) await reaper.native.release(sink);
+        await ref('withdraw');
+      }
+      const actual=await readAuditWave(output);
+      same(actual,expected,'matching nonzero native PCM data');
+      same(await peakBytes(output),expectedPeaks,'matching SDK peak sidecar');
+      return {...actual,peakBytes:expectedPeaks,profileWithdrawn:true,rejected:5};
+    });
+
+  await probe('windows-audit-sink-wide-byte-rate-limit',['PCM_Sink_CreateEx'],
+    'Rejects a WAVE byte rate outside the signed SDK range before creating an output.',async (sdk,mode,record)=>{
+      const args=[0,directory+'/sdk-byte-limit-'+mode+'.wav',[101,118,97,119],4,175,1536001,true];
+      const failure=await sdk('PCM_Sink_CreateEx',...args).then(async sink=>{
+        if(sink) await reaper.native.release(sink);
+        return null;
+      },error=>error);
+      check(failure?.code==='INVALID_ARGUMENT' && failure.message.includes('bounded byte rate'),'byte-rate guard retained');
+      record('PCM_Sink_CreateEx',args,failure.code);
+      same(await reaper.fs.readBinary(`sdk-byte-limit-${mode}.wav`).then(()=>true,()=>false),false,'no output was created');
+      return {rate:1536001,channels:175,limited:true};
+    });
+
   for(const [variant,rate] of [['high',1000000],['low',800],['ultra',3072000]]) await probe('windows-audit-sink-'+variant+'-rate',['PCM_Sink_CreateEx'],
     'Compares the WAV sample rate and PCM data with native creation.',async (sdk,mode)=>{
       same(await reference('probe-audit-sink-'+variant+'-rate'),'1','native sink wrote the WAV file');
@@ -11811,6 +12863,108 @@ export async function windowsAuditCases({track, target, item, take},
       const actual=await parse(filename);
       same(actual,await parse('sdk-direct-'+variant+'-rate.wav'),'native sample rate and data');
       return actual;
+    });
+
+  await probe('windows-audit-sink-lossy-extended-native',['PCM_Sink_CreateEx'],
+    'Inspects the installed encoder and decoder after a native extended lossy configuration.',async(_sdk,_mode,record)=>{
+      const readings=JSON.parse(await reference('probe-audit-lossy-encoder-limits'));
+      check(readings.length===6 && readings.every(row=>row.length===7),'six native encoder results');
+      record('PCM_Sink_CreateEx',[],{comparison:'C++ SDK',variants:readings.length});
+      return {readings};
+    });
+
+  for(const [codec,expectedRate] of [['mp3',8000],['opus',48000]]) await probe(
+    'windows-audit-sink-low-lossy-'+codec,['PCM_Sink_CreateEx'],
+    'Matches the low-input-rate encoder conversion, decoded PCM and peak sidecar with the C++ SDK.',async(sdk,mode,record)=>{
+      const observed=[];
+      for(const [variant,rate,channels] of [['low',800,2],['edge',999,1]]) {
+        const key=codec+'-'+variant;
+        const readback=async name=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback ${key} ${name}`))[0];
+        const [,requested,n,writer,decoded,peakBytes,tag]=await readback('direct');
+        same([requested,n,writer],[rate,channels,channels],'C++ accepted the input configuration');
+        check(decoded?.[0]===codec.toUpperCase() && decoded[1]===expectedRate && decoded[2]===channels &&
+          decoded[3]===256 && decoded[4]===1 && tag.length===4 && peakBytes>0,'native output format, samples and peak sidecar');
+        const filename=`sdk-lossy-bridge-${key}-${mode}.${codec}`;
+        const sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,tag,tag.length,channels,rate,true);
+        check(sink?.handle,'bridge opened the codec at the requested input rate');
+        try {
+          const frames=256;
+          const planes=Array.from({length:channels},()=>Array.from({length:frames},(_,i)=>i%32<16?.25:-.125));
+          for(let i=0;i<16;++i) await resourceMethod(mode,sink,'WriteDoubles',planes,frames,channels,0,1);
+        } finally { await reaper.native.release(sink); }
+        const actual=await readback(filename);
+        same(actual[4],decoded,'same native rate, channels and decoded PCM digest');
+        same(actual[5],peakBytes,'same native peak sidecar size');
+        const args=[0,directory+`/sdk-lossy-rejected-${codec}-${mode}.${codec}`,tag,4,channels,799,true];
+        const error=await sdk('PCM_Sink_CreateEx',...args).then(async result=>{
+          if(result) await reaper.native.release(result);
+          return null;
+        },e=>e);
+        same(error?.code,'INVALID_ARGUMENT','input rates below the verified range are guarded');
+        record('PCM_Sink_CreateEx',args,error.code);
+        observed.push({rate,channels,decoded,peakBytes,tag});
+      }
+      return {codec,observed};
+    });
+
+  await probe('windows-audit-sink-empty-extended-native',['PCM_Sink_CreateEx'],
+    'Observes the installed default encoder for extended settings with an empty configuration.',async(_sdk,_mode,record)=>{
+      const observed={};
+      for(const variant of ['low','wide','flac']) {
+        const actual=JSON.parse(await reference('probe-audit-sink-empty-extended '+variant));
+        observed[variant]=actual;
+        record('PCM_Sink_CreateEx',[0,variant,null,0],actual);
+      }
+      return observed;
+    });
+
+  for(const [variant,rate,channels] of [['low',800,1],['wide',48000,129]]) await probe(
+    'windows-audit-sink-default-wave-'+variant,['PCM_Sink_CreateEx'],
+    'Matches native default WAVE output and generated peaks with an empty configuration.',async(sdk,mode,record)=>{
+      const expected=JSON.parse(await reference('probe-audit-sink-empty-extended '+variant));
+      same(expected,['WAVE',rate,channels,'wav'],'C++ default encoder and requested dimensions');
+      const filename=`sdk-bridge-default-${variant}-${mode}.wav`;
+      const args=[0,directory+'/'+filename,null,0,channels,rate,true];
+      const sink=await sdk('PCM_Sink_CreateEx',...args);
+      check(sink?.handle,'empty WAVE configuration opened the sink');
+      const frames=channels>1?16:128;
+      let buffer;
+      try {
+        const block=Array.from({length:channels},(_,channel)=>
+          Array.from({length:frames},(_,frame)=>(frame%2?.25:-.125)/(channel+1)));
+        let input=block;
+        if(channels>1 && mode==='run') {
+          const samples=channels*frames;
+          const bytes=new Uint8Array(samples*8), view=new DataView(bytes.buffer);
+          for(let channel=0;channel<channels;++channel) for(let frame=0;frame<frames;++frame)
+            view.setFloat64((channel*frames+frame)*8,block[channel][frame],true);
+          buffer=await native('realloc_cmd_register_buf',null,bytes.length);
+          for(let offset=0;offset<bytes.length;offset+=4096)
+            await native('method',buffer,'WriteBytes',offset,Array.from(bytes.subarray(offset,offset+4096)));
+          input={buffer,samples};
+        }
+        for(let i=0;i<(channels>1?4:32);++i) await resourceMethod(mode,sink,'WriteDoubles',input,frames,channels,0,1);
+      } finally {
+        if(buffer) await reaper.native.release(buffer);
+        await reaper.native.release(sink);
+      }
+      const nativeFile=`sdk-direct-default-${variant}.wav`;
+      const actual=await readAuditWave(filename);
+      same(actual,await readAuditWave(nativeFile),'native WAVE header and PCM digest');
+      const peakBytes=Number(await reference('probe-audit-wide-peaks-size '+filename));
+      const nativePeaks=Number(await reference('probe-audit-wide-peaks-size '+nativeFile));
+      check(peakBytes>0,'default encoder generated a peak sidecar');
+      same(peakBytes,nativePeaks,'C++ and bridge sidecar size');
+      if(variant==='low') {
+        const bad=[0,directory+'/sdk-default-with-flac-suffix.flac',null,0,channels,rate,true];
+        const error=await sdk('PCM_Sink_CreateEx',...bad).then(async result=>{
+          if(result) await reaper.native.release(result);
+          return null;
+        },e=>e);
+        same(error?.code,'INVALID_ARGUMENT','unmatched suffix remains guarded');
+        record('PCM_Sink_CreateEx',bad,error.code);
+      }
+      return {variant,rate,channels,peakBytes,pcm:actual};
     });
 
   await probe('windows-audit-sink-empty-config',['PCM_Sink_CreateEx'],
@@ -11879,6 +13033,127 @@ export async function windowsAuditCases({track, target, item, take},
       } finally {
         if(sink) await reaper.native.release(sink);
         await ref('withdraw');
+      }
+    });
+
+  await probe('windows-audit-evidence-track-preview-align-large',['PlayTrackPreview2Ex'],
+    'Starts a positively aligned track preview and compares actual audio at the next alignment point.',async sdk=>{
+      const ref=op=>reference('probe-audit-preview '+op);
+      const source=await native('PCM_Source_CreateFromFile',directory+'/sdk-audit-sustained.wav');
+      const project=(await native('EnumProjects',-1,null,256)).returnValue;
+      const boundary=await native('TimeMap2_QNToTime',project,512);
+      const clockTrack=await native('GetTrack',project,0);
+      const clock=await audioTake(clockTrack,false,'sdk-audit-sustained.wav',12);
+      await native('SetMediaItemInfo_Value',clock.item,'D_POSITION',boundary-4);
+      await native('SetMediaItemInfo_Value',clock.item,'D_VOL',.00001);
+      await native('UpdateTimeline');
+      const position=()=>native('GetPlayPosition2Ex',project);
+      const transport=async start=>{
+        await native('OnStopButton');
+        const length=await native('GetProjectLength',project);
+        check(length>boundary,'project extends beyond the alignment point');
+        await native('SetEditCurPos',start,false,false);
+        await native('OnPlayButton');
+        try { await until(()=>native('GetPlayStateEx',project),state=>(state&1)!==0,'REAPER transport is playing'); }
+        catch { blocked('REAPER transport did not start: '+JSON.stringify({start,length,audio:await native('Audio_IsRunning')})); }
+      };
+      const meter=()=>native('Track_GetPeakInfo',target,0);
+      let preview;
+      try {
+        await transport(0);
+        const immediate=Number(await ref('track-aligned -1'));
+        check(immediate>0,'direct C++ accepted the immediate-play control');
+        const controlPeak=await until(meter,peak=>peak>.001,'direct C++ track preview control emits audio',70);
+        await ref('stop');
+        await until(meter,peak=>peak<.001,'immediate control stops');
+        await transport(boundary-2);
+        try { await until(position,time=>time>boundary-1.8,'project audio clock is advancing',50); }
+        catch { blocked('ASIO immediate preview emitted audio, but the project clock did not advance: '+
+          JSON.stringify({controlPeak,boundary,playPosition:await position()})); }
+        const status=Number(await ref('track-aligned 128'));
+        check(status>0,'native track preview registration at alignment 128');
+        const [,nativePeak]=await until(async()=>(await ref('read')).split(' ').map(Number),
+          ([position,peak])=>position>0&&peak>.001,'native aligned preview actually emits audio',140)
+          .catch(async error=>blocked(error.message+' '+JSON.stringify({controlPeak,status,boundary,
+            playPosition:await position()})));
+        const nativeTime=await position();
+        await ref('stop');
+        await until(meter,peak=>peak<.001,'native stop is silent');
+        await transport(boundary-2);
+        await until(position,time=>time>boundary-1.8,'bridge trial uses the same project audio clock',50);
+        let bridge;
+        try {bridge=await sdk('PlayTrackPreview2Ex',project,{source,track:target,loop:true,volume:.125},3,128);}
+        catch(error) {throw Error(`C++ produced audio at ${nativeTime}s with peak ${nativePeak}. Bridge: ${error.code} ${error.message}`);}
+        same(bridge.returnValue,status,'same aligned start status');
+        preview=bridge.out.preview;
+        check(preview?.handle,'managed track preview');
+        const peak=await until(meter,value=>value>.001,'aligned bridge playback emits audio',140);
+        const time=await position();
+        near(peak,nativePeak,'same preview peak amplitude',.04);
+        near(time,nativeTime,'same alignment point',.3);
+        return {alignment:128,nativeTime,time,nativePeak,peak};
+      } finally {
+        await ref('stop');
+        if(preview) await reaper.native.release(preview);
+        await native('OnStopButton');
+        await native('DeleteTrackMediaItem',clockTrack,clock.item);
+        if(source) await native('PCM_Source_Destroy',source);
+      }
+    });
+
+  await probe('windows-audit-track-preview-negative-gain',['PlayTrackPreview2Ex'],
+    'Uses additive and cancelling constant PCM signals to check the sign of track preview gain.',async (sdk,mode)=>{
+      const ref=op=>reference('probe-audit-preview '+op);
+      const source=await native('PCM_Source_CreateFromFile',directory+'/source.wav');
+      const control=await audioTake(target,false,'source.wav',120);
+      await native('SetMediaItemInfo_Value',control.item,'D_POSITION',0);
+      await native('SetMediaItemInfo_Value',control.item,'D_VOL',.125);
+      await native('SetMediaItemInfo_Value',control.item,'D_FADEINLEN',0);
+      await native('SetMediaItemInfo_Value',control.item,'D_FADEOUTLEN',0);
+      await native('SetMediaItemInfo_Value',control.item,'B_LOOPSRC',1);
+      await native('SetEditCurPos',0,false,false);
+      const meter=()=>native('Track_GetPeakInfo',target,0);
+      let preview;
+      try {
+        await native('OnPlayButton');
+        if(!await native('Audio_IsRunning')) blocked('The preview comparison needs an active audio device.');
+        const baseline=await until(meter,peak=>peak>.02,'constant PCM track plays');
+        const positive=Number(await ref('track-positive'));
+        check(positive>0,'C++ accepted positive track gain control');
+        const added=await until(meter,peak=>peak>baseline*1.8,'same positive C++ gain adds to PCM');
+        near(added,baseline*2,'same-phase direct preview doubles the signal',.005);
+        await ref('stop');
+        const back=peak=>Math.abs(peak-baseline)<.003;
+        await until(meter,back,'positive control stopped');
+        const status=Number(await ref('track-negative'));
+        if(!(status>0)) blocked('C++ SDK declined the inverted track preview: '+status);
+        const cancelled=peak=>peak<baseline*.1;
+        const expected=await until(meter,cancelled,'C++ inverse phase cancels the control signal')
+          .catch(async error=>blocked(error.message+' C++ status '+status+' baseline '+baseline+' positive control '+added));
+        await ref('stop');
+        await until(meter,back,'native inverse preview stopped');
+        let result;
+        try { result=await sdk('PlayTrackPreview2Ex',0,{source,track:target,position:.125,loop:true,volume:-.125},0,-1); }
+        catch(error) { throw Error(`C++ inverted preview cancelled PCM at residual ${expected}. Bridge ${error.code} ${error.message}`); }
+        preview=result.out.preview;
+        same(result.returnValue,status,'same inverted preview registration');
+        const actual=await until(meter,cancelled,'bridge inverse phase cancels the control signal');
+        const update=volume=>resourceMethod(mode,preview,'Update',{volume});
+        same((await update(.125)).volume,.125,'change gain to positive');
+        const raised=await until(meter,peak=>peak>baseline*1.8,'updated positive phase adds to PCM');
+        near(raised,added,'same positive level as C++',.005);
+        same((await update(-.125)).volume,-.125,'change gain back to negative');
+        const lowered=await until(meter,cancelled,'updated inverse phase cancels PCM');
+        await reaper.native.release(preview);
+        preview=null;
+        await until(meter,back,'bridge release restores the control signal');
+        return {baseline,positiveControl:added,nativeResidual:expected,bridgeResidual:actual,raised,lowered};
+      } finally {
+        await ref('stop');
+        if(preview) await reaper.native.release(preview);
+        await native('OnStopButton');
+        await native('DeleteTrackMediaItem',target,control.item);
+        if(source) await native('PCM_Source_Destroy',source);
       }
     });
 
@@ -12891,5 +14166,30 @@ export async function windowsAuditCases({track, target, item, take},
         same(await read(),{mute:expected.mute,name:expected.name},'native OSC payload routed');
         return {bytes:packet.length,...await read()};
       } finally { await native('DestroyLocalOscHandler',handler); }
+    });
+
+  await probe('windows-audit-sdk-osc-bundle-depth',['SendLocalOscMessage'],
+    'Checks whether REAPER routes nested bundles with an actual change to a track.',async sdk=>{
+      const nativeResults=[];
+      for(const depth of [1,2,17,32]) {
+        await native('SetMediaTrackInfo_Value',track,'B_MUTE',0);
+        const bytes=Number(await reference('probe-osc-size nested '+depth));
+        same(bytes,24+20*depth,'native nested bundle size');
+        nativeResults.push({depth,bytes,mute:await native('GetMediaTrackInfo_Value',track,'B_MUTE')});
+      }
+      if(nativeResults[0].mute!==1 || !nativeResults.slice(1).some(result=>result.mute===1))
+        blocked('No native nested OSC effect: '+JSON.stringify(nativeResults));
+      const bundle=[35,98,117,110,100,108,101,0,0,0,0,0,0,0,0,1];
+      for(const result of nativeResults.slice(1).filter(result=>result.mute===1)) {
+        let packet=[47,116,114,97,99,107,47,49,47,109,117,116,101,0,0,0,44,102,0,0,63,128,0,0];
+        for(let i=0;i<result.depth;++i) packet=[...bundle,0,0,packet.length>>8,packet.length&255,...packet];
+        await native('SetMediaTrackInfo_Value',track,'B_MUTE',0);
+        const handler=await native('CreateLocalOscHandler',null,'queue');
+        try {
+          await sdk('SendLocalOscMessage',handler,packet,packet.length);
+          same(await native('GetMediaTrackInfo_Value',track,'B_MUTE'),result.mute,'native nested mute effect');
+        } finally { await native('DestroyLocalOscHandler',handler); }
+      }
+      return {nativeResults};
     });
 }

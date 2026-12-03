@@ -1545,7 +1545,8 @@ gmem[1800]=frame_index+1;
     if args.midi_source_project:
         shutil.copyfile(args.midi_source_project, app/"sdk-mutations.rpp")
     if {"sink-derived-source", "sink-finish", "sink-quantization", "sink-track-hint", "sink-track-hint-borrowed",
-        "windows-audit-published-sink-config", "windows-audit-evidence-render-sink-context", "windows-audit-evidence-render-section-diagnostic",
+        "windows-audit-published-sink-config", "windows-audit-published-sink-profile-low", "windows-audit-published-sink-profile-wide",
+        "windows-audit-evidence-render-sink-context", "windows-audit-evidence-render-section-diagnostic",
         "windows-audit-sdk-render-context"}.intersection(args.case):
         (app/"sdk-derived-sink.txt").touch()
     if (PEAK_SNAPSHOT_FILE_CASES | {"midi-second-slot-provider","source-lapping","peak-bitmap-source-mirror","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","peak-bitmap-source-revision","peak-bitmap-source-aba","peak-bitmap-source-segmented","peak-bitmap-source-segmented-tail","peak-bitmap-source-segmented-three","peak-bitmap-source-file-snapshot","source-label-typed","midi-source-editor-provider",
@@ -1577,10 +1578,23 @@ gmem[1800]=frame_index+1;
     with wave.open(str(app / "source.wav"),"wb") as source:
         source.setparams((1,2,48000,24000,"NONE",""))
         source.writeframes(samples)
+    if {"windows-audit-evidence-borrowed-peak-section", "windows-audit-evidence-borrowed-peak-section-reverse",
+        "windows-audit-evidence-borrowed-peak-section-nested", "windows-audit-evidence-borrowed-peak-section-deep",
+        "windows-audit-evidence-borrowed-peak-section-nine", "windows-audit-evidence-borrowed-peak-section-twelve",
+        "windows-audit-evidence-borrowed-peak-section-thirteen", "windows-audit-evidence-borrowed-peak-section-sixteen",
+        "windows-audit-evidence-borrowed-peak-section-seventeen", "windows-audit-evidence-borrowed-peak-section-seventeen-release",
+        "windows-audit-evidence-borrowed-peak-section-eighteen", "windows-audit-evidence-borrowed-peak-section-eighteen-release",
+        "windows-audit-evidence-borrowed-peak-section-nineteen", "windows-audit-evidence-borrowed-peak-section-nineteen-release",
+        "windows-audit-evidence-borrowed-peak-section-overdepth",
+        "windows-audit-evidence-borrowed-peak-section-state-write"}.intersection(args.case):
+        with wave.open(str(app / "sdk-peak-section.wav"),"wb") as source:
+            source.setparams((1,2,48000,24000,"NONE",""))
+            source.writeframes(b"".join(struct.pack("<h",level)*6000 for level in (2048,4096,12288,16384)))
     if {"windows-audit-sdk-preview-fade-nonloop", "windows-audit-evidence-background-track-preview",
         "windows-audit-evidence-preview-hardware-mono", "windows-audit-evidence-preview-legacy-track",
         "windows-audit-evidence-preview-alignment", "windows-audit-evidence-preview-fade-in",
-        "windows-audit-evidence-preview-align-large", "windows-audit-evidence-preview-fade-long"}.intersection(args.case):
+        "windows-audit-evidence-preview-align-large", "windows-audit-evidence-track-preview-align-large",
+        "windows-audit-evidence-preview-fade-long"}.intersection(args.case):
         with wave.open(str(app / "sdk-audit-sustained.wav"),"wb") as source:
             source.setparams((1,2,48000,480000,"NONE",""))
             period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
@@ -1719,10 +1733,11 @@ gmem[1800]=frame_index+1;
     decoder_cases={"borrowed-mp3-ogg-preview","owned-decoder-build-peaks","source-typed-optional","project-save-media-formats"}
     decoder_cases.update("windows-audit-evidence-borrowed-peak-"+codec for codec in ("aiff","flac","mp3","ogg"))
     audio_fixtures=decoder_cases.intersection(args.case)
+    wavpack_peaks="windows-audit-evidence-borrowed-peak-wavpack" in args.case
     metadata_fixtures={"source-metadata-save","source-metadata-save-replace","source-metadata-in-place-direct",
                        "source-metadata-in-place-variants","source-metadata-in-place-codecs","source-named-formats",
                        "source-metadata-in-place-wavpack"}.intersection(args.case)
-    if (audio_fixtures and not args.decoder_fixtures) or metadata_fixtures or {"source-metadata-in-place-flac-padding","source-image-aac","source-metadata-in-place-mp3-padding","image-copy-sdk","image-owner-sdk","image-managed-copy","source-video-containers","source-dshow-graph","source-dshow-h264-avi",
+    if ((audio_fixtures or wavpack_peaks) and not args.decoder_fixtures) or metadata_fixtures or {"source-metadata-in-place-flac-padding","source-image-aac","source-metadata-in-place-mp3-padding","image-copy-sdk","image-owner-sdk","image-managed-copy","source-video-containers","source-dshow-graph","source-dshow-h264-avi",
                          "audio-cache-minima"}.intersection(args.case) or "source-video-h264" in args.case and not args.video_fixtures:
         ffmpeg = os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
         if not ffmpeg:
@@ -1873,6 +1888,16 @@ gmem[1800]=frame_index+1;
             else:
                 subprocess.run(quiet+["-f","lavfi","-i","sine=f=500:r=48000:d=1","-c:a",codec,
                     str(app/filename)],check=True,timeout=25)
+    if wavpack_peaks:
+        filename="sdk-decoder.wv"
+        if args.decoder_fixtures:
+            shutil.copyfile(args.decoder_fixtures/filename,app/filename)
+        else:
+            subprocess.run(quiet+["-f","lavfi","-i","sine=f=500:r=48000:d=1","-c:a","wavpack",
+                str(app/filename)],check=True,timeout=25)
+        for mode in ([args.mode] if args.mode else ["call","run"]):
+            for peer in ("direct","bridge"):
+                shutil.copyfile(app/filename,app/f"sdk-peaks-wavpack-{mode}-{peer}.wv")
     if "source-video-flags" in args.case:
         def avi_chunk(tag, payload):
             return tag+struct.pack("<I",len(payload))+payload+(b"\0" if len(payload)&1 else b"")

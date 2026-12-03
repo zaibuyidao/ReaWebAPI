@@ -21,6 +21,8 @@ Use the official SDK function names and argument order inside `run()`. Use `()` 
 
 `ValidatePtr` and `ValidatePtr2` return `false` for null, stale or wrong-type object handles. For `ValidatePtr2`, use `0` or `null` for the active project, or pass a live project handle.
 
+`SetItemStateChunk` uses the host interaction budget for loading the item state and returns the SDK result when the host finishes.
+
 `GetMediaItemInfo_Value`, `GetMediaItemTakeInfo_Value`, `GetMediaTrackInfo_Value` and `GetTrackSendInfo_Value` return a typed handle or `null` for documented object properties such as `P_TRACK`, `P_SOURCE` and `P_DESTTRACK`. Numeric properties return numbers. A source returned by `P_SOURCE` is borrowed from its take.
 
 The SDK registry is generated from the official headers. Static exclusions have an `exclusionCode` and `exclusionDetail`. Where present, `writeWhen` identifies the zero-based boolean argument that selects write mode.
@@ -304,13 +306,15 @@ Owned system bitmaps with drawing scale support `LICE_PutPixel`, `LICE_Line`, `L
 
 `LICE_Line`, `LICE_LineInt` and `LICE_RotatedBlit` accept coordinates up to 1024 in magnitude on supported bitmaps. `LICE_ScaledBlit` accepts signed destination extents and fractional source geometry within WDL's fixed-point arithmetic. A negative source or destination dimension flips that axis.
 
-`LICE_ScaledBlit` supports wide source coordinates and clipping with reversed source or destination extents. The visible sample span must fit WDL's fixed-point range. An unscaled one-pixel source can use WDL's wider solid-fill path. With equal positive extents, channel modes `0xf0`–`0xff` use the SDK integer blit path. On scaled bitmaps, use `LICE_BLIT_IGNORE_SCALING` for physical coordinates. With a non-flipped source and matching bitmap scales, both rectangles can use logical coordinates when the source rectangle maps to whole physical pixels. A clipped axis-aligned rectangle passed to `LICE_FillConvexPolygon` can include duplicate corners. At unit scale, small polygons can also pass the fixed-point check using bounds derived from their edge slopes. `WDL_VirtualWnd_ScaledBlitBG` supports wide sources with inside and outside margins. Use `method(bitmap, 'SetAdvisoryScaling', scale)` on an owned system bitmap to set the advisory margin scale in SDK units. `256` represents the default. This setting leaves pixel storage unchanged.
+`LICE_ScaledBlit` supports wide source coordinates and clipping with reversed source or destination extents. The visible sample span must fit WDL's fixed-point range. Near-limit source advances are supported when clipping leaves one sample on the axis and the final cursor increment fits. An unscaled one-pixel source can use WDL's wider solid-fill path. Channel modes `0xf0`–`0xff` require WDL's integer copy path. Use `LICE_BLIT_IGNORE_SCALING` for physical coordinates. Logical rectangles can use matching or different bitmap scales when their positive physical extents match. The clipped integer rectangle must fit the allocated pixels, including the logical-height row offset for scaled flipped sources. Bilinear mode additionally requires the physical source origin to be within 0.03 pixel of an integer. A clipped axis-aligned rectangle passed to `LICE_FillConvexPolygon` can include duplicate corners. For small polygons, fixed-point clipping uses bounds derived from edge slopes in physical pixels. `WDL_VirtualWnd_ScaledBlitBG` supports wide sources with inside and outside margins. Use `method(bitmap, 'SetAdvisoryScaling', scale)` on an owned system bitmap to set the advisory margin scale in SDK units. `256` represents the default. This setting leaves pixel storage unchanged.
 
 A zero-alpha scaled blit and a thick line whose opacity quantizes to zero leave the bitmap unchanged. With source alpha enabled for a sliced background, WDL skips a region when its transparent flag is set in `alphaFlags`, including when its opaque flag is also set.
 
 `LICE_ScaledBlit` accepts a null source or destination bitmap. `LICE_FillConvexPolygon` and `LICE_ThickFLine` accept a null destination. These calls leave pixels unchanged. For `WDL_VirtualWnd_ScaledBlitBG`, a null background or `{bitmap: null}` leaves pixels unchanged and returns `false`.
 
 On REAPER 7.86, `WDL_VirtualWnd_ScaledBlitBG` can return different booleans for unchanged pixels. The SDK declares a `bool` return. The WDL implementation returns `void`. Use `ReadPixels` to verify the drawing result.
+
+Large sliced destinations can clip the center, edges, corners and exterior bands. When the inner margins exceed the destination span, WDL redistributes them proportionally before applying advisory scaling. If the scaled margins overlap, WDL clips each side separately and skips the empty center on that axis. Blit coordinates must fit signed integer arithmetic.
 
 `LICE_FillConvexPolygon` accepts vertices above the bitmap when advancing the clipped edges fits WDL's signed fixed-point arithmetic.
 
@@ -328,7 +332,11 @@ Scaled system bitmaps also support `LICE_Arc`, `LICE_RoundRect`, `LICE_DrawChar`
 
 `LICE_DrawChar`, `LICE_GradRect`, `LICE_RoundRect`, `LICE_FillCircle`, `LICE_Arc`, `LICE_Circle`, and `LICE_DrawGlyph` also accept geometry up to 1024 pixels. On Windows, `LICE_DrawChar` accepts signed character values. Negative values produce no glyph. Pass a document buffer to `LICE_DrawGlyph` with one alpha byte per glyph pixel.
 
-`LICE_FillConvexPolygon` accepts up to 2,097,152 vertices from managed coordinate ranges within the shared 16 MiB budget, or up to 262,144 from inline arrays. Above 16,384 vertices it removes exact duplicates before checking edge-search work. Each axis accepts a coordinate array or `{buffer, offset}` containing `npoints` signed SDK integers. `offset` is an aligned byte offset. Counts below three have no effect and accept null coordinate pointers. `LICE_ThickFLine` checks endpoint arithmetic and the clipped line span in physical pixels for thick strokes. Width 1 uses the SDK's single-precision raster path.
+`LICE_FillConvexPolygon` accepts up to 2,097,152 vertices from managed coordinate ranges within the shared 16 MiB budget, or up to 262,144 from inline arrays. Above 16,384 vertices it converts the coordinates to physical pixels and removes exact duplicates before checking edge-search work. If needed, it keeps each scanline's outermost vertices. With physical coordinates within ±1,048,576, it can further reduce the vertices to the convex hull before rechecking the WDL budget. Each axis accepts a coordinate array or `{buffer, offset}` containing `npoints` signed SDK integers. `offset` is an aligned byte offset. Counts below three have no effect and accept null coordinate pointers. `LICE_ThickFLine` checks endpoint arithmetic and the clipped line span in physical pixels for thick strokes. Width 1 uses the SDK's single-precision raster path.
+
+`LICE_ThickFLine` can use a smaller equivalent width for horizontal and vertical strokes when both antialiased edges stay outside the bitmap. With both antialiased edges outside the bitmap, opaque copy and additive strokes can fill the covered rectangle after clipping the endpoints to WDL's raster bounds. The bridge checks the number of pixels it will write against the drawing-work limit.
+
+Fully covered opaque-copy and additive diagonals can fill the covered rectangle after clipping either endpoint, including at a corner. The bridge checks up to four edge intersections and allows up to two pixels of cross-axis excess from inward rounding.
 
 `LICE_DrawCBezier`, `LICE_FillCBezier`, `LICE_FillTriangle`, `LICE_FillTrapezoid`, and `LICE_DrawText` accept coordinates from −1024 to 1024.
 
@@ -356,9 +364,11 @@ Pass `'storage'` to access across physical rows, including stride padding. Paddi
 
 `PCM_Sink_ShowConfig(config, size, parent)` accepts an installed encoder's four-byte tag or the complete configuration returned by a dialog in the same document. Pass the exact byte count and use `'self'` or a verified host window handle as parent. Use `native.read(handle)` to copy the configuration and `native.release(handle)` to close the dialog. `PCM_Sink_Create` and `PCM_Sink_CreateEx` accept up to 128 channels and 1.536 MHz, subject to encoder support.
 
-`PCM_Sink_CreateEx` also accepts up to 512 channels with explicit WAVE configuration. Explicit WAVE configurations can use rates up to 4 MHz. For rates outside 1 kHz–1.536 MHz, set `buildpeaks: false`. For those rates or more than 128 channels, `channels * rate * 8` must fit a signed 32-bit integer. Windows validation covered 3.072 MHz. Peak building was verified with 160 channels at 48 kHz.
+`PCM_Sink_CreateEx` accepts up to 512 channels and rates up to 4 MHz with explicit WAVE, AIFF, CAF or WavPack configuration. The same limits apply with `buildpeaks`. Explicit FLAC accepts 1–999 Hz and `buildpeaks` with up to eight channels. For extended rates or more than 128 channels, `channels * rate * 8` must fit a signed 32-bit integer. Windows REAPER 7.86 writes AIFF requested at 1 Hz as 2 Hz. In the Windows tests, REAPER's CAF reader did not reliably decode the resulting files above 128 channels.
 
-`method(sink, 'WriteDoubles', {buffer, samples}, frames, channels, offset, spacing)` accepts a document buffer of consecutive equal-length channel planes. `samples` counts doubles across all planes. `offset` and `spacing` count samples within each plane.
+An installed native encoder can publish a `ReaWeb_NativeEncoderProfile` with `REAWEB_NATIVE_ENCODER_PROFILE` through `ReaWeb_PublishNativeObject`. With host file access, pass `{nativeEncoderProfile: id}` as `cfg` to `PCM_Sink_CreateEx`. The byte count, channels, rate and `buildpeaks` must match the profile exactly. The same numeric limits apply. The bridge retains a copy of the configuration until the sink is released. The encoder must remain loaded while its sinks are live.
+
+`method(sink, 'WriteDoubles', {buffer, samples}, frames, channels, offset, spacing)` accepts a document buffer of consecutive equal-length channel planes. `samples` counts doubles across all planes. `offset` and `spacing` count samples within each plane. A buffer handle avoids converting nested sample arrays within the QuickJS execution budget.
 
 A native encoder extension can publish a valid `ReaWeb_NativeEncoderConfig` for an installed format. Pass `{nativeEncoderConfig:id}` and the exact configuration size to the sink constructor. The sink keeps a private copy.
 
@@ -368,7 +378,7 @@ The registry contains 879 REAPER 7.86 declarations. `describe(name).constraint` 
 
 `TrackFX_GetPreset` returns the full `.vstpreset` path when REAPER reports a file-backed VST3 preset. Read the string from `out.presetnameOut`. Its byte capacity includes the terminating null.
 
-LICE blits accept WDL blend modes and the bilinear, source-alpha, and ignore-scaling flags. Channel-copy modes apply to `LICE_Blit`. `SetMouseModifier` accepts the SDK's reset value `-1` and the `1024` bit for command selection and movement flags. Pass a Boolean to write a `B_*` property through `GetSetRegionOrMarkerInfo`.
+LICE blits accept WDL blend modes and the bilinear, source-alpha, and ignore-scaling flags. Channel-copy modes apply to `LICE_Blit` and to `LICE_ScaledBlit` when it uses WDL's integer path. `SetMouseModifier` accepts the SDK's reset value `-1` and the `1024` bit for command selection and movement flags. Pass a Boolean to write a `B_*` property through `GetSetRegionOrMarkerInfo`.
 
 `WDL_VirtualWnd_ScaledBlitBG` accepts a bitmap or `{bitmap, margins?, outside?, alphaFlags?}` and WDL region flags. Sliced margins use one-based `[left, top, right, bottom]` values. A nonpositive value on any side selects whole-image scaling and ignores `outside`. An outside margin may exceed its corresponding inner margin when both bands fit within the source. Keyboard accelerator messages accept `{key, down, system?, repeat?, scanCode?, extended?, altContext?, previous?, time?, point?}`. `AddCustomizableMenu` accepts the name of a registered native `accel_section` or `null` for the main action section. An out-of-range `joystick_getpov` index on a valid device returns the SDK sentinel `655.35`.
 
@@ -379,6 +389,12 @@ For `GetSet…Info_String`, pass null or initial text for a query and read the n
 Use `method(handle, name, ...args)` with owned SDK interfaces. Submit interleaved samples to a configured pitch shifter with `BufferDone(samples)` and read them with `GetSamples(frames)`. `ResamplePrepare(frames, channels)` returns the required input count, and `ResampleOut(samples, outputFrames)` returns interleaved output. Use `Extended` with an official `RESAMPLE_EXT_*` integer for resampling mode, feed direction, preallocation or fractional reset. Feed mode takes a boolean. Pitch shifters accept channel-limit and output-BPM operations. PCM sinks accept planar samples through `WriteDoubles` and expose format, bit depth, rate adjustment, block time and peak methods. `Extended` returns the SDK status for format-specific operations. MIDI event lists accept `{frameOffset, bytes}` and use a byte cursor.
 
 `PCM_Sink_GetExtension` uses the host default for an empty or shorter-than-four-byte configuration. An unknown four-byte encoder tag returns an empty string.
+
+`PCM_Sink_CreateEx` accepts `cfg = null` and `cfg_sz = 0` for extended sample rates or channel counts when the output ends in `.wav` and the host reports WAVE as its default encoder. The signed byte-rate limit applies.
+
+Four-byte default MP3 and Opus configurations accept 800–999 Hz input with up to two channels. The installed encoder determines the output rate. Time spent in the encoder writing these samples is excluded from the script budget. On Windows REAPER 7.86, these configurations produced 8 kHz MP3 and 48 kHz Opus.
+
+`method(pitch, 'Extended', 1)` queries `REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS` and returns `{returnValue, out: {minimum, maximum}}`. Use `null` or leave out an output argument to request its value. Pass `{omit: true}` to skip that output. Skipped and unavailable values are `null`. The third native pointer is passed as null.
 
 For managed DSP blocks, pass `{buffer, samples}` to `BufferDone` or `ResampleOut`. Here `samples` counts interleaved values. `GetSamples(frames, outputBuffer)` and `ResampleOut(input, outputFrames, outputBuffer)` return `{frames, buffer}` for the output written. Use `ResamplePrepare(frames, channels, true)` to prepare larger managed blocks. A managed block holds up to 131,072 doubles. The SDK reports the actual frame count, and a pitch shifter may return the output in several reads.
 
@@ -521,7 +537,7 @@ Call `SETSECONDARYSOURCELIST` on the source of the active MIDI editor's primary 
 
 The bridge clears project-owned secondary MIDI take sources with `[], true`, using individual SDK closes. It returns `1` when the primary editor stays open and no secondary sources remain, or `0` for an incomplete clear. `out.closed` counts verified detachments. `out.remaining` is `null` if the final editor state cannot be verified. Completed detachments persist across retries. On Windows, takes also enumerated by another MIDI editor are left attached. A native empty-list call in Windows REAPER 7.86 kept the current secondary sources attached.
 
-`PCM_Source_BuildPeaks` can build caches for document-owned WAV snapshots and for owned sources opened with host file access. With host file access, borrowed WAVE, AIFF, FLAC, MP3 and Ogg Vorbis sources use an independent decoder of the same file. If mode `0` returns zero, no further build call is needed. Once it starts a build, use mode `1` until it completes and mode `2` to finalize it.
+`PCM_Source_BuildPeaks` can build caches for document-owned WAV snapshots and for owned sources opened with host file access. With host file access, borrowed WAVE, AIFF, FLAC, MP3, Ogg Vorbis and WavPack sources and validated MIDI take sources use independent copies. An audio copy retains the bounds and reverse state of up to 19 `SECTION` layers. If mode `0` returns zero, no further build call is needed. Once a build starts, use mode `1` until it completes and mode `2` to finalize it. Using `release(handle)` on an active borrowed build ends the build and releases its copy, even after the take has been removed. A new borrowed build reclaims stale copies from earlier builds.
 
 `GETLAPPING` accepts up to 8,192 inline samples or 131,072 samples in a document buffer. Read managed samples with `ReadDoubles`. Entries beyond the returned count retain their previous values. The source selects whether lapping data is available.
 
@@ -634,7 +650,7 @@ Preview descriptors accept `position` in seconds and `outputChannel`. Hardware o
 
 With host file access, a preview can take a file-backed WAVE, AIFF, FLAC, MP3, or Ogg Vorbis source borrowed from a project take. The preview owns an independent duplicate until playback stops.
 
-`method(preview, 'Update', {position?, volume?, loop?})` updates a running owned preview under the SDK lock and requires Native write access. The result and `native.read(preview)` report its current position, volume, loop setting, peak and output channel.
+`method(preview, 'Update', {position?, volume?, loop?})` updates a running owned preview under the SDK lock and requires Native write access. The result and `native.read(preview)` report its current position, volume, loop setting, peak and output channel. `PlayTrackPreview2Ex` and its preview updates accept `volume` from −64 to 64. A negative value inverts the audio signal.
 
 `PlayPreview` routes to a device output and `PlayTrackPreview2` can route to a project track. Read the preview handle for its current position. Use `Track_GetPeakInfo` for the destination track's meter. Stop with `StopPreview` or `StopTrackPreview2`, respectively, or release the handle.
 
