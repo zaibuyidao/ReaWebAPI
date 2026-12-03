@@ -82,7 +82,7 @@ Runtime::~Runtime() {
     services_.cancel_window(item.first);
     trace(*item.second, "webview.release.begin");
     try { persist(*item.second, true); detach(*item.second); } catch (...) {}
-    native_bridge_.clear_handles(*item.second);
+    native_bridge_.clear_handles(*this,*item.second);
     if (item.second->diagnostic_host_connected) trace(*item.second, "lua.channel.end", Diagnostics::Level::Info);
     trace(*item.second, "instance.unbind", Diagnostics::Level::Info);
   }
@@ -779,7 +779,7 @@ void Runtime::tick() {
         if (drag_owner_ == s.id) drag_owner_ = 0;
         trace(s, "webview.release.begin");
         detach(s);
-        native_bridge_.clear_handles(s);
+        native_bridge_.clear_handles(*this,s);
         if (s.diagnostic_host_connected) trace(s, "lua.channel.end", Diagnostics::Level::Info);
         trace(s, "instance.unbind", Diagnostics::Level::Info);
         // Keep only diagnostic metadata across destruction, never extend the WebView lifetime.
@@ -911,9 +911,9 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
         // Deliver directly before entering a potentially modal native call.
         // Queuing this on the worker would defer delivery until the call returns.
         s->window->evaluate("window.__reawebReceive(" + Json{{"id", data["id"]}, {"document", document}, {"started", true}}.dump() + ");");
-        if (undo_owner_ && project_call && undo_owner_ != s->id)
+        if (project_call && ((undo_owner_ && undo_owner_!=s->id) || native_bridge_.protects_project(s->id,project_)))
           throw Error("UNDO_BUSY", "Another page owns the managed Undo gesture");
-        if (undo_owner_ && project_call) s->bridge->validate_managed_call(method);
+        if ((undo_owner_ || native_bridge_.has_undo()) && project_call) s->bridge->validate_managed_call(method);
         if (start_async(*s, request)) { ++s->processed; continue; }
         const bool diagnostic_call = diagnostic_log_.enabled(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, s->app->id);
         const auto call_started = diagnostic_call ? Clock::now() : Clock::time_point{};

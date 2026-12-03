@@ -2,12 +2,14 @@
 #include "plugin/preferences.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/native_api.hpp"
+#include "public/reaweb_native_objects.h"
 #include "core/file_time.hpp"
 #include <cstring>
 #include <atomic>
 #include <memory>
 #include <vector>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 using namespace reaweb;
@@ -24,6 +26,109 @@ int (*register_api)(const char*, void*) = nullptr;
 void (*console)(const char*) = nullptr;
 std::string last_error;
 std::vector<std::pair<std::string, void*>> registrations;
+thread_local bool on_plugin_thread=false;
+HWND plugin_main_window=nullptr;
+std::map<std::pair<int,std::string>,std::shared_ptr<void>> published_native_objects;
+#ifdef _WIN32
+struct PublishedFont {
+  HFONT font=nullptr;
+  ~PublishedFont() { if (font) DeleteObject(font); }
+};
+#endif
+bool can_publish_dock_window(void* object) {
+  const auto window=static_cast<HWND>(object);
+  if (!window || window==plugin_main_window || !IsWindow(window)) return false;
+#ifdef _WIN32
+  DWORD process=0;
+  GetWindowThreadProcessId(window,&process);
+  return process==GetCurrentProcessId();
+#else
+  return true;
+#endif
+}
+bool valid_published_object(int kind,void* object) {
+  if (kind==REAWEB_NATIVE_CONTROL_SURFACE) return true;
+  if (kind==REAWEB_NATIVE_COMPARATOR) return static_cast<ReaWeb_NativeComparator*>(object)->compare!=nullptr;
+  if (kind==REAWEB_NATIVE_DECODER_FACTORY) return static_cast<ReaWeb_NativeDecoderFactory*>(object)->create!=nullptr;
+  if (kind==REAWEB_NATIVE_AUDIO_HOOK) return static_cast<audio_hook_register_t*>(object)->OnAudioBuffer!=nullptr;
+  if (kind==REAWEB_NATIVE_OSC_RECEIVER) return static_cast<ReaWeb_NativeOscReceiver*>(object)->receive!=nullptr;
+  if (kind==REAWEB_NATIVE_SCREENSET) return static_cast<ReaWeb_NativeScreenset*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_POST_COMMAND) return static_cast<ReaWeb_NativePostCommand*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_POST_COMMAND2) return static_cast<ReaWeb_NativePostCommand2*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_TIMER) return static_cast<ReaWeb_NativeTimer*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_ACTION_HOOK) return static_cast<ReaWeb_NativeActionHook*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_ACTION_HOOK2) return static_cast<ReaWeb_NativeActionHook2*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_TOGGLE_ACTION) return static_cast<ReaWeb_NativeToggleAction*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_PROJECT_CONFIG) {
+    const auto& config=*static_cast<const project_config_extension_t*>(object);
+    return config.ProcessExtensionLine && config.SaveExtensionConfig;
+  }
+  if (kind==REAWEB_NATIVE_ACCELERATOR) {
+    const auto& binding=*static_cast<const gaccel_register_t*>(object);
+    return binding.accel.cmd && binding.desc;
+  }
+  if (kind==REAWEB_NATIVE_ENCODER_CONFIG) {
+    const auto& config=*static_cast<const ReaWeb_NativeEncoderConfig*>(object);
+    return config.data && config.size>=4 && config.size<=65536;
+  }
+  if (kind==REAWEB_NATIVE_API) {
+    const auto& api=*static_cast<const ReaWeb_NativeApi*>(object);
+    return api.address && api.invoke;
+  }
+  if (kind==REAWEB_NATIVE_DOCK_WINDOW) return can_publish_dock_window(object);
+#ifdef _WIN32
+  if (kind==REAWEB_NATIVE_FONT || kind==REAWEB_NATIVE_OWNED_FONT)
+    return GetObjectType(static_cast<HGDIOBJ>(object))==OBJ_FONT;
+  if (kind==REAWEB_NATIVE_RESOURCE_MODULE) {
+    const auto value=reinterpret_cast<uintptr_t>(object);
+    constexpr uintptr_t resource_flags=3; // LoadLibraryEx data/image resource handle tags.
+    if (value&resource_flags) {
+      const auto* base=reinterpret_cast<const void*>(value&~resource_flags);
+      MEMORY_BASIC_INFORMATION region{};
+      return VirtualQuery(base,&region,sizeof(region)) && region.AllocationBase==base &&
+        region.State==MEM_COMMIT && (region.Type==MEM_MAPPED || region.Type==MEM_IMAGE);
+    }
+    HMODULE module=nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             static_cast<LPCWSTR>(object),&module) && module==object;
+  }
+#endif
+  return false;
+}
+int publish_native_object(int kind,const char* id,void* object,int publish) noexcept {
+  if (!on_plugin_thread || !id || !object || (publish!=0 && publish!=1)) return 0;
+  const std::string_view name(id);
+  if (name.empty() || name.size()>64 ||
+      name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=name.npos)
+    return 0;
+  try {
+    const auto key=std::make_pair(kind,std::string(name));
+    const auto found=published_native_objects.find(key);
+    if (publish) {
+      if (!valid_published_object(kind,object)) return 0;
+      if (kind==REAWEB_NATIVE_OWNED_FONT || kind==REAWEB_NATIVE_FONT) {
+#ifdef _WIN32
+        for (const auto& [id,value]:published_native_objects)
+          if (value.get()==object && (kind==REAWEB_NATIVE_OWNED_FONT || id.first==REAWEB_NATIVE_OWNED_FONT))
+            return 0;
+        if (kind==REAWEB_NATIVE_OWNED_FONT) {
+          if (found!=published_native_objects.end()) return 0;
+          auto owner=std::make_shared<PublishedFont>();
+          published_native_objects.emplace(key,std::shared_ptr<void>(owner,object));
+          owner->font=static_cast<HFONT>(object);
+          return 1;
+        }
+#endif
+      }
+      if (found!=published_native_objects.end()) return found->second.get()==object;
+      published_native_objects.emplace(key,std::shared_ptr<void>(object,[](void*){}));
+      return 1;
+    }
+    if (found==published_native_objects.end() || found->second.get()!=object || found->second.use_count()!=1) return 0;
+    published_native_objects.erase(found);
+    return 1;
+  } catch (...) { return 0; }
+}
 std::atomic<uint64_t> project_generation{0};
 std::atomic<uint64_t> marker_revision{0}, fx_revision{0}, save_revision{0};
 std::atomic<uint64_t> selection_revision{0};
@@ -294,6 +399,10 @@ void unload() {
     register_api(("-" + it->first).c_str(), it->second);
   registrations.clear();
   runtime.reset();
+  shutdown_native_post_commands(register_api);
+  published_native_objects.clear();
+  plugin_main_window=nullptr;
+  on_plugin_thread=false;
   register_api = nullptr;
   console = nullptr;
 }
@@ -308,6 +417,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if (!rec) { unload(); return 0; }
   if (rec->caller_version != REAPER_PLUGIN_VERSION || !rec->GetFunc || !rec->Register) return 0;
   register_api = rec->Register;
+  plugin_main_window=rec->hwnd_main;
+  on_plugin_thread=true;
   try {
     console = load<void (*)(const char*)>(rec, "ShowConsoleMsg");
     auto resource = load<const char* (*)()>(rec, "GetResourcePath");
@@ -330,6 +441,20 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     auto prevent_refresh = load<void (*)(int)>(rec, "PreventUIRefresh");
     Host host;
     host.native_function = rec->GetFunc;
+    host.find_published_native_object=[](int kind,const std::string& id) -> std::shared_ptr<void> {
+      if (!on_plugin_thread) return {};
+      const auto found=published_native_objects.find({kind,id});
+      if (found==published_native_objects.end() || !valid_published_object(kind,found->second.get())) return {};
+      return found->second;
+    };
+    host.take_published_native_object=[](int kind,const std::string& id) -> std::shared_ptr<void> {
+      if (!on_plugin_thread || kind!=REAWEB_NATIVE_OWNED_FONT) return {};
+      const auto found=published_native_objects.find({kind,id});
+      if (found==published_native_objects.end() || found->second.use_count()!=1) return {};
+      auto owned=std::move(found->second);
+      published_native_objects.erase(found);
+      return owned;
+    };
     host.create_popup=[]() -> void* { return CreatePopupMenu(); };
     host.destroy_popup=[](void* menu) { DestroyMenu(static_cast<HMENU>(menu)); };
     host.popup_item_count=[](void* menu) { return GetMenuItemCount(static_cast<HMENU>(menu)); };
@@ -614,6 +739,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     add_registration("API_ReaWeb_CreateTimer", reinterpret_cast<void*>(ReaWeb_CreateTimer));
     add_registration("API_ReaWeb_CancelTimer", reinterpret_cast<void*>(ReaWeb_CancelTimer));
     add_registration("API_ReaWeb_DeclareSinkTrackHint", reinterpret_cast<void*>(reaweb::declare_sink_track_hint));
+    add_registration("API_ReaWeb_PublishNativeObject", reinterpret_cast<void*>(publish_native_object));
     add_registration("API_ReaWeb_DeclareSourceItemContext", reinterpret_cast<void*>(reaweb::declare_source_item_context));
     reaweb::init_managed_midi_endpoints(reinterpret_cast<bool(*)(int,char*,int)>(rec->GetFunc("GetMIDIOutputNameNoAlias")));
     add_registration("API_ReaWeb_SetManagedMidiEndpoint", reinterpret_cast<void*>(reaweb::set_managed_midi_endpoint));

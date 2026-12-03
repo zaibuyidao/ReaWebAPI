@@ -24,7 +24,7 @@ bool Runtime::handle_project_save_action(int command) {
 }
 
 void Runtime::NativeBridge::release_midi_for_save(Runtime& runtime, void* project, const std::function<void()>& check) {
-  if (runtime.undo_owner_) throw Error("UNDO_BUSY", "Finish the managed Undo gesture before saving");
+  if (runtime.undo_owner_ || has_undo()) throw Error("UNDO_BUSY", "Finish the managed Undo gesture before saving");
   for (auto& entry : runtime.sessions_) {
     check();
     if (auto& owner = entry.second->native.handles) owner->release_midi_for_save(project);
@@ -132,8 +132,7 @@ bool Runtime::NativeBridge::grant(Runtime& runtime, const std::string& path, int
   for (auto& item : runtime.sessions_) {
     auto& session = *item.second;
     if (session.entry == entry && (session.native.limit & removed)) {
-      if (owns_undo_ && runtime.undo_owner_ == session.id) runtime.finish_undo();
-      clear_handles(session);
+      clear_handles(runtime,session);
     }
   }
   return true;
@@ -153,7 +152,8 @@ std::string Runtime::NativeBridge::script_prefix(const Session& session) const {
   return "const reawebNativeKey = " + Json(session.native.key).dump() + "; ";
 }
 
-void Runtime::NativeBridge::clear_handles(Session& session) {
+void Runtime::NativeBridge::clear_handles(Runtime& runtime, Session& session) {
+  finish_undo(runtime,session.id);
   if (auto& handles = session.native.handles; handles && !handles->midi_attachments.empty()) {
     handles->finish_edits();
     for (auto& entry : handles->midi_attachments) {
@@ -166,11 +166,41 @@ void Runtime::NativeBridge::clear_handles(Session& session) {
 }
 
 void Runtime::NativeBridge::project_changed(Runtime& runtime) {
-  for (auto& item : runtime.sessions_) clear_handles(*item.second);
+  for (auto& item : runtime.sessions_) clear_handles(runtime,*item.second);
+}
+
+bool Runtime::NativeBridge::protects_project(int session,void* project) const {
+  const auto found=undo_levels_.find(project);
+  return found!=undo_levels_.end() && found->second.owner!=session;
+}
+
+void Runtime::NativeBridge::finish_undo_project(Runtime& runtime,void* project) {
+  const auto found=undo_levels_.find(project);
+  if (found==undo_levels_.end()) return;
+  const auto depth=found->second.depth;
+  undo_levels_.erase(found);
+  for (unsigned i=0;i<depth;++i) runtime.end_undo_level(project,"Native API",-1);
+  if (runtime.host_.update_arrange) runtime.host_.update_arrange();
+}
+
+void Runtime::NativeBridge::finish_undo(Runtime& runtime,int owner) {
+  for (;;) {
+    const auto found=std::find_if(undo_levels_.begin(),undo_levels_.end(),
+      [owner](const auto& item){ return item.second.owner==owner; });
+    if (found==undo_levels_.end()) break;
+    finish_undo_project(runtime,found->first);
+  }
 }
 
 void Runtime::NativeBridge::tick(Runtime& runtime) {
-  if (!runtime.undo_owner_) retry_midi_cleanup();
+  const auto now=Clock::now();
+  for (;;) {
+    const auto expired=std::find_if(undo_levels_.begin(),undo_levels_.end(),
+      [now](const auto& item){ return now>=item.second.deadline; });
+    if (expired==undo_levels_.end()) break;
+    finish_undo_project(runtime,expired->first);
+  }
+  if (!runtime.undo_owner_ && !has_undo()) retry_midi_cleanup();
   tick_native_registrations(runtime.host_);
   tick_native_source_auditions();
 }
@@ -193,7 +223,7 @@ Json Runtime::NativeBridge::dispatch(Runtime& runtime, Session& session, const W
     value = request(runtime, session, work, metrics);
   } catch (...) {
     if (session.native.handles) session.native.handles->finish_edits();
-    if (owns_undo_ && runtime.undo_owner_ == session.id) runtime.finish_undo();
+    finish_undo(runtime,session.id);
     throw;
   }
   metrics["mainMs"] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -214,10 +244,10 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     if (args.size() == 2 && args[0] == "has") return false;
     throw Error("PERMISSION_DENIED", "Native access is disabled for this window");
   }
-  const auto epoch = runtime.project_epoch_;
+  auto epoch = runtime.project_epoch_;
   if (work.project != epoch || data.value("project", epoch) != epoch)
     throw Error("PROJECT_CHANGED", "The current project changed");
-  if (runtime.undo_owner_ && (!owns_undo_ || runtime.undo_owner_ != session.id))
+  if (runtime.undo_owner_)
     throw Error("UNDO_BUSY", "A managed Undo gesture is active");
   if (args.size() < 2 || !args[0].is_string() || !args[1].is_string())
     throw Error("INVALID_ARGUMENT", "Expected a Native Bridge operation and name or source");
@@ -239,12 +269,22 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
   };
 
   NativeTask task{host, *handles, expected_project, permissions, cancelled};
+  task.check_undo_scope=[&](const std::string& name,void* project) {
+    if (undo_levels_.empty()) return;
+    if (name=="EnumProjects") return;
+    if (protects_project(session.id,project)) throw Error("UNDO_BUSY","Another document owns this project's Undo block");
+    const bool project_scoped = name.compare(0,5,"Undo_")==0 || name=="GetTrack" || name=="CountTracks" ||
+      name=="GetMediaTrackInfo_Value" || name=="SetMediaTrackInfo_Value" || name=="GetSetMediaTrackInfo_String";
+    if (!project_scoped && std::any_of(undo_levels_.begin(),undo_levels_.end(),
+          [&](const auto& item){ return item.second.owner!=session.id; }))
+      throw Error("UNDO_BUSY","A Native Undo block in another document requires a project-scoped operation");
+  };
   task.submit_file_job=[&runtime](std::function<void()> job){return runtime.tasks().submit_file(std::move(job));};
   task.defer_midi_cleanup = [&](auto attachment) { midi_cleanup_.push_back(std::move(attachment)); };
   task.prepare_midi_save = [&] { release_midi_for_save(runtime,task.project,[&] { task.check(); }); };
   task.select_project = [&](void* target, const std::function<void()>& select) {
     if (!target || target != expected_project) {
-      if (runtime.undo_owner_) throw Error("UNDO_BUSY", "Finish the managed Undo gesture before switching projects");
+      if (runtime.undo_owner_ || has_undo()) throw Error("UNDO_BUSY", "Finish the managed Undo gesture before switching projects");
       handles->finish_edits();
       task.check();
     }
@@ -255,6 +295,20 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     const bool switched = current != expected_project || generation != expected_generation;
     expected_project = current;
     expected_generation = generation;
+    if (switched && target) {
+      runtime.observe(Clock::now());
+      epoch=runtime.project_epoch_;
+      handles->registrations.clear();
+      handles->resources.clear();
+      handles->objects.clear();
+      handles->tokens.clear();
+      handles->midi_attachments.clear();
+      handles->encoder_configs.clear();
+      state.handles=handles;
+      task.project=current;
+      ++task.project_selections;
+      return false;
+    }
     return switched;
   };
   task.own_window = [&]() -> void* { return session.jsfx ? nullptr : session.window->native_handle(); };
@@ -262,14 +316,28 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     runtime.set_docked(session.id, docked, add, show);
   };
   task.undo_block = [&](bool begin, const std::string& label, int flags) {
+    const bool active_form=task.api=="Undo_BeginBlock" || task.api=="Undo_EndBlock";
     if (begin) {
-      runtime.transaction_call(session.id, "ReaWeb_BeginUndo", Json::array({label}));
-      owns_undo_ = true;
+      if (!host.begin_undo || !host.end_undo) throw Error("UNDO_UNAVAILABLE","Undo groups are unavailable");
+      const auto [level,created]=undo_levels_.try_emplace(task.project,UndoScope{session.id,0,Clock::now()+std::chrono::seconds(30)});
+      if (level->second.owner!=session.id) throw Error("UNDO_BUSY","Another document owns this project's Undo block");
+      if (level->second.depth>=INT32_MAX) throw Error("HANDLE_LIMIT","Native Undo nesting exceeds the SDK counter range");
+      try { runtime.begin_undo_level(task.project,active_form); }
+      catch (...) { if (created) undo_levels_.erase(level); throw; }
+      ++level->second.depth;
     } else {
-      if (!owns_undo_ || runtime.undo_owner_ != session.id)
-        throw Error("STALE_UNDO", "This document owns no SDK undo block");
-      runtime.undo_label_ = label;
-      runtime.finish_undo(flags);
+      const auto level=undo_levels_.find(task.project);
+      if (level==undo_levels_.end()) {
+        const bool owns_other=std::any_of(undo_levels_.begin(),undo_levels_.end(),
+          [&](const auto& item){ return item.second.owner==session.id; });
+        if (!owns_other) throw Error("STALE_UNDO","This document owns no SDK undo block");
+        throw Error("UNDO_SCOPE","Undo blocks must end in the project where they began");
+      }
+      if (level->second.owner!=session.id) throw Error("UNDO_BUSY","Another document owns this project's Undo block");
+      const bool finished=!--level->second.depth;
+      if (finished) undo_levels_.erase(level);
+      runtime.end_undo_level(task.project,label,flags,active_form);
+      if (finished && runtime.host_.update_arrange) runtime.host_.update_arrange();
     }
   };
   task.notify_interaction = [&] {

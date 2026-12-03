@@ -12,14 +12,20 @@ constexpr int native_midi_messages = 8192;
 constexpr int native_shared_state = 16384;
 constexpr int native_buffer_capacity = 65536;
 constexpr int native_bulk_buffer_capacity = 1024*1024;
+constexpr size_t native_document_buffer_budget = 16*1024*1024;
 constexpr int native_bitmap_extent = 1024;
 
 struct NativeTask;
+void check_document_buffer_budget(const NativeTask&, const std::vector<char>* replacement, size_t bytes);
 struct NativeRegistration {
   std::string type, name;
   void* address = nullptr;
   std::shared_ptr<std::vector<char>> buffer;
+  std::shared_ptr<void> native_export;
+  uint64_t needbig_order=0;
+  bool needbig_native_storage=false;
   std::function<void*()> drawing_surface;
+  std::function<void*()> bitmap_storage;
   std::function<Json()> read;
   std::function<Json(const Json&)> update_preview;
   std::function<Json(const Json&)> retime_preview;
@@ -44,19 +50,26 @@ struct NativeHandles {
   NativeHandles(const NativeHandles&) = delete;
   NativeHandles& operator=(const NativeHandles&) = delete;
   void (*ui_refresh)(int) = nullptr;
-  int ui_refresh_depth = 0;
+  int64_t ui_refresh_depth = 0;
+  inline static size_t ui_refresh_documents = 0;
   void finish_edits() {
     deferred_sorts.clear();
-    if (ui_refresh_depth) { ui_refresh(-ui_refresh_depth); ui_refresh_depth=0; }
+    borrowed_peak_builds.clear();
+    if (ui_refresh_depth) {
+      ui_refresh_depth=0;
+      if (!--ui_refresh_documents) ui_refresh(-1);
+    }
   }
   ~NativeHandles() { finish_edits(); }
-  struct Object { void* address; std::string type, identity; std::string parent; int revision = 0; unsigned depth = 0; int fx_index = 0; std::string fx_guid; std::string project_token; int channels=0, prepared_frames=-1, requested_frames=0; double* prepared=nullptr; double resample_ratio=1; bool resample_feed_input=false, resample_managed=false; };
+  struct Object { void* address; std::string type, identity; std::string parent; int revision = 0; unsigned depth = 0; int fx_index = 0; std::string fx_guid; std::string project_token; int channels=0, prepared_frames=-1, requested_frames=0; double* prepared=nullptr; double resample_ratio=1; bool resample_feed_input=false, resample_managed=false; std::function<bool()> window_alive; uint64_t bitmap_reserved_pixels=0; bool system_bitmap=false; };
   std::vector<std::vector<char>> encoder_configs;
   fs::path app_root;
   std::string state_namespace;
   std::map<std::string, std::shared_ptr<void>> resources;
   std::map<std::string, std::shared_ptr<void>> deferred_sorts;
+  std::map<std::string, std::shared_ptr<void>> borrowed_peak_builds;
   std::map<std::string, std::shared_ptr<NativeRegistration>> registrations;
+  uint64_t needbig_sequence=0;
   std::map<std::string, std::shared_ptr<NativeMidiAttachment>> midi_attachments;
   void release_midi_for_save(void* project);
   std::map<std::string, Object> objects;
@@ -75,6 +88,7 @@ struct NativeTask {
   std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
   std::function<void()> notify_interaction;
   std::function<void(bool, const std::string&, int)> undo_block;
+  std::function<void(const std::string&, void*)> check_undo_scope;
   std::function<void(bool,const std::function<void(void*)>&,bool)> dock_window;
   std::function<void*()> own_window;
   std::function<bool(void*,const std::function<void()>&)> select_project;
@@ -82,6 +96,7 @@ struct NativeTask {
   std::function<void()> prepare_midi_save;
   std::function<bool(std::function<void()>)> submit_file_job;
   bool project_switched = false;
+  unsigned project_selections = 0;
   using SortComparator = std::function<int(const unsigned char*, const unsigned char*, size_t)>;
   const SortComparator* sort_comparator = nullptr;
   template<class F> decltype(auto) interact(F&& operation) {
@@ -98,7 +113,7 @@ struct NativeTask {
     return operation();
   }
   void check() const;
-  void validate_encoder_config(const std::vector<char>& data) const;
+  bool validate_encoder_config(const std::vector<char>& data, bool published = false, bool extension_query = false) const;
   Json describe(const std::string& name, bool run = false);
   Json call(const std::string& name, const Json& args, bool run);
   Json handle(void* address, const std::string& type);
@@ -110,7 +125,15 @@ Json save_project_media(NativeTask&,const fs::path&,const Json&,void*);
 const std::vector<const char*>& native_script_names();
 bool is_native_script_name(const std::string& name);
 Json native_registration(NativeTask&, const Json&, const Json&, void*);
+void* published_native_object(NativeTask&,const Json&,int,const char*);
+std::shared_ptr<void> retain_published_native_object(NativeTask&,const Json&,int,const char*);
+#ifdef _WIN32
+Json native_theme_font(const void*);
+#endif
+void set_native_font_dependency(NativeTask&,const Json&,std::shared_ptr<void>);
+std::string native_shared_identifier(NativeTask&,const Json&);
 void tick_native_registrations(Host& host);
+void shutdown_native_post_commands(int (*registration)(const char*,void*));
 void tick_native_source_auditions();
 void init_managed_midi_endpoints(bool (*output_name)(int,char*,int));
 int set_managed_midi_endpoint(const char* id,std::uint32_t generation,int output,int channel,const char* name) noexcept;

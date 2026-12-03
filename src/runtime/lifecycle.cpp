@@ -39,7 +39,7 @@ void Runtime::navigate(Session& session) {
   session.diagnostic_pending = 0; session.diagnostic_unresponsive = false;
   session.diagnostic_enabled = session.diagnostic_config_pending = false;
   session.diagnostic_page = Json::object(); session.diagnostic_next = {};
-  native_bridge_.clear_handles(session);
+  native_bridge_.clear_handles(*this,session);
   session.document.clear();
   session.browser_report = Json::object(); session.isolation_error.clear();
   session.isolation_failure_stage.clear();

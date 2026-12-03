@@ -1,5 +1,6 @@
 #include "runtime/native_api.hpp"
 #include "runtime/external_settings.hpp"
+#include "public/reaweb_native_objects.h"
 #ifndef _WIN32
 #define SWELL_PROVIDED_BY_APP
 #endif
@@ -7,6 +8,7 @@
 #include <reaper_plugin.h>
 #define REAPERAPI_FUNCNAME(x) sdk_##x
 #include <reaper_plugin_functions.h>
+#include <lice/lice.h>
 #include <wingui/virtwnd-skin.h>
 #include <algorithm>
 #include <array>
@@ -45,8 +47,11 @@ std::string local_name(const Json& value) {
 }
 struct AudioSlot {
   audio_hook_register_t hook{};
-  bool used=false;
+  std::shared_ptr<void> published;
+  bool used=false, pending_remove=false;
   std::atomic<unsigned> blocks{0}, frames{0}, rate{0};
+  audio_hook_register_t* registration() { return published ? static_cast<audio_hook_register_t*>(published.get()) : &hook; }
+  void release() { used=false; pending_remove=false; published.reset(); }
 };
 static_assert(std::atomic<unsigned>::is_always_lock_free);
 std::array<AudioSlot,32> audio_slots;
@@ -124,14 +129,14 @@ struct OscQueue {
   }
 };
 bool osc_packet(const unsigned char* data,size_t length,unsigned depth=0) {
-  if (length<8 || length%4 || depth>16) return false;
+  if (length<4 || length%4 || depth>16) return false;
   size_t pos=0;
   auto word=[&]() {
     auto p=data+pos;
     pos+=4;
     return (uint32_t(p[0])<<24) | (uint32_t(p[1])<<16) | (uint32_t(p[2])<<8) | p[3];
   };
-  if (!std::memcmp(data,"#bundle",8)) {
+  if (length>=8 && !std::memcmp(data,"#bundle",8)) {
     if (length<16) return false;
     pos=16;
     while (pos<length) {
@@ -144,13 +149,15 @@ bool osc_packet(const unsigned char* data,size_t length,unsigned depth=0) {
   auto field=[&](std::string_view& out) {
     size_t start=pos;
     while (pos<length && data[pos]) ++pos;
+    if (pos==length) return false;
     out=std::string_view(reinterpret_cast<const char*>(data+start),pos-start);
-    do { if (pos==length || data[pos++]!=0) return false; } while (pos%4);
+    pos=(pos+4)&~size_t(3);
     return true;
   };
   std::string_view address,types;
-  if (!field(address) || address.empty() || address.front()!='/' ||
-      !field(types) || types.empty() || types.front()!=',') return false;
+  if (!field(address) || address.empty() || address.front()!='/') return false;
+  if (pos==length) return true;
+  if (!field(types) || types.empty() || types.front()!=',') return false;
   int arrays=0;
   for (char tag:types.substr(1)) {
     if (tag=='[') { ++arrays; continue; }
@@ -169,13 +176,19 @@ bool osc_packet(const unsigned char* data,size_t length,unsigned depth=0) {
     if (bytes>length-pos) return false;
     pos+=bytes;
   }
-  return pos==length && arrays==0;
+  return arrays==0;
 }
 struct Screenset {
   std::string id;
   std::vector<unsigned char> state;
-  static LRESULT callback(int action,const char*,void* ctx,void* data,int size) {
-    auto& bytes=static_cast<Screenset*>(ctx)->state;
+  std::shared_ptr<void> published;
+  static LRESULT callback(int action,const char* id,void* ctx,void* data,int size) {
+    auto& screenset=*static_cast<Screenset*>(ctx);
+    if (screenset.published) {
+      const auto& native=*static_cast<const ReaWeb_NativeScreenset*>(screenset.published.get());
+      return native.callback(action,id,native.user,data,size);
+    }
+    auto& bytes=screenset.state;
     if (action==SCREENSET_ACTION_WANT_STATE_SIZE) return bytes.size();
     if (action==SCREENSET_ACTION_SAVE_STATE && data && size>=0) {
       const auto length=std::min(bytes.size(),static_cast<size_t>(size));
@@ -190,6 +203,25 @@ struct Screenset {
   }
 };
 std::set<std::string> active_screensets;
+std::set<std::pair<int,void*>> active_native_callbacks;
+std::set<int> active_native_accelerators;
+using PostCommands=std::map<void*,std::shared_ptr<void>>;
+std::array<PostCommands,2> active_post_commands;
+std::array<bool,2> post_command_dispatch_installed{};
+template<class Provider,class... Args>
+void dispatch_command_callbacks(const PostCommands& active,Args... args) {
+  std::array<std::shared_ptr<void>,16> providers;
+  size_t count=0;
+  for (const auto& entry:active) providers[count++]=entry.second;
+  for (size_t i=0;i<count;++i)
+    static_cast<const Provider*>(providers[i].get())->callback(args...);
+}
+void dispatch_post_commands(int command,int flag) {
+  dispatch_command_callbacks<ReaWeb_NativePostCommand>(active_post_commands[0],command,flag);
+}
+void dispatch_post_commands2(KbdSectionInfo* section,int command,int value,int hardware_value,int relative_mode,HWND window,ReaProject* project) {
+  dispatch_command_callbacks<ReaWeb_NativePostCommand2>(active_post_commands[1],section,command,value,hardware_value,relative_mode,window,project);
+}
 std::weak_ptr<NativeRegistration> action_prompt;
 double finite_range(const Json& v,double low,double high);
 double rex_preview_tempo(PCM_source& source) {
@@ -1345,6 +1377,10 @@ int finish_managed_midi_endpoint_topology(std::uint64_t ticket,int commit,ReaWeb
 
 void tick_native_registrations(Host& host) {
   expire_midi_topologies();
+  for (auto& slot:audio_slots) if (slot.pending_remove) {
+    const auto remove=reinterpret_cast<decltype(sdk_Audio_RegHardwareHook)>(host.native_function("Audio_RegHardwareHook"));
+    if (remove && remove(false,slot.registration())>0) slot.release();
+  }
   std::optional<void*> active;
   const auto project=[&] {
     if (!active) active=host.current_project ? host.current_project() : nullptr;
@@ -1362,6 +1398,15 @@ void tick_native_registrations(Host& host) {
     if (!release->armed) continue;
     if (!release->same_device() || !release->attached(project(),release->output)) release->release();
   }
+}
+
+void shutdown_native_post_commands(int (*registration)(const char*,void*)) {
+  if (post_command_dispatch_installed[0] && registration)
+    registration("-hookpostcommand",reinterpret_cast<void*>(dispatch_post_commands));
+  if (post_command_dispatch_installed[1] && registration)
+    registration("-hookpostcommand2",reinterpret_cast<void*>(dispatch_post_commands2));
+  post_command_dispatch_installed.fill(false);
+  for (auto& callbacks:active_post_commands) callbacks.clear();
 }
 
 Json reconnect_midi_group(NativeTask& task,const Json& args) {
@@ -1549,6 +1594,53 @@ Json manage_midi_note_release(NativeTask& task,const Json& args) {
   return Json{{"handle",token}};
 }
 
+std::shared_ptr<void> retain_published_native_object(NativeTask& task,const Json& argument,int kind,const char* field) {
+  if (!argument.is_object() || argument.size()!=1 || !argument.contains(field))
+    invalid("Expected a published native object identifier");
+  const int permission=kind==REAWEB_NATIVE_AUDIO_HOOK ? 512 :
+    (kind==REAWEB_NATIVE_CONTROL_SURFACE || kind==REAWEB_NATIVE_COMPARATOR ||
+     kind==REAWEB_NATIVE_OSC_RECEIVER || kind==REAWEB_NATIVE_POST_COMMAND || kind==REAWEB_NATIVE_POST_COMMAND2 ||
+     kind==REAWEB_NATIVE_TIMER || kind==REAWEB_NATIVE_ACTION_HOOK || kind==REAWEB_NATIVE_ACTION_HOOK2 ||
+     kind==REAWEB_NATIVE_API || kind==REAWEB_NATIVE_TOGGLE_ACTION || kind==REAWEB_NATIVE_ACCELERATOR) ? 256 :
+    kind==REAWEB_NATIVE_ENCODER_CONFIG ? native_host_files :
+    (kind==REAWEB_NATIVE_RESOURCE_MODULE || kind==REAWEB_NATIVE_DECODER_FACTORY) ? 64 : 16;
+  if (!(task.access & permission)) throw Error("PERMISSION_DENIED","Published native object requires host access");
+  const auto id=local_name(argument.at(field));
+  const auto& find=task.host.find_published_native_object;
+  auto object=find ? find(kind,id) : std::shared_ptr<void>{};
+  if (!object) throw Error("INVALID_HANDLE","The native object is no longer published");
+  return object;
+}
+
+void* published_native_object(NativeTask& task,const Json& argument,int kind,const char* field) {
+  return retain_published_native_object(task,argument,kind,field).get();
+}
+
+void check_document_buffer_budget(const NativeTask& task,const std::vector<char>* replacement,size_t bytes) {
+  size_t used=0;
+  for (const auto& entry:task.handles.registrations) {
+    const auto& buffer=entry.second->buffer;
+    if (buffer && buffer.get()!=replacement) used+=buffer->size();
+  }
+  if (used>native_document_buffer_budget || bytes>native_document_buffer_budget-used)
+    throw Error("HANDLE_LIMIT","Document buffer budget exceeded");
+}
+
+std::string native_shared_identifier(NativeTask& task,const Json& value) {
+  if (!value.is_object()) {
+    if (task.handles.state_namespace.empty()) throw Error("PERMISSION_DENIED","Missing entry namespace");
+    return task.handles.state_namespace+"_"+local_name(value);
+  }
+  if (value.size()!=2 || !value.contains("id") || !value.contains("scope") ||
+      value.at("scope")!="host" || !value.at("id").is_string())
+    invalid("Expected an entry-local string or {id, scope: 'host'}");
+  if (!(task.access & native_shared_state))
+    throw Error("PERMISSION_DENIED","Host identifiers require shared state access");
+  auto id=value.at("id").get<std::string>();
+  if (id.empty() || id.size()>=262144 || id.find(char(0))!=id.npos) invalid("Invalid SDK host identifier");
+  return id;
+}
+
 Json native_registration(NativeTask& task,const Json& args,const Json& meta,void* address) {
   if (task.api=="GetPeaksBitmap" || task.api=="kbd_formatKeyName") return native_peak_adapter(task,args,meta,address);
   if (task.api=="DuplicateCustomizableMenu" || task.api=="get_midi_config_var") return native_menu_adapter(task,args,meta,address);
@@ -1602,49 +1694,289 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
   }
   if (api.compare(0,12,"GetIconTheme")==0) {
     const bool structure=api=="GetIconThemeStruct";
-    if (structure && !args[0].is_null()) invalid("Expected null output placeholder");
     const bool dpi_query=api=="GetIconThemePointerForDPI";
-    const int dpi=dpi_query ? number(args[1],64,1024) : 256;
+    const bool buttons=structure && args[0]=="buttons";
+    const bool scaled_skins=dpi_query && args[0].is_object() && args[0].size()==2 &&
+      args[0].contains("name") && args[0].at("name").is_null() && args[0].value("mode",Json())=="skins";
+    const bool skins=(structure && args[0]=="skins") || scaled_skins;
+    const bool select_button=args[0].is_object() && args[0].contains("button");
+    const bool preview_skin=args[0].is_object() && args[0].value("mode",Json())=="skinPreview";
+    const bool copy_layer=args[0].is_object() && args[0].value("mode",Json())=="skinBitmap";
+    const auto layer=copy_layer ? args[0].value("layer",Json()) : Json();
+    if (copy_layer && layer!="image" && layer!="overlay") invalid("Expected image or overlay");
+    const bool copy_bitmap=args[0].is_object() && args[0].value("mode",Json())=="bitmap";
+    const bool standalone_bitmap=structure && copy_bitmap && !select_button && args[0].size()==2 && args[0].contains("name");
+    const bool read_background=args[0].is_object() && (structure ? args[0].contains("background") :
+      args[0].value("mode",Json())=="background");
+    if (read_background && (select_button || (structure ? args[0].size()!=1 :
+        args[0].size()!=2 || !args[0].contains("name")))) invalid("Expected a single named theme background");
+    const bool read_skin=preview_skin || (args[0].is_object() && args[0].value("mode",Json())=="skin");
+    if (structure && !args[0].is_null() && !buttons && !skins && !read_background && !standalone_bitmap &&
+        !(select_button && (read_skin || copy_layer || copy_bitmap)))
+      invalid("Expected null, 'buttons', 'skins' or a button skin query");
+    const int dpi=dpi_query ? number(args[1],0,8192) : 256;
+    if (args[0].is_object() && !select_button && !scaled_skins && !read_background &&
+        ((!copy_bitmap && !read_skin && !copy_layer) || args[0].size()!=(copy_layer ? 3u : 2u) || !args[0].contains("name")))
+      invalid("Expected a named icon with a supported bitmap or skin mode");
+    struct Group { const char* name; size_t first,count; };
+    static constexpr Group groups[]={
+      {"toolbar_lock",7,2},{"toolbar_envitemlock",9,2},{"toolbar_grid",11,2},{"toolbar_snap",13,2},{"toolbar_ripple",15,3},
+      {"toolbar_group",18,2},{"toolbar_xfade",20,2},{"toolbar_metro",22,2},{"transport_rec",24,2},
+      {"transport_play",26,2},{"transport_pause",28,2},{"transport_repeat",30,2},{"track_envmode",32,5},
+      {"transport_play_sync",40,2},{"transport_rec_loop",42,2},{"transport_rec_item",44,2},
+      {"track_phase",48,2},{"track_monostereo",50,2},{"track_fx",52,3},
+      {"track_fxcfg_tcp",55,3},{"track_fxcfg_mcp",58,3},{"track_monitor",61,3},{"track_recarm",64,4},
+      {"track_mute",68,2},{"track_solo",70,2},{"track_folder",72,3},{"track_foldercomp",75,3},
+      {"track_recmode",78,3},{"item_fx",81,2},{"item_lock",83,2},{"item_notes",85,2},
+      {"mcp_phase",88,2},{"mcp_monostereo",90,2},{"mcp_fx",92,3},{"mcp_monitor",95,3},
+      {"mcp_recarm",98,4},{"mcp_recmode",102,3},{"mcp_mute",105,2},{"mcp_solo",107,2},
+    };
+    // Cockos IconTheme's append-only prefix (reaper-oss/sws, reaper/icontheme.h).
+    static constexpr std::pair<const char*,size_t> fields[]={
+      {"toolbar_save",0},{"toolbar_open",1},{"toolbar_revert",2},{"toolbar_new",3},
+      {"toolbar_projectsettings",4},{"toolbar_undo",5},{"toolbar_redo",6},
+      {"transport_rew",37},{"transport_fwd",38},{"transport_stop",39},
+      {"mixer_menubutton",46},{"track_io",47},{"mcp_io",87},
+    };
+    size_t button_index=0;
+    const char* singleton=nullptr;
+    if (select_button) {
+      if (args[0].size()!=(copy_layer ? 4u : (copy_bitmap || read_skin) ? 3u : 2u) || !args[0].contains("state"))
+        invalid("Expected {button, state} with an optional bitmap or skin mode");
+      const auto key=local_name(args[0].at("button"));
+      const auto found=std::find_if(std::begin(groups),std::end(groups),[&](const Group& group){return key==group.name;});
+      if (found!=std::end(groups)) {
+        button_index=found->first+number(args[0].at("state"),0,static_cast<int>(found->count)-1);
+      } else {
+        const auto field=std::find_if(std::begin(fields),std::end(fields),[&](const auto& entry){return key==entry.first;});
+        if (field==std::end(fields)) invalid("Unknown icon button");
+        number(args[0].at("state"),0,0);
+        singleton=field->first;
+        button_index=field->second;
+      }
+    }
     auto get=reinterpret_cast<decltype(sdk_GetIconThemeStruct)>(task.host.native_function("GetIconThemeStruct"));
+    auto named=reinterpret_cast<decltype(sdk_GetIconThemePointer)>(task.host.native_function("GetIconThemePointer"));
     int size=0;
     auto base=static_cast<unsigned char*>(get(&size));
     auto by_dpi=dpi_query ? reinterpret_cast<decltype(sdk_GetIconThemePointerForDPI)>(address) : nullptr;
     if (by_dpi) base=static_cast<unsigned char*>(by_dpi(nullptr,dpi));
     void* entry=nullptr;
     std::string name;
-    if (!structure && !(dpi_query && args[0].is_null())) {
-      name=local_name(args[0]);
-      entry=by_dpi ? by_dpi(name.c_str(),dpi) : reinterpret_cast<decltype(sdk_GetIconThemePointer)>(address)(name.c_str());
-      if (!entry) return nullptr;
+    if (standalone_bitmap || (!structure && !select_button && !scaled_skins && !read_background && !(dpi_query && args[0].is_null()))) {
+      const auto& query=copy_bitmap || read_skin || copy_layer ? args[0].at("name") : args[0];
+      if (!query.is_string()) invalid("Expected an SDK icon name");
+      name=query.get<std::string>();
+      if (name.size()>=262144 || name.find(char(0))!=name.npos) invalid("Invalid SDK icon name");
+      entry=by_dpi ? by_dpi(name.c_str(),dpi) : named(name.c_str());
+      if (!entry) return structure ? Json{{"returnValue",nullptr},{"out",{{"szOut",size}}}} : Json(nullptr);
     }
     Json result;
     if (base) {
-      // Cockos IconTheme's append-only prefix (reaper-oss/sws, reaper/icontheme.h).
-      static const char* fields[]={"toolbar_save","toolbar_open","toolbar_revert","toolbar_new","toolbar_projectsettings","toolbar_undo","toolbar_redo"};
       auto width=reinterpret_cast<decltype(sdk_LICE__GetWidth)>(task.host.native_function("LICE__GetWidth"));
       auto height=reinterpret_cast<decltype(sdk_LICE__GetHeight)>(task.host.native_function("LICE__GetHeight"));
       auto pixel=reinterpret_cast<decltype(sdk_LICE_GetPixel)>(task.host.native_function("LICE_GetPixel"));
-      result=entry ? Json{{"name",name},{"present",true}} : Json::object();
-      for (size_t i=0;i<std::size(fields) && (i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)<=static_cast<size_t>(std::max(0,size));++i) {
-        auto field=base+i*sizeof(WDL_VirtualIconButton_SkinConfig);
+      const auto scale_named=[&](const char* key) { return by_dpi ? by_dpi(key,dpi) : (named ? named(key) : nullptr); };
+      const auto icon_at=[&](size_t position) {
         WDL_VirtualIconButton_SkinConfig icon{};
-        std::memcpy(&icon,field,sizeof(icon));
-        if (entry && entry!=field && entry!=icon.image) continue;
-        Json data=nullptr;
-        if (icon.image) {
-          int w=width(icon.image), h=height(icon.image);
-          data={{"width",w},{"height",h}};
-          if (entry && w>0 && h>0 && w<=65536 && h<=65536) {
+        std::memcpy(&icon,base+position*sizeof(icon),sizeof(icon));
+        return icon;
+      };
+      const auto matches=[&](size_t position,const void* reported,const WDL_VirtualIconButton_SkinConfig& icon) {
+        return reported && (reported==base+position*sizeof(icon) || reported==icon.image);
+      };
+      using Skin=WDL_VirtualIconButton_SkinConfig;
+      const bool button_layout=size>=static_cast<int>(48*sizeof(Skin)) && (buttons || skins || entry || select_button) &&
+        matches(39,scale_named("transport_stop"),icon_at(39)) && matches(47,scale_named("track_io"),icon_at(47));
+      const bool extended_buttons=button_layout && size>=static_cast<int>(88*sizeof(Skin)) &&
+        matches(87,scale_named("mcp_io"),icon_at(87));
+      const bool mixer_buttons=extended_buttons && size>=static_cast<int>(109*sizeof(Skin)) &&
+        matches(88,scale_named("mcp_phase_norm"),icon_at(88)) &&
+        matches(108,scale_named("mcp_solo_on"),icon_at(108));
+      const auto button_available=[&](size_t index) {
+        return index<48 ? button_layout : index<88 ? extended_buttons : mixer_buttons;
+      };
+      const auto dimensions=[&](LICE_IBitmap* image) {
+        return image ? Json{{"width",width(image)},{"height",height(image)}} : Json(nullptr);
+      };
+      const auto skin=[&](const Skin& icon) {
+        const auto describe=[&](LICE_IBitmap* image) {
+          auto data=dimensions(image);
+          if (preview_skin && image) {
+            const int w=data.at("width"), h=data.at("height");
+            if (w<1 || h<1 || w>65536 || h>65536)
+              throw Error("NATIVE_DATA_LIMIT","Theme image dimensions exceed the preview limit");
+            const int pw=std::min(32,w), ph=std::min(32,h);
+            auto samples=Json::array();
+            for (int y=0;y<ph;++y) for (int x=0;x<pw;++x) samples.push_back(pixel(image,x*w/pw,y*h/ph));
+            data["preview"]={{"width",pw},{"height",ph},{"pixels",std::move(samples)}};
+          }
+          return data;
+        };
+        return Json{{"image",describe(icon.image)},{"overlay",describe(icon.olimage)},
+          {"single",icon.image_issingle},{"flags",static_cast<unsigned char>(icon.image_ltrb_used.flags)},
+          {"mainInsets",std::vector<short>(std::begin(icon.image_ltrb_main),std::end(icon.image_ltrb_main))},
+          {"overlayInsets",std::vector<short>(std::begin(icon.image_ltrb_ol),std::end(icon.image_ltrb_ol))}};
+      };
+      if (buttons || skins) {
+        if (!button_layout) throw Error("NATIVE_UNAVAILABLE","Host did not confirm the icon button layout");
+        result=Json::object();
+        for (const auto& group:groups) {
+          if (!button_available(group.first)) continue;
+          auto states=Json::array();
+          for (size_t i=group.first;i<group.first+group.count;++i) {
+            const auto icon=icon_at(i);
+            states.push_back(skins ? skin(icon) : dimensions(icon.image));
+          }
+          result[group.name]=std::move(states);
+        }
+        if (scaled_skins) return result;
+        return Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}};
+      }
+      result=entry ? Json{{"name",name},{"present",true}} : Json::object();
+      const auto bitmap_snapshot=[&](LICE_IBitmap* source) {
+        auto data=dimensions(source);
+        if (!source && copy_bitmap) throw Error("NATIVE_UNAVAILABLE","The requested icon has no bitmap");
+        if (source) {
+          const int w=data.at("width"), h=data.at("height");
+          if (copy_bitmap || copy_layer || read_background) {
+            if (w<1 || h<1 || uint64_t(w)*h>1024*1024)
+              throw Error("NATIVE_DATA_LIMIT","Icon bitmap copy exceeds the pixel limit");
+            const auto image=task.call("LICE_CreateBitmap",Json::array({0,w,h}),false);
+            if (image.is_null()) throw Error("NATIVE_RESOURCE","Could not allocate an icon bitmap");
+            try {
+              auto dest=static_cast<LICE_IBitmap*>(task.resolve(image,"LICE_IBitmap*"));
+              auto blit=reinterpret_cast<decltype(sdk_LICE_Blit)>(task.host.native_function("LICE_Blit"));
+              if (!blit) throw Error("NATIVE_UNAVAILABLE","Host bitmap copy is unavailable");
+              blit(dest,source,0,0,0,0,w,h,1,0);
+              task.check();
+              data["handle"]=image.at("handle");
+            } catch (...) {
+              const auto& token=image.at("handle").get_ref<const std::string&>();
+              task.handles.resources.erase(token);
+              task.handles.objects.erase(token);
+              throw;
+            }
+            return data;
+          }
+          if ((entry || select_button) && w>0 && h>0 && w<=65536 && h<=65536) {
             int pw=std::min(32,w),ph=std::min(32,h);
             auto samples=Json::array();
-            for (int y=0;y<ph;++y) for(int x=0;x<pw;++x) samples.push_back(pixel(icon.image,x*w/pw,y*h/ph));
+            for (int y=0;y<ph;++y) for(int x=0;x<pw;++x) samples.push_back(pixel(source,x*w/pw,y*h/ph));
             data["preview"]={{"width",pw},{"height",ph},{"pixels",std::move(samples)}};
           }
         }
-        if (entry) {result["bitmap"]=std::move(data);break;}
-        result[fields[i]]=std::move(data);
+        return data;
+      };
+      constexpr size_t icon_begin=110*sizeof(Skin);
+      constexpr size_t item_backgrounds=icon_begin+2*sizeof(LICE_IBitmap*)+16*sizeof(WDL_VirtualWnd_BGCfg)+6*sizeof(Skin);
+      constexpr size_t scrollbar=item_backgrounds+15*sizeof(WDL_VirtualWnd_BGCfg);
+      constexpr size_t slider_end=scrollbar+4*sizeof(LICE_IBitmap*)+6*sizeof(WDL_VirtualSlider_SkinConfig);
+      constexpr size_t colormap=(slider_end+4+3*sizeof(int)+alignof(LICE_IBitmap*)-1)&~(alignof(LICE_IBitmap*)-1);
+      constexpr size_t panels=colormap+2*sizeof(LICE_IBitmap*)+52*sizeof(Skin);
+      constexpr size_t inline_controls=panels+30*sizeof(WDL_VirtualWnd_BGCfg)+4*sizeof(LICE_IBitmap*);
+      if (entry && !read_skin && !copy_layer) {
+        const std::pair<const char*,size_t> standalone[]={{"classic_fader_bitmap_h",icon_begin},
+          {"classic_fader_bitmap_v",icon_begin+sizeof(LICE_IBitmap*)},{"scrollbar",scrollbar},
+          {"midi_note_colormap",colormap},{"midi_inline_close",inline_controls},
+          {"midi_inline_scroll",inline_controls+9*sizeof(LICE_IBitmap*)}};
+        for (const auto& [key,offset]:standalone) {
+          if (name!=key || offset+sizeof(LICE_IBitmap*)>static_cast<size_t>(std::max(size,0))) continue;
+          LICE_IBitmap* image=nullptr;
+          std::memcpy(&image,base+offset,sizeof(image));
+          if (entry!=base+offset && entry!=image) continue;
+          result["bitmap"]=bitmap_snapshot(image);
+          return structure ? Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}} : result;
+        }
+      }
+      const auto snapshot=[&](const Skin& icon) {return bitmap_snapshot(layer=="overlay" ? icon.olimage : icon.image);};
+      if (read_background) {
+        const auto key=local_name(args[0].at(structure ? "background" : "name"));
+        static constexpr const char* backgrounds[]={"transport_bg","tcp_bg","tcp_bgsel","mcp_bg","mcp_bgsel",
+          "mcp_mainbg","mcp_mainbgsel","tcp_mainbg","tcp_mainbgsel","tcp_folderbg","tcp_folderbgsel",
+          "mcp_folderbg","mcp_folderbgsel","envcp_bg","envcp_bgsel","envcp_namebg"};
+        static constexpr const char* later_backgrounds[]={"toolbar_bg","tcp_namebg","mcp_namebg","tcp_mainnamebg",
+          "mcp_mainnamebg","item_bg","item_bgsel","item_loop","folder_start","folder_indent","folder_end",
+          "piano_white_key","piano_white_key_sel","piano_black_key","piano_black_key_sel"};
+        static constexpr const char* panel_backgrounds[]={"tcp_fxparm_bg","mcp_fxparm_bg",
+          "tcp_fxparm_norm","tcp_fxparm_byp","tcp_fxparm_off","tcp_fxparm_empty",
+          "tcp_fxparm_arrows_lr","tcp_fxparm_arrows_ud","mcp_fxparm_norm","mcp_fxparm_byp","mcp_fxparm_off",
+          "mcp_fxparm_empty","mcp_fxparm_arrows","mcp_sendlist_bg","mcp_fxlist_bg","mcp_master_fxlist_bg",
+          "mcp_fxlist_norm","mcp_fxlist_byp","mcp_fxlist_off","mcp_fxlist_empty",
+          "mcp_master_fxlist_norm","mcp_master_fxlist_byp","mcp_master_fxlist_off","mcp_master_fxlist_empty",
+          "mcp_sendlist_norm","mcp_sendlist_mute","mcp_sendlist_empty","mcp_sendlist_arrows",
+          "mcp_fxlist_arrows","mcp_master_fxlist_arrows"};
+        static constexpr const char* inline_backgrounds[]={"midi_inline_scrollbar","midi_inline_scrollthumb"};
+        static constexpr const char* transport_backgrounds[]={"transport_bpm_bg","transport_group_bg"};
+        constexpr size_t transport_offset=inline_controls+12*sizeof(LICE_IBitmap*)+19*sizeof(WDL_VirtualWnd_BGCfg)+35*sizeof(Skin);
+        const auto offset=[&](const auto& names,size_t base_offset) -> std::optional<size_t> {
+          const auto it=std::find(std::begin(names),std::end(names),key);
+          if (it==std::end(names)) return std::nullopt;
+          return base_offset+(it-std::begin(names))*sizeof(WDL_VirtualWnd_BGCfg);
+        };
+        auto position=offset(backgrounds,icon_begin+2*sizeof(LICE_IBitmap*));
+        if (!position) position=offset(later_backgrounds,item_backgrounds);
+        if (!position) position=offset(panel_backgrounds,panels);
+        if (!position) position=offset(inline_backgrounds,inline_controls+10*sizeof(LICE_IBitmap*));
+        if (!position) position=offset(transport_backgrounds,transport_offset);
+        if (!position) invalid("Unknown theme background");
+        const auto reported=scale_named(key.c_str());
+        if (!reported) return structure ? Json{{"returnValue",nullptr},{"out",{{"szOut",size}}}} : Json(nullptr);
+        if (*position+sizeof(WDL_VirtualWnd_BGCfg)>static_cast<size_t>(std::max(size,0)) || reported!=base+*position)
+          throw Error("NATIVE_UNAVAILABLE","Host did not confirm the theme background layout");
+        WDL_VirtualWnd_BGCfg background{};
+        std::memcpy(&background,reported,sizeof(background));
+        Json response={{"name",key},{"bitmap",bitmap_snapshot(background.bgimage)},
+          {"margins",{background.bgimage_lt[0],background.bgimage_lt[1],background.bgimage_rb[0],background.bgimage_rb[1]}},
+          {"outside",{background.bgimage_lt_out[0],background.bgimage_lt_out[1],background.bgimage_rb_out[0],background.bgimage_rb_out[1]}},
+          {"alphaFlags",static_cast<uint32_t>(background.bgimage_noalphaflags)}};
+        return structure ? Json{{"returnValue",std::move(response)},{"out",{{"szOut",size}}}} : response;
+      }
+      if (select_button) {
+        const bool verified=singleton ? (button_index+1)*sizeof(Skin)<=static_cast<size_t>(std::max(size,0)) &&
+          matches(button_index,scale_named(singleton),icon_at(button_index)) : button_available(button_index);
+        if (!verified)
+          throw Error("NATIVE_UNAVAILABLE","Host did not confirm the icon button layout");
+        const auto icon=icon_at(button_index);
+        if (copy_layer) {
+          auto response=Json{{"name",args[0].at("button")},{"state",args[0].at("state")},{"bitmap",snapshot(icon)}};
+          if (structure) return Json{{"returnValue",std::move(response)},{"out",{{"szOut",size}}}};
+          return response;
+        }
+        if (read_skin) {
+          auto result=Json{{"name",args[0].at("button")},{"state",args[0].at("state")},{"skin",skin(icon)}};
+          if (structure) return Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}};
+          return result;
+        }
+        auto response=icon.image ? Json{{"name",args[0].at("button")},{"state",args[0].at("state")},
+                                       {"present",true},{"bitmap",snapshot(icon)}} : Json(nullptr);
+        if (structure) return Json{{"returnValue",std::move(response)},{"out",{{"szOut",size}}}};
+        return response;
+      }
+      for (const auto& [field_name,position]:fields) {
+        if ((position+1)*sizeof(Skin)>static_cast<size_t>(std::max(0,size))) break;
+        const auto icon=icon_at(position);
+        if (entry && !matches(position,entry,icon)) continue;
+        if (!entry && position>6 && !matches(position,scale_named(field_name),icon)) continue;
+        if (entry) {
+          if ((read_skin || copy_layer) && !button_layout) break;
+          result[read_skin ? "skin" : "bitmap"]=read_skin ? skin(icon) : snapshot(icon);
+          return structure ? Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}} : result;
+        }
+        result[field_name]=snapshot(icon);
+      }
+      if (entry && button_layout) for (const auto& group:groups) {
+        if (!button_available(group.first)) continue;
+        for (size_t i=group.first;i<group.first+group.count;++i) {
+          const auto icon=icon_at(i);
+          if (matches(i,entry,icon)) {
+            result[read_skin ? "skin" : "bitmap"]=read_skin ? skin(icon) : snapshot(icon);
+            return structure ? Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}} : result;
+          }
+        }
       }
     }
+    if (copy_bitmap || copy_layer || read_skin) throw Error("NATIVE_UNAVAILABLE","The named icon has no verified bitmap layout");
     return structure ? Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}} : result;
   }
   if (api=="PCM_Sink_ShowConfig") {
@@ -1676,14 +2008,205 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     std::weak_ptr<void> owner=found->second;
     reg->drawing_surface=[bmp,dc,get,owner]() -> void* {
       if (owner.expired() || get(bmp)!=dc) throw Error("INVALID_HANDLE","Bitmap or drawing context changed");
+      if (bmp->getWidth()<0 || bmp->getHeight()<0 || bmp->Extended(LICE_EXT_GET_SCALING,nullptr)>0)
+        throw Error("INVALID_HANDLE","Drawing context requires unscaled and nonnegative dimensions");
       return bmp;
     };
     return publish(reg);
   }
   if (api=="GetColorThemeStruct") {
-    if (!args[0].is_null()) invalid("Expected null output placeholder");
+    const bool fonts=args[0]=="fonts";
+    const bool fields=args[0]=="fields";
+    const bool indexed=args[0].is_object() && args[0].size()==1 && args[0].contains("indices");
+    if (!args[0].is_null() && !fonts && !fields && !indexed) invalid("Expected null, 'fonts', 'fields' or {indices}");
+#ifndef _WIN32
+    if (fonts || fields || indexed) throw Error("API_UNAVAILABLE","Native theme structure fields require Windows");
+#endif
     int size=0;
     auto theme=reinterpret_cast<decltype(sdk_GetColorThemeStruct)>(address)(&size);
+#ifdef _WIN32
+    if (fields || indexed) {
+      if (!theme) return Json{{"returnValue",nullptr},{"out",{{"szOut",size}}}};
+      auto legacy=reinterpret_cast<decltype(sdk_GetColorTheme)>(task.host.native_function("GetColorTheme"));
+      constexpr int first=4*sizeof(LOGFONTA);
+      constexpr int after_transport_font=198+sizeof(LOGFONTA)/sizeof(int);
+      constexpr int list_colors=after_transport_font+24;
+      std::array<int,list_colors+7> values{};
+      if (size<first+8*static_cast<int>(sizeof(int)) || !legacy ||
+          legacy(-1,0)!=reinterpret_cast<INT_PTR>(theme) ||
+          legacy(-2,0)!=reinterpret_cast<INT_PTR>(static_cast<const char*>(theme)+sizeof(LOGFONTA)))
+        throw Error("NATIVE_UNAVAILABLE","Host did not confirm the Windows color theme layout");
+      const auto available=std::min(static_cast<size_t>(size-first),sizeof(values));
+      std::memcpy(values.data(),static_cast<const char*>(theme)+first,available);
+      if (values[0]!=legacy(0,0) || values[1]!=legacy(1,0) || values[4]!=legacy(4,0))
+        throw Error("NATIVE_UNAVAILABLE","Host color theme fields do not match the SDK indices");
+      if (indexed) {
+        const auto& indices=args[0].at("indices");
+        if (!indices.is_array() || indices.size()>std::size(values))
+          invalid("Expected a bounded array of SDK color indices");
+        auto result=Json::array();
+        for (const auto& item:indices) {
+          const int index=number(item,0,INT32_MAX);
+          if (static_cast<size_t>(index)>=available/sizeof(int) || (index>=198 && index<after_transport_font)) {
+            result.push_back(nullptr);
+            continue;
+          }
+          const int value=values[index];
+          const int fallback=value==INT32_MIN ? INT32_MAX : INT32_MIN;
+          result.push_back(legacy(index,fallback)==value ? Json(value) : Json(nullptr));
+        }
+        return Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}};
+      }
+      static constexpr const char* keys[]={"timeline_fontcolor","mediaitem_fontcolor","itembgcolor",
+        "DEPRRECATED_itembgselcolor","timeline_bgcolor","timeline_selbgcolor","itemfadescolor","itemfadedgecolor"};
+      Json result=Json::object();
+      for (size_t i=0;i<std::size(keys);++i) result[keys[i]]=values[i];
+      const int checked[]={24,25,28,29,35,36,37};
+      if (available>=38*sizeof(int) &&
+          std::all_of(std::begin(checked),std::end(checked),[&](int index){ return values[index]==legacy(index,0); })) {
+        result["envelopecolors"]=std::vector<int>(values.begin()+8,values.begin()+24);
+        result["trackbgs"]={values[24],values[25]};
+        result["peaks"]={values[28],values[29]};
+        result["cursor"]=values[35];
+        result["grid_lines"]={values[36],values[37]};
+      }
+      bool midi=available>=81*sizeof(int);
+      for (int index=66;midi && index<=80;++index) midi=values[index]==legacy(index,0);
+      if (midi) {
+        result["midi_ruler"]={values[66],values[67]};
+        result["midi_grid"]={values[68],values[69],values[70]};
+        result["midi_trackbg"]={values[71],values[72]};
+        result["midi_endpt"]=values[73];
+        result["midi_notebg"]=values[74];
+        result["midi_notefg"]=values[75];
+        result["midi_itemctls"]=values[76];
+        result["midi_editcursor"]=values[77];
+        result["midi_pkey"]={values[78],values[79],values[80]};
+      }
+      static constexpr std::pair<int,const char*> indexed[]={
+        {38,"marker"},{40,"region"},{61,"grid_startofbeat"},{81,"midi_pkeytext"},
+        {100,"timeline_selbgcolor2"},{103,"midi_offscreennote"},{104,"midi_offscreennotesel"},
+      };
+      for (const auto& [index,key]:indexed) {
+        if (available>=size_t(index+1)*sizeof(int) && values[index]==legacy(index,0))
+          result[key]=values[index];
+      }
+      if (available>=66*sizeof(int) && values[38]==legacy(38,0) &&
+          values[40]==legacy(40,0) && values[61]==legacy(61,0)) {
+        result["main_bg"]=values[44];
+        result["main_text"]=values[45];
+        result["main_3d"]={values[46],values[47]};
+        result["main_editbk"]=values[48];
+        result["timesigmarker"]=values[49];
+        result["vu"]={values[51],values[52],values[53],values[54]};
+        result["mixerbg_color"]=values[63];
+        result["tracklistbg_color"]=values[64];
+      }
+      constexpr int group_start=108, group_end=140, fallback=INT32_MIN;
+      bool groups=available>=group_end*sizeof(int);
+      for (int i=group_start;groups && i<group_end;++i)
+        groups=values[i]!=fallback && values[i]==legacy(i,fallback);
+      if (groups) result["group_colors"]=std::vector<int>(values.begin()+group_start,values.begin()+group_end);
+      constexpr int color_start=82, color_end=108;
+      bool panel=available>=color_end*sizeof(int);
+      for (int i=color_start;panel && i<color_end;++i)
+        panel=values[i]!=fallback && values[i]==legacy(i,fallback);
+      if (panel) {
+        result["docker"]={values[82],values[83],values[84],values[85],values[86]};
+        result["mcp_fx"]={values[87],values[88],values[89]};
+        result["mcp_sends"]={values[90],values[91],values[92]};
+        result["trackpanel_text"]={values[101],values[102]};
+        result["env_item"]={values[105],values[106],values[107]};
+      }
+      const auto confirmed=[&](int start,int end) {
+        if (available<static_cast<size_t>(end)*sizeof(int)) return false;
+        for (int i=start;i<end;++i)
+          if (values[i]==fallback || values[i]!=legacy(i,fallback)) return false;
+        return true;
+      };
+      static constexpr std::pair<int,const char*> early_fields[]={
+        {32,"offlinetext"},{33,"seltrack"},{34,"seltrack2"},{39,"item_grouphl"},
+        {32,"offlinetext"},{33,"seltrack"},{34,"seltrack2"},{39,"item_grouphl"},
+        {43,"DEPRECATED_peaksedgecolor"},{50,"vu_dointerlace"},{55,"vu_intcol"},{58,"button_bg"},{62,"fader_armed_butnotrec"},
+        {65,"main_textshadow"},{93,"env_mute_track"},{94,"env_mute_sends"},{97,"itembgcolor2"},
+        {98,"DEPRECATED_itembgselcolor2"},{99,"DEPRECATED_peaksedgecolor2"},
+      };
+      for (const auto& [index,key]:early_fields)
+        if (confirmed(index,index+1)) result[key]=values[index];
+      static constexpr std::pair<int,const char*> early_pairs[]={
+        {26,"DEPRECATED_trackbgsel"},{30,"DEPRECATED_peaksel"},{41,"itembgsel"},
+        {56,"DEPRECATED_fader_tint"},{59,"fader_armed_bg"},{95,"peakssel2"},
+      };
+      for (const auto& [index,key]:early_pairs)
+        if (confirmed(index,index+2)) result[key]={values[index],values[index+1]};
+      if (confirmed(140,142)) result["marquee"]={values[140],values[141]};
+      if (confirmed(142,144)) result["midi_notemute"]={values[142],values[143]};
+      if (confirmed(144,147)) {
+        result["timesel_drawmode"]=values[144];
+        result["marquee_drawmode"]=values[145];
+        result["itembg_drawmode"]=values[146];
+      }
+      if (confirmed(147,153)) {
+        result["ruler_lane_bgcolor"]={values[147],values[148],values[149]};
+        result["ruler_lane_textcolor"]={values[150],values[151],values[152]};
+      }
+      static constexpr std::pair<int,const char*> more_fields[]={
+        {153,"mediaitem_fontcolor_sel"},{162,"vu_midi"},{163,"fadezone_drawmode"},{164,"fadezone_color"},
+        {165,"cursor_altblink"},{166,"playcursor_drawmode"},{167,"playcursor_color"},
+        {168,"itemfadedgecolor_drawmode"},{169,"guideline_color"},{170,"guideline_drawmode"},
+        {171,"fadearea_drawmode"},{172,"fadearea_color"},{173,"midi_noteon_flash"},{174,"toolbar_button_text"},
+        {175,"toolbararmed_color"},{176,"toolbararmed_drawmode"},{181,"mcp_sends_midihw"},
+        {182,"tcp_locked_drawmode"},{183,"tcp_locked_color"},{184,"selitem_tag"},{185,"activetake_tag"},
+        {186,"midifont_col_dark"},{187,"midifont_col_light"},{188,"midioct"},{189,"midioct_inline"},
+        {190,"midi_selbgcol"},{191,"midi_selbgmode"},{192,"arrange_bg"},{193,"mcp_fxparm_normal"},
+        {194,"mcp_fxparm_bypassed"},{195,"mcp_fxparm_offlined"},{196,"env_item_pitch"},{197,"main_resize_color"},
+      };
+      for (const auto& [index,key]:more_fields)
+        if (confirmed(index,index+1)) result[key]=values[index];
+      static constexpr std::pair<int,const char*> tail_fields[]={
+        {65,"main_textshadow"},{93,"env_mute_track"},{94,"env_mute_sends"},
+        {181,"mcp_sends_midihw"},{182,"tcp_locked_drawmode"},{183,"tcp_locked_color"},
+        {184,"selitem_tag"},{185,"activetake_tag"},{186,"midifont_col_dark"},{187,"midifont_col_light"},
+        {188,"midioct"},{189,"midioct_inline"},{190,"midi_selbgcol"},{191,"midi_selbgmode"},
+        {192,"arrange_bg"},{193,"mcp_fxparm_normal"},{194,"mcp_fxparm_bypassed"},{195,"mcp_fxparm_offlined"},
+        {196,"env_item_pitch"},{197,"main_resize_color"},
+      };
+      for (const auto& [index,key]:tail_fields)
+        if (confirmed(index,index+1)) result[key]=values[index];
+      static constexpr std::pair<int,const char*> more_pairs[]={
+        {154,"mediaitem_fontcolor_floating"},{156,"peaksedge"},{158,"peaksedge_sel"},
+        {160,"midi_inline_trackbg"},{177,"track_divline"},{179,"envlane_divline"},
+      };
+      for (const auto& [index,key]:more_pairs)
+        if (confirmed(index,index+2)) result[key]={values[index],values[index+1]};
+      if (confirmed(after_transport_font,after_transport_font+16)) {
+        const auto* colors=values.data()+after_transport_font;
+        result["transport_status_font_color"]=colors[0];
+        result["transport_status_bg_color"]=colors[1];
+        result["transport_editbk"]=colors[2];
+        result["main_bg2"]=colors[3];
+        result["main_text2"]=colors[4];
+        result["toolbar_button_text_on"]=colors[5];
+        result["toolbar_frame"]=colors[6];
+        result["vu_ind"]={colors[7],colors[8],colors[9],colors[10]};
+        result["io_text"]=colors[11];
+        result["io_3d"]={colors[12],colors[13]};
+        result["marqueezoom_fill"]=colors[14];
+        result["marqueezoom_outline"]=colors[15];
+      }
+      if (confirmed(after_transport_font+16,after_transport_font+17))
+        result["marqueezoom_drawmode"]=values[after_transport_font+16];
+      if (confirmed(list_colors,list_colors+7)) {
+        const auto* colors=values.data()+list_colors;
+        result["genlist_bg"]=colors[0];
+        result["genlist_fg"]=colors[1];
+        result["genlist_gridlines"]=colors[2];
+        result["genlist_sel"]={colors[3],colors[4]};
+        result["genlist_selinactive"]={colors[5],colors[6]};
+      }
+      return Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}};
+    }
+#endif
     Json colors;
     if (theme) {
       colors=Json::object();
@@ -1696,19 +2219,70 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         if (*key && (type&255)==0) colors[key]=color(key,0);
       }
     }
+    if (fonts && theme) {
+      const auto timeline=task.call("GetColorTheme",Json::array({-1,0}),false);
+      const auto item=task.call("GetColorTheme",Json::array({-2,0}),false);
+      Json fields={{"timeline",timeline},{"item",item}};
+#ifdef _WIN32
+      const auto legacy=reinterpret_cast<decltype(sdk_GetColorTheme)>(task.host.native_function("GetColorTheme"));
+      const auto base=static_cast<const char*>(theme);
+      if (legacy && size>=static_cast<int>(4*sizeof(LOGFONTA)) &&
+          legacy(-1,0)==reinterpret_cast<INT_PTR>(base) &&
+          legacy(-2,0)==reinterpret_cast<INT_PTR>(base+sizeof(LOGFONTA))) {
+        fields["label"]=native_theme_font(base+2*sizeof(LOGFONTA));
+        fields["label2"]=native_theme_font(base+3*sizeof(LOGFONTA));
+        constexpr size_t transport_offset=4*sizeof(LOGFONTA)+198*sizeof(int);
+        constexpr int transport_color=198+sizeof(LOGFONTA)/sizeof(int);
+        if (size>=static_cast<int>(transport_offset+sizeof(LOGFONTA)+2*sizeof(int))) {
+          int colors[2]{};
+          std::memcpy(colors,base+transport_offset+sizeof(LOGFONTA),sizeof(colors));
+          if (colors[0]==legacy(transport_color,INT32_MIN) && colors[1]==legacy(transport_color+1,INT32_MIN) &&
+              colors[0]!=INT32_MIN && colors[1]!=INT32_MIN)
+            fields["transport"]=native_theme_font(base+transport_offset);
+        }
+      }
+#endif
+      colors={{"colors",std::move(colors)},{"fonts",std::move(fields)}};
+    }
     return Json{{"returnValue",std::move(colors)},{"out",{{"szOut",size}}}};
   }
   if (api.compare(0,11,"realloc_cmd")==0) {
-    if (api=="realloc_cmd_clear") { entries.erase(find(args[0],"buffer")); return nullptr; }
+    if (api=="realloc_cmd_clear") {
+      const auto registration=find(args[0],"buffer");
+      const auto cutoff=registration->second->needbig_order;
+      if (!cutoff) entries.erase(registration);
+      else for (auto it=entries.begin();it!=entries.end();) {
+        if (it->second->needbig_order>=cutoff) it=entries.erase(it);
+        else ++it;
+      }
+      return nullptr;
+    }
     auto add=reinterpret_cast<decltype(sdk_realloc_cmd_register_buf)>(task.host.native_function("realloc_cmd_register_buf"));
     auto clear=reinterpret_cast<decltype(sdk_realloc_cmd_clear)>(task.host.native_function("realloc_cmd_clear"));
-    const int capacity=number(args[1],1,native_bulk_buffer_capacity);
+    const int capacity=number(args[1],0,INT32_MAX);
     const bool creating=api=="realloc_cmd_register_buf";
     auto reg=creating ? create("buffer") : find(args[0],"buffer")->second;
     if (creating) {
-      const auto initial=bytes(args[0],std::min(capacity,native_buffer_capacity));
+      const Json* initial_value=&args[0];
+      if (args[0].is_object() && args[0].contains("scope")) {
+        if (args[0].size()!=2 || args[0].at("scope")!="sdk" || !args[0].contains("data"))
+          invalid("Expected {scope: 'sdk', data}");
+        initial_value=&args[0].at("data");
+        reg->needbig_order=++task.handles.needbig_sequence;
+      }
+      check_document_buffer_budget(task,nullptr,capacity);
       reg->buffer=std::make_shared<std::vector<char>>(capacity,0);
-      std::copy(initial.begin(),initial.end(),reg->buffer->begin());
+      const auto& input=*initial_value;
+      if (input.is_object() && input.size()==2 && input.contains("buffer") && input.contains("offset")) {
+        const auto original=find(input.at("buffer"),"buffer")->second->buffer;
+        const auto offset=static_cast<size_t>(number(input.at("offset"),0,INT32_MAX));
+        if (offset>original->size() || static_cast<size_t>(capacity)>original->size()-offset)
+          invalid("Initial buffer range exceeds its allocation");
+        std::copy_n(original->begin()+offset,capacity,reg->buffer->begin());
+      } else if (!input.is_null()) {
+        const auto initial=bytes(input,std::min(capacity,native_buffer_capacity));
+        std::copy(initial.begin(),initial.end(),reg->buffer->begin());
+      }
       reg->read=[buffer=reg->buffer]{
         if (buffer->size()>native_buffer_capacity) throw Error("NATIVE_BUFFER_SIZE","Read large document buffers by range");
         return Json(std::vector<unsigned char>(buffer->begin(),buffer->end()));
@@ -1716,44 +2290,64 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     }
     auto& saved=*reg->buffer;
     if (static_cast<int>(saved.size())!=capacity) invalid("Buffer capacity has changed");
-    int requested=creating ? capacity : number(args[2],1,native_bulk_buffer_capacity);
-    std::vector<char> copy(requested,0);
-    char* ptr=saved.data();
-    int allocated=capacity;
+    int requested=creating ? capacity : number(args[2],0,INT32_MAX);
+    check_document_buffer_budget(task,&saved,requested);
+    const auto external=saved.empty() ? nullptr : saved.data();
+    char* ptr=reg->needbig_native_storage ? nullptr : external;
+    int allocated=reg->needbig_native_storage ? 0 : capacity;
     const int token=add(&ptr,&allocated);
     if (token<0) throw Error("REGISTRATION_FAILED","Host refused buffer registration");
-    struct Scope { decltype(clear) release; int token; ~Scope(){ release(token); } };
-    {
-      Scope scope{clear,token};
-      if (!creating && requested>capacity) {
-        auto resize=reinterpret_cast<decltype(sdk_realloc_cmd_ptr)>(address);
-        if (!resize(&ptr,&allocated,requested) || !ptr || allocated<requested) return false;
+    struct Scope { decltype(clear) release; int token; ~Scope(){ if (token>=0) release(token); } };
+    Scope scope{clear,token};
+    if (creating) return publish(reg);
+    if (reg->needbig_order || requested>capacity) {
+      auto resize=reinterpret_cast<decltype(sdk_realloc_cmd_ptr)>(address);
+      if (reg->needbig_native_storage) {
+        if (!resize(&ptr,&allocated,capacity) || !ptr || allocated<capacity) return false;
+        std::copy(saved.begin(),saved.end(),ptr);
       }
-      std::copy_n(saved.begin(),std::min(capacity,requested),copy.begin());
+      if (!resize(&ptr,&allocated,requested)) return false;
+      if (allocated<0 || (allocated && !ptr) || (requested>capacity && allocated<requested)) return false;
     }
+    const int extent=reg->needbig_order ? allocated : requested;
+    check_document_buffer_budget(task,&saved,extent);
+    if (!reg->needbig_order && extent==capacity) return true;
+    std::vector<char> copy(extent,0);
+    if (!reg->needbig_order) std::copy_n(saved.begin(),std::min(capacity,extent),copy.begin());
+    else {
+      if (extent && (reg->needbig_native_storage || ptr==external))
+        std::copy_n(saved.begin(),std::min(capacity,extent),copy.begin());
+      reg->needbig_native_storage=extent && ptr!=external;
+    }
+    clear(scope.token);
+    scope.token=-1;
     saved.swap(copy);
-    return creating ? publish(reg) : Json(true);
+    return true;
   }
   if (api=="AddCustomizableMenu") {
     // REAPER keeps these string pointers and has no menu removal function.
     struct Menu { std::string title, section; };
     using MenuStrings = std::map<std::string,Menu>;
     static auto menus = new MenuStrings;
-    auto id=task.handles.state_namespace+"_"+local_name(args[0]);
+    static unsigned scoped_menus=0;
+    const bool scoped=!args[0].is_object();
+    const auto id=native_shared_identifier(task,args[0]);
     if ((!args[1].is_null() && !args[1].is_string()) || (!args[2].is_null() && !args[2].is_string()) || !args[3].is_boolean())
       invalid("Expected an optional menu title and action section name, and a boolean");
     auto title=args[1].is_null() ? std::string{} : args[1].get<std::string>();
     auto section=args[2].is_null() ? std::string{} : args[2].get<std::string>();
-    if (title.size()>256 || title.find(char(0))!=title.npos) invalid("Invalid menu title");
-    if ((!args[2].is_null() && section.empty()) || section.size()>256 || section.find(char(0))!=section.npos)
+    const auto text_limit=scoped ? 256u : 262143u;
+    if (title.size()>text_limit || title.find(char(0))!=title.npos) invalid("Invalid menu title");
+    if ((!args[2].is_null() && section.empty()) || section.size()>text_limit || section.find(char(0))!=section.npos)
       invalid("Invalid action section name");
     if (menus->count(id)) return false;
-    if (menus->size()>=64) throw Error("HANDLE_LIMIT","Host menu limit reached");
+    if (scoped && scoped_menus>=64) throw Error("HANDLE_LIMIT","Entry-local menu limit reached");
     auto entry=menus->emplace(id,Menu{std::move(title),std::move(section)}).first;
     auto add=reinterpret_cast<decltype(sdk_AddCustomizableMenu)>(address);
     const bool ok=add(entry->first.c_str(),args[1].is_null()?nullptr:entry->second.title.c_str(),
                       args[2].is_null()?nullptr:entry->second.section.c_str(),args[3].get<bool>());
     if (!ok) menus->erase(entry);
+    else if (scoped) ++scoped_menus;
     return ok;
   }
   if (api=="kbd_getCommandName") {
@@ -1769,20 +2363,71 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
   if (api=="LICE__SetFromHFont") {
     auto font=static_cast<LICE_IFont*>(task.resolve(args[0],"LICE_IFont*"));
     const auto& spec=args[1];
+    const auto flags=number(args[2],0,2047);
+    auto set=reinterpret_cast<decltype(sdk_LICE__SetFromHFont)>(address);
+    if (spec.is_object() && spec.contains("takeNativeFont")) {
+#ifdef _WIN32
+      if (spec.size()!=1 || !(flags&512)) invalid("An owned font requires the SDK ownership flag");
+      if (!(task.access&16)) throw Error("PERMISSION_DENIED","Taking a native font requires host UI access");
+      const auto id=local_name(spec.at("takeNativeFont"));
+      auto owned=task.host.take_published_native_object
+        ? task.host.take_published_native_object(REAWEB_NATIVE_OWNED_FONT,id) : std::shared_ptr<void>{};
+      if (!owned) throw Error("INVALID_HANDLE","The native font offer is unavailable");
+      set(font,static_cast<HFONT>(owned.get()),flags&~512);
+      set_native_font_dependency(task,args[0],std::move(owned));
+      return nullptr;
+#else
+      throw Error("API_UNAVAILABLE","Native font ownership transfer requires Windows");
+#endif
+    }
+    if (spec.is_object() && spec.contains("borrowNativeFont")) {
+#ifdef _WIN32
+      if (flags&512) invalid("The native owner keeps a borrowed font");
+      auto retained=retain_published_native_object(task,spec,REAWEB_NATIVE_FONT,"borrowNativeFont");
+      set(font,static_cast<HFONT>(retained.get()),flags);
+      set_native_font_dependency(task,args[0],std::move(retained));
+      return nullptr;
+#else
+      throw Error("API_UNAVAILABLE","Borrowed native fonts require Windows");
+#endif
+    }
+    if (spec.is_object() && spec.contains("nativeFont")) {
+#ifdef _WIN32
+      const auto original=static_cast<HFONT>(published_native_object(task,spec,REAWEB_NATIVE_FONT,"nativeFont"));
+      LOGFONTW info{};
+      if (GetObjectW(original,sizeof(info),&info)!=sizeof(info)) throw Error("INVALID_HANDLE","Native font has expired");
+      auto copy=CreateFontIndirectW(&info);
+      if (!copy) throw Error("FONT_UNAVAILABLE","Host could not copy the native font");
+      set(font,copy,flags | 512);
+      set_native_font_dependency(task,args[0],{});
+      return nullptr;
+#else
+      throw Error("API_UNAVAILABLE","Published native fonts require Windows");
+#endif
+    }
     if (!spec.is_object() || !spec.contains("family") || !spec["family"].is_string() || !spec.contains("height")) invalid("Expected font family and height");
     const auto family=spec["family"].get<std::string>();
     if (family.empty() || family.size()>31 || family.find(char(0))!=family.npos || (spec.contains("italic") && !spec["italic"].is_boolean())) invalid("Invalid font family or style");
-    const auto flags=number(args[2],0,2047);
     if ((flags & 8) || !task.host.native_font) invalid("Unsupported font options");
     auto platform=task.host.native_font(family,number(spec["height"],1,128),number(spec.value("weight",Json(400)),100,900),spec.value("italic",false));
     if (!platform) throw Error("FONT_UNAVAILABLE","Host could not create the requested font");
-    reinterpret_cast<decltype(sdk_LICE__SetFromHFont)>(address)(font,static_cast<HFONT>(platform),flags | 512);
+    set(font,static_cast<HFONT>(platform),flags | 512);
+    set_native_font_dependency(task,args[0],{});
     return nullptr;
   }
   if (api=="DockWindowAdd" || api=="DockWindowAddEx" || api=="DockWindowRemove") {
-    if (!task.dock_window || args[0]!="self") invalid("Expected the document's standalone window ('self')");
+    const bool own=args[0]=="self";
+    if (own && !task.dock_window) invalid("Expected the document's standalone window ('self')");
+    const auto operate=[&](bool add,const std::function<void(void*)>& apply,bool show) {
+      if (own) task.dock_window(add,apply,show);
+      else apply(published_native_object(task,args[0],REAWEB_NATIVE_DOCK_WINDOW,"nativeWindow"));
+    };
     if (api=="DockWindowRemove") {
-      task.interact([&]{ task.dock_window(false,{},false); });
+      task.interact([&]{
+        if (own) task.dock_window(false,{},false);
+        else reinterpret_cast<decltype(sdk_DockWindowRemove)>(address)(static_cast<HWND>(
+          published_native_object(task,args[0],REAWEB_NATIVE_DOCK_WINDOW,"nativeWindow")));
+      });
       return nullptr;
     }
     if (!args[1].is_string() || !args[3].is_boolean()) invalid("Expected Docker title and visibility");
@@ -1790,16 +2435,16 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     if (title.size()>256 || title.find(char(0))!=title.npos) invalid("Invalid Docker title");
     const bool show=args[3].get<bool>();
     if (api=="DockWindowAddEx") {
-      const auto ident=task.handles.state_namespace+"_"+local_name(args[2]);
+      const auto ident=native_shared_identifier(task,args[2]);
       auto dock=reinterpret_cast<decltype(sdk_DockWindowAddEx)>(address);
       task.interact([&]{
-        task.dock_window(true,[&](void* w){ dock(static_cast<HWND>(w),title.c_str(),ident.c_str(),show); },show);
+        operate(true,[&](void* w){ dock(static_cast<HWND>(w),title.c_str(),ident.c_str(),show); },show);
       });
     } else {
       const auto pos=number(args[2],-1,15);
       auto dock=reinterpret_cast<decltype(sdk_DockWindowAdd)>(address);
       task.interact([&]{
-        task.dock_window(true,[&](void* w){ dock(static_cast<HWND>(w),title.c_str(),pos,show); },show);
+        operate(true,[&](void* w){ dock(static_cast<HWND>(w),title.c_str(),pos,show); },show);
       });
     }
     return nullptr;
@@ -1807,7 +2452,16 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
   if (api.find("Preview")!=std::string::npos) {
     bool project_arg=api=="StartPreviewFade" || api.find("TrackPreview2")!=std::string::npos;
     auto project=static_cast<ReaProject*>(task.project);
-    if (project_arg && args[0]!=0 && task.resolve(args[0],"ReaProject*")!=project) invalid("Expected current project");
+    const bool implicit_preview_project=api=="PlayTrackPreview2Ex" && args[0].is_null();
+    if (project_arg && !implicit_preview_project && args[0]!=0) {
+      auto requested=static_cast<ReaProject*>(task.resolve(args[0],"ReaProject*"));
+      if (requested!=project) {
+        if (api!="PlayTrackPreview2" && api!="StopTrackPreview2") invalid("Expected current project");
+        if (!(task.access&native_host_files))
+          throw Error("PERMISSION_DENIED","Inactive project preview requires host file access");
+        project=requested;
+      }
+    }
     const auto& descriptor=args[project_arg?1:0];
     if (api.compare(0,4,"Play")==0) {
       auto reg=create("preview");
@@ -1817,43 +2471,54 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       const auto key=descriptor["source"].at("handle").get<std::string>();
       auto it=task.handles.resources.find(key);
       const bool midi_tempo=descriptor.contains("midiTempo"),slice_tempo=descriptor.contains("sliceTempo");
+      const bool borrowed=api=="PlayTrackPreview2Ex" && it==task.handles.resources.end();
+      const auto* source_type=midi_tempo || slice_tempo || borrowed ? src->GetType() : nullptr;
+      const bool midi_candidate=borrowed && !midi_tempo && !slice_tempo && source_type && !std::strcmp(source_type,"MIDI");
+      const auto* source_path=midi_candidate || slice_tempo ? src->GetFileName() : nullptr;
+      const bool local_midi=midi_candidate && (!source_path || !*source_path);
       const int track_flags=api=="PlayTrackPreview2Ex" ? number(args[2],0,3) : 0;
-      const double track_sync=api=="PlayTrackPreview2Ex" ? finite_range(args[3],-1,64) : 0;
-      if (midi_tempo || slice_tempo) {
-        const char* type=src->GetType();
-        if ((midi_tempo && slice_tempo) || api!="PlayTrackPreview2Ex" || !type || !descriptor.contains("track") ||
+      const double track_sync=api=="PlayTrackPreview2Ex" ?
+        finite_range(args[3],-std::numeric_limits<double>::max(),64) : 0;
+      if (midi_tempo || slice_tempo || local_midi) {
+        if ((midi_tempo && slice_tempo) || api!="PlayTrackPreview2Ex" || !source_type || !descriptor.contains("track") ||
             descriptor.value("outputChannel",Json(-1))!=-1)
-          invalid("Choose one fixed preview tempo and supply a track handle to PlayTrackPreview2Ex");
-        if (midi_tempo) {
+          invalid("Expected a track handle and at most one preview tempo");
+        if (midi_tempo || local_midi) {
           const auto entry=task.handles.objects.find(key);
           const auto parent=entry==task.handles.objects.end() ? task.handles.objects.end() : task.handles.objects.find(entry->second.parent);
-          if (std::strcmp(type,"MIDI") || parent==task.handles.objects.end() || parent->second.type!="MediaItem_Take*")
-            invalid("A fixed MIDI preview tempo requires a project MIDI take source");
+          if (std::strcmp(source_type,"MIDI") || parent==task.handles.objects.end() || parent->second.type!="MediaItem_Take*")
+            invalid("Expected a project MIDI take source");
           task.resolve(Json{{"handle",parent->first}},"MediaItem_Take*");
         } else {
-          const auto* path=src->GetFileName();
-          if (std::strcmp(type,"REX") || it==task.handles.resources.end() || !path || !*path)
+          if (std::strcmp(source_type,"REX") || it==task.handles.resources.end() || !source_path || !*source_path)
             invalid("A fixed slice preview tempo requires an owned file-backed REX source");
         }
-        double bpm=finite_range(descriptor.at(midi_tempo ? "midiTempo" : "sliceTempo"),1,2400);
         const auto destroy=reinterpret_cast<decltype(sdk_PCM_Source_Destroy)>(task.host.native_function("PCM_Source_Destroy"));
         if (!destroy) throw Error("NATIVE_UNAVAILABLE","Host PCM source destruction is unavailable");
         auto* duplicate=src->Duplicate();
         if (!duplicate || duplicate==src) throw Error("NATIVE_RESOURCE","Host did not create an independent preview source");
         p->source=std::shared_ptr<PCM_source>(duplicate,destroy);
         src=duplicate;
-        if (src->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr)<=0)
-          throw Error("NATIVE_UNAVAILABLE","The preview source did not accept a fixed tempo");
-        if (slice_tempo && !track_flags && track_sync==0) {
-          p->slice_tempo=rex_preview_tempo(*src);
-          if (std::abs(p->slice_tempo-bpm)<=1e-6)
-            p->resume_track=reinterpret_cast<decltype(sdk_PlayTrackPreview2Ex)>(address);
+        if (midi_tempo || slice_tempo) {
+          double bpm=finite_range(descriptor.at(midi_tempo ? "midiTempo" : "sliceTempo"),1,2400);
+          if (src->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr)<=0)
+            throw Error("NATIVE_UNAVAILABLE","The preview source did not accept a fixed tempo");
+          if (slice_tempo && !track_flags && track_sync==0) {
+            p->slice_tempo=rex_preview_tempo(*src);
+            if (std::abs(p->slice_tempo-bpm)<=1e-6)
+              p->resume_track=reinterpret_cast<decltype(sdk_PlayTrackPreview2Ex)>(address);
+          }
         }
       } else if (it!=task.handles.resources.end()) p->source=it->second;
       else {
-        const char* type=src->GetType();
-        const char* file=src->GetFileName();
-        const std::string_view format=type ? type : "";
+        const auto type=[](PCM_source* source) {
+          const auto value=source ? source->GetType() : nullptr;
+          return std::string_view(value ? value : "");
+        };
+        const bool section=api=="PlayTrackPreview2Ex" && type(src)=="SECTION";
+        auto file_source=section ? src->GetSource() : src;
+        const auto format=type(file_source);
+        const auto file=file_source ? file_source->GetFileName() : nullptr;
         if (!(task.access&native_host_files) || !file || !*file ||
             (format!="WAVE" && format!="AIFF" && format!="FLAC" && format!="MP3" && format!="OGG" && format!="VORBIS"))
           invalid("Preview requires an owned source or an authorized file-backed audio source with a supported decoder");
@@ -1862,6 +2527,9 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         auto* duplicate=src->Duplicate();
         if (!duplicate || duplicate==src) throw Error("NATIVE_RESOURCE","Host did not create an independent preview source");
         p->source=std::shared_ptr<PCM_source>(duplicate,destroy);
+        if (section && (type(duplicate)!="SECTION" || !duplicate->GetSource() ||
+                        duplicate->GetSource()==file_source))
+          throw Error("NATIVE_RESOURCE","Host did not copy the section's audio source");
         src=duplicate;
       }
       p->project=project;
@@ -1873,7 +2541,10 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       p->sdk.m_out_chan=p->track?-1:0;
       if (p->track) {
         const int index=number(descriptor.value("outputChannel",Json(-1)),-1,INT32_MAX);
-        if (index<0) p->sdk.preview_track=task.resolve(descriptor.at("track"),"MediaTrack*");
+        if (index<0) {
+          if (project!=task.project) invalid("Use a track index for an inactive project preview");
+          p->sdk.preview_track=task.resolve(descriptor.at("track"),"MediaTrack*");
+        }
         else {
           const auto get=reinterpret_cast<decltype(sdk_GetTrack)>(task.host.native_function("GetTrack"));
           if (descriptor.contains("track") || !get || !get(project,index)) invalid("Expected an open project track index");
@@ -1914,16 +2585,19 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       if (api=="PlayPreview") status=reinterpret_cast<decltype(sdk_PlayPreview)>(address)(&p->sdk);
       else if (api=="PlayTrackPreview") status=reinterpret_cast<decltype(sdk_PlayTrackPreview)>(address)(&p->sdk);
       else if (api=="PlayTrackPreview2") status=reinterpret_cast<decltype(sdk_PlayTrackPreview2)>(address)(project,&p->sdk);
-      else if (api=="PlayPreviewEx") status=reinterpret_cast<decltype(sdk_PlayPreviewEx)>(address)(&p->sdk,number(args[1],0,3),finite_range(args[2],-1,64));
-      else status=reinterpret_cast<decltype(sdk_PlayTrackPreview2Ex)>(address)(project,&p->sdk,track_flags,track_sync);
+      else if (api=="PlayPreviewEx") status=reinterpret_cast<decltype(sdk_PlayPreviewEx)>(address)(&p->sdk,number(args[1],0,3),
+        finite_range(args[2],-std::numeric_limits<double>::max(),std::numeric_limits<double>::max()));
+      else status=reinterpret_cast<decltype(sdk_PlayTrackPreview2Ex)>(address)(implicit_preview_project ? nullptr : project, &p->sdk, track_flags, track_sync);
       if (status) *slot=p;
       return Json{{"returnValue",status},{"out",{{"preview",status ? publish(reg) : Json(nullptr)}}}};
     }
     auto it=find(descriptor,"preview");
     auto p=static_cast<Preview*>(it->second->address);
+    if (project_arg && p->project!=project) invalid("Preview belongs to another project");
     if (api=="StartPreviewFade" && p->parked) return 0;
     if (api=="StartPreviewFade")
-      return reinterpret_cast<decltype(sdk_StartPreviewFade)>(address)(project,&p->sdk,finite_range(args[2],0,60),number(args[3],1,2));
+      return reinterpret_cast<decltype(sdk_StartPreviewFade)>(address)(project,&p->sdk,
+        finite_range(args[2],0,std::numeric_limits<double>::max()),number(args[3],1,2));
     if (p->track!=(api!="StopPreview")) invalid("Wrong preview stop API");
     int result=api=="StopTrackPreview" && !p->parked ? reinterpret_cast<decltype(sdk_StopTrackPreview)>(address)(&p->sdk) : p->finish();
     if (result) {
@@ -1935,15 +2609,176 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
   }
   if (api=="plugin_register") {
     const auto registration=reinterpret_cast<decltype(sdk_plugin_register)>(address);
-    if (args[0]=="csurf_inst") {
-      if (args[1]!="stats") invalid("Expected the native control-surface statistics mode");
-      auto reg=create("control-surface");
-      auto surface=std::make_shared<ControlSurfaceStats>();
-      auto* instance=static_cast<IReaperControlSurface*>(surface.get());
-      reg->read=[surface]{return surface->read();};
-      reg->close=[surface,instance,registration,reg_ptr=reg.get()] {
-        if (reg_ptr->address) registration("-csurf_inst",instance);
+    if (args[0].is_string()) {
+      const auto& key=args[0].get_ref<const std::string&>();
+      if (key.compare(0,5,"-API_")==0) {
+        const auto entry=find(args[1],"native export");
+        const auto& symbol=entry->second->name;
+        if (key.substr(5)!=symbol) invalid("Native SDK symbol does not match the registration handle");
+        const auto get=reinterpret_cast<decltype(sdk_plugin_getapi)>(task.host.native_function("plugin_getapi"));
+        const int result=get && get(symbol.c_str())==entry->second->address ?
+          registration(key.c_str(),entry->second->address) : 0;
+        if (get && get(symbol.c_str())==entry->second->address)
+          throw Error("REGISTRATION_FAILED","The native export is still registered");
+        entry->second->close={};
+        entries.erase(entry);
+        return result;
+      }
+      if (key.compare(0,4,"API_")==0) {
+        if (!(task.access&512)) throw Error("PERMISSION_DENIED","Registering native exports requires host configuration access");
+        const auto symbol=key.substr(4);
+        if (symbol.empty() || symbol.size()>128 || symbol.find(char(0))!=symbol.npos)
+          invalid("Invalid native export name");
+        const auto get=reinterpret_cast<decltype(sdk_plugin_getapi)>(task.host.native_function("plugin_getapi"));
+        if (!get) throw Error("NATIVE_UNAVAILABLE","Native export lookup is unavailable");
+        if (get(symbol.c_str())) throw Error("REGISTRATION_BUSY","The native SDK symbol already exists");
+        auto provider=retain_published_native_object(task,args[1],REAWEB_NATIVE_API,"nativeApi");
+        const auto entry=static_cast<const ReaWeb_NativeApi*>(provider.get())->address;
+        auto reg=create("native export");
+        reg->name=symbol;
+        reg->address=entry;
+        reg->native_export=provider;
+        reg->close=[registration,get,entry,provider,symbol,remove="-"+key] {
+          if (get(symbol.c_str())==entry) registration(remove.c_str(),entry);
+        };
+        auto token=publish(reg);
+        registration(key.c_str(),entry);
+        if (get(symbol.c_str())==entry) return token;
+        entries.erase(token.at("handle").get_ref<const std::string&>());
+        return nullptr;
+      }
+    }
+    if (args[0]=="gaccel" || args[0]=="gaccel_global" || args[0]=="gaccel_globaltext") {
+      const auto provider=retain_published_native_object(task,args[1],REAWEB_NATIVE_ACCELERATOR,"nativeAccelerator");
+      auto binding=static_cast<gaccel_register_t*>(provider.get());
+      const int command=binding->accel.cmd;
+      if (active_native_accelerators.count(command))
+        throw Error("REGISTRATION_BUSY","Native accelerator already registered for this command");
+      auto reg=create("accelerator");
+      reg->close=[provider,registration,command,owner=reg.get()] {
+        if (owner->address) registration("-gaccel",owner->address);
+        active_native_accelerators.erase(command);
       };
+      const auto token=publish(reg);
+      try {
+        active_native_accelerators.insert(command);
+        if (registration(args[0].get_ref<const std::string&>().c_str(),binding)>0) {
+          reg->address=binding;
+          return token;
+        }
+      } catch (...) {
+        entries.erase(token.at("handle").get_ref<const std::string&>());
+        throw;
+      }
+      entries.erase(token.at("handle").get_ref<const std::string&>());
+      return nullptr;
+    }
+    if (args[0]=="-gaccel") {
+      const auto entry=find(args[1],"accelerator");
+      const auto status=registration("-gaccel",entry->second->address);
+      entry->second->address=nullptr;
+      entries.erase(entry);
+      return status;
+    }
+    struct NativeCallbackRegistration {
+      int kind;
+      const char* add;
+      const char* remove;
+      const char* field;
+      void* (*callback)(const void*);
+    };
+    static constexpr NativeCallbackRegistration callbacks[]={
+      {REAWEB_NATIVE_TIMER,"timer","-timer","nativeTimer",[](const void* object) {
+        return reinterpret_cast<void*>(static_cast<const ReaWeb_NativeTimer*>(object)->callback);
+      }},
+      {REAWEB_NATIVE_ACTION_HOOK,"hookcommand","-hookcommand","nativeActionHook",[](const void* object) {
+        return reinterpret_cast<void*>(static_cast<const ReaWeb_NativeActionHook*>(object)->callback);
+      }},
+      {REAWEB_NATIVE_ACTION_HOOK2,"hookcommand2","-hookcommand2","nativeActionHook2",[](const void* object) {
+        return reinterpret_cast<void*>(static_cast<const ReaWeb_NativeActionHook2*>(object)->callback);
+      }},
+      {REAWEB_NATIVE_TOGGLE_ACTION,"toggleaction","-toggleaction","nativeToggleAction",[](const void* object) {
+        return reinterpret_cast<void*>(static_cast<const ReaWeb_NativeToggleAction*>(object)->callback);
+      }},
+      {REAWEB_NATIVE_PROJECT_CONFIG,"projectconfig","-projectconfig","nativeProjectConfig",[](const void* object) {
+        return const_cast<void*>(object);
+      }},
+    };
+    for (const auto& [kind,add,remove,field,callback_of]:callbacks) {
+      const char* front=kind==REAWEB_NATIVE_ACTION_HOOK && args[0]=="<hookcommand" ? "<hookcommand" :
+        kind==REAWEB_NATIVE_ACTION_HOOK2 && args[0]=="<hookcommand2" ? "<hookcommand2" : nullptr;
+      if (!front && args[0]!=add) continue;
+      auto provider=retain_published_native_object(task,args[1],kind,field);
+      const auto callback=callback_of(provider.get());
+      const auto key=std::make_pair(kind,callback);
+      if (active_native_callbacks.count(key)) throw Error("REGISTRATION_BUSY","Native callback already registered");
+      auto reg=create(remove);
+      reg->close=[key,registration,provider,owner=reg.get(),remove] {
+        if (owner->address) registration(remove,key.second);
+        active_native_callbacks.erase(key);
+      };
+      auto token=publish(reg);
+      try {
+        active_native_callbacks.insert(key);
+        if (registration(front ? front : add,callback)>0) {
+          reg->address=callback;
+          return token;
+        }
+      } catch (...) {
+        entries.erase(token.at("handle").get_ref<const std::string&>());
+        throw;
+      }
+      entries.erase(token.at("handle").get_ref<const std::string&>());
+      return nullptr;
+    }
+    for (const auto& callback:callbacks) {
+      if (args[0]!=callback.remove) continue;
+      const auto entry=find(args[1],callback.remove);
+      const int status=registration(callback.remove,entry->second->address);
+      entry->second->address=nullptr;
+      entries.erase(entry);
+      return status;
+    }
+    if (args[0]=="hookpostcommand" || args[0]=="hookpostcommand2") {
+      const bool extended=args[0]=="hookpostcommand2";
+      auto reg=create(extended ? "post command2" : "post command");
+      auto provider=retain_published_native_object(task,args[1],extended ? REAWEB_NATIVE_POST_COMMAND2 : REAWEB_NATIVE_POST_COMMAND,
+                                                   extended ? "nativePostCommand2" : "nativePostCommand");
+      const auto callback=extended ? reinterpret_cast<void*>(static_cast<const ReaWeb_NativePostCommand2*>(provider.get())->callback)
+                                    : reinterpret_cast<void*>(static_cast<const ReaWeb_NativePostCommand*>(provider.get())->callback);
+      auto& active=active_post_commands[extended];
+      if (active.size()>=16) throw Error("HANDLE_LIMIT","Host post-command registration limit reached");
+      if (active.count(callback)) throw Error("REGISTRATION_BUSY","Post-command callback already registered");
+      if (!post_command_dispatch_installed[extended]) {
+        const auto dispatch=extended ? reinterpret_cast<void*>(dispatch_post_commands2) : reinterpret_cast<void*>(dispatch_post_commands);
+        if (registration(extended ? "hookpostcommand2" : "hookpostcommand",dispatch)<=0) return nullptr;
+        post_command_dispatch_installed[extended]=true;
+      }
+      reg->close=[callback,extended]{active_post_commands[extended].erase(callback);};
+      active.emplace(callback,std::move(provider));
+      return publish(reg);
+    }
+    if (args[0]=="-hookpostcommand" || args[0]=="-hookpostcommand2") {
+      const auto entry=find(args[1],args[0]=="-hookpostcommand2" ? "post command2" : "post command");
+      entries.erase(entry);
+      return 0;
+    }
+    if (args[0]=="csurf_inst") {
+      auto reg=create("control-surface");
+      std::shared_ptr<void> owner;
+      if (args[1]=="stats") {
+        auto surface=std::make_shared<ControlSurfaceStats>();
+        reg->read=[surface]{return surface->read();};
+        owner=std::static_pointer_cast<IReaperControlSurface>(surface);
+      } else owner=retain_published_native_object(task,args[1],REAWEB_NATIVE_CONTROL_SURFACE,"nativeSurface");
+      auto* instance=static_cast<IReaperControlSurface*>(owner.get());
+      const auto key=std::make_pair(int(REAWEB_NATIVE_CONTROL_SURFACE),static_cast<void*>(instance));
+      if (active_native_callbacks.count(key)) throw Error("REGISTRATION_BUSY","Native control surface already registered");
+      reg->close=[owner,instance,key,registration,reg_ptr=reg.get()] {
+        if (reg_ptr->address) registration("-csurf_inst",instance);
+        active_native_callbacks.erase(key);
+      };
+      active_native_callbacks.insert(key);
       auto token=publish(reg);
       if (registration("csurf_inst",instance)) {
         reg->address=instance;
@@ -1961,12 +2796,16 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     }
     const bool create_id=args[0]=="command_id";
     if (!create_id && args[0]!="command_id_lookup") invalid("Unsupported native registration type");
-    auto name=local_name(args[1]);
+    const bool literal=args[1].is_object();
+    auto name=literal ? native_shared_identifier(task,args[1]) : local_name(args[1]);
+    if (name.size()>128) invalid("SDK action name is too long");
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=name.npos) invalid("Expected an alphanumeric action name");
     if (create_id) {
       static std::set<std::string> reserved;
-      name=task.handles.state_namespace+name;
-      name.erase(std::remove(name.begin(),name.end(),'_'),name.end());
+      if (!literal) {
+        name=task.handles.state_namespace+name;
+        name.erase(std::remove(name.begin(),name.end(),'_'),name.end());
+      }
       if (!reserved.count(name) && reserved.size()>=256) throw Error("HANDLE_LIMIT","Host action ID limit reached");
       reserved.insert(name);
     }
@@ -1978,41 +2817,79 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     if (args[0]==false) {
       auto it=find(args[1],"audio");
       auto slot=static_cast<AudioSlot*>(it->second->address);
-      const int result=fn(false,&slot->hook);
-      if (result>0) { slot->used=false; it->second->close={}; entries.erase(it); }
+      const int result=fn(false,slot->registration());
+      if (result>0) { slot->release(); it->second->close={}; entries.erase(it); }
       return Json{{"returnValue",result},{"out",{{"reg",nullptr}}}};
     }
-    if (args[1]!="stats") invalid("Expected the native stats callback");
     auto reg=create("audio");
     auto slot=std::find_if(audio_slots.begin(),audio_slots.end(),[](const auto& s){return !s.used;});
     if (slot==audio_slots.end()) throw Error("HANDLE_LIMIT","No free audio hook slots");
-    slot->hook={audio_block,&*slot,nullptr,0,0,nullptr};
-    slot->blocks=0; slot->frames=0; slot->rate=0;
+    std::shared_ptr<void> published;
+    if (args[1]=="stats") {
+      slot->hook={audio_block,&*slot,nullptr,0,0,nullptr};
+      slot->blocks=0; slot->frames=0; slot->rate=0;
+      reg->read=[slot]{ return Json{{"blocks",slot->blocks.load()},{"frames",slot->frames.load()},{"sampleRate",slot->rate.load()}}; };
+    } else {
+      published=retain_published_native_object(task,args[1],REAWEB_NATIVE_AUDIO_HOOK,"nativeAudioHook");
+      if (std::any_of(audio_slots.begin(),audio_slots.end(),[&](const auto& live){return live.published==published;}))
+        throw Error("REGISTRATION_BUSY","Native audio hook is already registered");
+    }
     reg->address=&*slot;
-    reg->read=[slot]{ return Json{{"blocks",slot->blocks.load()},{"frames",slot->frames.load()},{"sampleRate",slot->rate.load()}}; };
-    reg->close=[slot,fn]{ if (slot->used && fn(false,&slot->hook)>0) slot->used=false; };
-    const int result=fn(true,&slot->hook);
+    reg->close=[slot,fn]{
+      if (!slot->used || fn(false,slot->registration())>0) slot->release();
+      else slot->pending_remove=true;
+    };
+    slot->published=std::move(published);
+    const int result=fn(true,slot->registration());
     slot->used=result>0;
     return Json{{"returnValue",result},{"out",{{"reg",slot->used ? publish(reg) : Json(nullptr)}}}};
   }
   if (api=="CreateLocalOscHandler") {
-    if (!args[0].is_null() || args[1]!="queue") invalid("Expected null and the native queue callback");
+    if (!args[0].is_null()) invalid("The native OSC receiver supplies its own userdata");
     auto reg=create("osc");
-    auto queue=std::make_shared<OscQueue>();
-    reg->read=[queue]{return queue->drain();};
+    std::shared_ptr<void> lifetime;
+    void* user=nullptr;
+    void (*receive)(void*,const char*,int)=nullptr;
+    if (args[1]=="queue") {
+      auto queue=std::make_shared<OscQueue>();
+      reg->read=[queue]{return queue->drain();};
+      user=queue.get();
+      receive=OscQueue::receive;
+      lifetime=std::move(queue);
+    } else {
+      lifetime=retain_published_native_object(task,args[1],REAWEB_NATIVE_OSC_RECEIVER,"nativeOscReceiver");
+      const auto& native=*static_cast<const ReaWeb_NativeOscReceiver*>(lifetime.get());
+      user=native.user;
+      receive=native.receive;
+    }
     auto destroy=reinterpret_cast<decltype(sdk_DestroyLocalOscHandler)>(task.host.native_function("DestroyLocalOscHandler"));
     auto raw=reg.get();
-    reg->close=[raw,queue,destroy]{if (raw->address) destroy(raw->address);};
+    reg->close=[raw,lifetime=std::move(lifetime),destroy]{if (raw->address) destroy(raw->address);};
     auto fn=reinterpret_cast<decltype(sdk_CreateLocalOscHandler)>(address);
-    reg->address=fn(queue.get(),reinterpret_cast<void*>(&OscQueue::receive));
+    reg->address=fn(user,reinterpret_cast<void*>(receive));
     return reg->address ? publish(reg) : Json(nullptr);
   }
   if (api=="DestroyLocalOscHandler") { entries.erase(find(args[0],"osc")); return nullptr; }
   if (api=="SendLocalOscMessage") {
     auto it=find(args[0],"osc");
-    auto packet=bytes(args[1],1024);
-    if (number(args[2],0,1024)!=static_cast<int>(packet.size()) || !osc_packet(packet.data(),packet.size())) invalid("Invalid OSC packet");
-    reinterpret_cast<decltype(sdk_SendLocalOscMessage)>(address)(it->second->address,reinterpret_cast<const char*>(packet.data()),static_cast<int>(packet.size()));
+    const auto length=static_cast<size_t>(number(args[2],4,native_document_buffer_budget));
+    std::vector<unsigned char> packet;
+    if (args[1].is_object() && args[1].size()==2 && args[1].contains("buffer") && args[1].contains("offset")) {
+      const auto storage=find(args[1].at("buffer"),"buffer")->second->buffer;
+      const auto offset=static_cast<size_t>(number(args[1].at("offset"),0,INT32_MAX));
+      if (offset>storage->size() || length>storage->size()-offset) invalid("OSC range exceeds its buffer");
+      packet.assign(storage->begin()+offset,storage->begin()+offset+length);
+    } else if (args[1].is_string()) {
+      const auto& text=args[1].get_ref<const std::string&>();
+      if (length>text.size()) invalid("OSC range exceeds the UTF-8 payload");
+      packet.assign(text.begin(),text.begin()+length);
+    } else {
+      packet=bytes(args[1],native_document_buffer_budget);
+      if (length>packet.size()) invalid("OSC range exceeds its buffer");
+      packet.resize(length);
+    }
+    if (!osc_packet(packet.data(),packet.size())) invalid("Invalid OSC packet");
+    reinterpret_cast<decltype(sdk_SendLocalOscMessage)>(address)(it->second->address,reinterpret_cast<const char*>(packet.data()),static_cast<int>(length));
     return nullptr;
   }
   if (api=="screenset_registerNew" || api=="screenset_register") {
@@ -2021,10 +2898,14 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     reg->name=local_name(args[0]);
     state->id=task.handles.state_namespace+"_"+reg->name;
     if (active_screensets.count(state->id)) throw Error("REGISTRATION_BUSY","Screenset name already in use");
-    if (args[1]!="state") invalid("Expected the native state callback");
-    state->state=bytes(args[2],4096);
-    state->state.reserve(4096);
-    reg->read=[state]{return Json(state->state);};
+    if (args[1]=="state") {
+      state->state=bytes(args[2],4096);
+      state->state.reserve(4096);
+      reg->read=[state]{return Json(state->state);};
+    } else {
+      if (!args[2].is_null()) invalid("The published screenset supplies its own userdata");
+      state->published=retain_published_native_object(task,args[1],REAWEB_NATIVE_SCREENSET,"nativeScreenset");
+    }
     auto remove=reinterpret_cast<decltype(sdk_screenset_unregisterByParam)>(task.host.native_function("screenset_unregisterByParam"));
     reg->close=[state,remove]{ if (active_screensets.erase(state->id)) remove(state.get()); };
     reg->address=state.get();

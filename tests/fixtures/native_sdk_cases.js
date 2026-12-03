@@ -74,6 +74,18 @@ async function until(read, test, label, attempts=80) {
   throw Error(label+' '+JSON.stringify(actual));
 }
 
+const setupPool=async items=>{
+  const pool=String((await native('genGuid',null)).out.g);
+  for(const item of items) {
+    const data=(await native('GetItemStateChunk',item,null,65536,false)).out.strNeedBig;
+    const changed=/\bPOOLEDEVTS\s+\{[^}]+\}/.test(data)
+      ? data.replace(/\bPOOLEDEVTS\s+\{[^}]+\}/,'POOLEDEVTS '+pool)
+      : data.replace(/(<SOURCE MIDI\r?\n)/,'$1POOLEDEVTS '+pool+'\n');
+    check(changed!==data && await native('SetItemStateChunk',item,changed,false),'seed pooled source chunk');
+  }
+  return pool;
+};
+
 async function primary() {
   if(selected.has('midi-source-reopened')) {
     await probe('midi-source-reopened',['GetMediaItemTake_Source'],
@@ -124,7 +136,7 @@ async function primary() {
     const reference = settings.surface ? operation => observerValue(operation,until) : null;
     await windowsAuditCases({track,target,item,take}, {probe,native,check,near,same,until,blocked,audioTake,reference,
       directory:settings.directory, messageCases:settings.messageCases, inputDialogTitle:settings.inputDialogTitle,
-      menuPrefixes:settings.menuPrefixes, midiLoopback:settings.midiLoopback, resourceMethod});
+      menuPrefixes:settings.menuPrefixes, midiLoopback:settings.midiLoopback, processEdges:settings.processEdges, resourceMethod});
     if (!selected.size) return;
   }
   if(selected.has('sdk-optional-output-pointers')) {
@@ -195,17 +207,6 @@ async function primary() {
       });
     return;
   }
-  const setupPool=async items=>{
-    const pool=String((await native('genGuid',null)).out.g);
-    for(const item of items) {
-      const data=(await native('GetItemStateChunk',item,null,65536,false)).out.strNeedBig;
-      const changed=/\bPOOLEDEVTS\s+\{[^}]+\}/.test(data)
-        ? data.replace(/\bPOOLEDEVTS\s+\{[^}]+\}/,'POOLEDEVTS '+pool)
-        : data.replace(/(<SOURCE MIDI\r?\n)/,'$1POOLEDEVTS '+pool+'\n');
-      check(changed!==data && await native('SetItemStateChunk',item,changed,false),'seed pooled source chunk');
-    }
-    return pool;
-  };
   const snapshotNotes=async take=>{
     const size=(await native('MIDI_CountEvts',take,null,null,null)).out.notecntOut;
     check(Number.isInteger(size),'note count');
@@ -16781,7 +16782,7 @@ async function mediaCases({track,target,take,stop}) {
       const first=await midiPeakFixture();
       const second=await native('CreateNewMIDIItemInProj',target,1.5,2.5,false);
       try {
-        await poolMidiItems([first.item,second]);
+        await setupPool([first.item,second]);
         const result=await verify(await native('GetActiveTake',first.item),await native('GetActiveTake',second));
         check(result.users>=2 && result.firstTake,'positive pooled MIDI source');
         return result;
@@ -18369,7 +18370,7 @@ async function mediaCases({track,target,take,stop}) {
     });
   if(selected.has('sink-derived-source')) await probe('sink-derived-source',['PCM_Sink_CreateEx'],
     'Obtains a real PCM source through a registered fixture encoder and checks that releasing the sink handle preserves it until the source is released.',async(sdk,mode)=>{
-      if(!settings.surface || settings.platform!=='win32') blocked('The Windows derived-source fixture encoder is required.');
+      if(!settings.surface) blocked('The native derived-source fixture encoder is required.');
       const counts=async()=> (await observerValue('state sink-lifetime',until)).split(' ').map(Number);
       const expected=(await observerValue('probe-sink '+mode,until)).split(' ').map(Number);
       same(expected,[1,.5,1],'C++ fixture returned the actual mono WAV source');

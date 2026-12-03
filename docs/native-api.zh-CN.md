@@ -19,7 +19,7 @@
 
 `GetSetMediaTrackInfo` 接受 `C_LANEPLAYS:0` 等带编号的固定分轨播放属性，以及布尔属性 `B_HEIGHTLOCK`。锁定轨道高度前先设置 `I_HEIGHTOVERRIDE`。
 
-`GetSetProjectNotes` 读取时使用字节容量，写入时按 SDK 规则忽略该值。可传 UTF-8 文本或以 NUL 字节结尾的文档缓冲区。
+`GetSetProjectNotes` 读取时使用字节容量，写入时忽略该值。写入可传 UTF-8 文本或以 NUL 结尾的文档缓冲区。读取至少 256 KiB 的备注时返回缓冲区句柄。
 
 没有宿主文件授权时，`image_resolve_fn`、`resolve_fn` 和 `resolve_fn2` 先验证完整路径位于入口目录，再按指定容量写入。容量包含结尾的 NUL 字节。`resolve_fn2` 使用可选搜索目录时需要宿主文件授权。
 
@@ -27,17 +27,51 @@
 
 `DuplicateCustomizableMenu` 在 `out.destmenu` 返回文档持有的菜单。用 `read(handle)` 读取嵌套结构，普通项包含 `command`，子菜单包含 `children`。用完后释放副本。
 
-`AddCustomizableMenu(id, null, null, false)` 用文档范围内的标识符注册上下文菜单。`kbd_reprocessMenu(menu, section)` 按指定动作分区刷新菜单命令的快捷键文字，包括子菜单中的命令。
+`AddCustomizableMenu(id, null, null, false)` 用文档范围内的标识符注册上下文菜单。拥有共享状态权限时，传入 `{id, scope:'host'}` 可保留 SDK 标识并使用宿主的注册容量。`kbd_reprocessMenu(menu, section)` 按指定动作分区刷新菜单命令的快捷键文字，包括子菜单中的命令。
 
 通过 `GetSetMediaItemTakeInfo` 写入带类型的频谱属性时，返回写入后的 SDK 值。布尔属性接收并返回布尔值。读取即执行的频谱命令每次调用只执行一次。
 
-`plugin_register('csurf_inst', 'stats')` 注册文档持有的控制面。向 `CSurf_Set*` 广播的 `ignoresurf` 传入此句柄可排除该控制面，传 `null` 则通知所有控制面。`read(handle)` 返回各事件的次数和最近值。`playstate` 的位值 1、2、4 分别表示播放、暂停和录音。可用 `plugin_register('-csurf_inst', handle)` 或 `reaper.native.release(handle)` 移除控制面。
+`plugin_register('csurf_inst', 'stats')` 注册文档持有的控制面。向 `CSurf_Set*` 广播的 `ignoresurf` 传入此句柄可排除该控制面，传 `null` 则通知所有控制面。`read(handle)` 返回各事件的次数和最近值。`playstate` 的位值 1、2、4 分别表示播放、暂停和录音。可用 `plugin_register('-csurf_inst', handle)` 或 `reaper.native.release(handle)` 移除控制面。用 `{nativeSurface: id}` 也可注册已按 `REAWEB_NATIVE_CONTROL_SURFACE` 发布的空闲 `IReaperControlSurface`。注销前会保留对提供者的引用。
+
+已安装的原生扩展可通过 `reaweb_native_objects.h` 中的 `ReaWeb_PublishNativeObject` 发布自身已注册的控制面、可停靠窗口或 Windows 字体。拥有原生注册权限时，`ignoresurf` 可传入 `{nativeSurface:id}`。拥有原生 UI 权限时，`DockWindowAdd`、`DockWindowAddEx` 和 `DockWindowRemove` 可传入 `{nativeWindow:id}`。对象由扩展持有，注销或销毁前须在 REAPER 主线程撤销发布。
 
 `CreateLocalOscHandler(null, 'queue')` 创建文档持有的处理器，可向 REAPER 发送 OSC 并接收宿主反馈。`read(handle)` 最多读取并清空 16 个数据包，每包最多 1024 字节。`DestroyLocalOscHandler(handle)` 关闭处理器，原句柄随即失效。
 
-使用 `CreateMIDIInput(device)` 或 `CreateMIDIOutput(device, streamMode, delay)` 打开设备。REAPER 建议使用未在 MIDI 首选项中打开的设备。输出的 `delay` 是以 0.01 毫秒为单位的初始值，在输出句柄存续期间保留。流式定时发送使用 `BeginBlock` 和 `EndBlock` 包围发送操作。用完后释放设备句柄。
+`CreateLocalOscHandler(null, {nativeOscReceiver:id})` 安装原生扩展发布的 C++ 回调及其上下文。`Audio_RegHardwareHook(true, {nativeAudioHook:id})` 安装已发布的 SDK 音频钩子，回调在 REAPER 实时音频线程执行。用 `Audio_RegHardwareHook(false, handle)` 移除。
 
-未授予宿主文件访问时，媒体快照接受标准整数 PCM WAV，或仅含图像数据块的 8 位 RGB/RGBA PNG，文件上限为 2 MiB。WAV 源在销毁前读取私有副本。PNG 最大为 512 × 512。快照归一化可扫描 WAV 内最长 250 ms 的区间。快照模式下读取高分辨率峰值要求 WAV 不超过 250 ms。位图读取最多复制 8192 个像素。带虚析构函数的 DSP 接口在文档销毁时释放。
+`screenset_registerNew` 和 `screenset_register` 都接受 `(id, {nativeScreenset:provider}, null)`，通过类型化 ABI 调用已发布的 C++ 回调。文档释放注册后，原生扩展可撤销发布。
+
+`plugin_register('hookpostcommand', {nativePostCommand:id})` 注册原生动作完成回调。用 `plugin_register('-hookpostcommand', handle)` 注销，或释放注册句柄。拥有宿主配置权限时，`plugin_getapi({name, mode:'present'})` 返回宿主或原生扩展是否仍导出指定符号。
+
+`plugin_getapi({name, mode: 'invoke', args})` 通过现有适配器调用已绑定的 SDK 函数，也可调用当前文档注册且仍有效的导出。调用其他导出时，传入已发布 `ReaWeb_NativeApi` 的 `provider`，声明地址须与当前符号一致。查询和调用均原样传递 UTF-8 符号名称。调用需要宿主配置、原生注册和 Native 写权限。已发布的提供者使用同步 UTF-8 JSON，单方向上限为 64 KiB。
+
+用 `plugin_register('API_' + name, {nativeApi:id})` 注册已发布的声明。该操作需要宿主配置、原生注册和 Native 写权限。名称须尚未使用，按原样传递 UTF-8，最长 128 字节。用 `plugin_register('-API_' + name, handle)` 注销，或释放注册句柄。桥接在注册期间保留原生发布者。
+
+拥有共享状态权限时，可用 `plugin_register('command_id', {id, scope:'host'})` 按原样注册字母数字 ID。查询时使用 `'command_id_lookup'` 和同一描述符。标识在 REAPER 会话内有效。
+
+`plugin_register('hookpostcommand2', {nativePostCommand2:id})` 注册已发布的 `ReaWeb_NativePostCommand2` 回调。原生回调接收 SDK 动作上下文，动作分区、窗口和工程指针只在回调期间借用。用 `plugin_register('-hookpostcommand2', handle)` 注销，或释放注册句柄。
+
+`plugin_register('timer', {nativeTimer:id})` 在 REAPER 主线程注册已发布的 `ReaWeb_NativeTimer`。用 `plugin_register('-timer', handle)` 注销，或释放注册句柄。注销后，提供方可以撤回发布。
+
+`project_config_extension_t` 可按 `REAWEB_NATIVE_PROJECT_CONFIG` 发布。用 `plugin_register('projectconfig', {nativeProjectConfig:id})` 注册 REAPER 的原生工程状态回调。撤回前先用 `plugin_register('-projectconfig', handle)` 注销，或释放注册句柄。
+
+`plugin_register('hookcommand', {nativeActionHook:id})` 在主动作分区执行动作前调用已发布的 `ReaWeb_NativeActionHook`。回调接收 SDK 动作编号和标志，返回 true 消费动作，返回 false 继续正常派发。用 `plugin_register('-hookcommand', handle)` 注销，或释放注册句柄。
+
+用 `'<hookcommand'` 注册可将回调置于宿主动作钩子列表首位。注销仍使用 `'-hookcommand'`。
+
+`plugin_register('hookcommand2', {nativeActionHook2:id})` 注册已发布的 `ReaWeb_NativeActionHook2`。回调接收 SDK 动作分区、动作编号、数值、硬件值、相对模式和窗口参数。返回 true 消费动作。用 `'<hookcommand2'` 可注册到列表首位。用 `plugin_register('-hookcommand2', handle)` 注销，或释放注册句柄。
+
+`plugin_register('toggleaction', {nativeToggleAction:id})` 注册已发布的 `ReaWeb_NativeToggleAction`。未处理的动作返回 `-1`，关闭返回 `0`，开启返回 `1`。用 `plugin_register('-toggleaction', handle)` 注销，或释放注册句柄。
+
+`plugin_register('gaccel', {nativeAccelerator:id})` 安装已发布的 SDK `gaccel_register_t`。全局快捷键使用 `gaccel_global` 或 `gaccel_globaltext`。用 `plugin_register('-gaccel', handle)` 注销，或释放注册句柄。
+
+`SendLocalOscMessage(handler, packet, length)` 可传字节数组、包含 NUL 分隔符的 UTF-8 字符串，或 `{buffer, offset}` 指定的范围。`length` 按字节计。没有参数的 OSC 消息可省略类型标签。字符串的 NUL 终止字节之后至下一个四字节边界为填充。完整消息的参数之后可带按四字节对齐的尾部数据。调用受通用消息大小和 16 MiB 文档缓冲区预算约束。报文是否生效由 REAPER 决定。
+
+使用 `CreateMIDIInput(device)` 或 `CreateMIDIOutput(device, streamMode, delay)` 打开设备。输入设备编号越界时返回 `null`。REAPER 建议使用未在 MIDI 首选项中打开的设备。流式输出打开时传入非空延迟后，可用 `method(output, 'SetStreamDelay', delay)` 更新延迟并取得原值，单位为 0.01 毫秒。使用 `BeginBlock` 和 `EndBlock` 执行定时发送。用完后释放设备句柄。
+
+桥接将已分配的延迟槽保留到进程结束，以兼容驱动异步销毁。每次加载扩展最多分配 4,096 个槽。
+
+未授予宿主文件访问时，文件型 PCM 源接受最大 64 MiB 的 RIFF/WAVE 文件，支持 8、16、24、32 位整数 PCM 及 32、64 位 IEEE 浮点，包括对应的可扩展 WAV 子格式。浮点采样必须是有限数。私有快照保留音频格式并跳过附加 RIFF 数据块。PNG 快照接受最多 2 MiB、512 × 512 像素的 8 位 RGB/RGBA 图像数据。快照模式下读取高分辨率峰值要求 WAV 不超过 250 ms。
 
 `reaper.native.has(name)` 检查宿主导出和该 SDK 函数所需的权限。`describe(name)` 返回 SDK 签名、参数方向、属性键、数值写入范围和不可用原因。`runAvailable` 还检查 `run()` 所需的执行权限。离线手册按名称列出全部 SDK 函数及排除依据，平台包中的 `ReaWebAPI/native-api.json` 包含生成的 SDK 清单。
 
@@ -63,17 +97,17 @@ Windows 的 `EnsureNotCompletelyOffscreen` 支持 SDK 有符号矩形坐标。�
 
 `GetCurrentProjectInLoadSave()` 返回宿主正在加载或保存的工程。在该上下文之外返回 `null`。
 
-`GetTrackMIDILyrics` 的输出参数可传 `null` 或文档缓冲区。REAPER 可按需扩容，文档缓冲区沿用原句柄并接收 SDK 写入的字节。从 `out` 读取歌词和 SDK 报告的长度，歌词输出上限为 256 KiB。
+`GetTrackMIDILyrics` 的输出参数可传 `null` 或初始容量大于零的文档缓冲区。REAPER 可按需扩容，文档缓冲区沿用原句柄。使用 SDK 模式的缓冲区时，后续调整容量会保留已初始化的前缀。SDK 报告的长度从 `out` 读取。至少 256 KiB 的歌词须使用文档缓冲区，并以句柄返回。
 
 `PeakBuild_Create` 和 `PeakBuild_CreateEx` 成功后接管未共享且空闲的 PCM 源，原句柄随即失效。传入 `null` 可通过 `method(builder, 'ProcessSamples', planes, frames, channels, offset, stride)` 写入分离声道采样。构建完成后先释放 builder 以落盘，再打开读取器。两个构建器与 `PeakGet_Create` 接受最高 64 声道、768 kHz。
 
-`CalculateNormalization` 接受有限的 dBFS 或 LUFS 目标值。`AdvancePlaybackPosition` 接受正采样率和正的 SDK `int` 帧数。预计步进须能用有符号 SDK 采样数表示。更新后的块长度从 `out.max_spls` 读取。
+`CalculateNormalization` 接受有限的 dBFS 或 LUFS 目标值。入口内媒体访问支持自有 WAV 快照或托管不可变 PCM 源。可指定源内时段或用 `(0, 0)` 扫描全源。`AdvancePlaybackPosition` 接受正采样率和正的 SDK `int` 帧数。预计步进须能用有符号 SDK 采样数表示。更新后的块长度从 `out.max_spls` 读取。
 
-`CalculatePeaks` 和 `CalculatePeaksFloatSrcPtr` 接收 `{channels, rate, samples, start?}` 和 `{channels, rate, points, start?}`，声道数和时间区间须一致。峰值率可以是小数。`samples` 可传最多 8192 个内联数值，或用 `{buffer, frames}` 提供最多 1 MiB 的交错 PCM。托管样本使用小端编码，`CalculatePeaks` 使用 float64，`CalculatePeaksFloatSrcPtr` 使用 float32。
+`CalculatePeaks` 和 `CalculatePeaksFloatSrcPtr` 接收 `{channels, rate, samples, start?}` 和 `{channels, rate, points, start?}`，声道数和时间区间须一致。峰值率可以是小数。`samples` 可传最多 8192 个内联数值，或用 `{buffer, frames}` 传入已分配缓冲区内的交错 PCM。`CalculatePeaks` 使用小端 float64，`CalculatePeaksFloatSrcPtr` 使用小端 float32。
 
 `ClearPeakCache()` 使 REAPER 全局峰值缓存失效。已打开的读者可能继续读到旧峰值，直至最后一个读者释放对应缓存。
 
-`Dock_UpdateDockID`、`GetConfigWantsDock` 和 `DockWindowAddEx` 按同一入口解析停靠标识。先设置偏好，再打开命名窗口。`DockWindowAdd` 和 `DockWindowAddEx` 在 `allowShow` 为 `false` 时仍会注册窗口。`DockWindowActivate` 和 `DockWindowRefreshForHWND` 接收 `'self'` 或有效的宿主窗口句柄。宿主窗口关闭再打开后，需重新获取句柄。
+`Dock_UpdateDockID`、`GetConfigWantsDock` 和 `DockWindowAddEx` 默认按入口解析停靠标识。拥有共享状态权限时，传入 `{id, scope:'host'}` 可直接使用 REAPER 保存的标识。先设置偏好，再打开命名窗口。`DockWindowAdd` 和 `DockWindowAddEx` 在 `allowShow` 为 `false` 时仍会注册窗口。`DockWindowActivate` 和 `DockWindowRefreshForHWND` 接收 `'self'` 或有效的宿主窗口句柄。宿主窗口关闭再打开后，需重新获取句柄。
 
 行内 MIDI 数据使用 0–255 的整数数组，输入长度须与 SDK 字节数一致。行内音频输出每次最多返回 8,192 个交错采样值。GUID 使用带花括号的字符串。音频访问器、位图等由文档持有，最多同时保留 16 个，可调用 SDK 对应的销毁函数提前释放。借用的媒体源由父对象及工程修订号校验。窗口句柄按宿主角色复验，活动 MIDI 编辑器还需匹配原 take。以 `SET:` 开头的节拍器模式需要写权限。完全授权可访问宿主共享扩展状态。权限位 16384 未启用时，扩展状态按 HTML 入口隔离，section 与键名限 96 个 ASCII 字母、数字、下划线、点或连字符。切换工程、撤销授权或关闭文档会回收资源。
 
@@ -104,7 +138,13 @@ const result = await reaper.native.run(`
 
 工程标签可按索引枚举，−1 表示当前工程。取得授权位 4096 后，文件路径和工程前缀直接交给宿主，相对路径按宿主规则解析。`GetSet_ArrangeView2` 接受 SDK 屏幕坐标和有限时间值。轨道与 take 的 FX 添加接口支持按 SDK 插入位置添加。
 
-`SelectProjectInstance` 切换工程后正常返回，`Main_openProject` 打开工程后也正常返回。把工程切换或加载作为 `run()` 的最后一个 SDK 调用，在下一次请求中获取新工程的对象句柄。变更工程前先结束托管 Undo 手势。
+`SelectProjectInstance` 成功切换工程后，当前 `run()` 的后续 SDK 调用访问新工程，旧工程句柄随即失效。将 `Main_openProject` 作为 `run()` 的最后一个 SDK 调用，在下次请求中获取新句柄。切换或打开工程前先结束托管 Undo。
+
+原生 Undo 可在多个有效工程标签页中交错开启并分别嵌套。不同文档可同时持有不同工程的撤销块，期间可继续执行 Undo 和支持并行的工程内轨道操作。撤销块须由发起文档在原工程内结束。`Undo_BeginBlock` 和 `Undo_EndBlock` 使用活动工程，带 `2` 的形式接受显式工程句柄。文档退出时关闭尚未结束的层级。`PreventUIRefresh` 接受 SDK 的有符号计数增量，须由发起文档配对释放。文档退出时释放剩余计数。
+
+`Undo_SetCurPos(project, index, direction)` 加载指定撤销条目。REAPER 保有备用重做路径时，`direction` 的正值和负值分别选择下一条和上一条路径。
+
+拥有宿主文件权限时，`GetProjectName`、`GetProjectPathEx`、`GetProjExtState`、`SetProjExtState` 和 `GetSetProjectAuthor` 接受有效的非活动工程句柄。调用后仍保留当前工程。
 
 `GetSubProjectFromSource` 返回子工程媒体源所关联的已打开工程句柄。先把该句柄传给 `SelectProjectInstance`，再访问子工程内的对象。移除原媒体源会使句柄失效。
 
@@ -112,13 +152,21 @@ const result = await reaper.native.run(`
 
 `MIDI_GetTextSysexEvt` 最后两个参数传 `null, 0` 可省略消息缓冲区并保留长度输出，传 `null, null` 可同时省略两者。在 Windows REAPER 7.86 上，本轮测试的文本事件在省略缓冲区后返回类型 `-2`。传入正容量可同时读取事件类型和字节。
 
-`MIDI_GetAllEvts`、`MIDI_GetEvt`、`MIDI_GetTextSysexEvt` 和 `MIDI_GetRecentInputEvent` 可传文档缓冲区及最高 1 MiB 的字节容量。读取成功时，输出字段返回同一句柄，容量字段返回 SDK 写入的字节数。只有实际返回的范围会被覆盖，可通过 `ReadBytes` 分段读取。在 Windows REAPER 7.86 上，`MIDI_GetAllEvts` 使用过小的缓冲区时仍可能返回成功和截断数据。
+`MIDI_GetAllEvts`、`MIDI_GetEvt`、`MIDI_GetTextSysexEvt` 和 `MIDI_GetRecentInputEvent` 可传文档缓冲区及其已分配范围内的容量。读取成功时，`out` 返回同一句柄与 SDK 写入的字节数。只有实际返回的范围会被覆盖，可通过 `ReadBytes` 分段读取。在 Windows REAPER 7.86 上，`MIDI_GetAllEvts` 使用过小的缓冲区时仍可能返回成功和截断数据。
 
 `MIDI_GetHash` 和 `MIDI_GetTrackHash` 在 `out.hashOut` 返回哈希。将 `notesonly` 设为 `true` 时，修改 CC 不会改变哈希。在 MIDI 编辑器的事件列表视图中，向 `MIDIEditor_GetSetting_int` 传 `list_cnt` 可查询行数，向 `MIDIEditor_GetSetting_str` 传 `list_X` 可查询第 `X` 行的描述，行号从 0 开始。
 
-`MIDI_InsertEvt`、`MIDI_SetEvt`、`MIDI_InsertTextSysexEvt` 和 `MIDI_SetTextSysexEvt` 也可传文档缓冲区及最高 1 MiB 的字节数。MIDI 内联缓冲区上限为 64 KiB。
+没有可用的 MIDI 编辑器时，可向 `MIDIEditor_GetMode`、`MIDIEditor_GetTake` 或 `MIDIEditor_OnCommand` 传入 `null`，分别取得 SDK 的 `-1`、`null` 或 `false` 返回值。
 
-停靠接口以 `"self"` 标识当前独立窗口。`OpenMediaExplorer` 接受应用目录内现有文件，授权位 4096 也允许传入宿主路径。返回值表示窗口是否打开。`LICE__SetFromHFont` 接受 `{family,height,weight?,italic?}`，字体由 LICE 对象释放。`kbd_getCommandName` 将首个快捷键写入 `out.s`。自定义菜单标识按入口隔离，由宿主持有至退出。
+`MIDI_InsertEvt`、`MIDI_SetEvt`、`MIDI_InsertTextSysexEvt` 和 `MIDI_SetTextSysexEvt` 也可传文档缓冲区及其已分配范围内的字节数。MIDI 内联缓冲区上限为 64 KiB。
+
+`OpenMediaExplorer(file, play)` 返回窗口是否打开。Windows 可传入 `{file, returnWindow:true}` 获取借用的媒体浏览器窗口句柄或 `null`。`release(handle)` 释放句柄，窗口由宿主持有。文件须位于入口目录内，或使用已授权的宿主路径。
+
+`MediaExplorerGetLastPlayedFileInfo` 可用 `{omit: true}` 省略任意输出指针。省略文本缓冲区时，容量传 `0`。
+
+`LICE__SetFromHFont` 接受 `{family,height,weight?,italic?}`。Windows 下拥有原生 UI 权限时，`{nativeFont:id}` 复制已发布字体，`{borrowNativeFont:id}` 由 LICE 使用原字体，所有权仍归原生扩展。替换或销毁 LICE 字体会结束借用。Windows 下 `GetColorTheme(-1, fallback)` 和 `GetColorTheme(-2, fallback)` 返回时间线或媒体项的 `LOGFONT` 字段副本，或返回 SDK 回退值。`kbd_getCommandName` 将首个快捷键写入 `out.s`。自定义菜单由宿主持有至退出。
+
+Windows 下可用 `{takeNativeFont:id}` 和 SDK 所有权标志 `512`，一次性接收由 `REAWEB_NATIVE_OWNED_FONT` 发布的 HFONT。替换或销毁 LICE 字体时释放原句柄。
 
 `Dock_UpdateDockID(id, -1)` 重置当前入口标识的停靠偏好。`my_getViewport(null, null, wantWorkArea)` 查询默认显示器。Windows 下的参考矩形可使用 32 位有符号坐标。
 
@@ -128,17 +176,59 @@ const result = await reaper.native.run(`
 
 `MarkTrackItemsDirty` 转发 SDK 的两个参数。传入轨道时，REAPER 使用轨道。在 Windows REAPER 7.86 上，两个参数都传 `null` 时不改变工程状态。
 
-`InsertMediaSection` 和 `RenderFileSection` 接受 -0.5 到 1.5 的源比例，区段结果由 REAPER 决定。`RenderFileSection` 支持 0.00125 到 512 倍速，调用时须停止播放。
+`InsertMediaSection` 将有限的源比例交给 REAPER 处理。`RenderFileSection` 接受 -0.5 到 1.5 的源比例及 0.00125 到 512 倍速，调用时须停止播放。
 
-用 `realloc_cmd_register_buf(bytes, capacity)` 创建最多 1 MiB 的文档缓冲区，初始字节最多 64 KiB。`realloc_cmd_ptr(handle, capacity, newSize)` 调整容量。用 `method(buffer, 'WriteBytes', byteOffset, bytes)` 和 `method(buffer, 'ReadBytes', byteOffset, byteCount)` 分段读写，每次最多 16,384 字节。`native.read(handle)` 整体读取最多 64 KiB。`realloc_cmd_clear(handle)` 释放缓冲区。支持的文本输出参数接受句柄及各自规定的容量。宿主注册在操作返回前配平。
+具备宿主文件权限时，`SetMediaItemTake_Source(take, null)` 将空源传给 SDK。Windows REAPER 7.86 会返回成功并保留现有源。
+
+`GetSetProjectInfo_String` 写入设置或执行渲染统计动作时，单独计算 REAPER 的处理耗时。写入需要 Native 写入权限。执行渲染统计动作还需要动作权限。
+
+用 `realloc_cmd_register_buf(initial, capacity)` 从文档共享的 16 MiB 预算内分配缓冲区。传 `null` 创建零填充缓冲区，传数组时最多可提供 64 KiB 初始字节，传 `{buffer, offset}` 时从已有缓冲区复制 `capacity` 字节。零容量缓冲区可用 `realloc_cmd_ptr(handle, capacity, newSize)` 扩容。`WriteBytes` 和 `ReadBytes` 每次最多处理 16,384 字节。`native.read(handle)` 整体读取最多 64 KiB。`realloc_cmd_clear(handle)` 释放缓冲区。宿主注册在操作返回前配平。
+
+将初始值包在 `{scope: 'sdk', data: initial}` 中可采用宿主的 NeedBig 调整尺寸规则。用 `method(handle, 'Size')` 查询实际容量。新存储区域会零填充。清除该模式的句柄时，同一文档内随后注册的同模式句柄一并释放。
 
 用 `method(buffer, 'WriteDoubles', byteOffset, values)` 写入有限的双精度值，偏移须为 8 的倍数，每次最多 8,192 个值。
 
 `GetColorTheme(index, defaultValue)` 接收 SDK 中的整数颜色索引，包括 MIDI 钢琴键和视图外音符颜色。`GetColorThemeStruct(null)` 按名称返回可枚举的整数颜色，并在 `out.szOut` 中给出原生结构大小。
 
-`GetIconThemeStruct(null)` 返回工具栏位图尺寸和原生结构大小。`GetIconThemePointer(name)` 查询图标是否存在，并为桥接可识别的工具栏图标提供位图采样预览。`GetIconThemePointerForDPI(name, scale)` 使用 SDK 缩放单位，`256` 表示 1:1。名称传 `null` 时返回该缩放下的工具栏快照。
+Windows 下，`GetColorThemeStruct('fonts')` 返回 `{colors, fonts}`，其中 `fonts` 包含宿主的时间线和媒体项字体字段。通过对应布局校验后，还会返回 `label`、`label2` 和播放状态栏字体 `transport`。`GetColorThemeStruct('fields')` 返回由 SDK 旧索引验证的结构字段，包括框选、MIDI 静音音符、绘制模式、标尺轨道颜色，以及其他轨道、媒体项、MIDI 和布局字段。全部 32 个编组颜色索引均通过校验时会返回 `group_colors`。传入 `{indices}` 可按请求顺序读取已核实的整数槽。字体槽和未核实项返回 `null`。
 
-`__mergesort(base, count, recordSize, comparator, scratch)` 对定宽记录进行稳定排序。`base` 传字节数组时最多排序 64 KiB，从 `out.base` 读取副本。传文档缓冲区句柄或带字节偏移的 `{buffer, offset}` 时，可原地排序最多 1 MiB，`out.base` 返回原句柄或区间。`scratch` 传 `null` 由 REAPER 分配，或提供至少 `count * recordSize` 字节的托管区间。两个区间互不重叠时可共用一个缓冲区。
+宿主确认索引后还会返回 `docker`、`mcp_fx`、`mcp_sends`、`trackpanel_text` 和 `env_item`。
+
+Windows 已验证字段还包括播放控制栏、VU 指示、路由窗口和列表视图的颜色，以及缩放框选绘制模式。
+
+`GetIconThemeStruct(null)` 返回经验证的位图尺寸和原生结构大小。`GetIconThemePointer(name)` 查询图标是否存在，并可预览已识别的工具栏、播放控制和轨道图标，例如 `transport_stop` 和 `track_io`。按名称查询时将 UTF-8 名称交给 SDK。`GetIconThemePointerForDPI(name, scale)` 使用 SDK 缩放单位，`256` 表示 1:1。名称传 `null` 时返回该缩放下的图标快照。
+
+`projectconfig_var_addr` 按经校验的 SDK 偏移和字段宽度读取工程时间、网格、采样率、选择锁定、交叉淡化、录音、节拍器和速度包络设置。用 `projectconfig_var_getoffs` 查询偏移。网格与采样率字段包括 `projgriddiv`、`projgridframe`、`projgridmin` 和 `projsrate`，选择锁定使用 `projsellock`。有写权限时，可用 `{offset, value}` 更新已校验的 `projmetroen` 偏移处的低五位标志，其他位保持原值。写入 `projtimeoffs` 时，`value` 为以秒计的有符号偏移，桥接用 `GetProjectTimeOffset` 核对。
+
+工程编辑字段包括 `projripedit`、`projtakelane`、`projgroupsel` 和 `projgroupover`。有写入和 Native 动作权限时，可用 `{offset, value}` 写入已校验的 `projripedit` 偏移。0 为关闭，1 为逐轨，2 为全部轨道。
+
+具有 Native 写权限时，可用 `{offset, value}` 代替数字偏移设置 `projgriddiv`。值采用工程字段的四分音符单位，例如 `1` 对应 `GetSetProjectGrid` 的 `0.25`。调用由 REAPER 的网格设置处理，并返回实际存储值。
+
+同一写法可经 `GetSetProjectInfo` 设置 `projsrate`，单位为整数 Hz。传入零时由 REAPER 决定存储值。是否启用工程采样率由独立设置控制。
+
+用 `{offset, value}` 写入 `projsrateuse` 可启停工程采样率，值为 `0` 或 `1`。写入 `projgridswing` 可调整摇摆量，范围为 `−1` 到 `1`，并保留网格分割与摇摆模式。类型化读取还包括渲染、工程长度限制和存储的速度设置。
+
+同一写法适用于已验证的渲染采样率、声道数和抖动偏移。桥接在写入前用 `GetSetProjectInfo` 核对偏移实际指向的设置，无法区分时拒绝写入。
+
+两个按名称查询的函数都可用 `{name, mode:'bitmap'}` 复制已识别的完整位图。使用 `bitmap.handle` 作为文档 LICE 句柄。显式缩放范围为 0–8,192。
+
+`GetIconThemeStruct('buttons')` 按状态返回已验证的按钮位图尺寸。REAPER 确认布局后，还包括轨道、混音器和媒体项控件。两个按名称查询的接口均可用 `{button, state}` 预览状态。三个图标接口都可用 `{button, state, mode: 'bitmap'}` 取得托管的完整位图。状态索引从 0 开始，无图像时返回 `null`。
+
+`toolbar_save` 等单态按钮使用状态 `0`。传 `mode: 'skin'` 可读皮肤元数据，传 `mode: 'skinPreview'` 可读预览像素。
+
+`GetIconThemeStruct('skins')` 按按钮状态返回皮肤字段。两个图标查询均可传 `{name, mode: 'skin'}` 或 `{button, state, mode: 'skin'}`，读取主图和叠加图尺寸、单图标记、绘制标志和两组内边距。
+
+`mode: 'skinPreview'` 额外返回每张图最多 32×32 个采样像素。`GetIconThemeStruct` 可传 `{button, state, mode: 'skinPreview'}` 查询单个状态，并同时返回原生结构字节数。缺少主图或叠加图时对应值为 `null`。
+
+`GetIconThemePointerForDPI({name: null, mode: 'skins'}, scale)` 返回指定 SDK 缩放下已验证的按钮皮肤分组。
+
+两个指针查询可用 `{name, mode: 'background'}` 复制经验证的主题背景，`GetIconThemeStruct` 则使用 `{background: name}`。结果包含 `bitmap`、`margins`、`outside` 和 `alphaFlags`。支持 `tcp_bg`、`mcp_bgsel`、`envcp_bg`、`envcp_bgsel` 和 `envcp_namebg` 等名称。宿主确认布局后，还可复制 `tcp_namebg`、`mcp_namebg`、`item_bg`、`folder_start`、`folder_indent`、`folder_end`、`piano_white_key` 和 `piano_black_key`。播放栏 BPM 背景使用 `transport_bpm_bg`。经验证的 FX 和发送列表背景包括 `tcp_fxparm_bg`、`mcp_fxlist_bg` 和 `mcp_sendlist_bg`。符合布局的背景项可返回空 `bitmap`。SDK 无法查询指定名称时返回 `null`。宿主确认布局后，三个图标查询均可用 `{name, mode: 'bitmap'}` 复制 `scrollbar` 和 `midi_note_colormap` 等独立位图。内联 MIDI 编辑器的 `midi_inline_close` 和 `midi_inline_scroll` 为位图，`midi_inline_scrollbar` 和 `midi_inline_scrollthumb` 为背景。
+
+使用 `mode: 'skinBitmap'` 并指定 `layer: 'image'` 或 `layer: 'overlay'`，可将所选图层复制为自有 LICE 位图。三个图标接口均可指定已验证的按钮状态，两个指针查询也可按已知名称查询。对应图层为空时，`bitmap` 返回 `null`。
+
+`TimeMap_GetMetronomePattern` 用 `EXTENDED` 读取完整节拍模式。拥有写权限时，可用 `SET:` 写入与当前拍号匹配的模式。`A`–`D` 和 `.` 各占一拍，括号内的三个点击声占两拍。例如，7/8 拍可传 `SET:A(BCD)BCAB`。
+
+`__mergesort(base, count, recordSize, comparator, scratch)` 对定宽记录进行稳定排序。`base` 传字节数组时最多排序 64 KiB，从 `out.base` 读取副本。文档缓冲区句柄或 `{buffer, offset}` 可在已分配范围内原地排序，`out.base` 返回原句柄或区间。`scratch` 传 `null` 由 REAPER 分配，或提供至少 `count * recordSize` 字节的托管区间。两个区间互不重叠时可共用一个缓冲区。
 
 ```javascript
 const sorted = await reaper.native.run('return __mergesort(...input)', [
@@ -152,6 +242,8 @@ const sorted = await reaper.native.run('return __mergesort(...input)', [
 
 在 `run()` 内可传同步 JavaScript 比较函数。两个参数是当前记录的字节数组副本。返回有限的负数、零或正数，分别表示排在前面、相等或排在后面。比较规则须一致，且不可调用 SDK。抛错、返回无效结果或执行超时时，托管 `base` 和 `scratch` 的排序写入均被丢弃。比较函数可访问 `input`，并受 `run()` 的执行预算约束。
 
+具有宿主动作权限时，可传 `{nativeComparator:id}` 使用通过 `reaweb_native_objects.h` 发布的 C++ 比较器。REAPER 在主线程同步调用它。
+
 ```javascript
 const sorted = await reaper.native.run(`
   return __mergesort(input.records, 3, 2,
@@ -160,15 +252,19 @@ const sorted = await reaper.native.run(`
 // sorted.out.base 为 [4, 20, 5, 10, 1, 30]。
 ```
 
-`MIDI_SetAllEvts` 也接受文档缓冲区和准确的打包字节数，上限 1 MiB。分段填充后一次提交完整 MIDI 记录。
+`MIDI_SetAllEvts` 也接受文档缓冲区和已分配范围内的准确打包字节数。分段填充后一次提交完整 MIDI 记录。
 
-`GetAudioAccessorSamples`、`GetMediaItemTake_Peaks` 和 `PCM_Source_GetPeaks` 的最后一个参数可传文档缓冲区，最多输出 131,072 个双精度值，对应的 `out` 字段返回同一句柄。使用 `method(buffer, 'ReadDoubles', byteOffset, valueCount)` 分段读取，偏移须为 8 的倍数，每次最多读取 8,192 个值。传 `null` 仍可直接返回最多 8,192 个值。峰值按 SDK 顺序排列为交错的最大值块、最小值块和可选频谱块。
+`GetAudioAccessorSamples`、`GetMediaItemTake_Peaks` 和 `PCM_Source_GetPeaks` 的最后一个参数可传能容纳完整输出的文档缓冲区，对应的 `out` 字段返回同一句柄。使用 `method(buffer, 'ReadDoubles', byteOffset, valueCount)` 分段读取，偏移须为 8 的倍数，每次最多读取 8,192 个值。传 `null` 可直接返回最多 8,192 个值。峰值按 SDK 顺序排列为交错的最大值块、最小值块和可选频谱块。
 
 原生峰值块接受 `{channels, rate, points, start?, sampleRate?, includeMin?, extras?}`。`sampleRate` 是显示提示，`includeMin: false` 省略最小值缓冲区。`extras` 最多接收两个 `{type, buffer}`，各用独立文档缓冲区。用 `null` 留空槽，例如 `[null, {type, buffer}]`。每个请求声道每点预留的字节数分别为 `s`（频谱峰值）4、`r`（原始响度）8、`g`（频谱图）192、`G`（高分辨率频谱图）1,536、`m`（MIDI 显示）1。频谱图按点交错排列各声道。返回的 `extras` 保留槽位，元素为 `null` 或 `{type, buffer, points, bytes}`。用 `ReadBytes` 读取原始字节。只请求 `s` 时可用 `spectral` 简写，结果为 `spectral: {buffer, points, bytes}`。频谱值采用小端格式，低 15 位为频率，接下来的 14 位为音调性。
 
-各槽的输出取决于媒体源。Windows REAPER 7.86 实测重建缓存后，以 40 或 80 点/秒可单独读取双声道 `g`，也可将 `g` 与 `G` 配对请求。实测内置 MIDI 源在第一槽返回 `m` 显示字节，第二槽返回 0 点，包括保留两轨数据的单个 SMF Format 1 源。注册的原生测试源通过同一适配器写入了第二槽。完整 MIDI 文本事件可用 `MIDI_GetTextSysexEvt` 读取。对实测 WAV 和 AAC 调用 `HiresPeaksFromSource` 时，C++ 直调和桥接均取得波形，频谱点为 0。同一 AAC 的峰值缓存通过 FFmpeg 和 VLC 解码均返回 16 个频谱点。
+各槽的输出取决于媒体源。Windows REAPER 7.86 实测重建缓存后，以 40 或 80 点/秒可单独读取双声道 `g`，也可将 `g` 与 `G` 配对请求。实测内置 MIDI 源在第一槽返回 `m` 显示字节，第二槽返回 0 点，包括保留两轨数据的单个 SMF Format 1 源。注册的原生测试源通过同一适配器写入了第二槽。完整 MIDI 文本事件可用 `MIDI_GetTextSysexEvt` 读取。
 
-`GetPeaksBitmap` 接受 `{channels, rate, points, max, min?, sampleRate?, mode?}`，可绘制到最大 1024 × 1024 的文档自有位图。默认宽度不能超过 `points`。模式 `0`、`1` 分别绘制峰值、波形，模式 `2`、`3`、`4` 分别绘制 MIDI 音符、鼓点、三角鼓点。MIDI 绘图接受单声道，数值范围为 0–127。Windows REAPER 7.86 上，实测三种 MIDI 模式省略 `min` 时仍可绘制，所测音频峰值与波形模式则返回空值且像素保持原值。`LICE_CreateBitmap` 与 `LICE__resize` 接受最高 1024 × 1024 的尺寸。矩形像素读写每次最多传输 8,192 个像素。
+在该宿主上，`HiresPeaksFromSource` 对实测单声道 WAV 的第一槽 `g` 和 `G` 请求返回了实际频谱图字节。同一用例中的 `s`、`r` 和第二槽请求均未返回附加点。实测 AAC 的峰值缓存通过 FFmpeg 和 VLC 解码均可返回 16 个 `s` 点。
+
+`GetPeaksBitmap` 接受 `{channels, rate, points, max, min?, sampleRate?, mode?}`，可绘制到最大 1024 × 1024 的文档自有位图。默认宽度不能超过 `points`。模式 `0`、`1` 分别绘制峰值、波形，模式 `2`、`3`、`4` 分别绘制 MIDI 音符、鼓点、三角鼓点。MIDI 绘图接受单声道，数值范围为 0–127。Windows REAPER 7.86 上，实测三种 MIDI 模式省略 `min` 时仍可绘制，所测音频峰值与波形模式则返回空值且像素保持原值。矩形像素读写每次最多传输 8,192 个像素。
+
+目标位图参数传 `null` 时由文档分配托管位图。Windows 实测的像素与 SDK 默认位图一致。
 
 显式音频数组可用 `upsample: true` 绘制到宽于 `points` 的位图。桥接按时间区间复制各声道峰值并同比例提高峰值率，扩展后最多 8,192 个声道采样值。`minFromMax: 'mirror'` 从非负最大值生成对称下包络，可与扩展组合使用，`min` 须省略或为 `null`。
 
@@ -188,17 +284,39 @@ const sorted = await reaper.native.run(`
 
 `LICE_GetPixel` 和 `LICE_PutPixel` 接受 SDK 的有符号整数坐标。坐标越界或位图为 `null` 时，读取返回 0，写入不改变位图。
 
-`LICE_CreateBitmap` 和 `LICE__resize` 支持用零尺寸保留空位图。绘制像素前可调整为非空尺寸。
+`LICE_CreateBitmap` 和 `LICE__resize` 支持用零尺寸保留空位图。内存位图也可传入符合 WDL 运算范围的负尺寸。Windows 下，系统位图调整为负尺寸后可保留原分配。绘制或读取保留的像素前须恢复正尺寸。文档内托管 LICE 位图共享 64 MiB 像素分配预算，权限位 512 可提高到 256 MiB。预算计入行尾填充和保留的像素存储。
 
 `LICE_SimpleFill`、`LICE_ClearRect` 和 `LICE_MultiplyAddRect` 接受 SDK 有符号整数坐标及空位图。填充起点在位图外或矩形为空时，像素保持原值。缩放后的矩形尺寸须能用 SDK 有符号整数表示。`LICE_MultiplyAddRect` 校验实际绘制区域，确保 WDL 的系数转换和像素运算可用有符号整数表示。
 
 `LICE_FillRect` 支持 SDK 有符号矩形整数和空位图。宽或高为非正值时，像素保持原值。`LICE_DrawRect` 和 `LICE_BorderedRect` 在未缩放位图上支持有符号矩形，端点和裁剪差值须能用 SDK 整数表示。在缩放位图上，两个函数的坐标范围分别为 ±1024 和 ±512，正尺寸也受对应上限约束。这三个矩形函数的 alpha 范围为 0 到 1。
 
+持有的系统位图可启用缩放后调用 `LICE_PutPixel`、`LICE_Line`、`LICE_LineInt`、`LICE_DrawRect`、`LICE_BorderedRect`、`LICE_Circle`、`LICE_FillCircle`、`LICE_DrawCBezier`、`LICE_FillCBezier`、`LICE_FillTrapezoid` 和 `LICE_FillTriangle`。设定 `LICE_BLIT_IGNORE_SCALING` 时使用物理坐标。缩放后的几何须符合 WDL 光栅运算范围。
+
 `LICE_CombinePixels` 在加法混合模式下支持负 alpha 和大于 1 的 alpha，也可结合源 alpha。SDK 定点中间值须能用有符号整数表示。其他混合模式的 alpha 范围为 0 到 1。
 
-`LICE_Blit` 在未缩放位图上支持 SDK 有符号整数几何，并按源和目标位图裁剪。复制区域为空或位图为 `null` 时，像素保持原值。缩放位图的坐标范围为 −1024 到 1024，正尺寸最大为 1024。
+`LICE__DrawText` 接受 UTF-8 字节计数、WDL 布局和透明度标志，以及持有的缩放系统位图。用 `DT_CALCRECT` 测量时可传空位图。`LICE__SetTextCombineMode` 设置该字体后续绘制的混合方式。
 
-`LICE_Line`、`LICE_LineInt`、`LICE_ScaledBlit` 和 `LICE_RotatedBlit` 支持绝对值不超过 1024 的坐标。`LICE_ScaledBlit` 的源尺寸或目标尺寸为负时，沿对应轴翻转。
+`LICE_Blit` 在未缩放位图上支持 SDK 有符号整数几何，并按源和目标位图裁剪。复制区域为空或位图为 `null` 时，像素保持原值。缩放后的系统位图可用 `LICE_ScaledBlit`。
+
+`LICE_Line`、`LICE_LineInt` 和 `LICE_RotatedBlit` 支持绝对值不超过 1024 的坐标。`LICE_ScaledBlit` 接受有符号目标尺寸和小数源几何，取值须符合 WDL 定点运算范围。源尺寸或目标尺寸为负时沿对应轴翻转。
+
+`LICE_ScaledBlit` 支持宽幅源坐标，以及源或目标跨度反向时的裁剪。可见区域的采样跨度须符合 WDL 定点范围。未启用位图缩放时，单像素源可以通过 WDL 的纯色填充分支支持更宽的目标。跨度相等且为正时，通道模式 `0xf0`–`0xff` 使用 SDK 整数复制分支。位图启用缩放时，可合用 `LICE_BLIT_IGNORE_SCALING` 传物理坐标。源位图未翻转、两张位图倍率相同且源矩形映射到整数物理像素时，也可传逻辑坐标。`LICE_FillConvexPolygon` 可裁剪带重复角点的轴对齐矩形。未缩放的小型多边形也可按边斜率验证定点裁剪范围。`WDL_VirtualWnd_ScaledBlitBG` 支持带内外边距的宽幅源位图。持有系统位图时，可用 `method(bitmap, 'SetAdvisoryScaling', scale)` 设置边距缩放，`256` 表示默认值。该设置不改变像素存储。
+
+缩放复制的透明度为零，或粗线透明度量化后为零时，位图像素保持原值。分区背景启用源透明度时，只要 `alphaFlags` 设置了该分区的透明标志，WDL 就跳过该分区，即使同时设置了不透明标志。
+
+`LICE_ScaledBlit` 可传空源或空目标位图，`LICE_FillConvexPolygon` 和 `LICE_ThickFLine` 可传空目标位图，像素均保持原值。`WDL_VirtualWnd_ScaledBlitBG` 接收空背景或 `{bitmap: null}` 时保持像素原值并返回 `false`。
+
+在 REAPER 7.86 中，`WDL_VirtualWnd_ScaledBlitBG` 可能在像素未变时给出不同的布尔值。SDK 声明返回 `bool`，WDL 实现返回 `void`。可用 `ReadPixels` 确认绘制结果。
+
+只要裁剪后的边推进符合 WDL 有符号定点算术范围，`LICE_FillConvexPolygon` 就接受位图上方的顶点。
+
+`LICE_FillConvexPolygon`、`LICE_ScaledBlit`、`LICE_ThickFLine` 和 `WDL_VirtualWnd_ScaledBlitBG` 的 `alpha` 接受 `−1` 到 `2`，加法混合时接受 `−16` 到 `16`。像素结果由所选 WDL 混合模式决定。透明度为零的粗线，以及透明度按 WDL 规则量化为零的多边形，保持像素原值。
+
+`LICE_ThickFLine` 的有限坐标超出 JSON 安全整数范围时，可用 `'2e19'` 等十进制字符串传值。完全位于目标外的图形不改变像素。
+
+`method(bitmap, 'SetDrawingScale', scale)` 调整自有系统位图的物理分配。使用 SDK 缩放单位，`128` 表示半尺寸，`0` 或 `256` 恢复默认值。物理尺寸须为正且符合位图预算。调整缩放需要 Native 写权限，现有像素视图随之失效。`LICE__GetBits`、`ReadPixels` 和 `WritePixels` 使用物理尺寸，宽高查询仍返回逻辑尺寸。缩放绘制支持 `LICE_Clear`、`LICE_FillRect`、`LICE_ThickFLine`、`LICE_FillConvexPolygon`、`LICE_ScaledBlit` 和 `WDL_VirtualWnd_ScaledBlitBG`。
+
+缩放系统位图也支持 `LICE_Arc`、`LICE_RoundRect`、`LICE_DrawChar`、`LICE_DrawText`、`LICE_DrawGlyph`、`LICE_GradRect`、`LICE_Blit` 和 `LICE_RotatedBlit`。圆弧和圆角矩形使用 WDL 的物理裁剪。默认文字和渐变按逻辑尺寸裁剪。缩小位图时，这两类绘制的裁剪区域须位于物理存储内，翻转位图还需计入行偏移。位图拷贝同时检查源边界和定点采样范围。
 
 `LICE_ClipLine` 支持有符号整数坐标，包括空矩形和反向矩形。SDK 实际用到的中间值和写回端点须能用有符号整数表示。SDK 返回 `false` 时仍可读取写回的端点。
 
@@ -206,7 +324,7 @@ const sorted = await reaper.native.run(`
 
 `LICE_DrawChar`、`LICE_GradRect`、`LICE_RoundRect`、`LICE_FillCircle`、`LICE_Arc`、`LICE_Circle` 和 `LICE_DrawGlyph` 也接受 1024 像素范围内的几何参数。Windows 下 `LICE_DrawChar` 接受有符号字符值，负值不绘制字形。`LICE_DrawGlyph` 可传文档缓冲区，每个字形像素使用一个 Alpha 字节。
 
-`LICE_FillConvexPolygon` 接受 3–64 个顶点，两组坐标数组长度须与 `npoints` 一致。多边形坐标及 `LICE_ThickFLine` 的小数端点范围为 −1024 到 1024。粗线宽度为 1–512 个物理像素。
+`LICE_FillConvexPolygon` 在共享的 16 MiB 预算内接受最多 2,097,152 个托管缓冲区顶点，或 262,144 个内联数组顶点。超过 16,384 个顶点时，先合并完全相同的坐标，再校验边搜索量。每轴可传坐标数组或 `{buffer, offset}`，存放 `npoints` 个 SDK 有符号整数。`offset` 为对齐的字节偏移。数量小于 3 时无绘制效果，可传入空坐标指针。`LICE_ThickFLine` 按端点运算范围和裁剪后的物理像素长度校验粗线。宽度为 1 时采用 SDK 的单精度绘制路径。
 
 `LICE_DrawCBezier`、`LICE_FillCBezier`、`LICE_FillTriangle`、`LICE_FillTrapezoid` 和 `LICE_DrawText` 接受相同的坐标范围。
 
@@ -228,17 +346,31 @@ try {
 
 本地 Web 示例通过 `ReaWeb_Open` 启动，按音量筛选选中的轨道。将 SDK 的 `jsfx/examples/native-api` 复制到 `Effects` 后，直接打开效果器界面。切换按钮操作第一条选中轨道的第一个 FX。
 
-图标主题查询返回公开结构前缀中的工具栏位图信息。按名称查询可判断资源是否存在，已识别的工具栏位图另附采样像素。设备上下文可用于 LICE 绘图，源系统位图销毁后失效。旧版 screenset 入口复用类型化状态回调。`LICE_LoadPNG` 和 `LICE_LoadPNGFromResource` 可传入已有位图作为解码目标，成功时返回同一句柄。资源加载接口在 Windows 上接受宿主程序内的资源名或编号。`ShowPopupMenu` 的 ctx 参数可传轨道或媒体项句柄，类型须与菜单名对应。
+图标主题查询返回公开结构前缀中的工具栏位图信息。按名称查询可判断资源是否存在，已识别的工具栏位图另附采样像素。设备上下文可用于 LICE 绘图，源系统位图销毁后失效。旧版 screenset 入口复用类型化状态回调。`LICE_LoadPNG` 和 `LICE_LoadPNGFromResource` 可传入已有位图作为解码目标，成功时返回同一句柄。Windows 上，`LICE_LoadPNGFromResource` 接受资源名或编号。模块参数传 `null` 使用宿主程序，也可传 `{nativeModule:id}` 使用通过 `ReaWeb_PublishNativeObject` 发布的模块或资源映射。`ShowPopupMenu` 的 ctx 参数可传轨道或媒体项句柄，类型须与菜单名对应。
 
 `LICE__GetBits` 返回 `{width, height, pixels}`，最多 8,192 个像素。位图没有像素存储时返回 `null`。用 `method(bitmap, 'ReadPixels', x, y, width, height)` 和 `method(bitmap, 'WritePixels', x, y, width, height, pixels)` 访问自有 LICE 位图的矩形区域。坐标从左上角起算，像素按行传递为 SDK 打包整数，每次最多 8,192 个。写入需要 Native 写权限。
 
-`PCM_Sink_ShowConfig(config, size, parent)` 接受已安装编码器的四字节标记，或当前文档从配置窗口读回的完整配置。传入准确的字节数，父窗口用 `'self'` 或已校验的宿主窗口句柄。用 `native.read(handle)` 读取配置，用 `native.release(handle)` 关闭窗口。`PCM_Sink_Create` 和 `PCM_Sink_CreateEx` 接受最高 64 声道、768 kHz，实际格式取决于编码器。
+`LICE__GetBits(bitmap, 'view')` 返回 `{view, width, height, rowSpan, flipped}`，可用 `method(view, 'ReadSpan', offset, count)` 或 `method(view, 'WriteSpan', offset, pixels)` 访问实时像素。偏移从第一个物理行的首像素起算。每次仅访问同一行内最多 8,192 个可见像素。存储改变后视图失效。
+
+传 `'storage'` 可跨物理行访问像素和行尾填充。首次用该模式访问当前存储时，行尾填充初始化为零。每次读写最多 8,192 个像素。
+
+`PCM_Sink_ShowConfig(config, size, parent)` 接受已安装编码器的四字节标记，或当前文档从配置窗口读回的完整配置。传入准确的字节数，父窗口用 `'self'` 或已校验的宿主窗口句柄。用 `native.read(handle)` 读取配置，用 `native.release(handle)` 关闭窗口。`PCM_Sink_Create` 和 `PCM_Sink_CreateEx` 接受最高 128 声道、1.536 MHz，实际格式取决于编码器。
+
+显式传入 WAVE 配置时，`PCM_Sink_CreateEx` 可接受最多 512 声道。显式 WAVE 配置的采样率最高为 4 MHz。超出 1 kHz–1.536 MHz 时须设 `buildpeaks: false`。超出上述采样率区间或超过 128 声道时，`声道数 * 采样率 * 8` 须在有符号 32 位整数范围内。Windows 已验收 3.072 MHz。峰值构建已在 160 声道、48 kHz 下验收。
+
+`method(sink, 'WriteDoubles', {buffer, samples}, frames, channels, offset, spacing)` 接收由等长声道平面依次排列的文档缓冲区。`samples` 是全部双精度采样值的数量，`offset` 和 `spacing` 以单个声道平面内的采样点计。
+
+原生编码器扩展可为已安装的格式发布有效的 `ReaWeb_NativeEncoderConfig`。创建 sink 时传入 `{nativeEncoderConfig:id}` 和准确的配置字节数。sink 保留独立副本。
+
+`PCM_Sink_Create` 和 `PCM_Sink_CreateEx` 可传 `null` 配置及长度 `0`，由宿主选择默认配置。
 
 注册表收录 REAPER 7.86 的 879 项声明。参数与平台限制见 `describe(name).constraint`。`AddRemoveReaScript(add, section, path, commit)` 和 `ExecProcess(cmdline, timeoutmsec)` 经 REAPER 确认后转发 SDK 参数。两项均需宿主界面和动作授权。命令行、脚本路径和进程结果受 Native 通用数据上限约束。REAPER 在活动 ReaScript 结束后显示 `ReaScriptError` 提交的诊断。Lua 的终止前缀属于 Lua 包装层。`SetRenderLastError` 提交由宿主在创建输出 sink 时读取的诊断。
 
+REAPER 报告文件型 VST3 预设时，`TrackFX_GetPreset` 在 `out.presetnameOut` 中返回完整 `.vstpreset` 路径。容量按字节计算，包含结尾的空字符。
+
 LICE 位图传输支持 WDL 混合模式，以及双线性、源 alpha 和忽略缩放标志。通道复制模式适用于 `LICE_Blit`。`SetMouseModifier` 支持 SDK 的重置值 `-1` 和用于动作选中及移动标志的 `1024` 位。`GetSetRegionOrMarkerInfo` 的 `B_*` 属性可传布尔值写入。
 
-`WDL_VirtualWnd_ScaledBlitBG` 接受位图句柄或 `{bitmap, margins?, outside?, alphaFlags?}`，支持 WDL 区域标志。边距按 `[左, 上, 右, 下]` 顺序，以 1 为起点。键盘加速键消息接受 `{key, down, system?, repeat?, scanCode?, extended?, altContext?, previous?, time?, point?}`。`AddCustomizableMenu` 接受已注册的原生 `accel_section` 名称，传 `null` 使用主动作分区。对有效设备查询越界的 `joystick_getpov` 索引时，返回 SDK 定义的 `655.35`。
+`WDL_VirtualWnd_ScaledBlitBG` 接受位图句柄或 `{bitmap, margins?, outside?, alphaFlags?}`，支持 WDL 区域标志。几何参数须符合 WDL 整数运算范围。分块边距按 `[左, 上, 右, 下]` 顺序，以 1 为起点。任一内边距不为正时，SDK 缩放整张图并忽略 `outside`。源位图容得下内外边带时，外边距可大于对应内边距。键盘加速键消息接受 `{key, down, system?, repeat?, scanCode?, extended?, altContext?, previous?, time?, point?}`。`AddCustomizableMenu` 接受已注册的原生 `accel_section` 名称，传 `null` 使用主动作分区。对有效设备查询越界的 `joystick_getpov` 索引时，返回 SDK 定义的 `655.35`。
 
 编码器配置、撤销快照、播放和独奏状态切换、FX 操作、窗口停靠、动作选择器及音频与 MIDI 设备初始化均在主线程完成。这些操作的同步宿主耗时与 JavaScript 执行预算分开核算。
 
@@ -246,9 +378,15 @@ LICE 位图传输支持 WDL 混合模式，以及双线性、源 alpha 和忽略
 
 通过 `method(handle, name, ...args)` 调用托管 SDK 接口。变调器设置采样率和声道数后，通过 `BufferDone(samples)` 提交交错采样，使用 `GetSamples(frames)` 读回。`ResamplePrepare(frames, channels)` 返回需要提交的输入帧数，`ResampleOut(samples, outputFrames)` 返回交错输出。重采样器的 `Extended` 接受官方 `RESAMPLE_EXT_*` 整数，支持模式选择、输入或输出进料、预分配和小数位置重置。进料模式传布尔值。变调器支持声道上限与输出 BPM 操作。PCM sink 的 `WriteDoubles` 接受按声道排列的采样数组，也可读取格式和位深、查询峰值、设置速率与处理块时间。格式专属操作由 `Extended` 返回 SDK 状态。MIDI 事件列表使用 `{frameOffset, bytes}`，游标以字节计。
 
+`PCM_Sink_GetExtension` 对空配置和不足四字节的配置使用宿主默认扩展名。未知四字节编码器标识返回空字符串。
+
 `BufferDone` 和 `ResampleOut` 的输入可传 `{buffer, samples}`，其中 `samples` 是交错采样值数量。`GetSamples(frames, outputBuffer)` 与 `ResampleOut(input, outputFrames, outputBuffer)` 返回实际写入的 `{frames, buffer}`。用 `ResamplePrepare(frames, channels, true)` 准备较大的托管块。托管块最多 131,072 个双精度值。实际帧数由 SDK 返回，变调输出可能需要分多次读取。
 
-`PCM_Source_CreateFromSimple(null, relativeWavPath)` 打开入口目录内最多 2 MiB 的 WAV。支持标准整数 PCM、32 位或 64 位 IEEE 浮点及其 `WAVE_FORMAT_EXTENSIBLE` 子格式。扩展整数格式的有效位左对齐。解码器持有采样快照。内存 PCM 模式使用 `({channels, rate, samples}, null)`。
+`PCM_Source_CreateFromSimple(null, relativeWavPath)` 打开入口目录内最多 2 MiB 的 WAV。支持标准整数 PCM、32 位或 64 位 IEEE 浮点及其 `WAVE_FORMAT_EXTENSIBLE` 子格式。扩展整数格式的有效位左对齐。用 `({channels, rate, samples}, null)` 创建不可变 PCM 源。`samples` 接受内联交错采样，或用 `{buffer, frames}` 指定存有 SDK 双精度采样的缓冲区。
+
+解码器参数传 `{nativeDecoder:id}` 可使用通过 `reaweb_native_objects.h` 发布的原生工厂。成功后由 SDK 持有解码器。指定文件名需要宿主文件访问权限。
+
+拥有宿主文件访问权限时，`PeakBuild_Create` 和 `PeakBuild_CreateEx` 接受 `{copy:source}`。REAPER 用文件型媒体源的独立解码器构建峰值，原源可继续使用。
 
 通过 `method(source, 'Extended', operation, ...args)` 查询有效 PCM 源。结果包含 SDK 状态和具名输出。
 
@@ -383,7 +521,7 @@ if (result.retry) {
 
 桥接收到 `[], true` 后逐个解除工程内 MIDI 次级 take 源。主编辑器仍打开且次级源已清空时返回 `1`，清空不完整时返回 `0`。`out.closed` 是确认已解除的数量，无法确认最终编辑器状态时 `out.remaining` 为 `null`。已解除的源在重试时保持关闭。Windows 下若另一编辑器也枚举到同一 take，桥接会保留该源。Windows REAPER 7.86 的原生空列表调用会保留现有挂接。
 
-`PCM_Source_BuildPeaks` 可为文档自有 WAV 快照以及用宿主文件权限打开的文档自有源创建缓存。模式 `0` 成功启动后，用模式 `1` 持续构建，完成后用模式 `2` 结束。
+`PCM_Source_BuildPeaks` 可为文档自有 WAV 快照以及用宿主文件权限打开的文档自有源创建缓存。获得宿主文件权限后，借用的 WAVE、AIFF、FLAC、MP3 和 Ogg Vorbis 源使用同一文件的独立解码器构建缓存。模式 `0` 返回 0 时无需继续构建。启动成功后，用模式 `1` 持续构建，完成后用模式 `2` 结束。
 
 `GETLAPPING` 支持最多 8,192 个内联采样或 131,072 个缓冲区采样。用 `ReadDoubles` 读取托管采样，返回数量之后的缓冲区内容保留原值。实际数据由媒体源提供。
 
@@ -490,13 +628,21 @@ await reaper.native.run(
 
 `PCM_Sink_CreateMIDIFile` 和 `PCM_Sink_CreateMIDIFileEx` 接受最高 2,400 BPM，PPQ 的 `div` 为 1–32,767。SMPTE 使用有符号分辨率字 `-frameCode * 256 + ticksPerFrame`。帧率代码为 24、25、29（29.97 drop-frame）或 30，每帧 1–255 tick。例如 `-6360` 表示 25 fps、每帧 40 tick。
 
+`PCM_Sink_CreateMIDIFileEx` 可接收有效的非活动工程句柄，BPM 仍需显式传入。
+
 预览可设置 `position`（秒）和 `outputChannel`。硬件输出使用 SDK 声道索引与可选的 `1024` 单声道标志。轨道预览可传工程轨道索引，或传 `track` 句柄并将 `outputChannel` 设为 `-1`。
 
 具备宿主文件访问权限时，预览可接收从工程 take 借用的文件型 WAVE、AIFF、FLAC、MP3 或 Ogg Vorbis 源。预览持有独立副本，直至播放停止。
 
 `PlayPreview` 可输出到音频设备，`PlayTrackPreview2` 可输出到工程轨道。读取预览句柄可获取当前位置，用 `Track_GetPeakInfo` 读取目标轨道的电平。分别调用 `StopPreview` 和 `StopTrackPreview2`，或释放句柄，即可停止预览。
 
-`PlayTrackPreview2Ex` 可传工程 MIDI take 的源和目标轨道句柄，再用 `midiTempo` 为副本指定 1–2,400 BPM。调用 `StopTrackPreview2` 或释放预览句柄可停止试听。改变速度时启动新的预览。
+具备宿主文件权限时，`PlayTrackPreview2` 可显式指定非活动工程，并用数字 `outputChannel` 指定轨道索引。停止时向 `StopTrackPreview2` 传入同一工程。
+
+`PlayTrackPreview2Ex` 可用工程内 MIDI take 的独立副本和目标轨道句柄启动试听。省略 `midiTempo` 时使用 REAPER 的默认试听速度。传入 `midiTempo` 可固定为 1–2,400 BPM。工程参数可传 `null` 使用当前工程。用 `StopTrackPreview2` 或释放预览句柄停止试听。改变速度时启动新的预览。
+
+`PlayPreviewEx` 将有限的 `measure_align` 值交给 REAPER。`PlayPreviewEx` 和 `PlayTrackPreview2Ex` 都可以传负值立即预览。
+
+具有宿主文件权限时，工程 take 中的文件型 `SECTION` 可用保留原区段设置的独立副本预览。
 
 传入已拥有的文件型 REX 源和目标轨道句柄时，可用 `sliceTempo` 为预览副本指定 1–2,400 BPM。`position` 是指定速度下的源偏移秒数。此模式要求宿主将文件解码为 `REX`。本次验收的 REAPER 7.86 macOS arm64 和 Linux x86-64 环境将同一 REX2 素材打开为零长度的 `WAVE` 源，且无解码音频，因此该素材在这两个环境中无法使用此模式。
 
@@ -550,10 +696,10 @@ await reaper.native.run(
 
 原生编码器通过 `reaweb_pcm_sink.h` 中的 `ReaWeb_DeclareSinkTrackHint` 在工厂线程声明即将返回的确切 `PCM_sink*`。编码器只在 `Extended` 调用内读取对象，可保留复制后的数据。契约禁止保留任一指针、把指针交给其他线程，以及重入可能使对象失效的代码。四字节格式标记不携带此声明。
 
-`get_config_var` 将 SDK 已声明的宿主字段复制到 `returnValue`，包括语言包文件名和 ReaScript 计数器。实时线程优先级仅适用于 Linux。普通 INI 键使用 `get_config_var_string`。
+`get_config_var` 将有明确类型的宿主字段复制到 `returnValue`，包括语言包文件名、ReaScript 计数器和 32 位 `undomask`。Linux 上的 `__linux_rt_prio` 支持读取 REAPER 7.86 提供的单字节字段，并返回数值。普通 INI 键使用 `get_config_var_string`。
 
 按名称查找已有 take 包络时，将 `GetEnvelopeName` 返回的名称传给 `GetTakeEnvelopeByName`。该名称可以是宿主当前语言的本地化文本。
 
 `OscLocalMessageToHost` 按 REAPER 默认 OSC 映射处理地址。`CSurf_OnOscControlMessage` 系列可触发已学习的动作绑定，两项接口的数值参数都可传 `null`。`CSurf_OnOscControlMessage2` 的字符串参数也可传 `null`。
 
-在 Windows REAPER 7.86 中，`StartPreviewFade` 支持由 `PlayTrackPreview2Ex` 启动的预览。旧 `PlayTrackPreview` 即使播放成功，淡化请求仍可能返回 0。已弃用的 `GetAudioAccessorHash` 对成功读取音频的轨道或 take 访问器也可能返回空值。检测变化可使用 `AudioAccessorStateChanged`。
+`StartPreviewFade` 接受以秒计的有限非负时长。在 Windows REAPER 7.86 中，它支持由 `PlayTrackPreview2Ex` 启动的预览。旧 `PlayTrackPreview` 即使播放成功，淡化请求仍可能返回 0。已弃用的 `GetAudioAccessorHash` 对成功读取音频的轨道或 take 访问器也可能返回空值。检测变化可使用 `AudioAccessorStateChanged`。

@@ -124,18 +124,22 @@ private:
     void open_session(Session& session, int limit);
     int access(const Session& session) const;
     std::string script_prefix(const Session& session) const;
-    void clear_handles(Session& session);
+    void clear_handles(Runtime& runtime, Session& session);
     void project_changed(Runtime& runtime);
     void tick(Runtime& runtime);
     void retry_midi_cleanup();
     bool save_action(Runtime& runtime, int command);
-    void undo_finished() { owns_undo_ = false; }
+    bool has_undo() const { return !undo_levels_.empty(); }
+    bool protects_project(int session, void* project) const;
+    void finish_undo(Runtime& runtime, int owner);
     Json dispatch(Runtime& runtime, Session& session, const Work& work);
   private:
     std::map<fs::path, int> grants_;
     std::deque<std::shared_ptr<NativeMidiAttachment>> midi_cleanup_;
     Clock::time_point next_midi_cleanup_{};
-    bool owns_undo_ = false;
+    struct UndoScope { int owner; unsigned depth; Clock::time_point deadline; };
+    std::map<void*, UndoScope> undo_levels_;
+    void finish_undo_project(Runtime& runtime, void* project);
     bool handling_save_action_ = false;
     void release_midi_for_save(Runtime& runtime, void* project, const std::function<void()>& check);
     Json request(Runtime& runtime, Session& session, const Work& work, Json& metrics);
@@ -343,6 +347,9 @@ private:
   void set_title(Session& session, const std::string& title);
   void finish_undo(int flags = -1);
   Json transaction_call(int id, const std::string& method, const Json& args);
+  std::string begin_undo(int id, void* project, std::string label);
+  void begin_undo_level(void* project, bool active_form);
+  void end_undo_level(void* project, const std::string& label, int flags, bool active_form = false);
   void detach(const Session& session);
   Json window_state(const Session& session) const;
   Json web_runtime(const Session& session) const;

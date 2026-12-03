@@ -28,6 +28,7 @@ target_include_directories(native_surface_observer PRIVATE "${PROJECT_SOURCE_DIR
 set_target_properties(native_surface_observer PROPERTIES PREFIX "" OUTPUT_NAME "reaper_sdk_surface_observer")
 target_compile_definitions(native_surface_observer PRIVATE NOMINMAX)
 if(WIN32)
+  target_sources(native_surface_observer PRIVATE native_scope_png.rc)
   target_link_libraries(native_surface_observer PRIVATE comctl32 ole32 strmiids rstrtmgr)
   add_executable(native_save_runtime_stack EXCLUDE_FROM_ALL native_save_runtime_stack.cpp)
   target_link_libraries(native_save_runtime_stack PRIVATE dbghelp)

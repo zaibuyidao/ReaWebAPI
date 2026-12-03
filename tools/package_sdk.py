@@ -50,7 +50,7 @@ def payload(root, version, revision, reference=None):
     for name in ('file-export.md', 'file-export.zh-CN.md', 'native-api.md', 'native-api.zh-CN.md'):
         paths[f'ReaWebAPI/docs/{name}'] = root / 'docs' / name
     paths['ReaWebAPI/SDK/native/reaweb_service.h'] = root / 'src/public/reaweb_service.h'
-    for name in ('reaweb_stream.h', 'reaweb_tasks.h', 'reaweb_pcm_sink.h', 'reaweb_pcm_source.h', 'reaweb_midi_endpoint.h'):
+    for name in ('reaweb_stream.h', 'reaweb_tasks.h', 'reaweb_pcm_sink.h', 'reaweb_pcm_source.h', 'reaweb_midi_endpoint.h', 'reaweb_native_objects.h'):
         paths[f'ReaWebAPI/SDK/native/{name}'] = root / 'src/public' / name
     paths['ReaWebAPI/SDK/native/stream_extension.cpp'] = root / 'tests/native_stream_extension.cpp'
     for name in ('native-streams.md', 'native-streams.zh-CN.md'):

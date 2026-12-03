@@ -85,6 +85,7 @@ Thumbs.db
 !/tests/isolation_emulator.js
 !/tests/reapack_check.rb
 !/tests/CMakeLists.txt
+!/tests/native_scope_png.rc
 !/tests/video_reference/
 /tests/video_reference/*
 !/tests/video_reference/*.cpp

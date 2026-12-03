@@ -370,6 +370,7 @@ bool Runtime::is_ready(int id) const {
 bool Runtime::close(int id) {
   check_thread();
   if (undo_owner_ == id) finish_undo();
+  native_bridge_.finish_undo(*this,id);
   auto it = sessions_.find(id);
   if (it == sessions_.end()) return false;
   if (it->second->window->presentation_pending() && it->second->lifecycle_action == "reload")

@@ -436,6 +436,7 @@ try:
         ApplyManagedMidiEndpointTopology PrepareManagedMidiEndpointTopology ConfirmManagedMidiEndpointTopology
         FinishManagedMidiEndpointTopology SetManagedMidiEndpointInstance PrepareManagedMidiEndpointTopologyForInstance
         ReplaceManagedMidiEndpointBatchForInstance ApplyManagedMidiEndpointTopologyForInstance
+        PublishNativeObject
     '''.split()
     reascript = b'''
         Open Close OpenEx GrantNative SetShortcutRouting SetMouseMode SetMouseRegions Show IsOpen DevTools
@@ -449,6 +450,17 @@ try:
     assert actual_registrations == expected_registrations, (
         f'Missing registrations: {sorted(expected_registrations - actual_registrations)}. '
         f'Unexpected registrations: {sorted(actual_registrations - expected_registrations)}.')
+    publish_object = C.CFUNCTYPE(C.c_int, C.c_int, C.c_char_p, C.c_void_p, C.c_int)(
+        registrations[b'API_ReaWeb_PublishNativeObject'])
+    Comparator = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p)
+    class NativeComparator(C.Structure):
+        _fields_ = [('compare', Comparator)]
+    comparator = NativeComparator(Comparator(lambda _left, _right: 0))
+    comparator_kind = 5  # REAWEB_NATIVE_COMPARATOR
+    assert publish_object(comparator_kind, b'smoke comparator', C.byref(comparator), 1) == 0
+    assert publish_object(comparator_kind, b'smoke.comparator', C.byref(comparator), 1) == 1
+    assert publish_object(comparator_kind, b'smoke.comparator', C.byref(comparator), 0) == 1
+    assert publish_object(comparator_kind, b'smoke.comparator', C.byref(comparator), 0) == 0
     assert C.string_at(registrations[b'APIdef_ReaWeb_SetShortcutRouting']) == b'bool'
     native_open = C.CFUNCTYPE(C.c_int, C.c_char_p, C.c_char_p, C.c_char_p, C.POINTER(C.c_bool))(registrations[b'API_ReaWeb_Open'])
     definition = registrations[b'APIdef_ReaWeb_Open']

@@ -436,12 +436,14 @@ export async function projectSwitchCase({probe,native,check,same,until}) {
     const staleError=await trackName(stale).then(()=>null,error=>error);
     same(staleError?.code,'INVALID_HANDLE','old track handle retired');
     if(mode==='run') {
-      const error=await reaper.native.run(
-        'SelectProjectInstance(input); GetTrack(0,0); return 1',
-        {projectIndex:Number(initial[1])}
-      ).then(()=>null,error=>error);
-      same(error?.code,'PROJECT_CHANGED','additional SDK call rejected after switching');
-      same(await trackName(await native('GetTrack',0,0)),initial[2],'switch still took effect');
+      const selected=await reaper.native.run(`
+        const old=GetTrack(0,0)
+        SelectProjectInstance(input)
+        const fresh=GetTrack(0,0)
+        return {fresh, name:GetTrackName(fresh,null,256).out.bufOut, stale:ValidatePtr2(0,old,'MediaTrack*')}
+      `,{projectIndex:Number(initial[1])});
+      same([selected.name,selected.stale],[initial[2],false],'same request sees the selected tab and retires prior handles');
+      same(await trackName(selected.fresh),initial[2],'new handle survives the switch response');
     }
     return {projectIndex:index,firstTrack:mark,oldHandleInvalid:true,runBoundaryChecked:mode==='run'};
   });

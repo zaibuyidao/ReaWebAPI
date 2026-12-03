@@ -35,6 +35,8 @@ struct Host {
   std::function<void(void*)> destroy_popup;
   std::function<int(void*)> popup_item_count;
   std::function<bool(void*, int, unsigned int&, void*&)> popup_item;
+  std::function<std::shared_ptr<void>(int,const std::string&)> find_published_native_object;
+  std::function<std::shared_ptr<void>(int,const std::string&)> take_published_native_object;
   std::function<void*()> current_project;
   std::function<int(void*)> count_selected_tracks;
   std::function<void*(void*, int)> get_selected_track;

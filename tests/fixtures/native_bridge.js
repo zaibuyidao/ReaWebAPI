@@ -528,7 +528,8 @@ async function verifyFixture() {
   assert(await api.run("return GetSetMediaTrackInfo(input,'D_VOL',null)", track) === await api.direct('GetMediaTrackInfo_Value',track,'D_VOL'),'typed property');
   const theme = await api.direct('GetColorTheme',0,0);
   assert(Number.isInteger(theme),'legacy theme color');
-  await reject(()=>api.direct('GetColorTheme',-1,0),'INVALID_ARGUMENT');
+  if (!String(await api.direct('GetOS')).startsWith('Win'))
+    await reject(()=>api.direct('GetColorTheme',-1,0),'API_UNAVAILABLE');
   const filters = await api.single('plugin_getFilterList');
   assert(filters.length>=2 && filters.some(x=>x.includes('*')), 'filter list');
   assert(await api.direct('file_exists','index.html'), 'entry-relative file');

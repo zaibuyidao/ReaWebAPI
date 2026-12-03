@@ -342,7 +342,7 @@ void Runtime::tick_jsfx() {
   for(auto& instance:jsfx_instances_)if(instance->native) {
     try {
       const bool changed=instance->native->tick(*instance->binding,[this](const std::string& label) {
-        if(undo_owner_)return false;
+        if(undo_owner_ || native_bridge_.has_undo())return false;
         transaction_call(-1,"ReaWeb_BeginUndo",Json::array({label}));return true;
       },[this] {if(undo_owner_==-1)finish_undo();});
       if(undo_owner_==-1)undo_deadline_=Clock::now()+std::chrono::seconds(30);
