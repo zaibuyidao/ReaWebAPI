@@ -111,6 +111,7 @@ MODAL_TESTS = {
     "windows-audit-evidence-popup-envelope_point": (r"", "menu"),
     "windows-audit-evidence-popup-envelope_item": (r"", "menu"),
     "windows-audit-sdk-custom-context-use": (r"", "menu"),
+    "windows-audit-custom-menu-hook": (r"", "menu"),
     "CalcMediaSrcLoudness": (r"^finished in", "close"),
     "windows-audit-evidence-render-statistics": (r"^finished in", "close"),
     "windows-audit-evidence-render-action": (r"^finished in", "close"),
@@ -122,6 +123,7 @@ MODAL_TESTS = {
     "windows-audit-sdk-screenset-state": (r"^save windows screenset #1$", "save-screenset"),
     "windows-audit-published-screenset": (r"^save windows screenset #1$", "save-screenset"),
     "windows-audit-published-screenset-legacy": (r"^save windows screenset #1$", "save-screenset"),
+    "windows-audit-exact-legacy-screenset": (r"^save windows screenset #1$", "save-screenset"),
     "custom-menu-named-section": (r"customiz.*(?:menu|toolbar)|menu.*toolbar", "close"),
 }
 DISK_ERROR_CASES = {f"windows-audit-evidence-disk-{kind}-{subject}"
@@ -377,7 +379,8 @@ def observe_windows(pid, path, step, events):
 
             user.EnumChildWindows(wintypes.HWND(hwnd), edit, 0)
             row["console"] = "\n".join(controls)
-        if cls.value=="#32770" and "Visual C++ Runtime Library" in caption.value and step.startswith("midi-source-"):
+        if cls.value=="#32770" and "Visual C++ Runtime Library" in caption.value and step.startswith((
+                "midi-source-", "windows-audit-project-file-reference-extended-")):
             lines=[]
             @callback
             def runtime_child(child,_):
@@ -561,7 +564,8 @@ def observe_windows(pid, path, step, events):
 
     user.EnumWindows(visit, 0)
     if step.startswith(("screenset_updateLastFocus ", "windows-audit-sdk-screenset-state ",
-                        "windows-audit-published-screenset ", "windows-audit-published-screenset-legacy ")) and not any(
+                        "windows-audit-published-screenset ", "windows-audit-published-screenset-legacy ",
+                        "windows-audit-exact-legacy-screenset ")) and not any(
         re.fullmatch(r"save windows screenset #1", row["title"], re.I) for row in windows
     ):
         events.pop(step, None)
@@ -748,7 +752,9 @@ local function launch()
   local function openSdkEntry()
     local entry=root.."/App/index.html"
     assert(reaper.ReaWeb_GrantNative(entry,nativeAccess),reaper.ReaWeb_GetLastError())
-    assert(reaper.ReaWeb_Open(entry)>0,reaper.ReaWeb_GetLastError())
+    local windowId=reaper.ReaWeb_Open(entry)
+    assert(windowId>0,reaper.ReaWeb_GetLastError())
+    save("App/sdk-window-id.txt",tostring(windowId))
   end
   local function startPreviewMonitor()
     reaper.gmem_attach("ReaWebSDKPreviewMidi")
@@ -1081,6 +1087,51 @@ local function launch()
     end)
     return
   end
+  if metronomeConfigFixture then
+    local function prepareMetronome()
+      local original=reaper.EnumProjects(-1,"")
+      local app=root.."/App/"
+      local baseline=app.."sdk-metronome-baseline.rpp"
+      reaper.Main_SaveProjectEx(original,baseline,8)
+      local file=assert(io.open(baseline,"rb"))
+      local text=file:read("*a"):gsub("\r\n","\n")
+      file:close()
+      local first,last=text:find("\n[ \t]*<METRONOME[^\n]*\n.-\n[ \t]*>")
+      assert(first,"saved project contains metronome settings")
+      local block=text:sub(first,last)
+      local variants={
+        {"(\n[ \t]*BEATLEN[ \t]+)[^ \t\n]+","23"},
+        {"(\n[ \t]*FREQ[ \t]+[^ \t\n]+[ \t]+[^ \t\n]+[ \t]+)[^ \t\n]+","3"},
+        {"(\n[ \t]*VOL[ \t]+)[^ \t\n]+","0.5"},
+        {"(\n[ \t]*VOL[ \t]+[^ \t\n]+[ \t]+)[^ \t\n]+","0.375"},
+      }
+      local function openCopy(path)
+        local before=reaper.EnumProjects(-1,"")
+        reaper.Main_OnCommand(40859,0)
+        assert(reaper.EnumProjects(-1,"")~=before,"new metronome fixture tab")
+        reaper.Main_openProject("noprompt:"..path)
+        local project,opened=reaper.EnumProjects(-1,"")
+        assert(project and opened and opened:gsub("\\","/"):lower()==path:lower(),"opened metronome fixture")
+        return project
+      end
+      for index,setting in ipairs(variants) do
+        local edited,count=block:gsub(setting[1],function(prefix) return prefix..setting[2] end)
+        assert(count==1,"changed one metronome setting per project")
+        local input=app.."sdk-metronome-"..index..".rpp"
+        local saved=app.."sdk-metronome-"..index.."-saved.rpp"
+        save("App/sdk-metronome-"..index..".rpp",text:sub(1,first-1)..edited..text:sub(last+1))
+        reaper.Main_SaveProjectEx(openCopy(input),saved,0)
+        openCopy(saved)
+      end
+      reaper.SelectProjectInstance(original)
+      open()
+    end
+    reaper.defer(function()
+      local ok,err=xpcall(prepareMetronome,debug.traceback)
+      if not ok then save("App/sdk-error.txt",err) end
+    end)
+    return
+  end
   if not projectTabs then
     if dirtyPointCase then
       reaper.GetSet_ArrangeView2(0,true,0,0,0,6)
@@ -1156,6 +1207,9 @@ def prepare(args):
 
     ini = ("[reaper]\nloadlastproj=0\nnewprojdo=0\nshowlastproj=0\nsplash=0\nverchk=0\n"
            "errnowarn=5\nhasrecentlyopened=1\nvst_scan=0\n")
+    if {"windows-audit-config-master-native", "windows-audit-config-master"}.intersection(args.case):
+        ini += ("projmasternch=8\nprojmasterpanlaw=0.75\nprojmasterpanlawflags=2\n"
+                "projmasterpanmode=5\nprojmastervuflags=34\n")
     if args.vst_fixture:
         vst = profile / 'VstFixture'
         vst.mkdir()
@@ -1296,6 +1350,19 @@ def prepare(args):
         menus.append("[Main file]\nitem_0=40001 SDK audit insert track\nitem_1=40859 SDK audit new project tab\n")
     if any(case in ("RefreshToolbar","RefreshToolbar2") for case in args.case):
         menus.append("[Main toolbar]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\nicon_0=text_wide\n")
+    if "windows-audit-toolbar-icon-map" in args.case:
+        import zlib
+        menus.append("[Floating toolbar 1]\nitem_0=_REAWEBSDKFIXTUREACTION SDK icon\n"
+                     "item_1=40001 SDK paint control\nicon_1=toolbar_sdk_audit_base.png\n")
+        icons = profile / "Data" / "toolbar_icons"
+        icons.mkdir(parents=True, exist_ok=True)
+        def png_chunk(tag, payload):
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
+        for name, rgb in (("base", (211, 19, 176)), ("mapped", (23, 219, 93))):
+            pixels = (b"\0" + bytes(rgb) * 90) * 30
+            png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">2I5B",90,30,8,2,0,0,0))
+                   + png_chunk(b"IDAT", zlib.compress(pixels)) + png_chunk(b"IEND", b""))
+            (icons / f"toolbar_sdk_audit_{name}.png").write_bytes(png)
     if "kbd_ProcessActionsMenu" in args.case:
         menus.append("[Track control panel context]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\n")
     if "windows-audit-sdk-custom-context-use" in args.case:
@@ -1578,6 +1645,15 @@ gmem[1800]=frame_index+1;
     with wave.open(str(app / "source.wav"),"wb") as source:
         source.setparams((1,2,48000,24000,"NONE",""))
         source.writeframes(samples)
+    if any(name.startswith("windows-audit-project-file-reference-") for name in args.case):
+        directory = app / "sdk-file-reference"
+        directory.mkdir()
+        for filename in ("sdk-registered.wav", "sdk-unused-control.wav"):
+            shutil.copyfile(app / "source.wav", directory / filename)
+        if any(name.startswith("windows-audit-project-file-reference-extended-") for name in args.case):
+            (directory / "linked").mkdir()
+            (directory / "unlinked").mkdir()
+    direct_deep_peaks = any(name.startswith("windows-audit-borrowed-peaks-direct-depth-") for name in args.case)
     if {"windows-audit-evidence-borrowed-peak-section", "windows-audit-evidence-borrowed-peak-section-reverse",
         "windows-audit-evidence-borrowed-peak-section-nested", "windows-audit-evidence-borrowed-peak-section-deep",
         "windows-audit-evidence-borrowed-peak-section-nine", "windows-audit-evidence-borrowed-peak-section-twelve",
@@ -1585,16 +1661,25 @@ gmem[1800]=frame_index+1;
         "windows-audit-evidence-borrowed-peak-section-seventeen", "windows-audit-evidence-borrowed-peak-section-seventeen-release",
         "windows-audit-evidence-borrowed-peak-section-eighteen", "windows-audit-evidence-borrowed-peak-section-eighteen-release",
         "windows-audit-evidence-borrowed-peak-section-nineteen", "windows-audit-evidence-borrowed-peak-section-nineteen-release",
+        "windows-audit-evidence-borrowed-peak-section-twenty", "windows-audit-evidence-borrowed-peak-section-twenty-release",
         "windows-audit-evidence-borrowed-peak-section-overdepth",
-        "windows-audit-evidence-borrowed-peak-section-state-write"}.intersection(args.case):
+        "windows-audit-evidence-borrowed-peak-section-state-write"}.intersection(args.case) or direct_deep_peaks:
+        deep_section_bounds = {
+            "windows-audit-evidence-borrowed-peak-section-twenty",
+            "windows-audit-evidence-borrowed-peak-section-twenty-release",
+            "windows-audit-evidence-borrowed-peak-section-overdepth",
+        }
+        rate = 8000 if deep_section_bounds.intersection(args.case) or direct_deep_peaks else 48000
         with wave.open(str(app / "sdk-peak-section.wav"),"wb") as source:
-            source.setparams((1,2,48000,24000,"NONE",""))
-            source.writeframes(b"".join(struct.pack("<h",level)*6000 for level in (2048,4096,12288,16384)))
+            source.setparams((1,2,rate,rate//2,"NONE",""))
+            source.writeframes(b"".join(struct.pack("<h",level)*(rate//8) for level in (2048,4096,12288,16384)))
     if {"windows-audit-sdk-preview-fade-nonloop", "windows-audit-evidence-background-track-preview",
+        "windows-audit-preview-inactive-ex",
         "windows-audit-evidence-preview-hardware-mono", "windows-audit-evidence-preview-legacy-track",
         "windows-audit-evidence-preview-alignment", "windows-audit-evidence-preview-fade-in",
         "windows-audit-evidence-preview-align-large", "windows-audit-evidence-track-preview-align-large",
-        "windows-audit-evidence-preview-fade-long"}.intersection(args.case):
+        "windows-audit-evidence-preview-fade-long"}.intersection(args.case) or any(
+            name.startswith("windows-audit-track-preview-short-measures-") for name in args.case):
         with wave.open(str(app / "sdk-audit-sustained.wav"),"wb") as source:
             source.setparams((1,2,48000,480000,"NONE",""))
             period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
@@ -1734,10 +1819,12 @@ gmem[1800]=frame_index+1;
     decoder_cases.update("windows-audit-evidence-borrowed-peak-"+codec for codec in ("aiff","flac","mp3","ogg"))
     audio_fixtures=decoder_cases.intersection(args.case)
     wavpack_peaks="windows-audit-evidence-borrowed-peak-wavpack" in args.case
+    aac_fixtures={"windows-audit-borrowed-aac-peaks-native","windows-audit-borrowed-aac-peaks",
+                  "windows-audit-borrowed-aac-preview-native","windows-audit-borrowed-aac-preview"}.intersection(args.case)
     metadata_fixtures={"source-metadata-save","source-metadata-save-replace","source-metadata-in-place-direct",
                        "source-metadata-in-place-variants","source-metadata-in-place-codecs","source-named-formats",
                        "source-metadata-in-place-wavpack"}.intersection(args.case)
-    if ((audio_fixtures or wavpack_peaks) and not args.decoder_fixtures) or metadata_fixtures or {"source-metadata-in-place-flac-padding","source-image-aac","source-metadata-in-place-mp3-padding","image-copy-sdk","image-owner-sdk","image-managed-copy","source-video-containers","source-dshow-graph","source-dshow-h264-avi",
+    if ((audio_fixtures or wavpack_peaks) and not args.decoder_fixtures) or metadata_fixtures or aac_fixtures or {"source-metadata-in-place-flac-padding","source-image-aac","source-metadata-in-place-mp3-padding","image-copy-sdk","image-owner-sdk","image-managed-copy","source-video-containers","source-dshow-graph","source-dshow-h264-avi",
                          "audio-cache-minima"}.intersection(args.case) or "source-video-h264" in args.case and not args.video_fixtures:
         ffmpeg = os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
         if not ffmpeg:
@@ -1748,9 +1835,13 @@ gmem[1800]=frame_index+1;
         subprocess.run(quiet+["-f","lavfi","-i","testsrc2=size=160x96:rate=1:duration=1",
             "-frames:v","1","-threads","1",str(png)],check=True,timeout=25)
         subprocess.run(quiet+["-i",str(png),"-frames:v","1","-q:v","2",str(app/"sdk-still.jpg")],check=True,timeout=25)
-    if "source-image-aac" in args.case:
+    if "source-image-aac" in args.case or aac_fixtures:
         subprocess.run(quiet+["-f","lavfi","-i","sine=f=500:r=48000:d=1","-vn","-c:a","aac",
             str(app/"sdk-aac-only.mp4")],check=True,timeout=25)
+    if "windows-audit-borrowed-aac-preview" in args.case:
+        subprocess.run(quiet+["-f","lavfi","-i","testsrc2=size=160x96:rate=25:duration=1",
+            "-i",str(app/"sdk-aac-only.mp4"),"-map","0:v:0","-map","1:a:0","-c:v","libx264","-threads","1",
+            "-c:a","copy","-shortest",str(app/"sdk-aac-with-video.mp4")],check=True,timeout=25)
     if {"source-video-containers","source-dshow-graph"}.intersection(args.case):
         if not args.video_fixtures:
             raise ValueError("--video-fixtures is required for the MOV and MKV comparison")
@@ -1880,6 +1971,11 @@ gmem[1800]=frame_index+1;
             raise ValueError("--video-fixtures is required for the H.264/AAC peak comparison")
         filename = "sdk-video-audio-tone.mp4"
         shutil.copyfile(args.video_fixtures/filename, app/filename)
+    if {"windows-audit-borrowed-video-peaks", "windows-audit-borrowed-video-peaks-native"}.intersection(args.case):
+        if not args.video_fixtures:
+            raise ValueError("--video-fixtures is required for the borrowed video peak comparison")
+        for filename in ("sdk-video-audio-tone.mp4", "sdk-video-no-audio.mp4"):
+            shutil.copyfile(args.video_fixtures/filename, app/filename)
     if audio_fixtures:
         for suffix, codec in (("mp3","libmp3lame"),("ogg","libvorbis"),("flac","flac"),("aiff","pcm_s16be")):
             filename=f"sdk-decoder.{suffix}"
@@ -2035,6 +2131,10 @@ gmem[1800]=frame_index+1;
         (app / "sdk-audit-diagnostic.txt").touch()
     if "windows-audit-sdk-render-context" in args.case:
         (app / "sdk-extended-render-sink.txt").touch()
+    if args.config_candidates:
+        shutil.copyfile(args.config_candidates, app / "sdk-config-candidates.txt")
+    if args.config_layouts:
+        shutil.copyfile(args.config_layouts, app / "sdk-config-layouts.txt")
     settings = {"cases":args.case, "directory":str(app), "surface":bool(args.surface), "observeUI":args.observe_ui,
                 "mode":args.mode, "platform":sys.platform, "audioLoopback":args.wasapi_loopback is not None}
     if args.midi_drag_point:
@@ -2074,6 +2174,23 @@ gmem[1800]=frame_index+1;
         other_theme = args.seed / "ColorThemes/Default_6.0.ReaperThemeZip"
         if other_theme.is_file() and (icon_overlay or icon_background or "OpenColorThemeFile" in args.case):
             shutil.copy2(other_theme,app / "sdk-other.ReaperThemeZip")
+        if other_theme.is_file() and any(name.startswith("windows-audit-icon-background-populated-") for name in args.case):
+            from zipfile import ZIP_DEFLATED, ZipFile
+            with ZipFile(other_theme) as source, ZipFile(app / "sdk-populated.ReaperThemeZip","w",ZIP_DEFLATED) as target:
+                entries = source.namelist()
+                status = next(name for name in entries if name.endswith("/transport_status_bg.png") and name.count("/")==1)
+                root = status.rsplit("/",1)[0]
+                backgrounds = {f"{root}/{key}.png": source.read(status) for key in (
+                    "tab_up","tab_up_sel","tab_down","tab_down_sel","transport_edit_bg")}
+                if any(name.startswith("windows-audit-icon-background-populated-master-send") for name in args.case):
+                    arrows = source.read(f"{root}/mcp_sendlist_arrows.png")
+                    backgrounds[f"{root}/mcp_master_sendlist_arrows.png"] = arrows
+                    backgrounds[f"{root}/mcp_master_sendlist_knob.png"] = source.read(f"{root}/mcp_sendlist_meter.png")
+                for name in entries:
+                    if name not in backgrounds:
+                        target.writestr(name,source.read(name))
+                for name, image in backgrounds.items():
+                    target.writestr(name,image)
     prompts = []
     can_answer = sys.platform == "win32" or args.observe_ui
     if sys.platform=="win32" and "midi-source-native-save-actions" in args.case:
@@ -2317,10 +2434,13 @@ await reaper.window.close();
     (profile / "launch.lua").write_text("local root=[=[" + profile.as_posix() + "]=]\nlocal nativeAccess="+str(native_access)+"\nlocal probeHash="+probe_hash+
                                        "\nlocal seedTheme="+theme_flag+"\nlocal projectTabs="+project_flag+
                                        "\nlocal validateProjectTabs="+
-                                       ("true" if {"windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
+                                       ("true" if {"windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-preview-inactive-ex", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
                                                    "windows-audit-validate-pointers","windows-audit-native-undo-background",
+                                                   "windows-audit-config-master-native","windows-audit-config-master",
                                                    "windows-audit-undo-interleaved","windows-audit-undo-two-documents",
                                                    "windows-audit-undo-two-documents-cpp"}.intersection(args.case) else "false")+
+                                       "\nlocal metronomeConfigFixture="+
+                                       ("true" if {"windows-audit-config-metronome-fields", "windows-audit-config-metronome-fields-native"}.intersection(args.case) else "false")+
                                        "\nlocal undoDocumentFixture="+
                                        ("true" if {"windows-audit-undo-two-documents","windows-audit-undo-two-documents-cpp"}.intersection(args.case) else "false")+
                                        "\nlocal pointerPropertyFixture="+
@@ -2408,6 +2528,8 @@ def main():
         cli.add_argument(arg,type=Path)
     cli.add_argument("--case", action="append", default=[], help="Run only the named fixture case. Repeat to select several.")
     cli.add_argument("--targets", type=Path, help="JSON map of case names to SDK functions still under test.")
+    cli.add_argument("--config-candidates", type=Path, help="One SDK configuration candidate key per line for the Windows inventory.")
+    cli.add_argument("--config-layouts", type=Path, help="SDK configuration layouts to verify in the isolated Windows host.")
     cli.add_argument("--midi-loopback", type=Path, help="Output log from the isolated CoreMIDI fixture.")
     cli.add_argument("--midi-page-input", help="Name of a private MIDI input controlled by the paging fixture sender.")
     cli.add_argument("--midi-record-input", type=Path, help="Name and index of a private virtual MIDI recording input.")
@@ -2702,7 +2824,8 @@ def main():
                             process.pid,title,False,body=body,button_id=button,filename=extra[0] if extra else None):
                         prompts.pop(0)
                 for error in (profile/"error.txt",profile/"App/fatal.txt"):
-                    if error.is_file(): raise RuntimeError(error.read_text())
+                    if error.is_file():
+                        return report_interruption(error.read_text().strip())
                 if args.discover_midi:
                     ports = profile/"App/sdk-midi-discovery.txt"
                     if ports.is_file():

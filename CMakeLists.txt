@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(ReaWebAPI VERSION 0.3.10.4 LANGUAGES C CXX)
+project(ReaWebAPI VERSION 0.3.10.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -160,7 +160,7 @@ set(native_registry "${CMAKE_CURRENT_BINARY_DIR}/generated/native_registry.inc")
 add_custom_command(OUTPUT "${native_registry}" "${CMAKE_CURRENT_BINARY_DIR}/generated/native-api.json"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/native_registry.py"
           "${sdk_headers}/reaper_plugin_functions.h" "${CMAKE_CURRENT_BINARY_DIR}/generated"
-  DEPENDS tools/native_registry.py tools/native_policy.py "${sdk_headers}/reaper_plugin_functions.h" VERBATIM)
+  DEPENDS tools/native_registry.py tools/native_policy.py tools/native_config_fields.py "${sdk_headers}/reaper_plugin_functions.h" VERBATIM)
 add_library(reaweb_runtime STATIC
   "${native_registry}"
   src/runtime/native_api.cpp

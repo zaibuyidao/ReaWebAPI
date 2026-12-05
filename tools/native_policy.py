@@ -1,6 +1,11 @@
 """Semantic constraints that the SDK's C++ types alone cannot express."""
 import re
 
+if __package__:
+    from .native_config_fields import CONFIG_MASTER_FIELDS, CONFIG_PROJECT_OFFSET_FIELDS, config_fields
+else:
+    from native_config_fields import CONFIG_MASTER_FIELDS, CONFIG_PROJECT_OFFSET_FIELDS, config_fields
+
 IDENTITY = {
     "MediaTrack*": "GetTrackGUID", "MediaItem*": "GetSetMediaItemInfo_String",
     "MediaItem_Take*": "GetSetMediaItemTakeInfo_String", "TrackEnvelope*": "GetSetEnvelopeInfo_String",
@@ -109,7 +114,7 @@ def constrained_contract(e):
         return limit("Opens REAPER's native UI on the main thread and returns its SDK result. User interaction is outside the JavaScript execution budget.", grant=16, read=name not in {"EditTempoTimeSigMarker","DoActionShortcutDialog","ViewPrefs"})
     if name == "plugin_getapi":
         e["returnEncoding"] = "sdk-function"
-        return limit("Returns an accessible SDK function name. Host configuration access supports {name,mode:'present'}. With host configuration, Native write and registration access, {name,mode:'invoke',args} invokes a bound SDK function or this document's live export. For other exports pass a published provider.")
+        return limit("Returns an accessible SDK function name. Host configuration access supports {name,mode:'present'}. With host configuration, Native write and registration access, {name,mode:'invoke',args} invokes a bound SDK function or this document's live export. Pass sdkName only for an alias resolving to the same live SDK function address, or provider for a published extension ABI.")
     if name == "Undo_GetEntryTime":
         e["adapterRequires"]=["GetAppVersion"]
         return limit("Converts the REAPER 7.86 native time_t result to SDK seconds. Other host versions use the declared double ABI.")
@@ -150,9 +155,9 @@ def constrained_contract(e):
     if name == "projectconfig_var_getoffs":
         return limit("Returns the SDK project setting index and size under the host configuration grant.", grant=512)
     if name == "get_config_var":
-        ps[0]["values"] = ["__numcpu","__fx_loadstate_ctx","__langpack_filename","__reascript_runcnt","__linux_rt_prio","undomask"]
-        e["returnEncoding"] = "config-scalar"
-        return limit("Copies typed CPU count, FX load context, language-pack filename, ReaScript slice count, Linux realtime priority and undo mask. Arbitrary INI keys use get_config_var_string.",grant=512)
+        e.update(returnEncoding="config-value",configFields=config_fields(),
+                 configMasterFields=CONFIG_MASTER_FIELDS,configProjectOffsetFields=CONFIG_PROJECT_OFFSET_FIELDS)
+        return limit("Copies verified scalar, text and binary configuration fields. The active metronome PCM source uses a borrowed handle. Checks the SDK byte count and active-project storage before copying. Verified metronome settings use SDK project offsets, and master-track offsets must also resolve to the documented track properties. Returns null for absent fields and rejects live fields without a verified layout. Use get_config_var_string for other INI values.",grant=512)
     if name == "update_disk_counters":
         return limit("Reports I/O for a document-owned PCM source or sink. Accepts byte counts and the SDK write-error sentinels.",grant=512,read=False)
     if name == "set_config_var_string":
@@ -161,20 +166,19 @@ def constrained_contract(e):
         return limit("Shared state access allows SDK configuration strings. Other callers can update existing non-internal numeric settings.",grant=512,read=False)
     if name == "projectconfig_var_addr":
         e.update(returnEncoding="metronome-source",adapterRequires=["projectconfig_var_getoffs","GetProjectStateChangeCount"])
-        return limit("Returns a borrowed metronome source or copies typed project configuration at verified SDK offsets. With Native write access, use {offset,value} to update supported grid, metronome, ripple editing, project time offset, sample-rate and render settings.",grant=512)
+        return limit("Returns a borrowed metronome source or copies typed project configuration at verified SDK offsets. With Native write access, use {offset,value} to update supported grid, metronome, ripple editing, project time and measure offsets, sample-rate and render settings, including RENDER_SETTINGS at projrenderstems and RENDER_ADDTOPROJ at projrenderaddtoproj. With Native action access, autoxfade accepts 0 or 1 in the active project and preserves the other flags. projrecmode accepts 0 for selected-item auto-punch, 1 for normal recording and 2 for time-selection auto-punch. projmeasoffs accepts an integer from -1000000 to 1000000. projbpm accepts 1 to 960 BPM for a project without tempo markers. projmaxlen sets the time limit in seconds and projmaxlenuse enables it with 1 or disables it with 0. For timecode, projfrbase accepts an integer from 1 to 1000 and projfrdrop accepts 0 for integer, 1 for fractional drop-frame or 2 for fractional non-drop-frame.",grant=512)
     if name == "WDL_VirtualWnd_ScaledBlitBG":
         ps[1].update(encoding="bitmap-background",nullable=True)
         e["adapterRequires"]=["LICE__GetWidth","LICE__GetHeight"]
         for p in ps[2:10]:
             p["bounds"]=([-2147483648,2147483647] if p["name"].endswith(("x","y"))
                          else [0 if p["name"].startswith("clip") else 1,2147483647])
-        ps[10]["bounds"]=[-16,16]
         ps[11]["values"]=[(skip<<28)|flags|mode for skip in range(8) for mode in range(6)
                           for flags in (0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100)]
-        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags. Large sliced destinations redistribute inner margins before advisory scaling and clip visible bands, including overlapping inner margins. The blits and coordinates must fit signed arithmetic limits.")
+        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags. Gain follows the LICE_ScaledBlit fixed-point bounds. Setting the low 16 bits of alphaFlags selects constant-alpha bounds for whole and sliced backgrounds. Large sliced destinations redistribute inner margins before advisory scaling and clip visible bands, including overlapping inner margins. The blits and coordinates must fit signed arithmetic limits.")
     if name == "PCM_Source_BuildPeaks":
         ps[1]["bounds"] = [0,2]
-        return limit("Builds peaks for an owned source. With host file access, supported borrowed audio sources and validated MIDI take sources use independent decoders. Up to nineteen SECTION layers retain their bounds and reverse state. Finalize with mode 2 or release the active build. Stale borrowed builds are reclaimed before a new borrowed build starts.", grant=64)
+        return limit("Builds peaks for an owned source. With host file access, supported borrowed audio sources, file-backed Opus and validated MIDI take sources use independent decoders. An unwrapped file-backed VIDEO source can build audio peaks when the original and its independent duplicate report the same available audio configuration. Up to 20 SECTION layers retain their bounds and reverse state for supported audio decoders. Finalize with mode 2 or release the active build. Stale borrowed builds are reclaimed before a new borrowed build starts.", grant=64)
     if name == "PCM_Source_CreateFromSimple":
         ps[0]["encoding"]="pcm-decoder"
         ps[1]["encoding"]="pcm-decoder-filename"
@@ -227,7 +231,7 @@ def constrained_contract(e):
         detail="Accepts an installed encoder tag, a configuration read from its host dialog, or {nativeEncoderConfig:id} published by a native encoder extension."
         if name=="PCM_Sink_CreateEx":
             e["adapterRequires"].append("PCM_Sink_GetExtension")
-            detail+=" Within a signed 32-bit byte rate, extended rates or more than 128 channels accept explicit WAVE, AIFF, CAF or WavPack, a matching {nativeEncoderProfile:id}, or an empty configuration for a .wav file when the host defaults to WAVE. Explicit FLAC supports 1–999 Hz and up to eight channels. Four-byte default MP3 and Opus configurations accept 800–999 Hz with up to two channels and retain host resampling. A published profile matches the exact channel count, rate, and buildpeaks flag."
+            detail+=" Within a signed 32-bit byte rate, extended rates or more than 128 channels accept explicit WAVE, AIFF, CAF or WavPack, a matching {nativeEncoderProfile:id}, or an empty configuration when the host defaults to WAVE. An empty configuration uses the host encoder regardless of the filename suffix. Explicit FLAC supports 1–999 Hz and up to eight channels. MP3 and Opus format tags or configurations read from the host dialog in the same document retain host resampling at 1–999 Hz and above 1.536 MHz through 4 MHz, with up to two MP3 channels or eight Opus channels. A complete Vorbis configuration supports up to eight channels at 1–399 Hz and up to 16 at 400–999 Hz. A published profile matches the exact channel count, rate, and buildpeaks flag."
         if name in {"PCM_Sink_CreateMIDIFile","PCM_Sink_CreateMIDIFileEx"}:
             detail+=" Accepts positive PPQ or a sign-extended SMPTE division word."
         if name=="PCM_Sink_GetExtension":
@@ -238,6 +242,8 @@ def constrained_contract(e):
         e["adapterRequires"] = ["EnumProjects"]
         e["hostInteraction"] = True
         return limit("Accepts the current project, a live subproject handle, or {projectIndex:n} for an open project tab. A successful switch invalidates prior project handles. Subsequent calls in the same run see the selected project.",grant=1024,read=False)
+    if name == "DeleteTrackMediaItem":
+        e["hostInteraction"] = True
     if name == "GetSubProjectFromSource":
         e["sourceProject"] = True
         return limit("The returned project token is bound to the originating media source and can be passed to SelectProjectInstance.",grant=1024)
@@ -327,7 +333,7 @@ def constrained_contract(e):
     if name in {"ReaperGetPitchShiftAPI", "Resampler_Create"}:
         if ps: ps[0]["constant"] = 20
         e["virtualDestructor"] = True
-        detail=("Extended accepts the minimum and maximum product query, channel-limit and output tempo operations." if ps else
+        detail=("GetBuffer prepares an input block with a document buffer. BufferDone commits the supplied frame count. Extended accepts the minimum and maximum product query, channel-limit and output tempo operations." if ps else
                 "Extended accepts mode selection, feed direction, preallocation and fractional reset.")
         return limit("Returns an owned DSP interface with array or document buffer block processing and release on teardown. " + detail)
     if name == "joystick_enum":
@@ -414,13 +420,13 @@ def classify(e):
     registrations = {
         "Audio_RegHardwareHook": (512,"Install 'stats' or a published realtime C++ hook with {nativeAudioHook:id}. Pass false and the registration handle to remove it. The statistics hook supports read(handle)."),
         "CreateLocalOscHandler": (256,"Pass null and 'queue' to collect packets, or null and {nativeOscReceiver:id} for a published C++ receiver and its userdata."),
-        "SendLocalOscMessage": (256,"Sends a validated OSC message or bundle from inline bytes, a UTF-8 string with NUL delimiters, or a managed {buffer,offset} range. Complete messages may include aligned trailing bytes. Length is in bytes and document limits apply. Dispatch depends on the host."),
+        "SendLocalOscMessage": (256,"Sends a validated OSC packet from inline bytes, a UTF-8 string with NUL delimiters, or a managed {buffer,offset} range. With {mode:'immediateBundle',data}, validates the entire immediate bundle and sends its messages in packet order within the task SDK call budget. The default raw mode passes packets with up to 64 bundle layers to the host in one call. Length is in bytes."),
         "DestroyLocalOscHandler": (256,"Closes a locally owned OSC registration."),
         "screenset_registerNew": (16,"Registers 'state' with initial bytes or {nativeScreenset:id} with null userdata. The published C++ callback supplies its own userdata."),
         "screenset_unregister": (16,"Removes this document's screenset registration by its local name."),
         "screenset_unregisterByParam": (16,"Removes this document's screenset registration by its opaque registration handle."),
         "PromptForAction": (16,"Opens, polls and closes a document-owned action-selection session. Teardown closes the session."),
-        "plugin_register": (256,"Supports command IDs, managed control surfaces, published API_ exports, gaccel variants, native action and project configuration callbacks, and published C++ control surfaces. Remove registrations by their owned handles."),
+        "plugin_register": (256,"Supports command IDs, managed control surfaces, published API_ exports, gaccel variants and published native callbacks, including the two-argument hwnd_info ABI. With host file access, file_in_project_ex accepts {path,project} and returns the SDK status and an owned registration. Remove registrations by their owned handles."),
     }
     for key in ("DockWindowAdd", "DockWindowAddEx", "DockWindowRemove"):
         registrations[key] = (16,"Pass 'self' for the document window or {nativeWindow:id} for a dockable window published by its native owner. Custom identifiers may use {id, scope:'host'} with shared state access.")
@@ -432,9 +438,9 @@ def classify(e):
     for key in ("realloc_cmd_register_buf","realloc_cmd_ptr","realloc_cmd_clear"):
         registrations[key] = (0,"Registration accepts null, inline bytes or a {buffer,offset} range. Wrap the value in {scope:'sdk',data} for SDK resize behavior and document-local stack clearing. Native registrations remain synchronous.")
     registrations["GetColorThemeStruct"] = (0,"Copies enumerable integer colors and the native structure size. On Windows, pass 'fonts' for timeline and item fonts or 'fields' for the verified scalar structure prefix, or {indices} for a checked batch of scalar slots.")
-    for key in ("GetIconThemeStruct","GetIconThemePointer","GetIconThemePointerForDPI"):
-        registrations[key] = (0,"Queries named theme icons or verified button states. Use mode:'bitmap' for an owned copy, 'skin' for metadata or 'skinPreview' for sampled pixels.")
-    registrations["GetIconThemeStruct"] = (0,"Copies verified icon metadata and returns the SDK byte size. Pass 'buttons', 'skins' or {button,state,mode:'skinPreview'}.")
+    for key in ("GetIconThemePointer","GetIconThemePointerForDPI"):
+        registrations[key] = (0,"Queries named theme icons or verified button states. Use {name,mode:'bitmap'} for an owned icon or background image, 'skin' for metadata or 'skinPreview' for sampled pixels. Pass {name,mode:'background'} to include verified background margins and alpha flags.")
+    registrations["GetIconThemeStruct"] = (0,"Copies verified icon metadata and returns the SDK byte size. Pass 'buttons', 'skins' or {button,state,mode:'skinPreview'}. Pass {name,mode:'bitmap'} for an owned icon or background image. Pass {background:name} to include verified background margins and alpha flags.")
     registrations["screenset_register"] = (16,"Uses the typed screenset_registerNew callback ABI for managed state or published {nativeScreenset:id} callbacks.")
     registrations["LICE__GetDC"] = (0,"Returns a borrowed drawing target for a system bitmap with a device context. Use it with LICE bitmap operations. The context and bitmap are revalidated on every use.")
     registrations["PCM_Sink_ShowConfig"] = (80,"Pass an installed encoder's four-byte tag or configuration read from its host dialog, the exact byte count and 'self' or a verified host window handle. read(handle) copies the configuration and release(handle) closes the owned child dialog.")
@@ -453,7 +459,7 @@ def classify(e):
                  constraint="Play accepts {source,track?,volume?,loop?,position?,outputChannel?} with an owned PCM source or an authorized copy of a file-backed WAVE, AIFF, FLAC, MP3 or Ogg Vorbis source. Output previews accept the SDK channel and mono flag. Track previews accept a track index or -1 with a validated track handle. Use out.preview for read, synchronized Update, fade or stop.",
                  requires=["StopPreview","StopTrackPreview2","ValidatePtr2"])
         if name == "PlayTrackPreview2Ex":
-            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source and signed volume from -64 to 64. Use midiTempo for a fixed BPM. Pass null for the hosting project."
+            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source and signed volume from -64 to 64. Use midiTempo for a fixed BPM. With host file access, supported borrowed audio decoders include Opus and WavPack and may have up to 22 SECTION wrappers. Also accepts an unwrapped file-backed VIDEO source when the host confirms that it and its duplicate contain only audio. Use negative measure_align for immediate playback or pass a nonnegative value up to 131072.5. Pass null for the hosting project, or an inactive project with a numeric outputChannel under host file access."
         if name.startswith("Play"):
             next(p for p in args if p["name"]=="preview")["direction"]="inout"
         return
@@ -625,7 +631,8 @@ def classify(e):
                 if name=="LICE_FillConvexPolygon" and key=="npoints":
                     p["bounds"]=[-2147483648,2097152]
                     continue
-                if name=="LICE_ScaledBlit" and key in {"dstx","dsty","dstw","dsth","srcx","srcy","srcw","srch"}:
+                if ((name=="LICE_ScaledBlit" and key in {"dstx","dsty","dstw","dsth","srcx","srcy","srcw","srch","alpha"})
+                    or (name in {"LICE_FillConvexPolygon","LICE_ThickFLine"} and key=="alpha")):
                     continue
                 if name=="LICE_ThickFLine" and key in {"x1","y1","x2","y2","wid"}:
                     if key!="wid": p["encoding"]="coordinate-double"
@@ -642,7 +649,6 @@ def classify(e):
                 p["bounds"] = ([1, extent]
                                if key in {"w", "h", "srcw", "srch", "dstw", "dsth", "glyph_w", "glyph_h", "wid"}
                                else [3, 64] if key == "npoints" else [0.1, 16] if key == "tol"
-                               else [-16, 16] if key == "alpha" and name in {"LICE_FillConvexPolygon","LICE_ScaledBlit","LICE_ThickFLine"}
                                else [0, 1] if key == "alpha" else [0, 1] if name == "LICE_CreateBitmap" and key == "mode"
                                else [0, extent] if key in {"r", "cornerradius"} else [-extent, extent])
         if typ in OBJECTS | NUMBERS:
@@ -774,13 +780,13 @@ def classify(e):
         e["constraint"] = "Accounts for retained bitmap storage under a shared 64 MiB budget, or 256 MiB with host configuration access."
     if name == "LICE_FillConvexPolygon":
         args[0]["nullable"] = True
-        e["constraint"] = "Coordinate arrays or document buffers match npoints. Small clipped polygons validate physical edge slopes. Large polygons can use physical scanline extremes or the convex hull within the exact-slope range. The WDL edge-search budget still applies. Counts below three have no effect."
+        e["constraint"] = "Coordinate arrays or document buffers match npoints. After 1/256 quantization, copy accepts -32895.5 to 32897.5, add and dodge accept ±32896.5, multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. The raster uses constant alpha with or without LICE_BLIT_USE_ALPHA. For a clipped axis-aligned rectangle, all four corners must be present to reduce points on the edges or inside the rectangle. Large polygons can keep the outermost points per scanline, use a convex hull when the physical span product is at most 2^51, or select edges with WDL's rounded slopes for larger products. Edge-search and clipping arithmetic limits still apply. Counts below three have no effect."
     if name == "LICE_ScaledBlit":
         args[0]["nullable"] = args[1]["nullable"] = True
-        e["constraint"] = "Supports signed destination extents and fractional source geometry within WDL fixed-point arithmetic, including near-limit advances that sample only one pixel on an axis after clipping. Channel copies can use different bitmap scales, including flipped sources, when matching physical extents permit WDL's integer blit and the visible source rectangle after destination clipping fits pixel storage."
+        e["constraint"] = "Supports signed destination extents and fractional source geometry within WDL fixed-point arithmetic, including near-limit advances with one visible sample. Null bitmaps, zero destination extents, and rectangles strictly outside the destination leave pixels unchanged before blend validation. Edge contact without pixel overlap also leaves pixels unchanged before blend validation in physical coordinates, including LICE_BLIT_IGNORE_SCALING. After 1/256 quantization, plain copy accepts -32895.5 to 32897.5, add and dodge accept ±32896.5, and all three accept -32768 to 32767.99609375 with source alpha. Multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. Channel copies can use different bitmap scales when the visible source rectangle fits pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler, which leaves pixels unchanged in the software renderer."
     if name == "LICE_ThickFLine":
         args[0]["nullable"] = True
-        e["constraint"] = "Accepts fractional endpoints and physical line widths within WDL clipping arithmetic and the drawing-work limit. Fully covered opaque-copy or additive strokes can fill a rectangle after clipping endpoints within the fixed-point bounds."
+        e["constraint"] = "Accepts fractional endpoints and physical line widths within WDL clipping arithmetic. One-pixel strokes use the SDK's float-to-int conversion before scaling and integer clipping. Wider strokes accept distant axial endpoints with finite SDK scaling and subtraction. Distant diagonals also require finite clipping intermediates and a valid fixed-point slope on the original stepping axis. After 1/256 quantization, copy accepts -32895.5 to 32896.5, add and dodge accept ±32896.5, multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. Wide strokes can use clipped interior and antialiasing spans, including partially covered diagonals and fractional copy opacity. Visible drawing work and fixed-point bounds still apply."
     e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
 
     if constrained:

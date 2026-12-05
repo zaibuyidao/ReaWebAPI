@@ -116,7 +116,7 @@ def descriptor(version, demo_directory=None, entries=None):
 def build_reapack(directory, version, reference):
     reapack = directory / f'ReaWebAPI-ReaPack-v{version}.zip'
     with zipfile.ZipFile(reapack, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        archive.write(api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt', 'licenses/quickjs-ng.txt')
+        archive.write(api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt', 'QuickJS-NG-LICENSE.txt')
         entries = web_entries(api_reference.ROOT / 'examples/main-demo', reference)
         archive.writestr('ReaWebAPI.ext', descriptor(version, entries=entries).encode('utf-8'))
         for name, contents in entries.items():

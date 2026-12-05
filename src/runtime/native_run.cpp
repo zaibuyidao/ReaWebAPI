@@ -135,7 +135,7 @@ JSValue dispatch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int
     const std::string name = native_script_names()[index];
     spend(reader.remaining, name.size());
     job.task.api = name;
-    if (job.task.calls >= 2048) throw Error("NATIVE_CALL_LIMIT", "Native task exceeded 2048 SDK calls");
+    if (job.task.calls >= native_task_call_limit) throw Error("NATIVE_CALL_LIMIT", "Native task exceeded 2048 SDK calls");
     if (argc > 32) throw Error("INVALID_ARGUMENT", "Too many SDK arguments");
     const bool custom_sort=name=="__mergesort" && argc==5 && JS_IsFunction(ctx,argv[3]);
     Json args = Json::array();

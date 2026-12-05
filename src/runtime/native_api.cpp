@@ -39,6 +39,22 @@
 
 namespace reaweb {
 namespace {
+std::optional<bool> query_video_audio_only(PCM_source& source) {
+  if (!source.IsAvailable() || source.GetNumChannels()<1) return std::nullopt;
+  const auto rate=source.GetSampleRate();
+  if (!std::isfinite(rate) || rate<=0) return std::nullopt;
+  int audio_only=0;
+  if (source.Extended(PCM_SOURCE_EXT_NOAUDIO,&audio_only,nullptr,nullptr)!=0 ||
+      (audio_only!=0 && audio_only!=1)) return std::nullopt;
+  return audio_only==1;
+}
+}
+
+bool is_audio_only_video_source(PCM_source& source) {
+  return query_video_audio_only(source).value_or(false);
+}
+
+namespace {
 [[noreturn]] void invalid(const std::string& message) { throw Error("INVALID_ARGUMENT", message); }
 bool host_786(NativeTask& task) {
   auto version=reinterpret_cast<decltype(sdk_GetAppVersion)>(task.host.native_function("GetAppVersion"));
@@ -656,10 +672,6 @@ uint64_t check_bitmap_allocation(const NativeTask& task,const NativeHandles::Obj
   return requested;
 }
 
-void validate_draw_gain(float alpha,int mode) {
-  if ((alpha<-1 || alpha>2) && (mode&LICE_BLIT_MODE_MASK)!=LICE_BLIT_MODE_ADD)
-    invalid("Extended drawing gain requires the WDL additive blend mode");
-}
 void validate_logical_bitmap_rect(LICE_IBitmap* bitmap,int64_t x,int64_t y,int w,int h,intptr_t scale) {
   if (scale<=0 || scale>=256) return;
   const auto left=std::max<int64_t>(0,x), top=std::max<int64_t>(0,y);
@@ -671,6 +683,28 @@ void validate_logical_bitmap_rect(LICE_IBitmap* bitmap,int64_t x,int64_t y,int w
   if (right>bitmap_physical_extent(bitmap->getWidth(),scale) ||
       row_end>bitmap_physical_extent(bitmap->getHeight(),scale))
     invalid("Logical raster footprint exceeds the scaled bitmap storage");
+}
+
+bool safe_lice_blend_gain(int blend,float alpha,bool source_alpha) {
+  const double gain=std::trunc(double(alpha)*256);
+  switch (blend) {
+    case LICE_BLIT_MODE_COPY:
+    case LICE_BLIT_MODE_ADD:
+    case LICE_BLIT_MODE_DODGE: {
+      // Source alpha multiplies the gain by up to 256 before blending.
+      constexpr int byte_limit=INT32_MAX/255;
+      const int bias=blend==LICE_BLIT_MODE_COPY ? 256 : 0;
+      return source_alpha ? gain>=INT32_MIN/256 && gain<=INT32_MAX/256 :
+                            gain>=bias-byte_limit && gain<=bias+byte_limit;
+    }
+    // For a zero source channel and a destination of 255, both signed extremes must fit.
+    case LICE_BLIT_MODE_MUL: return gain>=-32640 && gain<=33152;
+    // Overlay's largest intermediate product is 255 * 128 * the quantized gain.
+    case LICE_BLIT_MODE_OVERLAY: return std::abs(gain)<=INT32_MAX/(255*128);
+    // After one hue wrap, WDL's HSV-to-RGB product can reach its signed lower bound.
+    case LICE_BLIT_MODE_HSVADJ: return gain>=-44547 && gain<=44546;
+    default: return std::abs(alpha)<=(source_alpha?32767:32768);
+  }
 }
 
 void check_scaled_blit(LICE_IBitmap* dest,LICE_IBitmap* source,int x,int y,int w,int h,
@@ -1638,6 +1672,120 @@ Json encode(double value) {
   if (!std::isfinite(value)) throw Error("NATIVE_RESULT", "Host returned a non-finite number");
   return value;
 }
+
+template<class T> T copy_config_scalar(const void* storage) {
+  T value;
+  std::memcpy(&value,storage,sizeof(value));
+  return value;
+}
+
+int project_revision(NativeTask& task);
+
+Json metronome_handle(NativeTask& task,const void* storage) {
+  if (!storage) return nullptr;
+  auto* source=copy_config_scalar<PCM_source*>(storage);
+  if (!source) return nullptr;
+  if (!task.host.native_function("GetProjectStateChangeCount"))
+    throw Error("NATIVE_UNAVAILABLE","Host project revision is unavailable");
+  const int revision=project_revision(task);
+  const auto key=std::make_tuple(task.project,std::string("metronome-source"),std::string());
+  if (const auto existing=task.handles.tokens.find(key); existing!=task.handles.tokens.end()) {
+    const auto& object=task.handles.objects.at(existing->second);
+    if (object.address==source && object.revision==revision) return {{"handle",existing->second}};
+    task.handles.objects.erase(existing->second);
+    task.handles.tokens.erase(existing);
+  }
+  if (task.handles.objects.size()>=4096) throw Error("HANDLE_LIMIT","Document handle table is full");
+  const auto token=external_token();
+  task.handles.objects[token]={source,"PCM_source*",token,"metronome",revision};
+  task.handles.tokens[key]=token;
+  return {{"handle",token}};
+}
+
+Json config_value(NativeTask& task,const Json& meta,const std::string& name,const void* storage,int size) {
+  if (!storage) return nullptr;
+  auto normalized=name;
+  for (auto& c:normalized) if (c>='A' && c<='Z') c=static_cast<char>(c-'A'+'a');
+  const auto& fields=meta.at("configFields");
+  const auto layout=fields.find(normalized);
+  if (layout==fields.end()) invalid("Configuration field has no verified storage layout");
+  const auto& kind=layout->at(0).get_ref<const std::string&>();
+  const int width=layout->at(1).get<int>();
+  if (layout->at(2)==true) {
+    const auto offset=reinterpret_cast<decltype(sdk_projectconfig_var_getoffs)>(task.host.native_function("projectconfig_var_getoffs"));
+    const auto address=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(task.host.native_function("projectconfig_var_addr"));
+    auto* active=task.host.current_project ? static_cast<ReaProject*>(task.host.current_project()) : nullptr;
+    if (!offset || !address || !active) throw Error("NATIVE_UNAVAILABLE","Active project configuration is unavailable");
+    if (kind=="metronome" && task.project!=active)
+      throw Error("PROJECT_CHANGED","Metronome source belongs to the active project");
+    int field_size=0;
+    const int field=offset(name.c_str(),&field_size);
+    const auto* project_storage=field>0 && field_size==size ? address(active,field) : nullptr;
+    if (!project_storage)
+      throw Error("NATIVE_RESULT","Host configuration does not match the active project field");
+    if (project_storage!=storage) {
+      if (size!=width)
+        throw Error("NATIVE_RESULT","Host configuration does not match the active project field");
+      const auto& named_fields=meta.at("configProjectOffsetFields");
+      if (std::find(named_fields.begin(),named_fields.end(),normalized)==named_fields.end()) {
+        const auto& master_fields=meta.at("configMasterFields");
+        const auto attribute=master_fields.find(normalized);
+        if (attribute==master_fields.end())
+          throw Error("NATIVE_RESULT","Host configuration does not match the active project field");
+        const auto master=reinterpret_cast<decltype(sdk_GetMasterTrack)>(task.host.native_function("GetMasterTrack"));
+        const auto member=reinterpret_cast<decltype(sdk_GetSetMediaTrackInfo)>(task.host.native_function("GetSetMediaTrackInfo"));
+        if (!master || !member) throw Error("NATIVE_UNAVAILABLE","Active master-track configuration is unavailable");
+        auto* track=master(active);
+        if (!track || member(track,attribute->get_ref<const std::string&>().c_str(),nullptr)!=project_storage)
+          throw Error("NATIVE_RESULT","Host project field does not match the master-track attribute");
+      }
+      storage=project_storage;
+    }
+  }
+#ifdef _WIN32
+  if (size>0) {
+    MEMORY_BASIC_INFORMATION region{};
+    const auto start=reinterpret_cast<uintptr_t>(storage);
+    if (!VirtualQuery(storage,&region,sizeof(region)) || region.State!=MEM_COMMIT ||
+        (region.Protect&(PAGE_NOACCESS|PAGE_GUARD)) || (region.Protect&0xff)==PAGE_EXECUTE ||
+        start-reinterpret_cast<uintptr_t>(region.BaseAddress)>region.RegionSize ||
+        static_cast<size_t>(size)>region.RegionSize-(start-reinterpret_cast<uintptr_t>(region.BaseAddress)))
+      throw Error("NATIVE_RESULT","Host configuration storage is not readable");
+  }
+#endif
+  if (kind=="metronome" && size==sizeof(PCM_source*)) {
+    return metronome_handle(task,storage);
+  } else if (kind=="counter") {
+    if (size==sizeof(int32_t)) return copy_config_scalar<int32_t>(storage);
+    if (size==sizeof(int64_t)) return Json{{"int64",std::to_string(copy_config_scalar<int64_t>(storage))}};
+  } else if (kind=="priority") {
+    if (size==sizeof(uint8_t)) return copy_config_scalar<uint8_t>(storage);
+    if (size==sizeof(int32_t)) return copy_config_scalar<int32_t>(storage);
+  } else if (kind=="text-length" || kind=="text-variable" || kind=="text") {
+    const bool valid=kind=="text-length" ? size>=0 && size<=262144 :
+      kind=="text-variable" ? size>0 && size<=width : size==width;
+    if (valid) {
+      const auto* text=static_cast<const char*>(storage);
+      const auto* end=std::find(text,text+size,char(0));
+      if (kind!="text-length" && end==text+size)
+        throw Error("NATIVE_RESULT","Host configuration text is not terminated");
+      const std::string copy(text,end);
+      return utf8(copy.c_str(),copy.size()+1);
+    }
+  } else if (size==width || (kind=="bytes-variable" && size>=0 && size<=width)) {
+    if (kind=="i32") return copy_config_scalar<int32_t>(storage);
+    if (kind=="u8") return copy_config_scalar<uint8_t>(storage);
+    if (kind=="f32") return encode(copy_config_scalar<float>(storage));
+    if (kind=="f64") return encode(copy_config_scalar<double>(storage));
+    if (kind=="bytes" || kind=="bytes-variable") {
+      if (!size) return Json::array();
+      const auto* bytes=static_cast<const uint8_t*>(storage);
+      return std::vector<uint8_t>(bytes,bytes+size);
+    }
+  }
+  throw Error("NATIVE_RESULT","Unexpected host configuration field size");
+}
+
 Json peak_result(Slot& slot) {
   const auto& b=slot.peaks;
   if (b.peaks_out<0 || b.nchpeaks<1 || b.nchpeaks>slot.peak_channels ||
@@ -1798,7 +1946,7 @@ struct OwnedResource {
   std::shared_ptr<void> sink_final_metadata;
   bool sink_finished=false;
   int sink_track_hint=0;
-  bool sink_write_interaction=false;
+  int sink_low_input_rate=0;
   bool source_item_context=false;
   bool source_owned_slices=false;
   bool source_slice_decoder=false;
@@ -1979,7 +2127,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       if (!std::get<0>(native)) std::get<1>(native)=0;
     }
   }
-  bool sink_write_interaction=false;
+  int sink_low_input_rate=0;
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_PCM_Sink_CreateEx)>) {
     if (task.api=="PCM_Sink_CreateEx") {
       const auto& [project,file,config,config_size,channels,rate,peaks]=native;
@@ -1991,22 +2139,24 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         const auto has_format=[&](const char* tag) { return config && config_size>=4 && !std::memcmp(config,tag,4); };
         const bool lossless=has_format("evaw") || has_format("ffia") || has_format("ffac") || has_format("kpvw");
         const bool low_flac=rate<1000 && channels<=8 && has_format("calf");
+        const bool configured_low_vorbis=config_size>4 && rate<1000 && has_format("vggo") &&
+          channels<=(rate<400 ? 8 : 16);
         const auto extension=reinterpret_cast<decltype(sdk_PCM_Sink_GetExtension)>(task.host.native_function("PCM_Sink_GetExtension"));
-        bool low_lossy=false;
-        if (config && config_size==4 && channels<=2 && rate>=800 && rate<1000) {
+        bool resampling_encoder=false;
+        const bool dialog_config=config_size>4 && !slots[2].managed_buffer;
+        if (config && (config_size==4 || dialog_config) && channels<=8 && rate>0 && extended_rate) {
           const char* selected=extension ? extension(config,config_size) : nullptr;
-          low_lossy=has_format("l3pm") || (selected && std::string_view(selected)=="opus");
-          sink_write_interaction=low_lossy;
+          resampling_encoder=(channels<=2 && has_format("l3pm")) || (selected && std::string_view(selected)=="opus");
+          if (resampling_encoder && rate<1000) sink_low_input_rate=rate;
         }
+        if (configured_low_vorbis) sink_low_input_rate=rate;
         bool default_wave=false;
-        if (!config && !config_size && file) {
-          auto suffix=fs::u8path(file).extension().u8string();
-          std::transform(suffix.begin(),suffix.end(),suffix.begin(),
-                         [](unsigned char c){return static_cast<char>(std::tolower(c));});
-          const char* host_default=suffix==".wav" && extension ? extension(nullptr,0) : nullptr;
+        if (!config && !config_size && file && extension) {
+          const char* host_default=extension(nullptr,0);
           default_wave=host_default && std::string_view(host_default)=="wav";
         }
-        if ((!lossless && !low_flac && !low_lossy && !profile && !default_wave) || int64_t(channels)*rate*8>INT32_MAX)
+        if ((!lossless && !low_flac && !configured_low_vorbis && !resampling_encoder && !profile && !default_wave) ||
+            int64_t(channels)*rate*8>INT32_MAX)
           invalid("Extended encoder settings require a supported configuration and a bounded byte rate");
       }
     }
@@ -2039,30 +2189,68 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   }
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_ScaledBlit)>) {
     if (task.api=="LICE_ScaledBlit") {
-      const auto& [dest,source,x,y,w,h,sx,sy,sw,sh,alpha,mode]=native;
-      validate_draw_gain(alpha,mode);
-      if (dest && source && w && h) {
-        const auto scale=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
-        const auto factor=scale>0 && !(mode&LICE_BLIT_IGNORE_SCALING) ? scale : 256;
-        const auto outside=[&](int start,int extent,int bitmap_extent) {
-          const auto physical_start=int64_t(start)*factor/256;
-          const auto physical_end=physical_start+int64_t(extent)*factor/256;
-          return std::max(physical_start,physical_end)<0 ||
-            std::min(physical_start,physical_end)>bitmap_physical_extent(bitmap_extent,scale);
-        };
-        if (outside(x,w,dest->getWidth()) || outside(y,h,dest->getHeight())) {
-          ++task.calls;
-          return nullptr;
-        }
+      auto& [dest,source,x,y,w,h,sx,sy,sw,sh,alpha,mode]=native;
+      if (!dest || !source || !w || !h || alpha==0) {
+        ++task.calls;
+        return nullptr;
       }
-      if ((mode&LICE_BLIT_MODE_MASK)>=LICE_BLIT_MODE_CHANCOPY && dest && source && w && h && alpha!=0) {
+      const auto scale=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
+      const auto coordinate_scale=scale>0 && !(mode&LICE_BLIT_IGNORE_SCALING) ? scale : 256;
+      const bool physical_coordinates=(mode&LICE_BLIT_IGNORE_SCALING) ||
+        (scale<=0 && source->Extended(LICE_EXT_GET_SCALING,nullptr)<=0);
+      const auto outside=[&](int start,int extent,int bitmap_extent) {
+        const auto physical_start=int64_t(start)*coordinate_scale/256;
+        const auto physical_end=physical_start+int64_t(extent)*coordinate_scale/256;
+        const auto low=std::min(physical_start,physical_end),high=std::max(physical_start,physical_end);
+        const auto physical_extent=bitmap_physical_extent(bitmap_extent,scale);
+        if (physical_coordinates) {
+          // The integer-copy path can use a wider source span when float conversion rounds up.
+          if (high==0 && (extent<0 || double(static_cast<float>(extent))<=extent)) return true;
+          if (low==physical_extent) return true;
+        }
+        return high<0 || low>physical_extent;
+      };
+      if (outside(x,w,dest->getWidth()) || outside(y,h,dest->getHeight())) {
+        ++task.calls;
+        return nullptr;
+      }
+      const int blend=mode&LICE_BLIT_MODE_MASK;
+      const bool channel_copy=blend>=LICE_BLIT_MODE_CHANCOPY;
+      const bool source_alpha=(mode&LICE_BLIT_USE_ALPHA)!=0;
+      if (!channel_copy && !safe_lice_blend_gain(blend,alpha,source_alpha))
+        invalid("Scaled blit gain exceeds WDL blend arithmetic");
+      if (channel_copy) {
         const auto unscaled=[](LICE_IBitmap* bitmap){return bitmap->Extended(LICE_EXT_GET_SCALING,nullptr)<=0;};
         const auto pixel_aligned=[](float v){return std::abs(v-std::floor(v+0.5f))<0.03f;};
         const bool physical=(mode&LICE_BLIT_IGNORE_SCALING) || (unscaled(dest) && unscaled(source));
         const auto factor=source->Extended(LICE_EXT_GET_SCALING,nullptr);
         const auto dest_factor=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
+        if (factor>INT32_MAX || dest_factor>INT32_MAX) invalid("Invalid host bitmap scale");
         const bool scaled_flipped=factor>0 && source->isFlipped();
         const bool bilinear=(mode&LICE_BLIT_FILTER_MASK)==LICE_BLIT_FILTER_BILINEAR;
+        const auto source_scale=(mode&LICE_BLIT_IGNORE_SCALING) || factor<=0 ? 256 : factor;
+        const auto destination_scale=(mode&LICE_BLIT_IGNORE_SCALING) || dest_factor<=0 ? 256 : dest_factor;
+        const auto source_pixel=[source_scale](float value) {
+          return static_cast<float>(double(value)*source_scale/256);
+        };
+        const auto dest_pixel=[destination_scale](int value) {
+          return static_cast<int>(std::clamp<int64_t>(int64_t(value)*destination_scale/256,INT32_MIN,INT32_MAX));
+        };
+        const float source_width=source_pixel(sw),source_height=source_pixel(sh);
+        const int dest_width=dest_pixel(w),dest_height=dest_pixel(h);
+        const bool integer_path=std::abs(source_width-dest_width)<0.001 && std::abs(source_height-dest_height)<0.001 &&
+          (!bilinear || (pixel_aligned(source_pixel(sx)) && pixel_aligned(source_pixel(sy))));
+        if (!integer_path) {
+          // The resampler has no software channel-copy kernel. Delegate the valid call to the host, including accelerators.
+          if (std::abs(alpha)>INT32_MAX/256 ||
+              (source_width==1 && source_height==1 && (dest_width>2 || dest_height>2) && !source->getBits()))
+            invalid("Channel resampling exceeds WDL arithmetic or source storage");
+          check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode);
+          ++task.calls;
+          std::apply(address,native);
+          task.check();
+          return nullptr;
+        }
         const bool scaled_copy=factor>0 && factor==dest_factor &&
           !source->isFlipped() && w>0 && h>0 && sw==w && sh==h &&
           sx>=0 && sy>=0 && sx+sw<=source->getWidth() && sy+sh<=source->getHeight() &&
@@ -2074,8 +2262,6 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           (!bilinear || (pixel_aligned(sx) && pixel_aligned(sy)));
         const auto scaled_integer_copy=[&] {
           if (physical && !scaled_flipped) return false;
-          const auto source_scale=factor>0 && !physical ? factor : 256;
-          const auto destination_scale=dest_factor>0 && !physical ? dest_factor : 256;
           const auto axis=[&](int origin,int length,float start,float span,int extent,int dest_extent,bool flipped) {
             const int64_t pixels=int64_t(length)*destination_scale/256;
             const auto physical_span=static_cast<float>(double(span)*source_scale/256);
@@ -2096,7 +2282,6 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const auto scaled_last=scaled_end/256;
             if (std::abs(adjusted_origin)>INT32_MAX/destination_scale || scaled_end>INT32_MAX ||
                 scaled_last<=scaled_first) return false;
-            if (!scaled_flipped) return scaled_last<=source_extent;
             const auto dest_pos=adjusted_origin*destination_scale/256;
             const auto visible_first=scaled_first+std::max<int64_t>(0,-dest_pos);
             const auto visible_last=std::min(scaled_last,visible_first+dest_extent-std::max<int64_t>(0,dest_pos));
@@ -2110,14 +2295,15 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         };
         if (!same_extent && !scaled_integer_copy())
           invalid("Channel copy requires WDL's integer blit path");
+        // The integer channel-copy path uses alpha only as a zero/nonzero switch.
+        alpha=1;
       }
-      if (alpha!=0) check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode);
+      check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode);
     }
   }
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_WDL_VirtualWnd_ScaledBlitBG)>) {
     if (task.api=="WDL_VirtualWnd_ScaledBlitBG") {
       const auto& [dest,bg,x,y,w,h,cx,cy,cw,ch,alpha,mode]=native;
-      validate_draw_gain(alpha,mode);
       if (!bg || !bg->bgimage) {
         ++task.calls;
         return false;
@@ -2144,6 +2330,13 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         ++task.calls;
         return false;
       }
+      const auto blend=mode&LICE_BLIT_MODE_MASK;
+      // All 16 opaque flags suppress source alpha, including in sliced backgrounds.
+      const bool source_alpha=(mode&LICE_BLIT_USE_ALPHA) && (bg->bgimage_noalphaflags&0xffff)!=0xffff;
+      // A sliced background can disable source alpha for individual regions.
+      if (!safe_lice_blend_gain(blend,alpha,false) ||
+          (source_alpha && !safe_lice_blend_gain(blend,alpha,true)))
+        invalid("Virtual background gain exceeds WDL blend arithmetic");
       if (!bg->bgimage_lt[0]) {
         const int left=std::max(x,cx), top=std::max(y,cy);
         const auto width=int64_t(std::min(right,clip_right))-left;
@@ -2255,8 +2448,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_FillConvexPolygon)>) {
     if (task.api=="LICE_FillConvexPolygon") {
       auto& [bitmap,x,y,count,color,alpha,mode]=native;
-      validate_draw_gain(alpha,mode);
-      if (!bitmap || count<3 || static_cast<int>(alpha*256.f)==0) {
+      if (!bitmap || count<3 || std::abs(alpha)<1.f/256) {
         ++task.calls;
         return nullptr;
       }
@@ -2271,6 +2463,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         ++task.calls;
         return nullptr;
       }
+      if (!safe_lice_blend_gain(mode&LICE_BLIT_MODE_MASK,alpha,false))
+        invalid("Polygon gain exceeds WDL blend arithmetic");
       const auto extent=std::max({std::abs(int64_t(*xmin)),std::abs(int64_t(*xmax)),
                                  std::abs(int64_t(*ymin)),std::abs(int64_t(*ymax))});
       if (extent>INT32_MAX/std::max<int64_t>(factor,256)) {
@@ -2301,11 +2495,11 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             invalid("Polygon coordinates exceed WDL integer arithmetic");
           unsigned corners=0;
           for (int i=0;i<count;++i) {
-            if ((x[i]!=left && x[i]!=right) || (y[i]!=top && y[i]!=bottom))
-              invalid("Polygon coordinates exceed WDL integer arithmetic");
-            corners|=1u<<(2*(x[i]==right)+(y[i]==bottom));
+            if ((x[i]==left || x[i]==right) && (y[i]==top || y[i]==bottom))
+              corners|=1u<<(2*(x[i]==right)+(y[i]==bottom));
           }
           if (corners!=15) invalid("Polygon coordinates exceed WDL integer arithmetic");
+          // With all four corners present, points on or inside the rectangle cannot change its edges.
           if (count>4) {
             count=4;
             for (int i=0;i<count;++i) {
@@ -2347,10 +2541,23 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           unique_count=reduced;
           auto remaining_work=edge_work(unique_count,flipped);
-          const auto physical_extent=std::max({std::abs(scaled(*xmin)),std::abs(scaled(*xmax)),
-                                               std::abs(scaled(*ymin)),std::abs(scaled(*ymax))});
-          if (remaining_work>candidate_budget && physical_extent<=(1<<20)) {
-            // In this range distinct integer slopes also compare distinctly as WDL doubles.
+          const auto horizontal_span=scaled(*xmax)-scaled(*xmin);
+          const auto vertical_span=scaled(*ymax)-scaled(*ymin);
+          constexpr int64_t exact_slope_limit=int64_t(1)<<51;
+          const auto check_clipped_edge=[&](const auto& a,const auto& b) {
+            // WDL advances a crossing edge to row zero with a signed 16.16 accumulator.
+            const auto physical_row=[&](int row) -> int64_t {return flipped ? physical_height-1LL-row : row;};
+            const auto [top,bottom]=std::minmax({physical_row(a.first),physical_row(b.first)});
+            if (top>=0 || bottom<0) return;
+            const auto rows=bottom-top;
+            const auto distance=std::abs(int64_t(b.second)-a.second);
+            const auto step=std::min<int64_t>(1<<29,(distance*65536+rows-1)/rows+1);
+            if (step*-top>INT32_MAX-65536)
+              invalid("Polygon hull exceeds WDL clipping arithmetic");
+          };
+          if (remaining_work>candidate_budget && horizontal_span*vertical_span<=exact_slope_limit) {
+            // Distinct slopes differ by at least one after multiplication by both row distances.
+            // The sum of the two rounding errors in that scale is at most spanProduct * 2^-52.
             // Keep both hull chains, taking the farthest vertex on collinear edges as WDL does.
             std::vector<std::pair<int,int>> hull;
             hull.reserve(std::min(unique_count,4096));
@@ -2369,21 +2576,51 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const auto reverse_chain=hull.size()-1;
             for (int i=unique_count-2;i>=0;--i) append(vertices[i],reverse_chain);
             hull.pop_back();
-            // A crossing edge is advanced to row zero using a signed 16.16 accumulator.
-            const auto physical_row=[&](int row) -> int64_t {return flipped ? physical_height-1LL-row : row;};
-            for (size_t i=0;i<hull.size();++i) {
-              const auto& a=hull[i];
-              const auto& b=hull[(i+1)%hull.size()];
-              const auto [top,bottom]=std::minmax({physical_row(a.first),physical_row(b.first)});
-              if (top>=0 || bottom<0) continue;
-              const auto rows=bottom-top;
-              const auto distance=std::abs(int64_t(b.second)-a.second);
-              const auto step=std::min<int64_t>(1<<29,(distance*65536+rows-1)/rows+1);
-              if (step*-top>INT32_MAX-65536)
-                invalid("Polygon hull exceeds WDL clipping arithmetic");
-            }
+            for (size_t i=0;i<hull.size();++i) check_clipped_edge(hull[i],hull[(i+1)%hull.size()]);
             std::sort(hull.begin(),hull.end());
             vertices.swap(hull);
+            unique_count=static_cast<int>(vertices.size());
+            remaining_work=edge_work(unique_count,flipped);
+          } else if (remaining_work>candidate_budget) {
+            if (flipped) {
+              std::reverse(vertices.begin(),vertices.begin()+unique_count);
+              for (int i=1;i<unique_count;++i) {
+                if (vertices[i-1].first==vertices[i].first) std::swap(vertices[i-1],vertices[i]);
+              }
+            }
+            // Above the exact-slope bound, keep the edges WDL's rounded comparisons actually choose.
+            std::vector<std::pair<int,int>> edges;
+            int right_start=0;
+            if (unique_count>1 && vertices[0].first==vertices[1].first) right_start=1;
+            uint64_t work=0;
+            const auto select_edges=[&](int current,bool left) {
+              while (true) {
+                task.check();
+                edges.push_back(vertices[current]);
+                work+=unique_count-current-1;
+                if (work>candidate_budget) invalid("Polygon exceeds WDL edge-search work limit");
+                int next=current;
+                double best=0;
+                const auto [row,column]=vertices[current];
+                for (int i=current+1;i<unique_count;++i) {
+                  const auto [other_row,other_column]=vertices[i];
+                  if (other_row==row) continue;
+                  const double slope=double(other_column-column)/std::abs(double(other_row)-row);
+                  if (next==current || (left ? slope<=best : slope>=best)) {
+                    next=i;
+                    best=slope;
+                  }
+                }
+                if (next==current) return;
+                check_clipped_edge(vertices[current],vertices[next]);
+                current=next;
+              }
+            };
+            select_edges(0,true);
+            select_edges(right_start,false);
+            std::sort(edges.begin(),edges.end());
+            edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
+            vertices.swap(edges);
             unique_count=static_cast<int>(vertices.size());
             remaining_work=edge_work(unique_count,flipped);
           }
@@ -2404,8 +2641,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_ThickFLine)>) {
     if (task.api=="LICE_ThickFLine") {
       auto& [bitmap,x1,y1,x2,y2,color,alpha,mode,width]=native;
-      validate_draw_gain(alpha,mode);
-      if (!bitmap || alpha==0 || (width>1 && static_cast<int>(alpha*256.f)==0)) {
+      const double quantized_gain=std::trunc(double(alpha)*256);
+      if (!bitmap || width<=0 || quantized_gain==0) {
         ++task.calls;
         return nullptr;
       }
@@ -2413,29 +2650,61 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         return (a<0 && b<0) || (a>=limit && b>=limit);
       };
       const auto scaling=bitmap->Extended(LICE_EXT_GET_SCALING,nullptr);
-      const double numerical_limit=width==1 ? std::sqrt(std::numeric_limits<float>::max())/16. :
-        std::sqrt(std::numeric_limits<double>::max())/16.;
+      const double numerical_limit=std::sqrt(std::numeric_limits<double>::max())/16.;
       const auto magnitude=std::max({std::abs(x1),std::abs(y1),std::abs(x2),std::abs(y2)});
       const auto physical_width=bitmap_physical_extent(bitmap->getWidth(),scaling);
       const auto physical_height=bitmap_physical_extent(bitmap->getHeight(),scaling);
-      const double factor=scaling>0 && !(mode&LICE_BLIT_IGNORE_SCALING) ? double(scaling)/256 : 1;
+      const bool scale_coordinates=scaling>0 && !(mode&LICE_BLIT_IGNORE_SCALING);
+      const double factor=scale_coordinates ? double(scaling)/256 : 1;
       const auto wy=[&](double y){ return (bitmap->isFlipped() ? bitmap->getHeight()-1-y : y)*factor; };
-      const double ax=x1*factor,bx=x2*factor,ay=wy(y1),by=wy(y2);
-      const auto outside=[](double a,double b,double limit) {
-        return (a<-1 && b<-1) || (a>=limit+1 && b>=limit+1);
-      };
-      if (width==1 && (outside(ax,bx,physical_width) || outside(ay,by,physical_height))) {
+      double ax=x1*factor,bx=x2*factor,ay=wy(y1),by=wy(y2);
+      if (width==1) {
+        // WDL calls the integer line rasterizer after narrowing the coordinates to float.
+        const auto thin_coordinate=[factor](double coordinate) {
+          if (std::abs(coordinate)>std::numeric_limits<float>::max())
+            invalid("One-pixel line endpoint exceeds WDL integer conversion");
+          const auto integral=std::trunc(double(static_cast<float>(coordinate)));
+          if (integral<INT32_MIN || integral>INT32_MAX)
+            invalid("One-pixel line endpoint exceeds WDL integer conversion");
+          return std::clamp(std::trunc(integral*factor),double(INT32_MIN),double(INT32_MAX));
+        };
+        ax=thin_coordinate(x1);
+        bx=thin_coordinate(x2);
+        ay=thin_coordinate(y1);
+        by=thin_coordinate(y2);
+        if (bitmap->isFlipped()) {
+          ay=physical_height-1.-ay;
+          by=physical_height-1.-by;
+          if (ay>INT32_MAX || by>INT32_MAX)
+            invalid("One-pixel line endpoint exceeds WDL bitmap flip arithmetic");
+        }
+        if (same_side(ax,bx,physical_width) || same_side(ay,by,physical_height)) {
+          ++task.calls;
+          return nullptr;
+        }
+        const auto clips_safely=[](double a,double b,int extent) {
+          return std::max({a,b,double(extent)})-std::min({a,b,0.})<=INT32_MAX;
+        };
+        if (!clips_safely(ax,bx,physical_width) || !clips_safely(ay,by,physical_height))
+          invalid("One-pixel line exceeds WDL integer clipping arithmetic");
+      }
+      if (width!=1 && (same_side(ax,bx,physical_width) || same_side(ay,by,physical_height))) {
         ++task.calls;
         return nullptr;
       }
-      if (width<=0 || (width!=1 && (same_side(ax,bx,physical_width) || same_side(ay,by,physical_height)))) {
-        ++task.calls;
-        return nullptr;
+      const auto blend=mode&LICE_BLIT_MODE_MASK;
+      // WDL multiplies the 1/256 gain by an edge coverage of up to 255 before blending.
+      if (std::abs(quantized_gain)>INT32_MAX/255 || !safe_lice_blend_gain(blend,alpha,false))
+        invalid("Thick line gain exceeds WDL antialias or blend arithmetic");
+      const bool distant=magnitude*factor>numerical_limit;
+      if (distant) {
+        const double multiplier=scale_coordinates ? double(scaling) : 1;
+        if (magnitude>std::numeric_limits<double>::max()/4/multiplier)
+          invalid("Thick line endpoints exceed WDL clipping arithmetic");
       }
-      if (magnitude*factor>numerical_limit)
-        invalid("Thick line endpoints exceed WDL clipping arithmetic");
       auto span=double(std::max(physical_width,physical_height));
-      if (width!=1 || scaling<=0) {
+      // The visible interval can disappear when subtracting nearly equal ratios for distant endpoints.
+      if (!distant && (width!=1 || scaling<=0)) {
         double first=0,last=1;
         const auto clip_axis=[&](double start,double end,int extent) {
           const double change=end-start;
@@ -2457,24 +2726,67 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       constexpr uint64_t work_budget=16*1024*1024;
       const auto over_budget=[&] { return width/2>INT32_MAX/cross_stride || width*span>work_budget; };
       const bool straight=steep ? ax==bx : ay==by;
-      // Leave both AA edges outside the bitmap even as a diagonal's cross-axis position changes.
+      const bool solid_blend=blend>=LICE_BLIT_MODE_COPY && blend<=LICE_BLIT_MODE_HSVADJ;
+      const bool slow_blend=blend==LICE_BLIT_MODE_DODGE || blend==LICE_BLIT_MODE_OVERLAY || blend==LICE_BLIT_MODE_HSVADJ;
+      const auto exact_copy=[blend](int weight) {
+        return blend==LICE_BLIT_MODE_COPY && (weight==64 || weight==128 || weight==192);
+      };
+      const auto fill_span=[&](decltype(sdk_LICE_FillRect) fill,const std::optional<BitmapPixels>& pixels,
+                               int x,int y,int w,int h,int weight) {
+        if (exact_copy(weight)) {
+          // FillRect rounds each input separately for these gains. ThickFLine rounds the channel difference.
+          const auto mix=[weight](int source,int dest) { return source+((dest-source)*(256-weight))/256; };
+          for (int row=y;row<y+h;++row) {
+            auto* dest=pixels->bits+row*pixels->stride+x;
+            for (int col=0;col<w;++col) {
+              const auto p=dest[col];
+              dest[col]=LICE_RGBA(mix(LICE_GETR(color),LICE_GETR(p)),mix(LICE_GETG(color),LICE_GETG(p)),
+                                 mix(LICE_GETB(color),LICE_GETB(p)),mix(LICE_GETA(color),LICE_GETA(p)));
+            }
+          }
+          return;
+        }
+        // A zero-weight HSV edge still round-trips RGB and writes source alpha.
+        const auto tint=weight ? color : LICE_RGBA(128,128,128,LICE_GETA(color));
+        fill(bitmap,x,bitmap->isFlipped()?physical_height-y-h:y,w,h,tint,float(weight ? weight : 1)/256,
+             blend|LICE_BLIT_IGNORE_SCALING);
+      };
+      const auto paint=[&](uint64_t work,bool host_budget,const auto& draw) {
+        if (!host_budget) { draw(); return; }
+        if (work>work_budget-task.thick_line_host_pixels)
+          invalid("Thick lines exceed the native task drawing-work budget");
+        task.check();
+        task.thick_line_host_pixels+=work;
+        task.interact(draw);
+      };
+      std::optional<std::array<double,4>> clipped_diagonal;
       std::optional<std::pair<double,double>> diagonal_span;
-      if (!straight && int64_t(width)>=2*int64_t(cross_extent)+4 && over_budget()) {
+      if (width>1 && !straight && (distant || (solid_blend && over_budget()))) {
         const double right=physical_width-1,bottom=physical_height-1;
         enum Edge { left=1, right_edge=2, top=4, bottom_edge=8 };
         const auto edges=[&](double x,double y) {
           return (x<0 ? left : x>=right ? right_edge : 0) | (y<0 ? top : y>=bottom ? bottom_edge : 0);
         };
         double clip_ax=ax,clip_ay=ay,clip_bx=bx,clip_by=by;
-        for (int step=0;step<=4;++step) {
+        for (int step=0;step<=32;++step) {
           const int first=edges(clip_ax,clip_ay),last=edges(clip_bx,clip_by);
-          if ((first&last) || (step==4 && (first|last))) break;
+          if (first&last) {
+            if (distant) {
+              ++task.calls;
+              return nullptr;
+            }
+            break;
+          }
           if (!(first|last)) {
+            clipped_diagonal=std::array{clip_ax,clip_ay,clip_bx,clip_by};
             const double along=steep?std::abs(clip_by-clip_ay):std::abs(clip_bx-clip_ax);
             const double across=steep?std::abs(clip_bx-clip_ax):std::abs(clip_by-clip_ay);
+            if (distant && (along<=0 || across>along))
+              invalid("Distant thick line exceeds WDL stepping arithmetic");
             // The inward high-edge rounding can make the original stepping axis slightly shorter.
             // A two-pixel excess keeps the native fixed-point accumulator bounded over the visible span.
-            if (along>0 && (across<=along || (along>=1 && across<=along+2)))
+            if (int64_t(width)>=2*int64_t(cross_extent)+4 && along>0 &&
+                (across<=along || (along>=1 && across<=along+2)))
               diagonal_span=steep ? std::minmax(clip_ay,clip_by) : std::minmax(clip_ax,clip_bx);
             break;
           }
@@ -2490,20 +2802,62 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           if (first) { clip_ax=x; clip_ay=y; }
           else { clip_bx=x; clip_by=y; }
         }
+        if (distant && !clipped_diagonal)
+          invalid("Distant thick line exceeds WDL clipping arithmetic");
+        if (!solid_blend || !over_budget()) {
+          clipped_diagonal.reset();
+          diagonal_span.reset();
+        }
       }
       bool saturated=diagonal_span.has_value();
       if (width>1 && over_budget() && straight) {
         const double center=steep ? ax : ay;
         if (center>=0 && center<cross_extent) {
           const auto pixel=static_cast<int64_t>(center);
+          const int along_limit=(steep ? physical_height : physical_width)-1;
+          const auto [start,end]=steep ? std::minmax(ay,by) : std::minmax(ax,bx);
+          const double low=std::max(start,0.0), high=end<along_limit ? end : along_limit-1.0;
+          const int64_t left_edge=pixel-width/2, right_edge=left_edge+width;
+          if (solid_blend && center<cross_extent-1 && low<high &&
+              (left_edge>=0 || right_edge<cross_extent)) {
+            const int first=static_cast<int>(std::ceil(low)), last=static_cast<int>(std::floor(high));
+            const int length=last-first+1;
+            const auto visible=std::min<int64_t>(right_edge+1,cross_extent)-std::max<int64_t>(left_edge,0);
+            const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
+            if (fill && length>0 && visible>0 && uint64_t(length)*visible<=work_budget) {
+              // A straight stroke uses the same 8-bit AA weights across its entire span.
+              const int fraction=static_cast<int>((center-pixel)*256.0);
+              const int gain=static_cast<int>(alpha*256.f);
+              const int leading=gain==256 ? 255-fraction : (gain*(255-fraction))>>8;
+              const int trailing=gain==256 ? fraction : (gain*fraction)>>8;
+              std::optional<BitmapPixels> pixels;
+              if (exact_copy(leading) || exact_copy(gain) || exact_copy(trailing))
+                pixels=bitmap_pixels(task,bitmap,bitmap->getBits());
+              const auto stripe=[&](int64_t begin,int64_t end,int weight) {
+                const int from=static_cast<int>(std::max<int64_t>(begin,0));
+                const int to=static_cast<int>(std::min<int64_t>(end,cross_extent));
+                if (from>=to || (!weight && blend!=LICE_BLIT_MODE_HSVADJ)) return;
+                const int x=steep?from:first, y=steep?first:from;
+                const int w=steep?to-from:length, h=steep?length:to-from;
+                fill_span(fill,pixels,x,y,w,h,weight);
+              };
+              paint(uint64_t(length)*visible,slow_blend,[&] {
+                ++task.calls;
+                stripe(left_edge,left_edge+1,leading);
+                stripe(left_edge+1,right_edge,gain);
+                stripe(right_edge,right_edge+1,trailing);
+              });
+              task.check();
+              return nullptr;
+            }
+          }
           // A constant cross-axis position permits a tighter cap with both AA endpoints still outside.
           const auto full_coverage_width=2*std::max(pixel+1,int64_t(cross_extent)-pixel);
           saturated=width>=full_coverage_width;
           width=static_cast<int>(std::min<int64_t>(width,full_coverage_width));
         }
       }
-      const auto blend=mode&LICE_BLIT_MODE_MASK;
-      if (saturated && (blend==LICE_BLIT_MODE_ADD || (blend==LICE_BLIT_MODE_COPY && alpha==1))) {
+      if (saturated && solid_blend && (blend!=LICE_BLIT_MODE_COPY || alpha==1)) {
         const std::pair<double,double> original=steep ? std::minmax(ay,by) : std::minmax(ax,bx);
         const auto [start,end]=diagonal_span.value_or(original);
         const int along_limit=(steep ? physical_height : physical_width)-1;
@@ -2518,13 +2872,80 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
           if (fill && low<high && length>0 && uint64_t(length)*cross_extent<=work_budget) {
             const int top=steep ? (bitmap->isFlipped() ? physical_height-1-last : first) : 0;
-            ++task.calls;
-            // ThickFLine ignores source alpha and blends each covered pixel once.
-            fill(bitmap,steep?0:first,top,steep?physical_width:length,steep?length:physical_height,
-                 color,alpha,blend|LICE_BLIT_IGNORE_SCALING);
+            paint(uint64_t(length)*cross_extent,slow_blend,[&] {
+              ++task.calls;
+              // ThickFLine ignores source alpha and blends each covered pixel once.
+              fill(bitmap,steep?0:first,top,steep?physical_width:length,steep?length:physical_height,
+                   color,alpha,blend|LICE_BLIT_IGNORE_SCALING);
+            });
             task.check();
             return nullptr;
           }
+        }
+      }
+      if (clipped_diagonal) {
+        auto [x0,y0,xn,yn]=*clipped_diagonal;
+        double a0=steep?y0:x0, a1=steep?yn:xn;
+        double b0=steep?x0:y0, b1=steep?xn:yn;
+        if (a0>a1) { std::swap(a0,a1); std::swap(b0,b1); }
+        const int first=static_cast<int>(std::ceil(a0)),last=static_cast<int>(std::floor(a1));
+        const double da=a1-a0,db=b1-b0;
+        const double slope=da>0 ? db/da : 0;
+        const double fixed_step=std::abs(slope)*65536.0;
+        if (da>0 && first<=last && fixed_step<=INT32_MAX-65535) {
+          const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
+          if (!fill) throw Error("NATIVE_UNAVAILABLE","Host bitmap fill is unavailable");
+          const double cross=b0+(first-a0)*slope;
+          const int direction=db<0 ? -1 : 1;
+          const int advance=static_cast<int>(fixed_step);
+          const int fraction_error=static_cast<int>((cross-std::floor(cross))*65536.0);
+          const int initial_error=direction<0 ? 65535-fraction_error : fraction_error;
+          // The SDK chooses the stepping axis before clipping and carries at most once per step.
+          if (int64_t(std::max(0,advance-65536))*(last-first)>65535-initial_error)
+            invalid("Clipped thick line exceeds WDL antialias weight arithmetic");
+          const int gain=static_cast<int>(alpha*256.f);
+          const auto spans=[&](const auto& visit) {
+            int center=static_cast<int>(cross)+(direction<0);
+            int error=initial_error;
+            for (int at=first;at<=last;++at) {
+              const int64_t edge=center-(width/2)*direction, opposite=edge+int64_t(width)*direction;
+              const auto [low,high]=std::minmax(edge,opposite);
+              const int fraction=error>>8;
+              const int lead=gain==256 ? 255-fraction : (gain*(255-fraction))>>8;
+              const int trail=gain==256 ? fraction : (gain*fraction)>>8;
+              visit(at,low,low+1,direction>0?lead:trail);
+              visit(at,low+1,high,gain);
+              visit(at,high,high+1,direction>0?trail:lead);
+              error+=advance;
+              if (error>=65536) { error-=65536; center+=direction; }
+            }
+          };
+          uint64_t work=0;
+          const auto span_bounds=[&](int64_t start,int64_t end,int weight) {
+            if (!weight && blend!=LICE_BLIT_MODE_HSVADJ) return std::pair<int,int>{0,0};
+            return std::pair{static_cast<int>(std::clamp<int64_t>(start,0,cross_extent)),
+                             static_cast<int>(std::clamp<int64_t>(end,0,cross_extent))};
+          };
+          spans([&](int at,int64_t start,int64_t end,int weight) {
+            if ((at-first)%1024==0) task.check();
+            const auto [from,to]=span_bounds(start,end,weight);
+            if (to>from) work+=uint64_t(to-from)+1;
+            if (work>work_budget) invalid("Thick line exceeds WDL drawing arithmetic or work budget");
+          });
+          std::optional<BitmapPixels> pixels;
+          if (blend==LICE_BLIT_MODE_COPY) pixels=bitmap_pixels(task,bitmap,bitmap->getBits());
+          paint(work,true,[&] {
+            ++task.calls;
+            spans([&](int at,int64_t start,int64_t end,int weight) {
+              const auto [from,to]=span_bounds(start,end,weight);
+              if (to<=from) return;
+              const int x=steep?from:at, y=steep?at:from;
+              const int w=steep?to-from:1, h=steep?1:to-from;
+              fill_span(fill,pixels,x,y,w,h,weight);
+            });
+          });
+          task.check();
+          return nullptr;
         }
       }
       if (over_budget())
@@ -2942,7 +3363,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const auto type=source ? source->GetType() : nullptr;
             return std::string_view(type ? type : "");
           };
-          constexpr size_t maximum_sections=19;
+          constexpr size_t maximum_sections=20;
           std::vector<PCM_source*> sections;
           auto* leaf=borrowed;
           while (source_type(leaf)=="SECTION") {
@@ -2954,8 +3375,11 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const auto path=leaf ? leaf->GetFileName() : nullptr;
           const std::string format(source_type(leaf));
           const bool midi=sections.empty() && format=="MIDI";
+          const bool opus=format=="OPUS";
+          const auto video_audio_mode=sections.empty() && format=="VIDEO" ? query_video_audio_only(*leaf) : std::nullopt;
+          const bool video_audio=video_audio_mode.has_value();
           const bool file_audio=path && *path && (format=="WAVE" || format=="AIFF" || format=="FLAC" ||
-            format=="MP3" || format=="OGG" || format=="VORBIS" || format=="WAVPACK" || format=="WV");
+            format=="MP3" || format=="OGG" || format=="VORBIS" || format=="WAVPACK" || format=="WV" || opus || video_audio);
           if (midi) {
             const auto entry=task.handles.objects.find(token);
             const auto parent=entry==task.handles.objects.end() ? task.handles.objects.end() :
@@ -2980,9 +3404,9 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           if (builds.size()>=16) throw Error("HANDLE_LIMIT","Too many active borrowed peak builds");
           const std::string filename(path ? path : "");
-          const bool deep_section=sections.size()>8;
+          const bool decoder_interaction=sections.size()>8 || video_audio;
           const auto clone=[&]{return borrowed->Duplicate();};
-          auto* duplicate=deep_section ? task.interact(clone) : clone();
+          auto* duplicate=decoder_interaction ? task.interact(clone) : clone();
           if (!duplicate || duplicate==leaf || std::find(sections.begin(),sections.end(),duplicate)!=sections.end())
             invalid("Host did not open an independent audio source");
           std::unique_ptr<PCM_source> copy(duplicate);
@@ -3005,11 +3429,14 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           const auto copy_path=copy_leaf ? copy_leaf->GetFileName() : nullptr;
           if (!copy_leaf || filename!=(copy_path ? copy_path : "") || copy_leaf==leaf || copy_leaf->GetSource() ||
-              ((midi || !sections.empty()) && source_type(copy_leaf)!=format))
+              ((midi || opus || video_audio || !sections.empty()) && source_type(copy_leaf)!=format))
             invalid("Independent source does not match the original decoder");
+          if (video_audio && (query_video_audio_only(*copy_leaf)!=video_audio_mode || copy_leaf->GetNumChannels()!=leaf->GetNumChannels() ||
+              copy_leaf->GetSampleRate()!=leaf->GetSampleRate()))
+            invalid("Independent VIDEO source does not match the original decoder's audio configuration");
           OwnedResource lifetime{};
           lifetime.destroy=[](void* ptr) { delete static_cast<PCM_source*>(ptr); };
-          lifetime.peak_build_interaction=deep_section;
+          lifetime.peak_build_interaction=decoder_interaction;
           auto managed=std::shared_ptr<void>(copy.release(),std::move(lifetime));
           active=builds.emplace(token,std::move(managed)).first;
         }
@@ -3308,7 +3735,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       OwnedResource deleter{std::move(release),{}};
       if constexpr (std::is_same_v<R, PCM_sink*>) {
         if (hint.sink==raw) deleter.sink_track_hint=hint.contract;
-        deleter.sink_write_interaction=sink_write_interaction;
+        deleter.sink_low_input_rate=sink_low_input_rate;
       }
       if constexpr (std::is_same_v<R, PCM_source*>) {
         deleter.source_item_context=declarations.item_context.matches(raw);
@@ -3373,33 +3800,9 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       }
     } else if constexpr (std::is_same_v<R, void*>) {
       if (meta.value("returnEncoding","") == "metronome-source") {
-        if (value && *static_cast<PCM_source**>(value)) {
-          if (task.handles.objects.size()>=4096) throw Error("HANDLE_LIMIT","Document handle table is full");
-          const auto token=external_token();
-          task.handles.objects[token]={*static_cast<PCM_source**>(value),"PCM_source*",token,"metronome",project_revision(task)};
-          result={{"handle",token}};
-        }
-      } else if (meta.value("returnEncoding","") == "config-scalar") {
-        if (value) {
-          const auto size=slots[1].number;
-          if (args[0]=="__langpack_filename" && size>=0 && size<=262144) {
-            const char* text=static_cast<const char*>(value);
-            if (size) {
-              const std::string copy(text,std::find(text,text+size,char(0)));
-              result=utf8(copy.c_str(),copy.size()+1);
-            } else result=utf8(text);
-          } else if ((args[0]=="__fx_loadstate_ctx" || args[0]=="__linux_rt_prio") && size==1)
-            result=*static_cast<const unsigned char*>(value);
-          else if (args[0]!="__langpack_filename" && args[0]!="__fx_loadstate_ctx" && size==sizeof(int32_t)) {
-            int32_t scalar=0;
-            std::memcpy(&scalar,value,sizeof(scalar));
-            result=scalar;
-          } else if (args[0]=="__reascript_runcnt" && size==sizeof(int64_t)) {
-            int64_t scalar=0;
-            std::memcpy(&scalar,value,sizeof(scalar));
-            result=Json{{"int64",std::to_string(scalar)}};
-          } else throw Error("NATIVE_RESULT","Unexpected host configuration field size");
-        }
+        result=metronome_handle(task,value);
+      } else if (meta.value("returnEncoding","") == "config-value") {
+        result=config_value(task,meta,args[0].get_ref<const std::string&>(),value,slots[1].number);
       } else if (meta.value("returnEncoding","") == "sdk-function") {
         const auto name = args[0].get<std::string>();
         if (value && value == task.host.native_function(name.c_str()) && task.describe(name)["available"] == true) result=name;
@@ -8275,12 +8678,20 @@ Json resource_method(NativeTask& task,const Json& args) {
   };
   if (object.type=="IReaperPitchShift*") {
     auto dsp=static_cast<IReaperPitchShift*>(handle);
+    const auto clear_prepared=[&] {
+      object.prepared=nullptr;
+      object.prepared_frames=-1;
+      object.pitch_input_buffer.clear();
+    };
+    if (object.prepared_frames>=0 && method!="BufferDone" && method!="Reset")
+      invalid("Finish or reset the pending pitch-shifter block first");
     if (method=="Extended") {
       if (args.size()<3) invalid("Expected a pitch-shifter operation");
       const int operation=integer(args[2],0,INT32_MAX);
       switch (operation) {
       case REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS: {
-        if (args.size()>5) invalid("Expected optional minimum and maximum output placeholders");
+        if (args.size()>6 || (args.size()==6 && !args[5].is_null()))
+          invalid("The third product parameter must be omitted or null");
         const auto requested=[&](size_t index) {
           if (index>=args.size() || args[index].is_null()) return true;
           if (args[index]==Json{{"omit",true}}) return false;
@@ -8313,11 +8724,34 @@ Json resource_method(NativeTask& task,const Json& args) {
     else if (method=="set_tempo") { arity(1); dsp->set_tempo(positive(2)); }
     else if (method=="SetQualityParameter") { arity(1); dsp->SetQualityParameter(integer(args[2],-1,INT32_MAX)); }
     else if (method=="IsReset") { arity(0); return dsp->IsReset(); }
-    else if (method=="Reset") { arity(0); dsp->Reset(); }
+    else if (method=="Reset") { arity(0); dsp->Reset(); clear_prepared(); }
     else if (method=="FlushSamples") { arity(0); dsp->FlushSamples(); }
+    else if (method=="GetBuffer") {
+      arity(2);
+      if (!object.channels) invalid("Set the channel count before preparing audio");
+      const int frames=integer(args[2],1,managed_dsp_values/object.channels);
+      byte_buffer(task,args[3],static_cast<size_t>(frames)*object.channels*sizeof(double));
+      auto token=args[3].at("handle").get<std::string>();
+      Json result{{"frames",frames},{"buffer",args[3]}};
+      auto* buffer=dsp->GetBuffer(frames);
+      if (!buffer) throw Error("NATIVE_RESOURCE","Pitch shifter refused the input buffer");
+      object.prepared=buffer;
+      object.prepared_frames=frames;
+      object.pitch_input_buffer=std::move(token);
+      return result;
+    }
     else if (method=="BufferDone") {
       arity(1);
       if (!object.channels) invalid("Set the channel count before submitting audio");
+      if (object.prepared_frames>=0) {
+        const int frames=integer(args[2],0,object.prepared_frames);
+        const auto samples=dsp_input({{"buffer",{{"handle",object.pitch_input_buffer}}},
+          {"samples",frames*object.channels}},object.channels,managed_dsp_values);
+        std::copy(samples.begin(),samples.end(),object.prepared);
+        dsp->BufferDone(frames);
+        clear_prepared();
+        return nullptr;
+      }
       auto samples=dsp_input(args[2],object.channels,managed_dsp_values);
       int frames=static_cast<int>(samples.size())/object.channels;
       if (!frames) return nullptr;
@@ -8724,10 +9158,14 @@ Json resource_method(NativeTask& task,const Json& args) {
     } else if (method=="WriteDoubles") {
       arity(5);
       const int max_channels=std::clamp(sink->GetNumChannels(),128,512);
-      write_planes(integer(args[4],1,max_channels),[&](auto... samples) {
+      const int channels=integer(args[4],1,max_channels);
+      if (owner->sink_low_input_rate>0 && owner->sink_low_input_rate<200 &&
+          integer(args[3],1,65536/channels)>65536*owner->sink_low_input_rate/(200*channels))
+        invalid("Low-rate encoder write exceeds the resampling budget");
+      write_planes(channels,[&](auto... samples) {
         task.check();
         const auto write=[&]{ sink->WriteDoubles(samples...); };
-        if (owner->sink_write_interaction) task.interact(write);
+        if (owner->sink_low_input_rate) task.interact(write);
         else write();
       });
     } else invalid("Unknown PCM sink method");
@@ -9072,6 +9510,8 @@ void NativeHandles::release_midi_for_save(void* project) {
 
 Json NativeTask::call(const std::string& name, const Json& args, bool run) {
   api = name;
+  if (load_save_query_only && name!="GetCurrentProjectInLoadSave")
+    throw Error("PROJECT_CHANGED", "The current project changed");
   if (project_switched) throw Error("PROJECT_CHANGED","A project change must be the last SDK operation in the task");
   if (name=="method") {
     if (check_undo_scope) check_undo_scope(name,project);
@@ -9330,6 +9770,37 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         int bytes=0;
         return offset(key,&bytes)==requested && bytes==size;
       };
+      if (matches("autoxfade",sizeof(int))) {
+        constexpr int toggle_crossfade=40041;
+        if (!(access&256)) throw Error("PERMISSION_DENIED","Changing auto-crossfade requires Native action access");
+        const int setting=integer(edit.at("value"),0,1);
+        const auto address=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
+        const auto state=reinterpret_cast<decltype(sdk_GetToggleCommandStateEx)>(host.native_function("GetToggleCommandStateEx"));
+        if (!state || !host.current_project) throw Error("NATIVE_UNAVAILABLE","Host auto-crossfade state is unavailable");
+        Slot scope;
+        const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
+        check();
+        ++calls;
+        const auto read=[&]() -> std::optional<int> {
+          if (host.current_project()!=target)
+            throw Error("NATIVE_UNAVAILABLE","Auto-crossfade can only be changed in the active project");
+          const void* storage=address(target,requested);
+          if (!storage) return std::nullopt;
+          int flags=0;
+          std::memcpy(&flags,storage,sizeof(flags));
+          if ((flags&1)!=state(0,toggle_crossfade))
+            throw Error("NATIVE_RESULT","Host auto-crossfade action and project setting disagree");
+          return flags;
+        };
+        const auto before=read();
+        if (!before) return nullptr;
+        if ((*before&1)==setting) return *before;
+        call("Main_OnCommandEx",Json::array({toggle_crossfade,0,args[0]}),run);
+        const auto after=read();
+        if (!after || *after!=((*before&~1)|setting))
+          throw Error("NATIVE_RESULT","Host did not apply the auto-crossfade change");
+        return *after;
+      }
       if (matches("projmetroen",sizeof(int))) {
         constexpr int metronome_flags=31;
         const int setting=integer(edit.at("value"),0,metronome_flags);
@@ -9346,11 +9817,17 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         std::memcpy(storage,&next,sizeof(next));
         return next;
       }
-      if (matches("projripedit",sizeof(int))) {
+      const bool record_mode=matches("projrecmode",sizeof(int));
+      if (record_mode || matches("projripedit",sizeof(int))) {
         const int setting=integer(edit.at("value"),0,2);
-        const int actions[]={40309,40310,40311};
+        constexpr int ripple_actions[]={40309,40310,40311};
+        constexpr int record_actions[]={40253,40252,40076};
+        const auto actions=record_mode ? record_actions : ripple_actions;
         call("Main_OnCommandEx",Json::array({actions[setting],0,args[0]}),run);
-        return call(name,Json::array({args[0],requested}),run);
+        const auto applied=call(name,Json::array({args[0],requested}),run);
+        if (record_mode && applied!=setting)
+          throw Error("NATIVE_RESULT","Host did not apply the project recording mode");
+        return applied;
       }
       if (matches("projtimeoffs",sizeof(double))) {
         const double setting=finite(edit.at("value"));
@@ -9376,12 +9853,120 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         }
         return encode(actual);
       }
+      if (matches("projmeasoffs",sizeof(int))) {
+        const int setting=integer(edit.at("value"),-1000000,1000000);
+        const auto get=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
+        const auto redraw=reinterpret_cast<decltype(sdk_UpdateTimeline)>(host.native_function("UpdateTimeline"));
+        Slot scope;
+        const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
+        check();
+        ++calls;
+        auto* storage=get(target,requested);
+        if (!storage) return nullptr;
+        std::memcpy(storage,&setting,sizeof(setting));
+        if (redraw && host.current_project && host.current_project()==target)
+          interact([&]{redraw();});
+        return setting;
+      }
+      if (matches("projbpm",sizeof(double))) {
+        const auto setting=finite(edit.at("value"));
+        if (setting<1 || setting>960) invalid("Expected a project tempo between 1 and 960 BPM");
+        const auto address=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
+        const auto count=reinterpret_cast<decltype(sdk_CountTempoTimeSigMarkers)>(host.native_function("CountTempoTimeSigMarkers"));
+        const auto signature=reinterpret_cast<decltype(sdk_GetProjectTimeSignature2)>(host.native_function("GetProjectTimeSignature2"));
+        const auto change=reinterpret_cast<decltype(sdk_SetCurrentBPM)>(host.native_function("SetCurrentBPM"));
+        const auto validate=reinterpret_cast<decltype(sdk_ValidatePtr2)>(host.native_function("ValidatePtr2"));
+        if (!count || !signature || !change || !validate)
+          throw Error("NATIVE_UNAVAILABLE","Host project tempo settings are unavailable");
+        Slot scope;
+        const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
+        check();
+        ++calls;
+        const auto read=[&]() -> std::optional<double> {
+          if (!validate(nullptr,target,"ReaProject*"))
+            throw Error("INVALID_HANDLE","Project closed during the tempo update");
+          const auto* storage=address(target,requested);
+          if (!storage) return std::nullopt;
+          double stored=0,bpm=0,bpi=0;
+          std::memcpy(&stored,storage,sizeof(stored));
+          signature(target,&bpm,&bpi);
+          if (!std::isfinite(stored) || stored!=bpm)
+            throw Error("NATIVE_RESULT","Host tempo does not match the project configuration field");
+          return stored;
+        };
+        if (!read()) return nullptr;
+        if (count(target)!=0) invalid("Writing the project base tempo requires a project without tempo markers");
+        interact([&]{change(target,setting,false);});
+        const auto actual=read();
+        return actual ? encode(*actual) : Json(nullptr);
+      }
+      const bool project_limit_length=matches("projmaxlen",sizeof(double));
+      const bool project_limit_enabled=matches("projmaxlenuse",sizeof(int));
+      if (project_limit_length || project_limit_enabled) {
+        const auto get=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
+        Slot scope;
+        const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
+        check();
+        ++calls;
+        auto* storage=get(target,requested);
+        if (!storage) return nullptr;
+        if (project_limit_length) {
+          const double seconds=finite(edit.at("value"));
+          if (seconds<0 || seconds>86400000) invalid("Project playback limit exceeds the supported time range");
+          std::memcpy(storage,&seconds,sizeof(seconds));
+          return encode(seconds);
+        }
+        const int enabled=integer(edit.at("value"),0,1);
+        std::memcpy(storage,&enabled,sizeof(enabled));
+        return enabled;
+      }
+      const bool frame_base=matches("projfrbase",sizeof(int));
+      const bool frame_mode=matches("projfrdrop",sizeof(int));
+      if (frame_base || frame_mode) {
+        const auto get=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
+        const auto rate=reinterpret_cast<decltype(sdk_TimeMap_curFrameRate)>(host.native_function("TimeMap_curFrameRate"));
+        if (!rate) throw Error("NATIVE_UNAVAILABLE","Host project frame-rate query is unavailable");
+        const int setting=integer(edit.at("value"),frame_base ? 1 : 0,frame_base ? 1000 : 2);
+        int other_size=0;
+        const int other=offset(frame_base ? "projfrdrop" : "projfrbase",&other_size);
+        if (other<=0 || other==requested || other_size!=sizeof(int))
+          throw Error("NATIVE_UNAVAILABLE","Host project frame-rate offsets could not be confirmed");
+        Slot scope;
+        const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
+        check();
+        ++calls;
+        auto* storage=get(target,requested);
+        const auto* companion=get(target,other);
+        if (!storage || !companion) return nullptr;
+        if (storage==companion) throw Error("NATIVE_UNAVAILABLE","Host frame-rate offsets refer to the same field");
+        int previous=0, other_value=0;
+        std::memcpy(&previous,storage,sizeof(previous));
+        std::memcpy(&other_value,companion,sizeof(other_value));
+        const auto confirmed=[&](int base,int mode) {
+          if (base<1 || mode<0 || mode>2) return false;
+          bool drop=false;
+          const double fps=rate(target,&drop);
+          const double expected=mode==0 ? base : double(base)*1000/1001;
+          return std::abs(fps-expected)<=expected*1e-12 && drop==(mode==1);
+        };
+        if (!confirmed(frame_base ? previous : other_value,frame_base ? other_value : previous))
+          throw Error("NATIVE_UNAVAILABLE","Host project frame-rate settings could not be confirmed");
+        std::memcpy(storage,&setting,sizeof(setting));
+        if (!confirmed(frame_base ? setting : other_value,frame_base ? other_value : setting)) {
+          std::memcpy(storage,&previous,sizeof(previous));
+          throw Error("NATIVE_RESULT","Host did not apply the project frame-rate setting");
+        }
+        return setting;
+      }
       const bool sample_rate=matches("projsrate",sizeof(int));
       const bool rate_enabled=matches("projsrateuse",sizeof(int));
       const bool render_rate_offset=matches("projrendersrate",sizeof(int));
       const bool render_channels_offset=matches("projrendernch",sizeof(int));
       const bool render_dither=matches("projrenderdither",sizeof(int));
-      if (sample_rate || rate_enabled || render_rate_offset || render_channels_offset || render_dither) {
+      const bool render_settings=matches("projrenderstems",sizeof(int));
+      const bool render_add_to_project=matches("projrenderaddtoproj",sizeof(int));
+      if (sample_rate || rate_enabled || render_rate_offset || render_channels_offset || render_dither ||
+          render_settings || render_add_to_project) {
         const auto change=reinterpret_cast<decltype(sdk_GetSetProjectInfo)>(host.native_function("GetSetProjectInfo"));
         if (!change) throw Error("NATIVE_UNAVAILABLE","Host project settings are unavailable");
         const auto get=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
@@ -9410,19 +9995,24 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
           if (render_rate==render_channels)
             throw Error("NATIVE_UNAVAILABLE","Host render-rate and channel offsets could not be distinguished");
         }
-        if (render_dither) {
-          const auto current=read(requested);
-          if (!current || *current!=change(target,"RENDER_DITHER",0,false))
-            throw Error("NATIVE_UNAVAILABLE","Host dither offset did not match the render setting");
-        }
         const char* key=sample_rate ? "PROJECT_SRATE" : rate_enabled ? "PROJECT_SRATE_USE" :
-          render_rate ? "RENDER_SRATE" : render_channels ? "RENDER_CHANNELS" : "RENDER_DITHER";
+          render_rate ? "RENDER_SRATE" : render_channels ? "RENDER_CHANNELS" :
+          render_settings ? "RENDER_SETTINGS" : render_add_to_project ? "RENDER_ADDTOPROJ" : "RENDER_DITHER";
+        if (render_dither || render_settings || render_add_to_project) {
+          const auto current=read(requested);
+          if (!current || *current!=change(target,key,0,false))
+            throw Error("NATIVE_UNAVAILABLE","Host project offset did not match the render setting");
+        }
+        constexpr int documented_render_flags=(1<<21)-1;
         const auto setting=integer(edit.at("value"),render_channels ? 1 : 0,
-          rate_enabled ? 1 : render_channels ? 128 : render_dither ? 31 : render_rate ? 1536000 : 768000);
+          rate_enabled ? 1 : render_channels ? 128 : render_dither ? 31 :
+          render_add_to_project ? 3 : render_settings ? documented_render_flags : render_rate ? 1536000 : 768000);
         if (sample_rate && setting && setting<1000) invalid("Expected zero or a project sample rate of at least 1000 Hz");
         ++calls;
         change(target,key,setting,true);
         const auto value=read(requested);
+        if ((render_settings || render_add_to_project) && (!value || *value!=change(target,key,0,false)))
+          throw Error("NATIVE_RESULT","Host render settings did not match the project offset");
         return value ? Json(*value) : Json(nullptr);
       }
       const bool swing=matches("projgridswing",sizeof(double));
@@ -9454,7 +10044,7 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
                               "projgridmin","projsellock","projripedit","projtakelane","projgroupsel","projgroupover",
                               "tempoenvmin","tempoenvmax","projsrateuse","projgridswing","projmaxlen","projmaxlenuse",
                               "projrenderstems","projrendernch","projrendersrate","projfrbase","projfrdrop","defpitchcfg",
-                              "projrenderdither","projvidflags","projbpm"}) {
+                              "projrenderdither","projrenderaddtoproj","projvidflags","projbpm"}) {
         size=0;
         if (offset(field,&size)!=requested || !size) continue;
         Slot scope;
@@ -9486,16 +10076,24 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
     const auto mode=query.value("mode",Json());
     const bool invoke=mode=="invoke";
     const bool published=query.contains("provider");
-    if (!query.contains("name") || (invoke ? query.size()!=(published ? 4u : 3u) ||
+    const bool alias=query.contains("sdkName");
+    if (!query.contains("name") || (invoke ? (published && alias) || query.size()!=((published || alias) ? 4u : 3u) ||
         !query.contains("args") || !query.at("args").is_array() : query.size()!=2 || mode!="present"))
-      invalid("Expected {name, mode: 'present'} or {name, mode: 'invoke', args, provider?}");
+      invalid("Expected {name, mode: 'present'} or {name, mode: 'invoke', args} with optional provider or sdkName");
     if (!(access&512)) throw Error("PERMISSION_DENIED","Checking a native export requires host configuration access");
     const auto& symbol=string_arg(query.at("name"));
     auto get=reinterpret_cast<decltype(sdk_plugin_getapi)>(host.native_function(name.c_str()));
     check();
     ++calls;
     if (!invoke) return get(symbol.c_str())!=nullptr;
-    if ((access&(2|256))!=(2|256)) throw Error("PERMISSION_DENIED","Calling a published export requires Native write and registration access");
+    if ((access&(2|256))!=(2|256)) throw Error("PERMISSION_DENIED","Calling a native export requires Native write and registration access");
+    if (alias) {
+      const auto& target=string_arg(query.at("sdkName"));
+      const auto live=get(symbol.c_str());
+      if (target==name || !lookup(target) || !live || get(target.c_str())!=live || host.native_function(target.c_str())!=live)
+        throw Error("NATIVE_UNAVAILABLE","The alias does not match a live bound SDK function");
+      return call(target,query.at("args"),run);
+    }
     std::shared_ptr<void> provider;
     if (published) {
       provider=retain_published_native_object(*this,Json{{"provider",query.at("provider")}},REAWEB_NATIVE_API,"provider");

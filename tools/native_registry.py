@@ -94,9 +94,10 @@ def generate(entries, directory):
     with (directory / "native_registry.inc").open("w", encoding="utf-8", newline="\n") as out:
         for name, e in entries.items():
             data = json.dumps(e, separators=(",", ":"))
+            literals = ' '.join(f'R"sdk({data[start:start+8000]})sdk"' for start in range(0, len(data), 8000))
             fn = f'&invoke<decltype(sdk_{name})>' if name in supported else "nullptr"
             if e.get("registration"): fn = "&native_registration"
-            out.write(f'{{"{name}", R"sdk({data})sdk", {fn}}},\n')
+            out.write(f'{{"{name}", {literals}, {fn}}},\n')
 
 
 def main():

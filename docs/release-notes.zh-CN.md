@@ -2,20 +2,40 @@
 
 ## 版本更新
 
-- 构建 Linux 扩展目标时同步构建同版本的 WebView 助手。
-
-- `PCM_Sink_CreateEx` 的 WAVE 峰值构建与文件创建采用相同的采样率和声道限制。
-- 宿主默认使用 WAVE 时，`PCM_Sink_CreateEx` 的扩展采样率和声道数支持空配置。
-- `PCM_Sink_CreateEx` 的显式 AIFF、CAF 和 WavPack 配置支持扩展采样率、最多 512 声道及峰值生成。
-- `PCM_Sink_CreateEx` 支持由已安装的原生编码器声明的扩展参数组合，按配置、声道数、采样率和峰值标志校验。
-- 支持为借用的 WavPack 和最多 19 层 `SECTION` 源构建峰值缓存，并回收失效的解码器副本。
-- `PCM_Source_BuildPeaks` 支持使用已校验的 MIDI take 副本。
-- 支持 1–999 Hz 的 FLAC 输出及峰值构建。
-- 默认 MP3 和 Opus 配置接受 800–999 Hz 输入，保留宿主编码器的重采样行为，单独计量编码器的写入耗时。
-- `LICE_FillConvexPolygon` 可在 WDL 边搜索预算内按物理像素坐标保留扫描行极值或凸包顶点，绘制更大的多边形。少量顶点的大坐标多边形按物理边斜率校验裁剪。
-- `LICE_ScaledBlit` 支持跨倍率复制通道，翻转源按目标裁剪后实际访问的物理像素校验边界。单点采样支持接近定点上限的源步幅。
-- 修复 `LICE_ThickFLine` 满覆盖粗线在不透明复制或加法混合时误报工作量超限的问题，覆盖斜线跨角点、双端裁剪和向内取整造成的少量副轴偏差。
-- 支持查询原生变调器的最小和最大乘积。
-- `WDL_VirtualWnd_ScaledBlitBG` 支持大尺寸九宫格背景的边距重分配、缩放后重叠边距、分块裁剪和区域跳过标志。
-- 修复 `SetItemStateChunk` 加载较慢时已生效却返回超时的问题。
-- 支持 `PlayTrackPreview2Ex` 的反相增益，以及播放中的增益更新。
+- `get_config_var` 扩展宿主与工程的标量、文本、二进制配置和节拍器源读取。保留 SDK 字节数，字段不存在时返回 `null`。
+- `get_config_var` 按已校验的工程偏移读取当前主轨的声道数、声像定律、声像定律标志、声像模式和电平表标志。
+- `get_config_var` 支持读取活动工程的节拍器点击长度、波形、主拍音量和次拍音量。
+- 支持通过 `projmeasoffs` 写入小节编号偏移，并通过 `projbpm` 写入无速度标记工程的基础速度。
+- 支持从工程的 `projrecmode` 偏移设置普通录音、所选媒体项自动穿插录音和时间选区自动穿插录音。
+- 支持通过 `autoxfade` 偏移开关当前活动工程的自动交叉淡化。
+- 修复 `DeleteTrackMediaItem` 删除深层嵌套源的媒体项后仍报告脚本超时的问题。
+- `SendLocalOscMessage` 支持按报文顺序发送即时 OSC bundle，原始 bundle 可透传最多 64 层嵌套。
+- `plugin_register` 支持注册和注销原生扩展发布的工具栏图标映射。
+- `plugin_register` 支持注册和注销原生扩展发布的双参数 `hwnd_info` 窗口回调。
+- `plugin_getapi` 支持调用与已绑定 SDK 函数指向同一地址的别名。
+- `plugin_register` 支持按引用计数管理工程文件，保留 SDK 原生返回值。
+- 修复工程代次切换时 `GetCurrentProjectInLoadSave` 无法读取正在加载的工程的问题。
+- 支持用文档缓冲区分步准备变调输入，再由 `BufferDone` 提交实际帧数。
+- `LICE_ScaledBlit` 按 WDL 处理通道复制增益，支持不同倍率位图间的裁剪复制，并将重采样交给宿主。
+- `LICE_ScaledBlit` 扩展六种定点混合模式的增益范围，空绘制和完全位于目标外的绘制跳过增益校验，按物理坐标仅贴住目标边缘时同样适用。`LICE_FillConvexPolygon` 在更大坐标跨度下按 WDL 舍入规则选边。
+- `PCM_Sink_CreateEx` 的 MP3 和 Opus 输入采样率扩展至 1 Hz 和 4 MHz，支持格式标记和宿主对话框配置。扩展采样率下的 Opus 最多八声道。
+- `PCM_Sink_CreateEx` 使用完整 Vorbis 配置时，1–399 Hz 支持最多八声道，400–999 Hz 支持最多 16 声道。
+- REAPER 默认使用 WAVE 时，`PCM_Sink_CreateEx` 的空配置扩展采样率及声道数模式支持任意文件后缀。
+- `LICE_FillConvexPolygon`、`LICE_ThickFLine` 和 `WDL_VirtualWnd_ScaledBlitBG` 按各混合模式扩展增益范围，保留宽线裁剪后的抗锯齿边缘，并按背景的源透明度标志校验增益。
+- `WDL_VirtualWnd_ScaledBlitBG` 对所有分块均覆盖源透明度的背景采用恒定透明度增益范围。
+- `LICE_FillConvexPolygon` 支持裁剪包含四个角点以及边上或内部附加点的轴对齐矩形。
+- `LICE_ThickFLine` 扩展宽度大于 1 的水平线和垂直线的裁剪端点范围。
+- `LICE_ThickFLine` 支持裁剪和定点步进均符合 SDK 数值范围的远端点斜线。
+- `LICE_ThickFLine` 按 SDK 坐标转换处理缩放位图边缘的单像素线。
+- 支持为最多嵌套 20 层 `SECTION` 的借用源构建峰值。宿主视频解码器直接打开且有可用音频的媒体也可构建音频峰值，包括带画面的媒体。
+- `PlayTrackPreview2Ex` 支持向显式指定的非活动工程轨道输出预览。
+- 支持为借用的 Opus 源构建峰值，并预览借用的 Opus 和 WavPack take。轨道预览支持最多 22 层 `SECTION` 及不超过 `131072.5` 的非负对齐值，修复同步清理深层源时的停止超时。
+- `PlayTrackPreview2Ex` 支持预览宿主视频解码器直接打开的借用纯音频源。
+- 变调器乘积查询支持显式传入第三个空参数。
+- Native 主题接口支持复制经宿主确认的标签、播放栏、混音器发送及轨道面板背景，包括录音输入、轨道编号和选中轨道名称背景。
+- Native 主题接口支持复制主轨发送列表旋钮的位图。
+- 支持通过 `projrenderstems` 和 `projrenderaddtoproj` 写入 SDK 定义的渲染来源及导入工程标志。
+- 支持通过经校验的工程偏移写入基准帧率和丢帧模式。
+- 支持通过经校验的工程偏移写入工程长度限制及其开关。
+- `plugin_register` 支持注册已发布的原生自定义菜单和时间线更新回调。
+- `get_config_var` 扩展有符号 32 位和双精度宿主设置的读取范围。

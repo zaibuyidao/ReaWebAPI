@@ -136,7 +136,8 @@ async function primary() {
     const reference = settings.surface ? operation => observerValue(operation,until) : null;
     await windowsAuditCases({track,target,item,take}, {probe,native,check,near,same,until,blocked,audioTake,reference,
       directory:settings.directory, messageCases:settings.messageCases, inputDialogTitle:settings.inputDialogTitle,
-      menuPrefixes:settings.menuPrefixes, midiLoopback:settings.midiLoopback, processEdges:settings.processEdges, resourceMethod});
+      menuPrefixes:settings.menuPrefixes, midiLoopback:settings.midiLoopback, processEdges:settings.processEdges,
+      platform:settings.platform, resourceMethod});
     if (!selected.size) return;
   }
   if(selected.has('sdk-optional-output-pointers')) {
@@ -19500,5 +19501,7 @@ try {
   check(!selected.size,'Unknown cases '+Array.from(selected).join(', '));
   await reaper.fs.writeText('sdk-cases.json',JSON.stringify({host,cases}));
 } catch(error) {
-  await reaper.fs.writeText('fatal.txt',String(error.stack||error));
+  const message=String(error);
+  const stack=String(error.stack||'');
+  await reaper.fs.writeText('fatal.txt',stack.includes(message)?stack:message+(stack?'\n'+stack:''));
 }

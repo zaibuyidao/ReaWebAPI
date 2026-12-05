@@ -395,7 +395,7 @@ def write(path, content):
 
 
 def build(directory, version, revision, *, sdk_header=SDK_HEADER):
-    inputs = [Path(__file__), sdk_header, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
+    inputs = [Path(__file__), sdk_header, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/native_config_fields.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
               ROOT / 'examples/templates/modern/package-lock.json', ROOT / 'runtime/reaper.js',
               ROOT / 'runtime/reaper.d.ts', ROOT / 'runtime/runtime-api.d.ts',
               *(TEMPLATES / name for name in ('page.html', 'contract.mjs', 'tsconfig.json', 'descriptions.tsv', 'comments.zh-CN.tsv')), *(ROOT / f'docs/{name}.md' for name in DOCS)]

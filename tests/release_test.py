@@ -53,9 +53,12 @@ class ReleaseTests(unittest.TestCase):
             launcher = release.HELP_LAUNCHER
             demo_files['web/api-reference/' + launcher] = (release.api_reference.TEMPLATES / launcher).read_bytes()
             files = {entry.filename for entry in bundle.infolist() if not entry.is_dir()}
-            self.assertEqual(files, {'ReaWebAPI.ext', 'licenses/quickjs-ng.txt'} | demo_files.keys() |
+            self.assertEqual(files, {'ReaWebAPI.ext', 'QuickJS-NG-LICENSE.txt'} | demo_files.keys() |
                              {f'extension/{name}' for _, name in release.native_files()})
-            self.assertEqual({name for name in files if '/' not in name}, {'ReaWebAPI.ext'})
+            self.assertEqual({name for name in files if '/' not in name}, {'ReaWebAPI.ext', 'QuickJS-NG-LICENSE.txt'})
+            self.assertFalse(any(name.startswith('licenses/') for name in bundle.namelist()))
+            self.assertEqual(bundle.read('QuickJS-NG-LICENSE.txt'),
+                             (release.api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt').read_bytes())
             for name, data in demo_files.items():
                 self.assertEqual(bundle.read(name), data)
             for _, name in release.native_files():

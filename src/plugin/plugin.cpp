@@ -59,6 +59,10 @@ bool valid_published_object(int kind,void* object) {
   if (kind==REAWEB_NATIVE_ACTION_HOOK) return static_cast<ReaWeb_NativeActionHook*>(object)->callback!=nullptr;
   if (kind==REAWEB_NATIVE_ACTION_HOOK2) return static_cast<ReaWeb_NativeActionHook2*>(object)->callback!=nullptr;
   if (kind==REAWEB_NATIVE_TOGGLE_ACTION) return static_cast<ReaWeb_NativeToggleAction*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_CUSTOM_MENU_HOOK) return static_cast<ReaWeb_NativeCustomMenuHook*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_UPDATE_HOOK) return static_cast<ReaWeb_NativeUpdateHook*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_WINDOW_INFO) return static_cast<ReaWeb_NativeWindowInfo*>(object)->callback!=nullptr;
+  if (kind==REAWEB_NATIVE_TOOLBAR_ICON_MAP) return static_cast<ReaWeb_NativeToolbarIconMap*>(object)->callback!=nullptr;
   if (kind==REAWEB_NATIVE_PROJECT_CONFIG) {
     const auto& config=*static_cast<const project_config_extension_t*>(object);
     return config.ProcessExtensionLine && config.SaveExtensionConfig;
@@ -133,6 +137,7 @@ int publish_native_object(int kind,const char* id,void* object,int publish) noex
   } catch (...) { return 0; }
 }
 std::atomic<uint64_t> project_generation{0};
+ReaProject* (*project_in_load_save)() = nullptr;
 std::atomic<uint64_t> marker_revision{0}, fx_revision{0}, save_revision{0};
 std::atomic<uint64_t> selection_revision{0};
 std::atomic<uint64_t> fx_parameter_info_revision{0};
@@ -174,7 +179,11 @@ project_config_extension_t project_events{
   [](ProjectStateContext*, bool is_undo, project_config_extension_t*) { if (!is_undo) ++save_revision; },
   [](bool is_undo, project_config_extension_t*) {
     // A file load can reuse the same ReaProject address. Undo is an edit, not a new project lifetime.
-    if (!is_undo) project_generation.fetch_add(1, std::memory_order_relaxed);
+    if (!is_undo) {
+      if (on_plugin_thread && project_in_load_save)
+        invalidate_native_project_file_references(project_in_load_save());
+      project_generation.fetch_add(1, std::memory_order_relaxed);
+    }
   }, nullptr};
 
 void log_error(const std::string& text) {
@@ -407,6 +416,7 @@ void unload() {
   plugin_main_window=nullptr;
   on_plugin_thread=false;
   register_api = nullptr;
+  project_in_load_save = nullptr;
   console = nullptr;
 }
 template<class T> T load(reaper_plugin_info_t* rec, const char* name) {
@@ -433,6 +443,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
       if (runtime) runtime->configure_diagnostics(settings);
     }, [] { if (runtime) runtime->open_diagnostics_folder(); }));
     auto enum_projects = load<ReaProject* (*)(int, char*, int)>(rec, "EnumProjects");
+    project_in_load_save=reinterpret_cast<decltype(project_in_load_save)>(rec->GetFunc("GetCurrentProjectInLoadSave"));
     auto count_selected = load<int (*)(ReaProject*)>(rec, "CountSelectedTracks");
     auto get_selected = load<MediaTrack* (*)(ReaProject*, int)>(rec, "GetSelectedTrack");
     auto valid = load<bool (*)(ReaProject*, void*, const char*)>(rec, "ValidatePtr2");

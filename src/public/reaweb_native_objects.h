@@ -27,7 +27,11 @@ enum ReaWeb_NativeObjectKind {
   REAWEB_NATIVE_ACCELERATOR = 18,
   REAWEB_NATIVE_ENCODER_CONFIG = 19,
   REAWEB_NATIVE_PROJECT_CONFIG = 20,
-  REAWEB_NATIVE_ENCODER_PROFILE = 21
+  REAWEB_NATIVE_ENCODER_PROFILE = 21,
+  REAWEB_NATIVE_CUSTOM_MENU_HOOK = 22,
+  REAWEB_NATIVE_UPDATE_HOOK = 23,
+  REAWEB_NATIVE_TOOLBAR_ICON_MAP = 24,
+  REAWEB_NATIVE_WINDOW_INFO = 25
 };
 
 typedef struct ReaWeb_NativeComparator {
@@ -72,6 +76,22 @@ typedef struct ReaWeb_NativeActionHook2 {
 typedef struct ReaWeb_NativeToggleAction {
   int (*callback)(int command);
 } ReaWeb_NativeToggleAction;
+
+typedef struct ReaWeb_NativeCustomMenuHook {
+  void (*callback)(const char* menu_id, void* menu, int flag);
+} ReaWeb_NativeCustomMenuHook;
+
+typedef struct ReaWeb_NativeUpdateHook {
+  void (*callback)(void);
+} ReaWeb_NativeUpdateHook;
+
+typedef struct ReaWeb_NativeWindowInfo {
+  int (*callback)(void* window, intptr_t infoType);
+} ReaWeb_NativeWindowInfo;
+
+typedef struct ReaWeb_NativeToolbarIconMap {
+  const char* (*callback)(const char* toolbar, int command, int state);
+} ReaWeb_NativeToolbarIconMap;
 
 typedef struct ReaWeb_NativeApi {
   void* address;
@@ -124,6 +144,18 @@ typedef struct ReaWeb_NativeEncoderProfile {
    pointers are borrowed during the callback. Do not reenter the bridge.
    A toggle-action callback has the same idle publication contract. Return
    -1 for an unhandled command, 0 for off and 1 for on.
+   A custom-menu hook uses the SDK hookcustommenu ABI. REAPER borrows the
+   callback for initialization (flag 0) and before display (flag 1). Menu
+   pointers are valid only inside that callback. Publish it idle, keep the
+   descriptor alive until withdrawal succeeds, and do not reenter the bridge.
+   An update hook follows the same idle publication and withdrawal contract.
+   REAPER calls it during timeline updates on its main thread.
+   A window-info hook uses the SDK two-argument hwnd_info ABI. The window
+   is borrowed for the callback. Follow the same idle publication and
+   withdrawal contract, and do not reenter the bridge from the callback.
+   A toolbar icon map uses the SDK toolbar_icon_map ABI. Return null to keep
+   the host icon. Keep any returned icon name valid until withdrawal succeeds.
+   The callback follows the same idle publication and withdrawal contract.
    For an accelerator, pass an idle SDK gaccel_register_t for the publisher's
    command ID. Retain the descriptor and description without changes until
    unpublication succeeds. Register it only through the bridge while retained.

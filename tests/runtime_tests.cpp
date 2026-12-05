@@ -2030,7 +2030,19 @@ int main() {
           "javascript.log", "webview.load.fail", "instance.unbind", "webview.release.end"}) CHECK(events.count(event));
     }
     {
-      Runtime runtime(host, root, [](const std::string&) {});
+      static void* load_save_context = nullptr;
+      static int load_save_writes = 0;
+      auto context_host = host;
+      context_host.native_function = [lookup=host.native_function](const char* name) -> void* {
+        if (!std::strcmp(name,"GetCurrentProjectInLoadSave"))
+          return reinterpret_cast<void*>(+[]{return load_save_context;});
+        if (!std::strcmp(name,"GetMasterTrack"))
+          return reinterpret_cast<void*>(+[](void* project){return project;});
+        if (!std::strcmp(name,"SetEditCurPos"))
+          return reinterpret_cast<void*>(+[](double,bool,bool){++load_save_writes;});
+        return lookup(name);
+      };
+      Runtime runtime(context_host, root, [](const std::string&) {});
       runtime.grant_native(entry.u8string(), 5);
       const int id = runtime.open(entry.u8string());
       auto window = windows.back().lock();
@@ -2059,6 +2071,23 @@ int main() {
       auto pending = submit(run, key);
       runtime.grant_native(entry.u8string(), 0);
       CHECK(result(runtime, *window, pending)["error"]["code"] == "PERMISSION_DENIED");
+
+      runtime.grant_native(entry.u8string(), 7);
+      load_save_context=current;
+      ++generation;
+      const auto live = result(runtime, *window, submit({"run","return GetCurrentProjectInLoadSave()",nullptr},key));
+      CHECK(live.at("result").at("handle").is_string() && live.at("projectEpoch")!=epoch);
+      const auto old_page = result(runtime, *window, submit({"run",
+        "const project=GetCurrentProjectInLoadSave(); return project",nullptr},key));
+      CHECK(old_page["result"]==live["result"] && old_page["projectEpoch"]==live["projectEpoch"]);
+      const auto blocked_write = result(runtime, *window, submit({"run",
+        "const project=GetCurrentProjectInLoadSave(); SetEditCurPos(50,false,false); return project",nullptr},key));
+      CHECK(blocked_write["error"]["code"] == "PROJECT_CHANGED" && load_save_writes==0);
+      CHECK(result(runtime,*window,submit({"run","return 1",nullptr},key))["error"]["code"]=="PROJECT_CHANGED");
+      load_save_context=nullptr;
+      CHECK(result(runtime,*window,submit({"run","return GetCurrentProjectInLoadSave()",nullptr},key))["error"]["code"]=="PROJECT_CHANGED");
+      epoch=live.at("projectEpoch");
+      CHECK(result(runtime,*window,submit({"run","return GetCurrentProjectInLoadSave()",nullptr},key)).at("result").is_null());
       runtime.grant_native(entry.u8string(), 5);
       CHECK(result(runtime, *window, submit(run, key))["result"] == 42);
       const auto closing = submit(run, key);

@@ -35,6 +35,7 @@
 !/tools/version.py
 !/tools/native_registry.py
 !/tools/native_policy.py
+!/tools/native_config_fields.py
 !/tools/native_coverage.py
 !/tools/update_reaper_sdk.py
 !/tools/quickjs_limits.py

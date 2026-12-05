@@ -229,7 +229,8 @@ Json Runtime::NativeBridge::dispatch(Runtime& runtime, Session& session, const W
   metrics["mainMs"] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   Json response{{"id", work.data.at("id")}, {"document", work.data.at("document")},
     {"result", std::move(value)}, {"nativeMetrics", std::move(metrics)}};
-  if (work.project != runtime.project_epoch_) response["projectEpoch"] = runtime.project_epoch_;
+  if (work.project != runtime.project_epoch_ || work.data.value("project",runtime.project_epoch_) != runtime.project_epoch_)
+    response["projectEpoch"] = runtime.project_epoch_;
   return response;
 }
 
@@ -245,8 +246,18 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     throw Error("PERMISSION_DENIED", "Native access is disabled for this window");
   }
   auto epoch = runtime.project_epoch_;
-  if (work.project != epoch || data.value("project", epoch) != epoch)
-    throw Error("PROJECT_CHANGED", "The current project changed");
+  auto& host = runtime.host_;
+  const bool stale_project = work.project != epoch || data.value("project", epoch) != epoch;
+  decltype(sdk_GetCurrentProjectInLoadSave) load_save_context = nullptr;
+  ReaProject* loading_or_saving = nullptr;
+  if (stale_project) {
+    // A live context query discovers the new project without relying on an old project handle.
+    if (args.is_array() && args.size()==3 && args[0]=="run" && (permissions&4) && host.native_function) {
+      load_save_context=reinterpret_cast<decltype(load_save_context)>(host.native_function("GetCurrentProjectInLoadSave"));
+      if (load_save_context) loading_or_saving=load_save_context();
+    }
+    if (!loading_or_saving) throw Error("PROJECT_CHANGED", "The current project changed");
+  }
   if (runtime.undo_owner_)
     throw Error("UNDO_BUSY", "A managed Undo gesture is active");
   if (args.size() < 2 || !args[0].is_string() || !args[1].is_string())
@@ -258,17 +269,18 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     state.handles->state_namespace = "ReaWebNative_" + JsfxTransfer::sha256({entry.begin(), entry.end()});
   }
   auto handles = state.handles;
-  auto& host = runtime.host_;
   auto expected_project = runtime.project_;
   auto expected_generation = runtime.host_generation_;
   auto cancelled = [&] {
     return session.closing || session.failed || !session.ready || session.window->closed() || session.generation != work.generation ||
       state.handles != handles || access(session) != permissions || !session.lifecycle_action.empty() ||
       epoch != runtime.project_epoch_ || host.current_project() != expected_project ||
-      (host.project_generation && host.project_generation() != expected_generation);
+      (host.project_generation && host.project_generation() != expected_generation) ||
+      (loading_or_saving && load_save_context()!=loading_or_saving);
   };
 
   NativeTask task{host, *handles, expected_project, permissions, cancelled};
+  task.load_save_query_only=stale_project;
   task.check_undo_scope=[&](const std::string& name,void* project) {
     if (undo_levels_.empty()) return;
     if (name=="EnumProjects") return;
@@ -356,6 +368,7 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     metrics["calls"] = task.calls;
     metrics["initMs"] = task.init_ms;
     if (task.project_switched) runtime.observe(Clock::now());
+    if (stale_project && !task.calls) throw Error("PROJECT_CHANGED", "The current project changed");
     return result;
   }
   if (name.size() > 128) throw Error("INVALID_ARGUMENT", "Invalid SDK name");
