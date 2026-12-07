@@ -621,9 +621,9 @@ def classify(e):
             if typ == "LICE_pixel_chan*":
                 p["encoding"] = "glyph"
                 continue
-            if key == "mode" and name != "LICE_CreateBitmap":
+            if key == "mode" and name not in {"LICE_CreateBitmap", "LICE_FillConvexPolygon", "LICE_ScaledBlit", "LICE_ThickFLine"}:
                 # WDL uses the low byte for the operation and higher bits for blit flags.
-                modes = range(6) if name not in {"LICE_Blit","LICE_ScaledBlit"} else (*range(6), *range(0xf0,0x100))
+                modes = (*range(6), *range(0xf0,0x100)) if name == "LICE_Blit" else range(6)
                 p["values"] = sorted(mode | flags for mode in modes for flags in
                                      (0, 0x100, 0x10000, 0x10100, 0x20000, 0x20100, 0x30000, 0x30100))
                 continue
@@ -631,8 +631,9 @@ def classify(e):
                 if name=="LICE_FillConvexPolygon" and key=="npoints":
                     p["bounds"]=[-2147483648,2097152]
                     continue
-                if ((name=="LICE_ScaledBlit" and key in {"dstx","dsty","dstw","dsth","srcx","srcy","srcw","srch","alpha"})
-                    or (name in {"LICE_FillConvexPolygon","LICE_ThickFLine"} and key=="alpha")):
+                if ((name=="LICE_ScaledBlit" and key in {"dstx","dsty","dstw","dsth","srcx","srcy","srcw","srch","alpha","mode"})
+                    or (name=="LICE_FillConvexPolygon" and key in {"alpha","mode"})
+                    or (name=="LICE_ThickFLine" and key in {"alpha","mode"})):
                     continue
                 if name=="LICE_ThickFLine" and key in {"x1","y1","x2","y2","wid"}:
                     if key!="wid": p["encoding"]="coordinate-double"
@@ -780,13 +781,14 @@ def classify(e):
         e["constraint"] = "Accounts for retained bitmap storage under a shared 64 MiB budget, or 256 MiB with host configuration access."
     if name == "LICE_FillConvexPolygon":
         args[0]["nullable"] = True
-        e["constraint"] = "Coordinate arrays or document buffers match npoints. After 1/256 quantization, copy accepts -32895.5 to 32897.5, add and dodge accept ±32896.5, multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. The raster uses constant alpha with or without LICE_BLIT_USE_ALPHA. For a clipped axis-aligned rectangle, all four corners must be present to reduce points on the edges or inside the rectangle. Large polygons can keep the outermost points per scanline, use a convex hull when the physical span product is at most 2^51, or select edges with WDL's rounded slopes for larger products. Edge-search and clipping arithmetic limits still apply. Counts below three have no effect."
+        e["constraint"] = "Pass matching signed SDK coordinate arrays or document buffers. The bridge checks buffer extents and its document allocation limit. The SDK handles scaling, edge selection, clipping and blending. Counts below three have no effect."
     if name == "LICE_ScaledBlit":
         args[0]["nullable"] = args[1]["nullable"] = True
-        e["constraint"] = "Supports signed destination extents and fractional source geometry within WDL fixed-point arithmetic, including near-limit advances with one visible sample. Null bitmaps, zero destination extents, and rectangles strictly outside the destination leave pixels unchanged before blend validation. Edge contact without pixel overlap also leaves pixels unchanged before blend validation in physical coordinates, including LICE_BLIT_IGNORE_SCALING. After 1/256 quantization, plain copy accepts -32895.5 to 32897.5, add and dodge accept ±32896.5, and all three accept -32768 to 32767.99609375 with source alpha. Multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. Channel copies can use different bitmap scales when the visible source rectangle fits pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler, which leaves pixels unchanged in the software renderer."
+        deps.update({"LICE__GetWidth", "LICE__GetHeight", "LICE__GetRowSpan", "LICE__IsFlipped"})
+        e["constraint"] = "Supports signed destination extents and fractional source geometry. Near-limit reverse sampling can use multiple samples if every sample stays in storage and the final 16.16 cursor fits. Null bitmaps, zero destination extents, and rectangles outside the destination leave pixels unchanged. Physical edge contact without pixel overlap also leaves pixels unchanged. Uses WDL's fixed-point blend ranges. For nearest-neighbor copy, add, and dodge with source alpha and separate unscaled software bitmaps, the actual source alpha can permit wider gain. For supported blend and channel-copy operations, mode flags are forwarded to the SDK. Channel copies can use different scales within pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler."
     if name == "LICE_ThickFLine":
         args[0]["nullable"] = True
-        e["constraint"] = "Accepts fractional endpoints and physical line widths within WDL clipping arithmetic. One-pixel strokes use the SDK's float-to-int conversion before scaling and integer clipping. Wider strokes accept distant axial endpoints with finite SDK scaling and subtraction. Distant diagonals also require finite clipping intermediates and a valid fixed-point slope on the original stepping axis. After 1/256 quantization, copy accepts -32895.5 to 32896.5, add and dodge accept ±32896.5, multiply accepts -127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts -174.01171875 to 174.0078125. Wide strokes can use clipped interior and antialiasing spans, including partially covered diagonals and fractional copy opacity. Visible drawing work and fixed-point bounds still apply."
+        e["constraint"] = "Accepts SDK mode integers. Unknown blends leave the Windows software bitmap unchanged. One-pixel endpoints can use SDK integer clipping. Axis-aligned copy and low-channel additive strokes can use wider gains when actual products fit. Clipped copies on unscaled software bitmaps can retain visible antialiased edges. Expanded work is limited to 33,554,432 for opaque axis-aligned copy and 20,971,520 for half-opacity and shallow diagonal copy, within the bitmap budget. Diagonal work counts visible pixels and spans. Fixed-point and storage checks still apply."
     e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
 
     if constrained:

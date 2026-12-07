@@ -707,8 +707,37 @@ bool safe_lice_blend_gain(int blend,float alpha,bool source_alpha) {
   }
 }
 
+bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBitmap* source,int mode,float alpha) {
+  const int blend=mode&LICE_BLIT_MODE_MASK;
+  if (!(mode&LICE_BLIT_USE_ALPHA) || (mode&LICE_BLIT_FILTER_MASK)!=LICE_BLIT_FILTER_NONE ||
+      blend>LICE_BLIT_MODE_DODGE || source==dest || source->getDC() || dest->getDC() ||
+      source->Extended(LICE_EXT_GET_SCALING,nullptr)>0 || dest->Extended(LICE_EXT_GET_SCALING,nullptr)>0)
+    return false;
+  const double gain=std::trunc(double(alpha)*256);
+  if (gain<INT32_MIN || gain>INT32_MAX) return false;
+  const auto source_bits=source->getBits(), dest_bits=dest->getBits();
+  if (!source_bits || !dest_bits) return false;
+  const auto source_view=bitmap_pixels(task,source,source_bits);
+  const auto dest_view=bitmap_pixels(task,dest,dest_bits);
+  const auto a=reinterpret_cast<uintptr_t>(source_bits), b=reinterpret_cast<uintptr_t>(dest_bits);
+  const auto source_bytes=uint64_t(source_view.height)*source_view.stride*sizeof(LICE_pixel);
+  const auto dest_bytes=uint64_t(dest_view.height)*dest_view.stride*sizeof(LICE_pixel);
+  if (a<=b ? b-a<source_bytes : a-b<dest_bytes) return false;
+  // The nearest software sampler uses an existing source pixel's alpha without interpolation.
+  int highest_alpha=0;
+  for (int y=0;y<source_view.height;++y) {
+    task.check();
+    const auto* row=source_view.row(y);
+    for (int x=0;x<source_view.width;++x) highest_alpha=std::max(highest_alpha,int(LICE_GETA(row[x])));
+    if (highest_alpha==255) return false;
+  }
+  const double product=gain*(highest_alpha+1);
+  return product>=INT32_MIN && product<=INT32_MAX &&
+    safe_lice_blend_gain(blend,static_cast<float>(std::trunc(product/256)/256),false);
+}
+
 void check_scaled_blit(LICE_IBitmap* dest,LICE_IBitmap* source,int x,int y,int w,int h,
-                       double sx,double sy,double sw,double sh,int mode) {
+                       double sx,double sy,double sw,double sh,int mode,bool allow_wide_reverse=false) {
   if (!dest || !source || !w || !h) return;
   const auto unscaled=[](LICE_IBitmap* bmp){ return bmp->Extended(LICE_EXT_GET_SCALING,nullptr)<=0; };
   const auto near_pixel=[](double value){ return std::abs(value-std::floor(value+0.5))<0.03; };
@@ -769,11 +798,14 @@ void check_scaled_blit(LICE_IBitmap* dest,LICE_IBitmap* source,int x,int y,int w
         if (count>0 && sample+signed_step*(count-1)>=source_end)
           count=std::min(count,std::trunc((source_end-unit-sample)/signed_step));
       }
-      if (count==1 && sample>=0 && sample<source_end) {
-        const double base=std::max(0.,std::trunc((sample+std::min(0.,signed_step))/unit));
+      const bool wide_reverse=allow_wide_reverse && signed_step<0 && count>1;
+      const double last_sample=sample+signed_step*(count-1);
+      const double sample_limit=wide_reverse ? std::min<double>(physical_extent,std::trunc(src_start+0.999999))*unit : source_end;
+      if ((count==1 || wide_reverse) && std::min(sample,last_sample)>=0 && std::max(sample,last_sample)<sample_limit) {
+        const double base=std::max(0.,std::trunc((sample+std::min(0.,signed_step*count))/unit));
         const double cursor=sample-base*unit;
         if (base<physical_extent && cursor>=0 && cursor<=INT32_MAX &&
-            cursor+signed_step>=INT32_MIN && cursor+signed_step<=INT32_MAX)
+            cursor+signed_step*count>=INT32_MIN && cursor+signed_step*count<=INT32_MAX)
           return;
       }
     }
@@ -2190,6 +2222,9 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_ScaledBlit)>) {
     if (task.api=="LICE_ScaledBlit") {
       auto& [dest,source,x,y,w,h,sx,sy,sw,sh,alpha,mode]=native;
+      const int blend=mode&LICE_BLIT_MODE_MASK;
+      if (blend>LICE_BLIT_MODE_HSVADJ && blend<LICE_BLIT_MODE_CHANCOPY)
+        invalid("Unsupported scaled blit blend operation");
       if (!dest || !source || !w || !h || alpha==0) {
         ++task.calls;
         return nullptr;
@@ -2214,10 +2249,10 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         ++task.calls;
         return nullptr;
       }
-      const int blend=mode&LICE_BLIT_MODE_MASK;
       const bool channel_copy=blend>=LICE_BLIT_MODE_CHANCOPY;
       const bool source_alpha=(mode&LICE_BLIT_USE_ALPHA)!=0;
-      if (!channel_copy && !safe_lice_blend_gain(blend,alpha,source_alpha))
+      if (!channel_copy && !safe_lice_blend_gain(blend,alpha,source_alpha) &&
+          !safe_scaled_source_alpha_gain(task,dest,source,mode,alpha))
         invalid("Scaled blit gain exceeds WDL blend arithmetic");
       if (channel_copy) {
         const auto unscaled=[](LICE_IBitmap* bitmap){return bitmap->Extended(LICE_EXT_GET_SCALING,nullptr)<=0;};
@@ -2245,7 +2280,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           if (std::abs(alpha)>INT32_MAX/256 ||
               (source_width==1 && source_height==1 && (dest_width>2 || dest_height>2) && !source->getBits()))
             invalid("Channel resampling exceeds WDL arithmetic or source storage");
-          check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode);
+          check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode,true);
           ++task.calls;
           std::apply(address,native);
           task.check();
@@ -2298,7 +2333,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         // The integer channel-copy path uses alpha only as a zero/nonzero switch.
         alpha=1;
       }
-      check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode);
+      check_scaled_blit(dest,source,x,y,w,h,sx,sy,sw,sh,mode,true);
     }
   }
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_WDL_VirtualWnd_ScaledBlitBG)>) {
@@ -2445,202 +2480,11 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       }
     }
   }
-  if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_FillConvexPolygon)>) {
-    if (task.api=="LICE_FillConvexPolygon") {
-      auto& [bitmap,x,y,count,color,alpha,mode]=native;
-      if (!bitmap || count<3 || std::abs(alpha)<1.f/256) {
-        ++task.calls;
-        return nullptr;
-      }
-      const auto scale=bitmap->Extended(LICE_EXT_GET_SCALING,nullptr);
-      const int64_t factor=scale>0 && !(mode&LICE_BLIT_IGNORE_SCALING) ? scale : 256;
-      const auto [xmin,xmax]=std::minmax_element(x,x+count);
-      const auto [ymin,ymax]=std::minmax_element(y,y+count);
-      const auto scaled=[factor](int coordinate) {return int64_t(coordinate)*factor/256;};
-      const auto physical_height=bitmap_physical_extent(bitmap->getHeight(),scale);
-      if (scaled(*xmax)<0 || scaled(*ymax)<0 || scaled(*xmin)>=bitmap_physical_extent(bitmap->getWidth(),scale) ||
-          scaled(*ymin)>=physical_height) {
-        ++task.calls;
-        return nullptr;
-      }
-      if (!safe_lice_blend_gain(mode&LICE_BLIT_MODE_MASK,alpha,false))
-        invalid("Polygon gain exceeds WDL blend arithmetic");
-      const auto extent=std::max({std::abs(int64_t(*xmin)),std::abs(int64_t(*xmax)),
-                                 std::abs(int64_t(*ymin)),std::abs(int64_t(*ymax))});
-      if (extent>INT32_MAX/std::max<int64_t>(factor,256)) {
-        if (extent>int64_t(INT32_MAX/4)*256/factor)
-          invalid("Polygon coordinates exceed WDL integer arithmetic");
-        const auto first_row=bitmap->isFlipped() ? physical_height-scaled(*ymax)-1 : scaled(*ymin);
-        const auto horizontal_span=scaled(*xmax)-scaled(*xmin);
-        // WDL advances a rounded 16.16 edge slope across the rows clipped above the bitmap.
-        bool safe_edge_advance=false;
-        if (first_row<0 && count<=64) {
-          // WDL may connect any pair of vertices. Bound their slopes after physical rounding.
-          const auto maximum_step=(INT32_MAX-65536)/-first_row;
-          safe_edge_advance=true;
-          for (int i=1;i<count && safe_edge_advance;++i) {
-            for (int j=0;j<i;++j) {
-              const auto gap=std::abs(scaled(y[i])-scaled(y[j]));
-              const auto span=std::abs(scaled(x[i])-scaled(x[j]));
-              if (gap && (span*65536+gap-1)/gap+1>maximum_step) {
-                safe_edge_advance=false;
-                break;
-              }
-            }
-          }
-        }
-        if (!safe_edge_advance && first_row<0 && horizontal_span*65536-first_row/2+65537>INT32_MAX) {
-          const auto left=*xmin,right=*xmax,top=*ymin,bottom=*ymax;
-          if (count<4 || left==right || top==bottom)
-            invalid("Polygon coordinates exceed WDL integer arithmetic");
-          unsigned corners=0;
-          for (int i=0;i<count;++i) {
-            if ((x[i]==left || x[i]==right) && (y[i]==top || y[i]==bottom))
-              corners|=1u<<(2*(x[i]==right)+(y[i]==bottom));
-          }
-          if (corners!=15) invalid("Polygon coordinates exceed WDL integer arithmetic");
-          // With all four corners present, points on or inside the rectangle cannot change its edges.
-          if (count>4) {
-            count=4;
-            for (int i=0;i<count;++i) {
-              x[i]=i&2 ? right : left;
-              y[i]=i&1 ? bottom : top;
-            }
-          }
-        }
-      }
-      if (count>16384) {
-        std::vector<std::pair<int,int>> vertices;
-        vertices.reserve(count);
-        // WDL chooses edges after scaling its integer vertices, including any rows merged by rounding.
-        for (int i=0;i<count;++i)
-          vertices.emplace_back(static_cast<int>(scaled(y[i])),static_cast<int>(scaled(x[i])));
-        const bool flipped=bitmap->isFlipped();
-        std::sort(vertices.begin(),vertices.end());
-        const auto end=std::unique(vertices.begin(),vertices.end());
-        int unique_count=static_cast<int>(end-vertices.begin());
-        constexpr uint64_t candidate_budget=16*1024*1024;
-        const auto edge_work=[&](int length,bool flipped) {
-          uint64_t candidates=0;
-          for (int i=0;i<length;++i) {
-            const int index=flipped ? length-1-i : i;
-            const int previous=flipped ? index+1 : index-1;
-            if (!i || vertices[index].first!=vertices[previous].first) candidates+=length-i;
-          }
-          return candidates;
-        };
-        if (edge_work(unique_count,flipped)>candidate_budget) {
-          // For a given row only the leftmost and rightmost points can win WDL's edge slope search.
-          int reduced=0;
-          for (int first=0;first<unique_count;) {
-            int last=first+1;
-            while (last<unique_count && vertices[last].first==vertices[first].first) ++last;
-            vertices[reduced++]=vertices[first];
-            if (last-first>1) vertices[reduced++]=vertices[last-1];
-            first=last;
-          }
-          unique_count=reduced;
-          auto remaining_work=edge_work(unique_count,flipped);
-          const auto horizontal_span=scaled(*xmax)-scaled(*xmin);
-          const auto vertical_span=scaled(*ymax)-scaled(*ymin);
-          constexpr int64_t exact_slope_limit=int64_t(1)<<51;
-          const auto check_clipped_edge=[&](const auto& a,const auto& b) {
-            // WDL advances a crossing edge to row zero with a signed 16.16 accumulator.
-            const auto physical_row=[&](int row) -> int64_t {return flipped ? physical_height-1LL-row : row;};
-            const auto [top,bottom]=std::minmax({physical_row(a.first),physical_row(b.first)});
-            if (top>=0 || bottom<0) return;
-            const auto rows=bottom-top;
-            const auto distance=std::abs(int64_t(b.second)-a.second);
-            const auto step=std::min<int64_t>(1<<29,(distance*65536+rows-1)/rows+1);
-            if (step*-top>INT32_MAX-65536)
-              invalid("Polygon hull exceeds WDL clipping arithmetic");
-          };
-          if (remaining_work>candidate_budget && horizontal_span*vertical_span<=exact_slope_limit) {
-            // Distinct slopes differ by at least one after multiplication by both row distances.
-            // The sum of the two rounding errors in that scale is at most spanProduct * 2^-52.
-            // Keep both hull chains, taking the farthest vertex on collinear edges as WDL does.
-            std::vector<std::pair<int,int>> hull;
-            hull.reserve(std::min(unique_count,4096));
-            const auto append=[&](const std::pair<int,int>& point,size_t chain_start) {
-              while (hull.size()>=chain_start+2) {
-                const auto& a=hull[hull.size()-2];
-                const auto& b=hull.back();
-                const auto turn=(int64_t(b.first)-a.first)*(int64_t(point.second)-a.second)-
-                  (int64_t(b.second)-a.second)*(int64_t(point.first)-a.first);
-                if (turn>0) break;
-                hull.pop_back();
-              }
-              hull.push_back(point);
-            };
-            for (int i=0;i<unique_count;++i) append(vertices[i],0);
-            const auto reverse_chain=hull.size()-1;
-            for (int i=unique_count-2;i>=0;--i) append(vertices[i],reverse_chain);
-            hull.pop_back();
-            for (size_t i=0;i<hull.size();++i) check_clipped_edge(hull[i],hull[(i+1)%hull.size()]);
-            std::sort(hull.begin(),hull.end());
-            vertices.swap(hull);
-            unique_count=static_cast<int>(vertices.size());
-            remaining_work=edge_work(unique_count,flipped);
-          } else if (remaining_work>candidate_budget) {
-            if (flipped) {
-              std::reverse(vertices.begin(),vertices.begin()+unique_count);
-              for (int i=1;i<unique_count;++i) {
-                if (vertices[i-1].first==vertices[i].first) std::swap(vertices[i-1],vertices[i]);
-              }
-            }
-            // Above the exact-slope bound, keep the edges WDL's rounded comparisons actually choose.
-            std::vector<std::pair<int,int>> edges;
-            int right_start=0;
-            if (unique_count>1 && vertices[0].first==vertices[1].first) right_start=1;
-            uint64_t work=0;
-            const auto select_edges=[&](int current,bool left) {
-              while (true) {
-                task.check();
-                edges.push_back(vertices[current]);
-                work+=unique_count-current-1;
-                if (work>candidate_budget) invalid("Polygon exceeds WDL edge-search work limit");
-                int next=current;
-                double best=0;
-                const auto [row,column]=vertices[current];
-                for (int i=current+1;i<unique_count;++i) {
-                  const auto [other_row,other_column]=vertices[i];
-                  if (other_row==row) continue;
-                  const double slope=double(other_column-column)/std::abs(double(other_row)-row);
-                  if (next==current || (left ? slope<=best : slope>=best)) {
-                    next=i;
-                    best=slope;
-                  }
-                }
-                if (next==current) return;
-                check_clipped_edge(vertices[current],vertices[next]);
-                current=next;
-              }
-            };
-            select_edges(0,true);
-            select_edges(right_start,false);
-            std::sort(edges.begin(),edges.end());
-            edges.erase(std::unique(edges.begin(),edges.end()),edges.end());
-            vertices.swap(edges);
-            unique_count=static_cast<int>(vertices.size());
-            remaining_work=edge_work(unique_count,flipped);
-          }
-          if (remaining_work>candidate_budget)
-            invalid("Polygon exceeds WDL edge-search work limit");
-        }
-        // WDL keeps a flat polygon's behavior when the input has at least three vertices.
-        count=std::max(3,unique_count);
-        if (factor!=256) mode|=LICE_BLIT_IGNORE_SCALING;
-        for (int i=0;i<count;++i) {
-          const auto& [row,column]=vertices[std::min(i,unique_count-1)];
-          x[i]=column;
-          y[i]=row;
-        }
-      }
-    }
-  }
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_ThickFLine)>) {
     if (task.api=="LICE_ThickFLine") {
       auto& [bitmap,x1,y1,x2,y2,color,alpha,mode,width]=native;
+      const auto blend=mode&LICE_BLIT_MODE_MASK;
+      const bool known_blend=blend<=LICE_BLIT_MODE_HSVADJ;
       const double quantized_gain=std::trunc(double(alpha)*256);
       if (!bitmap || width<=0 || quantized_gain==0) {
         ++task.calls;
@@ -2685,17 +2529,34 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         const auto clips_safely=[](double a,double b,int extent) {
           return std::max({a,b,double(extent)})-std::min({a,b,0.})<=INT32_MAX;
         };
-        if (!clips_safely(ax,bx,physical_width) || !clips_safely(ay,by,physical_height))
-          invalid("One-pixel line exceeds WDL integer clipping arithmetic");
+        if (!clips_safely(ax,bx,physical_width) || !clips_safely(ay,by,physical_height)) {
+          if (scaling>0 || bitmap->getDC()) invalid("One-pixel line exceeds WDL integer clipping arithmetic");
+          validate_lice_clip(static_cast<int>(ax),static_cast<int>(ay),static_cast<int>(bx),static_cast<int>(by),
+                             0,0,physical_width,physical_height);
+        }
       }
       if (width!=1 && (same_side(ax,bx,physical_width) || same_side(ay,by,physical_height))) {
         ++task.calls;
         return nullptr;
       }
-      const auto blend=mode&LICE_BLIT_MODE_MASK;
-      // WDL multiplies the 1/256 gain by an edge coverage of up to 255 before blending.
-      if (std::abs(quantized_gain)>INT32_MAX/255 || !safe_lice_blend_gain(blend,alpha,false))
+      // WDL converts gain to an integer even if the blend selects no raster kernel.
+      if (quantized_gain<INT32_MIN || quantized_gain>INT32_MAX)
         invalid("Thick line gain exceeds WDL antialias or blend arithmetic");
+      if (known_blend && (!safe_lice_blend_gain(blend,alpha,false) || std::abs(quantized_gain)>INT32_MAX/255)) {
+        const bool horizontal=ay==by,vertical=ax==bx;
+        const auto center=horizontal ? ay : ax;
+        const int extent=horizontal ? physical_height : physical_width;
+        const bool copy=blend==LICE_BLIT_MODE_COPY && safe_lice_blend_gain(blend,alpha,false);
+        const bool add=blend==LICE_BLIT_MODE_ADD;
+        if (width==1 || (!copy && !add) || horizontal==vertical ||
+            !std::isfinite(center) || center<0 || center>=extent-1)
+          invalid("Thick line gain exceeds WDL antialias or blend arithmetic");
+        // Axis-aligned strokes keep the same coverage on every step, even after clipping.
+        const int fraction=static_cast<int>((center-std::floor(center))*256);
+        const int channel=add ? static_cast<int>(std::max({LICE_GETR(color),LICE_GETG(color),LICE_GETB(color),LICE_GETA(color)})) : 0;
+        if (std::abs(quantized_gain)*std::max({fraction,255-fraction,channel})>INT32_MAX)
+          invalid("Thick line gain exceeds WDL antialias or blend arithmetic");
+      }
       const bool distant=magnitude*factor>numerical_limit;
       if (distant) {
         const double multiplier=scale_coordinates ? double(scaling) : 1;
@@ -2721,28 +2582,40 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       const bool steep=std::abs(by-ay)>=std::abs(bx-ax);
       const int cross_extent=steep ? physical_width : physical_height;
       // When both antialiased edges fall outside the bitmap, every cross-axis pixel receives full coverage.
-      if (width>1) width=static_cast<int>(std::min<int64_t>(width,2*int64_t(cross_extent)+4));
+      if (width>1 && known_blend) width=static_cast<int>(std::min<int64_t>(width,2*int64_t(cross_extent)+4));
       const int cross_stride=steep ? 1 : std::max(1,bitmap->getRowSpan());
       constexpr uint64_t work_budget=16*1024*1024;
       const auto over_budget=[&] { return width/2>INT32_MAX/cross_stride || width*span>work_budget; };
       const bool straight=steep ? ax==bx : ay==by;
-      const bool solid_blend=blend>=LICE_BLIT_MODE_COPY && blend<=LICE_BLIT_MODE_HSVADJ;
+      const bool solid_blend=known_blend;
       const bool slow_blend=blend==LICE_BLIT_MODE_DODGE || blend==LICE_BLIT_MODE_OVERLAY || blend==LICE_BLIT_MODE_HSVADJ;
+      const auto clipped_copy_limit=[&] {
+        if (blend!=LICE_BLIT_MODE_COPY || (quantized_gain!=128 && quantized_gain!=256) ||
+            (!straight && steep) || scaling>0 || bitmap->getDC()) return work_budget;
+        const auto limit=straight && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
+        return std::min(bitmap_pixel_budget(task),limit);
+      };
+      const auto checked_pixels=[&] {
+        const auto storage=bitmap_pixels(task,bitmap,bitmap->getBits());
+        if (storage.width!=physical_width || storage.height!=physical_height)
+          invalid("Clipped thick line does not fit bitmap storage");
+        return storage;
+      };
       const auto exact_copy=[blend](int weight) {
         return blend==LICE_BLIT_MODE_COPY && (weight==64 || weight==128 || weight==192);
+      };
+      const auto copy_pixel=[color](LICE_pixel dest,int weight) {
+        const auto mix=[weight](int source,int target) { return source+((target-source)*(256-weight))/256; };
+        return LICE_RGBA(mix(LICE_GETR(color),LICE_GETR(dest)),mix(LICE_GETG(color),LICE_GETG(dest)),
+                         mix(LICE_GETB(color),LICE_GETB(dest)),mix(LICE_GETA(color),LICE_GETA(dest)));
       };
       const auto fill_span=[&](decltype(sdk_LICE_FillRect) fill,const std::optional<BitmapPixels>& pixels,
                                int x,int y,int w,int h,int weight) {
         if (exact_copy(weight)) {
           // FillRect rounds each input separately for these gains. ThickFLine rounds the channel difference.
-          const auto mix=[weight](int source,int dest) { return source+((dest-source)*(256-weight))/256; };
           for (int row=y;row<y+h;++row) {
             auto* dest=pixels->bits+row*pixels->stride+x;
-            for (int col=0;col<w;++col) {
-              const auto p=dest[col];
-              dest[col]=LICE_RGBA(mix(LICE_GETR(color),LICE_GETR(p)),mix(LICE_GETG(color),LICE_GETG(p)),
-                                 mix(LICE_GETB(color),LICE_GETB(p)),mix(LICE_GETA(color),LICE_GETA(p)));
-            }
+            for (int col=0;col<w;++col) dest[col]=copy_pixel(dest[col],weight);
           }
           return;
         }
@@ -2751,9 +2624,9 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         fill(bitmap,x,bitmap->isFlipped()?physical_height-y-h:y,w,h,tint,float(weight ? weight : 1)/256,
              blend|LICE_BLIT_IGNORE_SCALING);
       };
-      const auto paint=[&](uint64_t work,bool host_budget,const auto& draw) {
+      const auto paint=[&](uint64_t work,uint64_t host_budget,const auto& draw) {
         if (!host_budget) { draw(); return; }
-        if (work>work_budget-task.thick_line_host_pixels)
+        if (task.thick_line_host_pixels>host_budget || work>host_budget-task.thick_line_host_pixels)
           invalid("Thick lines exceed the native task drawing-work budget");
         task.check();
         task.thick_line_host_pixels+=work;
@@ -2781,8 +2654,29 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             clipped_diagonal=std::array{clip_ax,clip_ay,clip_bx,clip_by};
             const double along=steep?std::abs(clip_by-clip_ay):std::abs(clip_bx-clip_ax);
             const double across=steep?std::abs(clip_bx-clip_ax):std::abs(clip_by-clip_ay);
-            if (distant && (along<=0 || across>along))
-              invalid("Distant thick line exceeds WDL stepping arithmetic");
+            if (distant) {
+              if (along<=0) invalid("Distant thick line exceeds WDL stepping arithmetic");
+              if (across>along) {
+                double start=steep?clip_ay:clip_ax, end=steep?clip_by:clip_bx;
+                double cross_start=steep?clip_ax:clip_ay, cross_end=steep?clip_bx:clip_by;
+                if (start>end) { std::swap(start,end); std::swap(cross_start,cross_end); }
+                const double first_step=std::ceil(start),last_step=std::floor(end);
+                const double slope=(cross_end-cross_start)/(end-start);
+                const double advance=std::trunc(std::abs(slope)*65536.0);
+                const double cross=cross_start+(first_step-start)*slope;
+                if (first_step>last_step || advance>INT32_MAX-65535 || !std::isfinite(cross) || cross<0 || cross>=cross_extent)
+                  invalid("Distant thick line exceeds WDL stepping arithmetic");
+                const int fraction=static_cast<int>((cross-std::floor(cross))*65536.0);
+                const int initial_error=slope<0 ? 65535-fraction : fraction;
+                // WDL carries the fractional cursor once per step, so excess accumulates.
+                const double steps=last_step-first_step;
+                const double drift=std::max(0.,advance-65536.)*steps;
+                const double center=std::trunc(cross)+(slope<0);
+                const double final_center=center+(slope<0 ? -1 : 1)*steps;
+                if (drift>65535-initial_error || final_center<0 || final_center>=cross_extent || center>=cross_extent)
+                  invalid("Distant thick line exceeds WDL antialias weight arithmetic");
+              }
+            }
             // The inward high-edge rounding can make the original stepping axis slightly shorter.
             // A two-pixel excess keeps the native fixed-point accumulator bounded over the visible span.
             if (int64_t(width)>=2*int64_t(cross_extent)+4 && along>0 &&
@@ -2824,15 +2718,17 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const int length=last-first+1;
             const auto visible=std::min<int64_t>(right_edge+1,cross_extent)-std::max<int64_t>(left_edge,0);
             const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
-            if (fill && length>0 && visible>0 && uint64_t(length)*visible<=work_budget) {
+            const auto work=uint64_t(std::max(0,length))*std::max<int64_t>(0,visible);
+            const auto limit=clipped_copy_limit();
+            if (fill && work>0 && work<=limit) {
               // A straight stroke uses the same 8-bit AA weights across its entire span.
               const int fraction=static_cast<int>((center-pixel)*256.0);
               const int gain=static_cast<int>(alpha*256.f);
               const int leading=gain==256 ? 255-fraction : (gain*(255-fraction))>>8;
               const int trailing=gain==256 ? fraction : (gain*fraction)>>8;
               std::optional<BitmapPixels> pixels;
-              if (exact_copy(leading) || exact_copy(gain) || exact_copy(trailing))
-                pixels=bitmap_pixels(task,bitmap,bitmap->getBits());
+              if (exact_copy(leading) || exact_copy(gain) || exact_copy(trailing) || work>work_budget)
+                pixels=checked_pixels();
               const auto stripe=[&](int64_t begin,int64_t end,int weight) {
                 const int from=static_cast<int>(std::max<int64_t>(begin,0));
                 const int to=static_cast<int>(std::min<int64_t>(end,cross_extent));
@@ -2841,7 +2737,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
                 const int w=steep?to-from:length, h=steep?length:to-from;
                 fill_span(fill,pixels,x,y,w,h,weight);
               };
-              paint(uint64_t(length)*visible,slow_blend,[&] {
+              paint(work,work>work_budget ? limit : slow_blend ? work_budget : 0,[&] {
                 ++task.calls;
                 stripe(left_edge,left_edge+1,leading);
                 stripe(left_edge+1,right_edge,gain);
@@ -2857,7 +2753,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           width=static_cast<int>(std::min<int64_t>(width,full_coverage_width));
         }
       }
-      if (saturated && solid_blend && (blend!=LICE_BLIT_MODE_COPY || alpha==1)) {
+      if (saturated && solid_blend && (straight || blend!=LICE_BLIT_MODE_COPY || alpha==1)) {
         const std::pair<double,double> original=steep ? std::minmax(ay,by) : std::minmax(ax,bx);
         const auto [start,end]=diagonal_span.value_or(original);
         const int along_limit=(steep ? physical_height : physical_width)-1;
@@ -2870,13 +2766,17 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const int first=static_cast<int>(std::ceil(low)), last=static_cast<int>(std::floor(high));
           const int length=last-first+1;
           const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
-          if (fill && low<high && length>0 && uint64_t(length)*cross_extent<=work_budget) {
-            const int top=steep ? (bitmap->isFlipped() ? physical_height-1-last : first) : 0;
-            paint(uint64_t(length)*cross_extent,slow_blend,[&] {
+          const auto work=uint64_t(std::max(0,length))*cross_extent;
+          const auto limit=straight ? clipped_copy_limit() : work_budget;
+          if (fill && low<high && length>0 && work<=limit) {
+            const int gain=static_cast<int>(quantized_gain);
+            std::optional<BitmapPixels> pixels;
+            if (exact_copy(gain) || work>work_budget) pixels=checked_pixels();
+            paint(work,work>work_budget ? limit : slow_blend ? work_budget : 0,[&] {
               ++task.calls;
               // ThickFLine ignores source alpha and blends each covered pixel once.
-              fill(bitmap,steep?0:first,top,steep?physical_width:length,steep?length:physical_height,
-                   color,alpha,blend|LICE_BLIT_IGNORE_SCALING);
+              fill_span(fill,pixels,steep?0:first,steep?first:0,steep?physical_width:length,
+                        steep?length:physical_height,gain);
             });
             task.check();
             return nullptr;
@@ -2893,6 +2793,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         const double slope=da>0 ? db/da : 0;
         const double fixed_step=std::abs(slope)*65536.0;
         if (da>0 && first<=last && fixed_step<=INT32_MAX-65535) {
+          if (first<0 || last>=(steep ? physical_height : physical_width))
+            invalid("Clipped thick line does not fit bitmap storage");
           const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
           if (!fill) throw Error("NATIVE_UNAVAILABLE","Host bitmap fill is unavailable");
           const double cross=b0+(first-a0)*slope;
@@ -2921,6 +2823,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             }
           };
           uint64_t work=0;
+          const auto limit=clipped_copy_limit();
           const auto span_bounds=[&](int64_t start,int64_t end,int weight) {
             if (!weight && blend!=LICE_BLIT_MODE_HSVADJ) return std::pair<int,int>{0,0};
             return std::pair{static_cast<int>(std::clamp<int64_t>(start,0,cross_extent)),
@@ -2930,12 +2833,40 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             if ((at-first)%1024==0) task.check();
             const auto [from,to]=span_bounds(start,end,weight);
             if (to>from) work+=uint64_t(to-from)+1;
-            if (work>work_budget) invalid("Thick line exceeds WDL drawing arithmetic or work budget");
+            if (work>limit) invalid("Thick line exceeds WDL drawing arithmetic or work budget");
           });
           std::optional<BitmapPixels> pixels;
-          if (blend==LICE_BLIT_MODE_COPY) pixels=bitmap_pixels(task,bitmap,bitmap->getBits());
-          paint(work,true,[&] {
+          if (blend==LICE_BLIT_MODE_COPY) pixels=checked_pixels();
+          paint(work,limit,[&] {
             ++task.calls;
+            if (work>work_budget) {
+              // The interior endpoints are monotonic along X, so each visible row contains one interval.
+              // AA edge pixels are disjoint from the interior and retain their original weights.
+              const int columns=last-first+1;
+              std::vector<std::pair<int,int>> interiors(columns);
+              spans([&](int at,int64_t start,int64_t end,int weight) {
+                const auto [from,to]=span_bounds(start,end,weight);
+                if (weight==gain) {
+                  const int column=direction>0 ? at-first : last-at;
+                  interiors[column]={from,to};
+                } else if (to>from) {
+                  auto& pixel=pixels->bits[from*pixels->stride+at];
+                  pixel=copy_pixel(pixel,weight);
+                }
+              });
+              int begin=0,end=0;
+              for (int y=interiors.front().first;y<interiors.back().second;++y) {
+                while (begin<columns && interiors[begin].second<=y) ++begin;
+                while (end<columns && interiors[end].first<=y) ++end;
+                if (end<=begin) continue;
+                const int x=direction>0 ? first+begin : last-end+1;
+                auto* row=pixels->bits+y*pixels->stride+x;
+                const int count=end-begin;
+                if (gain==256) std::fill_n(row,count,color);
+                else for (int i=0;i<count;++i) row[i]=copy_pixel(row[i],gain);
+              }
+              return;
+            }
             spans([&](int at,int64_t start,int64_t end,int weight) {
               const auto [from,to]=span_bounds(start,end,weight);
               if (to<=from) return;

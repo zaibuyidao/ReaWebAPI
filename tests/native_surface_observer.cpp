@@ -14955,6 +14955,218 @@ private:
                                   {"drawings",std::move(result)}}.dump();
       return true;
     }
+    if (target.rfind("probe-audit-thick-line-partial-wide ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !line) return true;
+      constexpr int width=8192,height=2560;
+      constexpr uint32_t background=0xff102030u,color=0xffdc9118u;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,width,height),destroy);
+      if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+      struct Stroke { const char* name; std::array<double,4> points; int width; float gain; };
+      const Stroke strokes[]={
+        {"axial-opaque-edge",{4,32.5,width-5,32.5},5048,1.f},
+        {"axial-half-edge",{4,32.5,width-5,32.5},5048,.5f},
+        {"cross-corner",{-2048,-128,10240,832},4200,1.f},
+        {"reverse-diagonal",{10240,-128,-2048,832},4200,.5f}
+      };
+      auto results=reaweb::Json::array();
+      for (const auto& stroke:strokes) {
+        clear(bitmap.get(),background);
+        const auto [x1,y1,x2,y2]=stroke.points;
+        const auto begin=std::chrono::steady_clock::now();
+        line(bitmap.get(),x1,y1,x2,y2,color,stroke.gain,0,stroke.width);
+        const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        uint64_t visible=0;
+        auto stripes=reaweb::Json::array();
+        for (int y=0;y<height;++y) {
+          const auto* pixels=bitmap->getBits()+y*bitmap->getRowSpan();
+          int painted=0;
+          for (int x=0;x<width;++x) painted+=pixels[x]!=background;
+          visible+=painted;
+          if (y==0 || y==1280 || y==2199 || y==2396 || y==2510 || y==2555 || y==2556 || y==2557 || y==height-1) {
+            uint32_t digest=2166136261u;
+            for (int x=0;x<width;++x) digest=(digest^pixels[x])*16777619u;
+            stripes.push_back({y,digest,painted});
+          }
+        }
+        results.push_back({{"name",stroke.name},{"points",stroke.points},{"brush",stroke.width},
+          {"gain",stroke.gain},{"milliseconds",ms},{"visiblePixels",visible},{"stripes",std::move(stripes)}});
+      }
+      modeProbeResult=reaweb::Json{{"width",width},{"height",height},{"results",std::move(results)}}.dump();
+      return true;
+    }
+    if (target.rfind("probe-audit-thick-line-remaining ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !line) return true;
+      constexpr uint32_t background=0xff102030u;
+      const auto summary=[&](LICE_IBitmap& bitmap,int first,int rows) {
+        uint32_t digest=2166136261u;
+        int painted=0;
+        for (int y=first;y<first+rows;++y) {
+          const auto* pixels=bitmap.getBits()+y*bitmap.getRowSpan();
+          for (int x=0;x<bitmap.getWidth();++x) {
+            digest=(digest^pixels[x])*16777619u;
+            painted+=pixels[x]!=background;
+          }
+        }
+        return reaweb::Json::array({digest,painted});
+      };
+      auto mode_changes=reaweb::Json::array();
+      int mode_checks=0;
+      {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,12,8),destroy);
+        if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+        struct Shape { int x2,y2,width; };
+        const Shape shapes[]={{10,2,1},{2,6,1},{10,6,1},{10,6,5}};
+        for (int mode=7;mode<=255;++mode) for (const auto& shape:shapes)
+          for (int flags:{0,0x100,0x10000,0x20000,0x40000}) {
+            clear(bitmap.get(),background);
+            line(bitmap.get(),2,2,shape.x2,shape.y2,0xffdc9118u,.625f,mode|flags,shape.width);
+            ++mode_checks;
+            if (summary(*bitmap,0,8).at(1)!=0) mode_changes.push_back({mode,flags,shape.width});
+          }
+      }
+      auto strokes=reaweb::Json::array();
+      {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,256,256),destroy);
+        if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+        struct Stroke { const char* name; double x1,y1,x2,y2; float gain; int mode,width; uint32_t color; };
+        const Stroke cases[]={
+          {"add-positive",1,3.5,10,3.5,65535,1,3,0x7f5d401fu},
+          {"add-negative",4.5,1,4.5,6,-65535,1,3,0x7f5d401fu},
+          {"thin-min-x",-2147483520.0,5,7,5,1,0,1,0xffdc9118u},
+          {"thin-min-y-reverse",5,7,5,-2147483520.0,1,0,1,0xffdc9118u}
+        };
+        for (const auto& stroke:cases) {
+          clear(bitmap.get(),background);
+          line(bitmap.get(),stroke.x1,stroke.y1,stroke.x2,stroke.y2,stroke.color,stroke.gain,stroke.mode,stroke.width);
+          strokes.push_back({{"name",stroke.name},{"points",{stroke.x1,stroke.y1,stroke.x2,stroke.y2}},
+            {"color",stroke.color},{"gain",stroke.gain},{"mode",stroke.mode},{"stroke",stroke.width},
+            {"signature",summary(*bitmap,0,12)}});
+        }
+      }
+      constexpr int width=8192,height=2560,brush=5300;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,width,height),destroy);
+      if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+      clear(bitmap.get(),background);
+      const auto started=std::chrono::steady_clock::now();
+      line(bitmap.get(),4,32.5,width-5,32.5,0xffdc9118u,.5f,0,brush);
+      const auto duration=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+      auto stripes=reaweb::Json::array();
+      for (int y:{0,1,32,height/2,height-1}) stripes.push_back({y,summary(*bitmap,y,1)});
+      modeProbeResult=reaweb::Json{{"modeChecks",mode_checks},{"modeChanges",std::move(mode_changes)},
+        {"strokes",std::move(strokes)},{"wide",{{"width",width},{"height",height},{"brush",brush},
+          {"milliseconds",duration},{"visiblePixels",uint64_t(width-8)*height},{"stripes",std::move(stripes)}}}}.dump();
+      return true;
+    }
+    if (target.rfind("probe-audit-thick-line-work ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !line) return true;
+      constexpr uint32_t background=0xff102030u, color=0xffdc9118u;
+      const auto sample=[&](LICE_IBitmap& bitmap,int y) {
+        uint32_t digest=2166136261u;
+        int painted=0;
+        const auto* pixels=bitmap.getBits()+y*bitmap.getRowSpan();
+        for (int x=0;x<bitmap.getWidth();++x) {
+          digest=(digest^pixels[x])*16777619u;
+          painted+=pixels[x]!=background;
+        }
+        return reaweb::Json::array({y,digest,painted});
+      };
+      auto timings=reaweb::Json::array();
+      {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,1024,512),destroy);
+        if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+        for (const int width:{2048,32768}) {
+          std::array<double,3> durations{};
+          for (auto& duration:durations) {
+            clear(bitmap.get(),background);
+            const auto started=std::chrono::steady_clock::now();
+            line(bitmap.get(),4,240.5,1019,240.5,color,1,0,width);
+            duration=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+          }
+          std::sort(durations.begin(),durations.end());
+          timings.push_back({{"stroke",width},{"milliseconds",durations[1]},
+            {"positions",uint64_t(width+1)*1016},
+            {"stripes",{sample(*bitmap,0),sample(*bitmap,240),sample(*bitmap,511)}}});
+        }
+        clear(bitmap.get(),background);
+        line(bitmap.get(),4,240.5,1019,240.5,color,1,6,2048);
+        modeProbeResult=reaweb::Json{{"mode6",sample(*bitmap,240)},{"timings",std::move(timings)}}.dump();
+      }
+      auto result=reaweb::Json::parse(modeProbeResult);
+      constexpr int width=8192,height=4096,stroke=8300;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,width,height),destroy);
+      if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+      clear(bitmap.get(),background);
+      const auto started=std::chrono::steady_clock::now();
+      line(bitmap.get(),4,32.5,width-5,32.5,color,1,0,stroke);
+      const auto duration=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+      result["large"]={{"width",width},{"height",height},{"stroke",stroke},{"milliseconds",duration},
+        {"visiblePixels",uint64_t(width-8)*height},
+        {"stripes",{sample(*bitmap,0),sample(*bitmap,1),sample(*bitmap,32),sample(*bitmap,height/2),sample(*bitmap,height-1)}}};
+      modeProbeResult=result.dump();
+      return true;
+    }
+    if (target.rfind("probe-audit-thick-line-forwarding ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
+      if (!make || !destroy || !clear || !line) return true;
+      struct Stroke {
+        const char* name;
+        std::array<double,4> points;
+        float gain;
+        int mode, width;
+        int pixels=12, rows=8;
+      };
+      const Stroke strokes[]={
+        {"distant-x-step",{6.25,1,1e153,9.5e152},.625f,0,5},
+        {"distant-y-step",{1.25,2.25,1e153,1.25e153},.625f,0,5},
+        {"full-coverage-copy",{6,32.5,3060,32.5},.5f,0,6200,3072,3072},
+        {"gain-horizontal",{1,3.5,10,3.5},32897.5f,0,3},
+        {"gain-vertical",{4.5,1,4.5,6},32897.5f,0,3},
+        {"filter-flag",{1,2.25,10,5.5},.625f,0x200,5},
+        {"high-flag",{1,2.25,10,5.5},.625f,0x40001,5},
+        {"unknown-blend",{1,2.25,10,5.5},.625f,6,5}
+      };
+      constexpr uint32_t background=0xff102030u;
+      auto result=reaweb::Json::array();
+      for (const auto& stroke:strokes) {
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,stroke.pixels,stroke.rows),destroy);
+        if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
+        clear(bitmap.get(),background);
+        const auto [x1,y1,x2,y2]=stroke.points;
+        line(bitmap.get(),x1,y1,x2,y2,0xffdc9118u,stroke.gain,stroke.mode,stroke.width);
+        auto stripes=reaweb::Json::array();
+        for (int y=0;y<stroke.rows;++y) {
+          if (stroke.rows>8 && y!=0 && y!=1 && y!=32 && y!=1536 && y!=stroke.rows-1) continue;
+          uint32_t digest=2166136261u;
+          int painted=0;
+          const auto* pixels=bitmap->getBits()+y*bitmap->getRowSpan();
+          for (int x=0;x<stroke.pixels;++x) {
+            digest=(digest^pixels[x])*16777619u;
+            painted+=pixels[x]!=background;
+          }
+          stripes.push_back({y,digest,painted});
+        }
+        result.push_back({{"name",stroke.name},{"points",stroke.points},{"gain",stroke.gain},
+          {"mode",stroke.mode},{"stroke",stroke.width},{"width",stroke.pixels},{"height",stroke.rows},
+          {"stripes",std::move(stripes)}});
+      }
+      modeProbeResult=result.dump();
+      return true;
+    }
     if (target.rfind("probe-audit-thin-line-edge ",0)==0 || target.rfind("probe-audit-thick-distant-diagonal ",0)==0) {
       const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -15038,9 +15250,10 @@ private:
       const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
       if (!make || !destroy || !resize || !clear) return true;
       std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(1,12,8),destroy);
-      const bool unscaled=target.find(" resize-unscaled ")!=std::string::npos;
+      const bool wide_flat_polygon=target.find(" polygon-sdk-coordinates ")!=std::string::npos;
+      const bool resize_unscaled=target.find(" resize-unscaled ")!=std::string::npos;
       const bool down=target.find(" line-down ")!=std::string::npos;
-      int scale=unscaled ? 256 : down ? 128 : 384;
+      int scale=(wide_flat_polygon || resize_unscaled) ? 256 : down ? 128 : 384;
       if (!bitmap || !bitmap->Extended(LICE_EXT_SET_SCALING,&scale) || !bitmap->getBits()) return true;
       const auto physical_hash=[&] {
         const int height=bitmap->getHeight()*scale/256,width=bitmap->getWidth()*scale/256;
@@ -15053,7 +15266,7 @@ private:
         return result;
       };
       clear(bitmap.get(),0xff102030u);
-      if (unscaled || target.find(" resize ")!=std::string::npos) {
+      if (resize_unscaled || target.find(" resize ")!=std::string::npos) {
         const auto initial=bitmap->getBits();
         const bool changed=resize(bitmap.get(),-4,-3);
         const auto w=bitmap->getWidth(),h=bitmap->getHeight(),stride=bitmap->getRowSpan();
@@ -15073,6 +15286,7 @@ private:
                  target.find(" polygon-wide-rect ")!=std::string::npos ||
                  target.find(" polygon-wide-slope ")!=std::string::npos ||
                  target.find(" polygon-wide-clipped-edge ")!=std::string::npos ||
+                 wide_flat_polygon ||
                  target.find(" polygon-negative-clipped ")!=std::string::npos ||
                  target.find(" polygon-short ")!=std::string::npos) {
         const auto polygon=reinterpret_cast<void(*)(LICE_IBitmap*,int*,int*,int,uint32_t,float,int)>(sdkFunction("LICE_FillConvexPolygon"));
@@ -15088,7 +15302,10 @@ private:
           y[0]=y[1]=2;
           y[2]=y[3]=6;
         }
-        if (target.find(" polygon-wide-slope ")!=std::string::npos) {
+        if (wide_flat_polygon) {
+          int flat_x[]={-540000000,12,540000000},flat_y[]={3,3,3};
+          polygon(bitmap.get(),flat_x,flat_y,3,0xffdc9118u,1,0);
+        } else if (target.find(" polygon-wide-slope ")!=std::string::npos) {
           int wide_x[]={-20000000,20000000,6};
           int wide_y[]={1,1,6};
           polygon(bitmap.get(),wide_x,wide_y,3,0xffdc9118u,1,0);
@@ -16920,6 +17137,22 @@ private:
       const bool arithmetic_gains=target.find(" arithmetic-gain ")!=std::string::npos;
       const bool byte_end_gains=target.find(" byte-endpoints ")!=std::string::npos;
       const bool hsv_end_gains=target.find(" hsv-endpoints ")!=std::string::npos;
+      const bool forwarding=target.find(" forwarding ")!=std::string::npos;
+      const Case forwarded[]={
+        {"reverse-two-nearest",1,2,32760.5f,-65520},
+        {"reverse-two-bilinear",1,2,32767.5f,-65534,LICE_BLIT_FILTER_BILINEAR},
+        {"alpha-copy",1,2,.25f,3,LICE_BLIT_MODE_COPY|source_alpha,true,65535},
+        {"alpha-add-negative",1,2,.25f,3,LICE_BLIT_MODE_ADD|source_alpha,true,-65535},
+        {"alpha-dodge",1,2,.25f,3,LICE_BLIT_MODE_DODGE|source_alpha,true,65535},
+        {"filter-bits",1,2,.25f,3,LICE_BLIT_MODE_COPY|0x200},
+        {"high-flag",1,2,.25f,3,LICE_BLIT_MODE_COPY|0x40000},
+        {"combined-bits",1,2,.25f,3,LICE_BLIT_MODE_ADD|0x40200},
+        {"unknown-blend",1,2,.25f,3,6}
+      };
+      if (forwarding) for (int y=0;y<2;++y) for (int x=0;x<source->getWidth();++x) {
+        auto& pixel=source->getBits()[y*source->getRowSpan()+x];
+        pixel=(pixel&0x00ffffffu)|0x7f000000u;
+      }
       if (byte_gains || advanced_gains) for (int y=0;y<2;++y) {
         auto* row=source->getBits()+y*source->getRowSpan();
         row[1]=(row[1]&0xffffffu)|0x7f000000u;
@@ -16930,9 +17163,9 @@ private:
         auto* row=source->getBits()+y*source->getRowSpan();
         std::fill_n(row,4,byte_end_gains?0xffff40ffu:0xff00ff80u);
       }
-      const auto* cases=hsv_end_gains ? hsv_endpoints : byte_end_gains ? byte_endpoints : arithmetic_gains ? arithmetic_blends : advanced_gains ? advanced_blends : byte_gains ? byte_blends : copy_gains ? copies :
+      const auto* cases=forwarding ? forwarded : hsv_end_gains ? hsv_endpoints : byte_end_gains ? byte_endpoints : arithmetic_gains ? arithmetic_blends : advanced_gains ? advanced_blends : byte_gains ? byte_blends : copy_gains ? copies :
         channel_gains ? gains : extended_blends ? blends : strides;
-      const auto length=hsv_end_gains ? std::size(hsv_endpoints) : byte_end_gains ? std::size(byte_endpoints) : arithmetic_gains ? std::size(arithmetic_blends) : advanced_gains ? std::size(advanced_blends) : byte_gains ? std::size(byte_blends) :
+      const auto length=forwarding ? std::size(forwarded) : hsv_end_gains ? std::size(hsv_endpoints) : byte_end_gains ? std::size(byte_endpoints) : arithmetic_gains ? std::size(arithmetic_blends) : advanced_gains ? std::size(advanced_blends) : byte_gains ? std::size(byte_blends) :
         copy_gains ? std::size(copies) : channel_gains ? std::size(gains) :
         extended_blends ? std::size(blends) : std::size(strides);
       const auto background=byte_end_gains?0xff000080u:arithmetic_gains?0xffffffffu:0xff061234u;

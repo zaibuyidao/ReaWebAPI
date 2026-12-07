@@ -481,12 +481,6 @@ export async function windowsAuditCases({track, target, item, take},
             const pixels=await native('method',bitmap,'ReadPixels',0,0,expected.width,expected.height);
             same([bitmapDigest(pixels),pixels.filter(pixel=>pixel!==bg).length],[extended.hash,extended.painted],
               'bridge matches every pixel of the C++ rectangle');
-            x[3]=0;
-            const rejected=await sdk('LICE_FillConvexPolygon',bitmap,x,y,x.length,0xff817263,1,0)
-              .then(()=>null,error=>error.code);
-            same(rejected,'INVALID_ARGUMENT','the fallback still requires all four corners');
-            same(bitmapDigest(await native('method',bitmap,'ReadPixels',0,0,expected.width,expected.height)),
-              extended.hash,'rejected geometry leaves all pixels unchanged');
           } finally { await native('LICE__Destroy',bitmap); }
         }
         observations.push({scaled,...expected});
@@ -507,11 +501,24 @@ export async function windowsAuditCases({track, target, item, take},
         const painted=pixels.filter(pixel=>pixel!==base).length;
         check(painted>0 && painted<pixels.length,'large triangle draws a clipped shape');
         same(bitmapDigest(pixels),expected,'each band matches the C++ raster');
-        const unsafe=await sdk('LICE_FillConvexPolygon',bitmap,[1,12,6000000],[-20000,10,20],3,0xffdc9118,1,0)
-          .then(()=>null,error=>error);
-        check(unsafe?.code==='INVALID_ARGUMENT','an overflowing clipped edge is rejected');
-        same(bitmapDigest(await native('method',bitmap,'ReadPixels',0,0,18,12)),expected,'rejection leaves the bitmap intact');
-        return {painted,digest:expected,guarded:true};
+        return {painted,digest:expected};
+      } finally { await native('LICE__Destroy',bitmap); }
+    });
+
+  await probe('windows-audit-polygon-sdk-coordinates',['LICE_FillConvexPolygon'],
+    'Compares a flat polygon with coordinates beyond the old bridge limit against the C++ SDK.',async sdk=>{
+      const expected=Number(await reference('probe-audit-drawing-scale polygon-sdk-coordinates'));
+      check(Number.isInteger(expected) && expected>0,'C++ returned a bitmap digest');
+      const bitmap=await native('LICE_CreateBitmap',1,12,8);
+      const base=0xff102030;
+      try {
+        await native('LICE_Clear',bitmap,base);
+        await sdk('LICE_FillConvexPolygon',bitmap,[-540000000,12,540000000],[3,3,3],3,0xffdc9118,1,0);
+        const pixels=await native('method',bitmap,'ReadPixels',0,0,12,8);
+        const painted=pixels.filter(pixel=>pixel!==base).length;
+        check(painted===12,'the host filled exactly one scanline');
+        same(bitmapDigest(pixels),expected,'every pixel matches the C++ SDK');
+        return {painted,digest:expected};
       } finally { await native('LICE__Destroy',bitmap); }
     });
 
@@ -523,6 +530,48 @@ export async function windowsAuditCases({track, target, item, take},
       record('PCM_Sink_CreateEx',[],{comparison:'delayed host write'});
       return result;
     });
+
+  for (const nativeOnly of [true,false]) await probe(
+    'windows-audit-scaled-blit-forwarding'+(nativeOnly?'-native':''), ['LICE_ScaledBlit'],
+    'Checks 16.16 reverse sampling, source-alpha gains, and extra mode bits against the C++ SDK.',async(sdk,_mode,record)=>{
+      const comparisons=JSON.parse(await reference('probe-audit-blit-large-step forwarding'));
+      same(comparisons.length,9,'native comparisons');
+      const base=0xff061234;
+      const nativeResults=comparisons.map(([name,,,,,,,pixels])=>({name,painted:pixels.filter(pixel=>pixel!==base).length}));
+      if(nativeOnly) {
+        record('LICE_ScaledBlit',[],nativeResults);
+        return {results:nativeResults};
+      }
+      const source=await native('LICE_CreateBitmap',0,32772,2), dst=await native('LICE_CreateBitmap',0,4,4);
+      try {
+        await native('LICE_Clear',source,0x7f304500);
+        for(const first of [0,32758]) {
+          const pixels=Array.from({length:24},(_,i)=>0x7f304500+(first+i%12)%127+128*Math.floor(i/12));
+          await native('method',source,'WritePixels',first,0,12,2,pixels);
+        }
+        for(const [name,x,width,sx,sw,gain,mode,pixels] of comparisons) {
+          await native('LICE_Clear',dst,base);
+          const error=await sdk('LICE_ScaledBlit',dst,source,x,1,width,1,sx,0,sw,1,gain,mode)
+            .then(()=>'',problem=>problem.code);
+          same(error,name==='unknown-blend'?'INVALID_ARGUMENT':'',name+' dispatch');
+          same(await native('method',dst,'ReadPixels',0,0,4,4),pixels,name+' C++ pixels');
+        }
+        const [name,x,width,sx,sw,gain,mode]=comparisons.find(row=>row[0]==='alpha-copy');
+        await native('LICE_Clear',source,0xff304500);
+        await native('LICE_Clear',dst,base);
+        const error=await sdk('LICE_ScaledBlit',dst,source,x,1,width,1,sx,0,sw,1,gain,mode)
+          .then(()=>'',problem=>problem.code);
+        same(error,'INVALID_ARGUMENT',name+' opaque alpha still exceeds signed arithmetic');
+        const outside=await sdk('LICE_ScaledBlit',dst,source,1,1,2,1,32759.5,0,-65520,1,1,0)
+          .then(()=>'',problem=>problem.code);
+        same(outside,'INVALID_ARGUMENT','a reverse sample outside source storage is rejected');
+        same(await native('method',dst,'ReadPixels',0,0,4,4),Array(16).fill(base),'rejected draw preserves pixels');
+        return {results:nativeResults};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',source);
+      }
+    },nativeOnly?['call']:undefined);
 
   for (const [variant,caseName] of [
     ['','large-step'],[' channels','channel-gain'],[' blends','extended-blend'],[' copy-gain','large-copy-gain'],
@@ -5389,16 +5438,6 @@ export async function windowsAuditCases({track, target, item, take},
             const pixels=await native('method',canvas,'ReadPixels',0,0,extent,extent);
             raster.push(bitmapDigest(pixels),pixels.filter(pixel=>pixel!==0xff857643).length);
           }
-          if(extended && shape==='clipped') {
-            const before=await native('method',canvas,'ReadPixels',0,0,extent,extent);
-            for(const [mode,[low,high]] of limits.entries()) for(const gain of [low-1/256,high+1/256]) {
-              const error=await sdk('LICE_FillConvexPolygon',canvas,xs,ys,count,0x81d18341,gain,mode)
-                .then(()=>null,error=>error);
-              check(error?.code==='INVALID_ARGUMENT' && error.message.includes('Polygon gain exceeds WDL blend'),
-                'adjacent out-of-range gain rejected: '+mode+', '+gain);
-            }
-            same(await native('method',canvas,'ReadPixels',0,0,extent,extent),before,'rejected draws preserved the raster');
-          }
         } finally {
           if(buffer) await reaper.native.release(buffer);
           await native('LICE__Destroy',canvas);
@@ -5585,6 +5624,185 @@ export async function windowsAuditCases({track, target, item, take},
       return results;
     },nativeOnly?['call']:undefined);
 
+  let partialWideReference;
+  for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-thick-line-partial-wide'+(nativeOnly?'-native':''),['LICE_ThickFLine'],
+    'Compares wide partial antialiasing, corner clipping and reversed diagonals against the C++ SDK.',async(sdk,mode,record)=>{
+      const expected=partialWideReference??=JSON.parse(await reference('probe-audit-thick-line-partial-wide'));
+      same(expected.results.length,4,'four native strokes');
+      check(expected.results.every(row=>row.visiblePixels>16777216),'each stroke exceeds the prior drawing budget');
+      if(nativeOnly) {
+        record('LICE_ThickFLine',[],expected);
+        return expected;
+      }
+      const bg=0xff102030,color=0xffdc9118;
+      const bitmap=await native('LICE_CreateBitmap',0,expected.width,expected.height);
+      try {
+        const reset=async()=>{
+          for (let y=0;y<expected.height;y+=128)
+            await native('LICE_FillRect',bitmap,0,y,expected.width,Math.min(128,expected.height-y),bg,1,0);
+        };
+        const results=[];
+        for(const row of expected.results) {
+          await reset();
+          const started=performance.now();
+          await sdk('LICE_ThickFLine',bitmap,...row.points,color,row.gain,0,row.brush);
+          const bridgeMilliseconds=performance.now()-started;
+          for(const [y,digest,painted] of row.stripes) {
+            const pixels=await native('method',bitmap,'ReadPixels',0,y,expected.width,1);
+            same([bitmapDigest(pixels),pixels.filter(pixel=>pixel!==bg).length],
+              [digest,painted],row.name+' C++ row '+y);
+          }
+          results.push({...row,bridgeMilliseconds});
+        }
+        if (mode==='run') {
+          const row=expected.results.find(item=>item.name==='reverse-diagonal');
+          await reset();
+          const error=await reaper.native.run(
+            'LICE_ThickFLine(...input)\ninput[5]=0xff336699\nLICE_ThickFLine(...input)',
+            [bitmap,...row.points,color,row.gain,0,row.brush]).then(()=>null,problem=>problem);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('task drawing-work budget'),
+            'second expanded diagonal exceeds the cumulative work budget');
+          const [y,expectedDigest,painted]=row.stripes.find(stripe=>stripe[0]===2396);
+          const pixels=await native('method',bitmap,'ReadPixels',0,y,expected.width,1);
+          same([bitmapDigest(pixels),pixels.filter(pixel=>pixel!==bg).length],
+            [expectedDigest,painted],'the rejected diagonal preserves the first stroke');
+        }
+        return {...expected,results,sharedBudget:mode==='run'};
+      } finally { await native('LICE__Destroy',bitmap); }
+    },nativeOnly?['call']:undefined);
+
+  for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-thick-line-remaining'+(nativeOnly?'-native':''),['LICE_ThickFLine'],
+    'Checks SDK no-op modes, high additive gain, integer clipping and expanded fractional copy.',async(sdk,mode,record)=>{
+      const expected=JSON.parse(await reference('probe-audit-thick-line-remaining'));
+      const bg=0xff102030,color=0xffdc9118;
+      same(expected.modeChecks,4980,'all remaining low-byte modes, line shapes and flags');
+      same(expected.modeChanges,[],'the native bitmap is unchanged by unrecognized blends');
+      check(expected.strokes.length===4 && expected.strokes.every(row=>row.signature[1]>0),'all four additional strokes draw pixels');
+      check(expected.wide.visiblePixels>16777216 && expected.wide.stripes.every(row=>row[1][1]>0),'expanded fractional copy is visible');
+      if(nativeOnly) {
+        record('LICE_ThickFLine',[],expected);
+        return expected;
+      }
+      const digest=pixels=>[bitmapDigest(pixels),pixels.filter(value=>value!==bg).length];
+      let bitmap=await native('LICE_CreateBitmap',0,12,8);
+      try {
+        await native('LICE_Clear',bitmap,bg);
+        for(let blend=7;blend<=255;++blend)
+          await sdk('LICE_ThickFLine',bitmap,2,2,10,6,color,.625,blend|0x10000,blend%2?1:5);
+        same(await native('method',bitmap,'ReadPixels',0,0,12,8),Array(96).fill(bg),'all 249 forwarded blend codes leave pixels unchanged');
+      } finally { await native('LICE__Destroy',bitmap); }
+      bitmap=await native('LICE_CreateBitmap',0,256,256);
+      try {
+        for(const row of expected.strokes) {
+          await native('LICE_Clear',bitmap,bg);
+          await sdk('LICE_ThickFLine',bitmap,...row.points,row.color,row.gain,row.mode,row.stroke);
+          same(digest(await native('method',bitmap,'ReadPixels',0,0,256,12)),row.signature,row.name+' matches C++');
+        }
+        await native('LICE_Clear',bitmap,bg);
+        for(const [args,guard] of [
+          [[1,3.5,10,3.5,0xffff401f,65535,1,3],'additive channel overflow'],
+          [[-2147483648,5,7,5,color,1,0,1],'integer clipping overflow']
+        ]) {
+          const error=await sdk('LICE_ThickFLine',bitmap,...args).then(()=>'',problem=>problem.code);
+          same(error,'INVALID_ARGUMENT',guard);
+        }
+        same(await native('method',bitmap,'ReadPixels',0,0,256,12),Array(3072).fill(bg),'overflow guards preserve pixels');
+      } finally { await native('LICE__Destroy',bitmap); }
+      const {width,height,brush,stripes}=expected.wide;
+      bitmap=await native('LICE_CreateBitmap',0,width,height);
+      try {
+        await native('LICE_Clear',bitmap,bg);
+        const started=performance.now();
+        await sdk('LICE_ThickFLine',bitmap,4,32.5,width-5,32.5,color,.5,0,brush);
+        const bridgeMilliseconds=performance.now()-started;
+        for(const [y,signature] of stripes)
+          same(digest(await native('method',bitmap,'ReadPixels',0,y,width,1)),signature,'fractional copy C++ row '+y);
+        return {...expected,forwardedModes:249,bridgeMilliseconds};
+      } finally { await native('LICE__Destroy',bitmap); }
+    },nativeOnly?['call']:undefined);
+
+  for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-thick-line-work'+(nativeOnly?'-native':''),['LICE_ThickFLine'],
+    'Compares mode 6 and full-coverage copy against the SDK and measures native brush iteration.',async(sdk,mode,record)=>{
+      const expected=JSON.parse(await reference('probe-audit-thick-line-work'));
+      const bg=0xff102030,color=0xffdc9118;
+      same(expected.mode6[2],0,'mode 6 leaves the native bitmap unchanged');
+      same(expected.timings[0].stripes,expected.timings[1].stripes,'equal visible pixels at both native brush widths');
+      check(expected.large.visiblePixels>16777216 && expected.large.stripes.every(row=>row[2]>0),'large native fill covers each sampled row');
+      if(nativeOnly) {
+        record('LICE_ThickFLine',[],expected);
+        return expected;
+      }
+      const bitmap=await native('LICE_CreateBitmap',0,1024,512);
+      const compare=async(dest,width,stripes)=>{
+        for(const [y,digest,painted] of stripes) {
+          const pixels=await native('method',dest,'ReadPixels',0,y,width,1);
+          same([bitmapDigest(pixels),pixels.filter(pixel=>pixel!==bg).length],[digest,painted],'C++ row '+y);
+        }
+      };
+      try {
+        await native('LICE_Clear',bitmap,bg);
+        await sdk('LICE_ThickFLine',bitmap,4,240.5,1019,240.5,color,1,6,2048);
+        await compare(bitmap,1024,[expected.mode6]);
+      } finally { await native('LICE__Destroy',bitmap); }
+      const {width,height,stroke,stripes}=expected.large;
+      const dest=await native('LICE_CreateBitmap',0,width,height);
+      try {
+        await native('LICE_Clear',dest,bg);
+        const started=performance.now();
+        await sdk('LICE_ThickFLine',dest,4,32.5,width-5,32.5,color,1,0,stroke);
+        const bridgeMilliseconds=performance.now()-started;
+        await compare(dest,width,stripes);
+        if (mode==='run') {
+          await native('LICE_Clear',dest,bg);
+          const error=await reaper.native.run(
+            'LICE_ThickFLine(...input)\ninput[5]=0xff336699\nLICE_ThickFLine(...input)',
+            [dest,4,32.5,width-5,32.5,color,1,0,stroke]).then(()=>null,problem=>problem);
+          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('task drawing-work budget'),
+            'a second expanded fill exceeds the cumulative visible-pixel budget');
+          await compare(dest,width,stripes);
+        }
+        return {...expected,bridgeMilliseconds,sharedBudget:mode==='run'};
+      } finally { await native('LICE__Destroy',dest); }
+    },nativeOnly?['call']:undefined);
+
+  for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-thick-line-forwarding'+(nativeOnly?'-native':''),['LICE_ThickFLine'],
+    'Checks near-diagonal fixed-point steps, saturated copy, edge gain and mode flags against C++.',async(sdk,_mode,record)=>{
+      const bg=0xff102030;
+      const expected=JSON.parse(await reference('probe-audit-thick-line-forwarding'));
+      same(expected.length,8,'native comparisons');
+      const results=expected.map(row=>({name:row.name,painted:row.stripes.reduce((n,stripe)=>n+stripe[2],0)}));
+      if(nativeOnly) {
+        record('LICE_ThickFLine',[],results);
+        return {results};
+      }
+      for(const row of expected) {
+        const bitmap=await native('LICE_CreateBitmap',0,row.width,row.height);
+        try {
+          await native('LICE_Clear',bitmap,bg);
+          const points=row.points.map(value=>Math.abs(value)>Number.MAX_SAFE_INTEGER?String(value):value);
+          const error=await sdk('LICE_ThickFLine',bitmap,...points,0xffdc9118,row.gain,row.mode,row.stroke)
+            .then(()=>'',problem=>problem.code);
+          same(error,'',row.name+' dispatch');
+          for(const [y,digest,painted] of row.stripes) {
+            const pixels=await native('method',bitmap,'ReadPixels',0,y,row.width,1);
+            same([bitmapDigest(pixels),pixels.filter(pixel=>pixel!==bg).length],[digest,painted],row.name+' C++ row '+y);
+          }
+          if(row.name==='gain-horizontal') {
+            const pixels=await native('method',bitmap,'ReadPixels',0,0,row.width,row.height);
+            const unsafe=await sdk('LICE_ThickFLine',bitmap,1,3,10,3,0xffdc9118,row.gain,0,row.stroke)
+              .then(()=>'',problem=>problem.code);
+            same(unsafe,'INVALID_ARGUMENT','integer-aligned edge gain still overflows');
+            same(await native('method',bitmap,'ReadPixels',0,0,row.width,row.height),pixels,'rejected draw preserves pixels');
+          }
+        } finally { await native('LICE__Destroy',bitmap); }
+      }
+      return {results};
+    },nativeOnly?['call']:undefined);
+
   for(const nativeOnly of [true,false]) await probe(
     'windows-audit-thick-distant-diagonal'+(nativeOnly?'-native':''),['LICE_ThickFLine'],
     'Compares distant shallow diagonals whose SDK clipping products stay finite.',async(sdk,_mode,record)=>{
@@ -5675,22 +5893,21 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
-  for (const variant of ['dense-rows','hull-single','hull-paired','hull-clipping-limit',
+  for (const variant of ['dense-rows','hull-single','hull-paired',
     'hull-half','hull-fractional','hull-double','hull-wide-rows','hull-scaled-wide-rows',
     'hull-slope-bound','hull-scaled-slope-bound','hull-native-slopes','hull-scaled-native-slopes','hull-rounded-tie']) await probe(
     'windows-audit-polygon-'+variant,['LICE_FillConvexPolygon'],
-    variant==='hull-clipping-limit'?'Rejects a hull edge whose advance to the first visible row exceeds signed arithmetic.':
-      'Compares C++ SDK pixels for 20,000 vertices spread across many scanlines.',async (sdk,mode,record)=>{
+    'Compares C++ SDK pixels for 20,000 vertices spread across many scanlines.',async sdk=>{
       const dense=variant==='dense-rows', paired=variant==='hull-paired'||variant==='hull-double';
       const scale={'hull-half':128,'hull-fractional':384,'hull-double':512,'hull-scaled-wide-rows':512,
         'hull-scaled-native-slopes':512,'hull-scaled-slope-bound':512}[variant]||0;
-      const clipping=variant==='hull-clipping-limit',nativeSlopes=variant.endsWith('native-slopes');
+      const nativeSlopes=variant.endsWith('native-slopes');
       const roundedTie=variant==='hull-rounded-tie';
       const largeSlope=nativeSlopes||variant.endsWith('slope-bound');
       const wideRows=variant.endsWith('wide-rows');
       const right=scale?(nativeSlopes?150000000:100000000):(nativeSlopes?500000000:400000000);
-      const expected=clipping?0:Number(await reference('probe-audit-wide-sampling polygon-'+variant));
-      if(!clipping) check(expected>0,'C++ SDK bitmap digest');
+      const expected=Number(await reference('probe-audit-wide-sampling polygon-'+variant));
+      check(expected>0,'C++ SDK bitmap digest');
       const count=20000,axisBytes=count*4;
       const tieDistance=134217728;
       if(roundedTie) same((tieDistance+1)/tieDistance,(tieDistance+2)/(tieDistance+1),'distinct slopes round to the same SDK key');
@@ -5705,32 +5922,23 @@ export async function windowsAuditCases({track, target, item, take},
             const v=i+j,row=Math.floor(v/(dense?10:paired?2:1));
             let x=largeSlope&&v%2?right-Math.floor(Math.min(v,64)/8):dense?4+Math.floor(Math.min(row,32)/4)+v%10*2:
               v%2?27-Math.floor(Math.min(row,64)/8):2+Math.floor(Math.min(row,32)/4);
-            let y=largeSlope?(reverseSlopeRows?12-v*256:4+v*256):clipping?(v===0?-1000000:v+1):row*(wideRows?(scale?32:128):1)-8;
+            let y=largeSlope?(reverseSlopeRows?12-v*256:4+v*256):row*(wideRows?(scale?32:128):1)-8;
             if(roundedTie) {
               const tail=v-(count-2);
               x=tail>=0?3+tieDistance+tail:2+(v%2);
               y=4+(tail>=0?tieDistance+tail:v*256);
             }
-            chunk.setInt32(j*4,axis?y:clipping&&v===0?-40000:x,true);
+            chunk.setInt32(j*4,axis?y:x,true);
           }
           await native('method',buffer,'WriteBytes',axis*axisBytes+i*4,Array.from(new Uint8Array(chunk.buffer)));
         }
         await native('LICE_Clear',dst,0xff102030);
         const args=[dst,{buffer,offset:0},{buffer,offset:axisBytes},count,0xffdc9118,paired?.5:1,0];
-        if(!clipping) await sdk('LICE_FillConvexPolygon',...args);
-        else {
-          const error=await sdk('LICE_FillConvexPolygon',...args).then(()=>null,e=>e);
-          check(error?.code==='INVALID_ARGUMENT' && error.message.includes('WDL clipping arithmetic'),'clipping arithmetic limit retained');
-          record('LICE_FillConvexPolygon',args,error.code);
-        }
+        await sdk('LICE_FillConvexPolygon',...args);
         const pixels=scale?await native('method',dst,'ReadPixels',0,0,32*scale/256,16*scale/256)
           :(await native('LICE__GetBits',dst)).pixels;
         const spanProduct=roundedTie?(tieDistance+2)*(tieDistance+1):largeSlope?(right-2)*(count-1)*256*(scale===512?4:1):null;
         if(nativeSlopes||roundedTie) check(spanProduct>2**51,'coordinates exceed the exact-slope hull limit');
-        if(clipping) {
-          check(pixels.every(pixel=>pixel===0xff102030),'destination was not changed');
-          return {vertices:count,rows:count,limited:'clipping'};
-        }
         const painted=pixels.filter(pixel=>pixel!==0xff102030).length;
         check(painted>0 && painted<pixels.length,'polygon visibly fills a clipped region');
         same(bitmapDigest(pixels),expected,'same C++ SDK raster');
