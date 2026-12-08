@@ -5,9 +5,9 @@
 namespace reaweb {
 namespace {
 constexpr double pi = 3.14159265358979323846;
-double loudness(double energy) { return -.691 + 10 * std::log10(energy); }
 int bin(double db) { return static_cast<int>((db + 70) * 10); }
 }
+double CockosMeter::loudness(double energy) { return energy > 0 ? -.691 + 10 * std::log10(energy) : -INFINITY; }
 double CockosMeter::Filter::process(double value, double& p1, double& p2) const {
   const double p0 = value - a1 * p1 - a2 * p2;
   const double result = b0 * p0 + b1 * p1 + b2 * p2;
@@ -31,7 +31,7 @@ CockosMeter::CockosMeter(unsigned rate, unsigned channels)
   filters_[1] = {2 * (k * k - 1) / (1 + k / q + k * k), (1 - k / q + k * k) / (1 + k / q + k * k), 1, -2, 1};
 
 }
-double CockosMeter::sample(unsigned channel, double value) {
+double CockosMeter::sample(unsigned channel, double value, double& weighted_energy) {
   auto& state = channels_[channel];
   state.head = (state.head + 31) % 32; state.history[state.head] = value;
   double peak = std::abs(state.history[(state.head + 16) % 32]);
@@ -44,7 +44,9 @@ double CockosMeter::sample(unsigned channel, double value) {
   if (peak > 1 && state.clips != UINT64_MAX) ++state.clips;
   value = filters_[0].process(value * state.weight, state.p1, state.p2);
   value = filters_[1].process(value, state.q1, state.q2);
-  state.energy += value * value;
+  const double energy = value * value;
+  state.energy += energy;
+  weighted_energy += energy;
   return peak;
 }
 void CockosMeter::step(double rms_energy, bool integrate) {
@@ -59,7 +61,6 @@ void CockosMeter::step(double rms_energy, bool integrate) {
   }
   momentary /= 4; short_term /= 30;
   position_ = (position_ + 1) % energies_.size(); ++steps_;
-  momentary_ = steps_ >= 4 && momentary > 0 ? loudness(momentary) : -INFINITY;
   short_term_ = steps_ >= 30 && short_term > 0 ? loudness(short_term) : -INFINITY;
   if (integrate) { rms_sum_ += rms_energy; ++rms_count_; }
   if (integrate && steps_ >= 4 && momentary > 0) {

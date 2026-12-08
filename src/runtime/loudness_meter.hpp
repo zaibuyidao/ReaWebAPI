@@ -10,9 +10,9 @@ namespace reaweb {
 class CockosMeter {
 public:
   CockosMeter(unsigned rate, unsigned channels);
-  double sample(unsigned channel, double value);
+  double sample(unsigned channel, double value, double& weighted_energy);
   void step(double rms_energy, bool integrate);
-  double lufs_momentary() const { return momentary_; }
+  static double loudness(double energy);
   double lufs_short_term() const { return short_term_; }
   double true_peak(unsigned channel) const { return channels_[channel].maximum; }
   uint64_t true_clips(unsigned channel) const { return channels_[channel].clips; }
@@ -42,7 +42,7 @@ private:
   uint64_t range_count_ = 0;
   double range_sum_ = 0;
   double rms_sum_ = 0, integrated_sum_ = 0;
-  double momentary_ = -INFINITY, short_term_ = -INFINITY;
+  double short_term_ = -INFINITY;
   double integrated_, range_low_ = -100, range_high_ = -100;
 };
 }

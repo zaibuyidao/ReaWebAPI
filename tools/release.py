@@ -83,8 +83,8 @@ def demo_entries(directory):
 HELP_LAUNCHER = 'ReaWebAPI - API Reference.lua'
 
 
-def web_entries(demo_directory, reference, sdk_manifest=None):
-    files = {path.name: path.read_bytes() for path in demo_entries(demo_directory)}
+def reapack_script_entries(demo_directory, reference, sdk_manifest=None):
+    files = {f'web/{path.name}': path.read_bytes() for path in demo_entries(demo_directory)}
     files['api-reference/native-api.json'] = (manifest_bytes(inventory(api_reference.SDK_HEADER))
                                               if sdk_manifest is None else sdk_manifest)
     files['api-reference/' + HELP_LAUNCHER] = (api_reference.TEMPLATES / HELP_LAUNCHER).read_bytes()
@@ -96,7 +96,7 @@ def descriptor(version, demo_directory=None, entries=None):
     if demo_directory is None:
         demo_directory = Path(__file__).resolve().parents[1] / 'examples/main-demo'
     if entries is None:
-        entries = web_entries(demo_directory, b"", b"")
+        entries = reapack_script_entries(demo_directory, b"", b"")
     lines = ['@description ReaWebAPI: Web Runtime for REAPER', f'@version {version}', '@author zaibuyidao',
              '@link https://github.com/zaibuyidao/ReaWebAPI', '@provides']
     for platform, name in native_files():
@@ -106,8 +106,8 @@ def descriptor(version, demo_directory=None, entries=None):
         # An .ext package defaults to extension targets, so the launcher also
         # needs an explicit script type for Action List registration.
         options = 'script main' if name.endswith('.lua') else 'script nomain'
-        url = f'https://raw.githubusercontent.com/zaibuyidao/ReaScripts/$commit/ReaWebAPI/web/{quote(name, safe="/")}'
-        lines.append(f'  [{options}] web/{name} {url}')
+        url = f'https://raw.githubusercontent.com/zaibuyidao/ReaScripts/$commit/ReaWebAPI/{quote(name, safe="/")}'
+        lines.append(f'  [{options}] {name} {url}')
     changes = re.split(r'^## (?:更新|简体中文)\s*$', version_notes(version), maxsplit=1, flags=re.MULTILINE)[0]
     lines += ['@changelog'] + ['  ' + line for line in re.findall(r'^- (.+)$', changes, re.MULTILINE)]
     return '\n'.join(lines) + '\n'
@@ -116,11 +116,10 @@ def descriptor(version, demo_directory=None, entries=None):
 def build_reapack(directory, version, reference):
     reapack = directory / f'ReaWebAPI-ReaPack-v{version}.zip'
     with zipfile.ZipFile(reapack, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        archive.write(api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt', 'QuickJS-NG-LICENSE.txt')
-        entries = web_entries(api_reference.ROOT / 'examples/main-demo', reference)
+        entries = reapack_script_entries(api_reference.ROOT / 'examples/main-demo', reference)
         archive.writestr('ReaWebAPI.ext', descriptor(version, entries=entries).encode('utf-8'))
         for name, contents in entries.items():
-            archive.writestr('web/' + name, contents)
+            archive.writestr(name, contents)
         for _, name in native_files():
             # Preserve executable permission even when Actions normalized downloaded files to 0644.
             info = zipfile.ZipInfo(f'extension/{name}')

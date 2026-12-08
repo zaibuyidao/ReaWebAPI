@@ -9,17 +9,16 @@ native, scripts = items.partition { |item| item.type == :extension }
 abort 'Expected nine native files' unless native.size == 9 && native.all?(&:platform)
 demo_root = File.expand_path('../examples/main-demo', __dir__)
 demo_files = %w[ReaWebAPI_Demo.lua app.js app.json index.html logo.svg style.css]
-help_launcher = "web/api-reference/ReaWebAPI - API Reference.lua"
-demo_files += ["api-reference/reawebapihelp.html", help_launcher.delete_prefix("web/")]
-expected = demo_files.map { |name| "web/#{name}" }.sort
+help_launcher = 'api-reference/ReaWebAPI - API Reference.lua'
+reference_files = ['api-reference/reawebapihelp.html', 'api-reference/native-api.json', help_launcher]
+expected = (demo_files.map { |name| "web/#{name}" } + reference_files).sort
 launchers = ['web/ReaWebAPI_Demo.lua', help_launcher].sort
 abort 'Missing Demo files' unless scripts.map(&:file_pattern).sort == expected
 scripts.each do |item|
   abort 'Expected script type without platform restriction' unless item.type == :script && !item.platform
   main = launchers.include?(item.file_pattern)
   abort 'Incorrect Action List registration' unless item.main == main
-  name = item.file_pattern.delete_prefix('web/')
-  url = "https://raw.githubusercontent.com/zaibuyidao/ReaScripts/$commit/ReaWebAPI/web/#{name}"
+  url = "https://raw.githubusercontent.com/zaibuyidao/ReaScripts/$commit/ReaWebAPI/#{item.file_pattern}"
   abort 'Incorrect Demo URL' unless Addressable::URI.unencode(item.url_template) == url
 end
 

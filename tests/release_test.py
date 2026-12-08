@@ -48,17 +48,13 @@ class ReleaseTests(unittest.TestCase):
             demo = Path(__file__).parents[1] / 'examples/main-demo'
             demo_files = {f'web/{name}': (demo / name).read_bytes() for name in
                           ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css')}
-            demo_files['web/api-reference/' + release.api_reference.NAME] = self.page
-            demo_files['web/api-reference/native-api.json'] = release.manifest_bytes(release.inventory(release.api_reference.SDK_HEADER))
+            demo_files['api-reference/' + release.api_reference.NAME] = self.page
+            demo_files['api-reference/native-api.json'] = release.manifest_bytes(release.inventory(release.api_reference.SDK_HEADER))
             launcher = release.HELP_LAUNCHER
-            demo_files['web/api-reference/' + launcher] = (release.api_reference.TEMPLATES / launcher).read_bytes()
+            demo_files['api-reference/' + launcher] = (release.api_reference.TEMPLATES / launcher).read_bytes()
             files = {entry.filename for entry in bundle.infolist() if not entry.is_dir()}
-            self.assertEqual(files, {'ReaWebAPI.ext', 'QuickJS-NG-LICENSE.txt'} | demo_files.keys() |
+            self.assertEqual(files, {'ReaWebAPI.ext'} | demo_files.keys() |
                              {f'extension/{name}' for _, name in release.native_files()})
-            self.assertEqual({name for name in files if '/' not in name}, {'ReaWebAPI.ext', 'QuickJS-NG-LICENSE.txt'})
-            self.assertFalse(any(name.startswith('licenses/') for name in bundle.namelist()))
-            self.assertEqual(bundle.read('QuickJS-NG-LICENSE.txt'),
-                             (release.api_reference.ROOT / 'src/runtime/licenses/quickjs-ng.txt').read_bytes())
             for name, data in demo_files.items():
                 self.assertEqual(bundle.read(name), data)
             for _, name in release.native_files():
@@ -70,12 +66,12 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual([line for line in descriptor.splitlines() if line.startswith('@link ')],
                              ['@link https://github.com/zaibuyidao/ReaWebAPI'])
             self.assertNotIn('[data]', descriptor)
-            entries = release.re.findall(r'^  \[script (main|nomain)\] (web/.+?) (https://\S+)$',
+            entries = release.re.findall(r'^  \[script (main|nomain)\] ((?:web|api-reference)/.+?) (https://\S+)$',
                                          descriptor, release.re.MULTILINE)
             self.assertEqual(len(entries), len(demo_files))
             self.assertEqual({target for _, target, _ in entries}, set(demo_files))
             self.assertCountEqual([target for mode, target, _ in entries if mode == 'main'],
-                                 ['web/ReaWebAPI_Demo.lua', 'web/api-reference/' + launcher])
+                                 ['web/ReaWebAPI_Demo.lua', 'api-reference/' + launcher])
             for _, target, url in entries:
                 self.assertEqual(unquote(url),
                                  'https://raw.githubusercontent.com/zaibuyidao/ReaScripts/$commit/ReaWebAPI/' + target)
@@ -102,15 +98,16 @@ class ReleaseTests(unittest.TestCase):
             (demo / name).write_bytes(data)
         (demo / '.config').write_bytes(b'hidden')
         (demo / 'assets/音频.wav').write_bytes(bytes(range(256)))
-        for name in ('eel-backend', 'lua-backend', 'future-demo'):
+        for name in ('eel-backend', 'lua-backend', 'native-stream', 'future-demo'):
             (demo / name).mkdir()
             (demo / name / 'index.html').write_bytes(b'Other Demo')
-        entries = release.web_entries(demo, self.page)
-        self.assertEqual({name: data for name, data in entries.items() if '/' not in name}, resources)
+        entries = release.reapack_script_entries(demo, self.page)
+        self.assertEqual({name: data for name, data in entries.items() if name.startswith('web/')},
+                         {f'web/{name}': data for name, data in resources.items()})
 
     def test_missing_demo_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'Missing Demo directory'):
-            release.web_entries(self.directory / 'missing-demo', self.page)
+            release.reapack_script_entries(self.directory / 'missing-demo', self.page)
 
     def test_descriptor_excludes_unlisted_resources(self):
         demo = self.directory / 'demo'

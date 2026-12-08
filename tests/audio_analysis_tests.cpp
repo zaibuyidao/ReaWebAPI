@@ -78,6 +78,36 @@ void rates_and_signals() {
     CHECK(m[7] == 0 && m[8] > 0 && m[8] == m[9]);
   }
 }
+void momentary_cadence() {
+  constexpr unsigned rate = 48000, read_frames = rate / 30, hop_frames = rate / 50;
+  constexpr unsigned window_frames = 2 * rate / 5, base = AudioAnalysis::ChannelCount;
+  AudioAnalysis analyzer(rate, 1, 2048);
+  std::vector<float> pcm(rate);
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const double seconds = double(i) / rate;
+    pcm[i] = float((.1 + .6 * seconds) * std::sin(2 * pi * 1000 * seconds));
+  }
+  float previous_rms = -INFINITY, previous_lufs = -INFINITY;
+  for (size_t end = read_frames; end <= pcm.size(); end += read_frames) {
+    analyzer.process(pcm.data() + end - read_frames, read_frames);
+    const auto meter = analyzer.meter();
+    const float rms = meter[base + AudioAnalysis::RmsMomentary];
+    const float lufs = meter[base + AudioAnalysis::LufsMomentary];
+    if (end < window_frames) {
+      CHECK(rms == -INFINITY && lufs == -INFINITY);
+      continue;
+    }
+    const auto window_end = end / hop_frames * hop_frames;
+    double energy = 0;
+    for (auto i = window_end - window_frames; i < window_end; ++i) energy += double(pcm[i]) * pcm[i];
+    near(rms, 10 * std::log10(energy / window_frames));
+    CHECK(std::isfinite(lufs) && rms > previous_rms && lufs > previous_lufs);
+    CHECK(rms == meter[base + AudioAnalysis::MaxRmsMomentary]);
+    CHECK(lufs == meter[base + AudioAnalysis::MaxLufsMomentary]);
+    previous_rms = rms;
+    previous_lufs = lufs;
+  }
+}
 void history() {
   const unsigned rate = 48000;
   auto pcm = signal(rate, 2, 1, .1);
@@ -224,7 +254,7 @@ int main() {
     CHECK(waveform.size() == 128 * 4);
     for (size_t i = 0; i < waveform.size(); i += 2) CHECK(waveform[i] <= waveform[i + 1]);
     auto reset_meter = analysis.meter(); CHECK(reset_meter[0] == 0 && reset_meter[4] == 0);
-    rates_and_signals(); history(); lifecycle(); peak_intervals(); precise_counts();
+    rates_and_signals(); momentary_cadence(); history(); lifecycle(); peak_intervals(); precise_counts();
     std::cout << "PCM peak/RMS/LUFS, FFT calibration and waveform envelopes passed\n";
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

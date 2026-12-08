@@ -12,6 +12,11 @@
 namespace reaweb {
 namespace {
 constexpr double pi = 3.14159265358979323846;
+constexpr size_t momentary_hops_per_step = 5;
+constexpr size_t momentary_steps = 4;
+struct MeterEnergy {
+  double raw = 0, weighted = 0;
+};
 void fft(std::vector<std::complex<double>>& data) {
   const auto count = data.size();
   for (size_t i = 1, j = 0; i < count; ++i) {
@@ -33,13 +38,14 @@ void fft(std::vector<std::complex<double>>& data) {
 struct AudioAnalysis::Impl {
   unsigned rate, channels, fft_size;
   bool force_mono, full_meter;
-  size_t position = 0, interval_frames = 0, step_frames = 0, step_position = 0, rms_position = 0;
+  size_t position = 0, interval_frames = 0, step_frames = 0, step_position = 0;
+  size_t hops_per_step = 0, hop_index = 0, energy_position = 0;
   uint64_t processed_frames = 0;
   std::vector<float> history, sample_peak, true_peak;
   std::vector<double> square;
   std::vector<uint64_t> clips;
-  std::array<double, 4> rms_blocks{};
-  double step_square = 0;
+  std::array<MeterEnergy, momentary_steps * momentary_hops_per_step> energy_blocks{};
+  MeterEnergy hop_energy;
   double rms_m = -INFINITY, max_rms_m = -INFINITY;
   double lufs_momentary = -INFINITY, lufs_short_term = -INFINITY, max_lufs_m = -INFINITY, max_lufs_s = -INFINITY;
   ebur128_state* loudness = nullptr;
@@ -51,6 +57,7 @@ AudioAnalysis::AudioAnalysis(unsigned rate, unsigned channels, unsigned fft_size
     throw std::invalid_argument("Invalid audio analysis dimensions");
   auto& state = *impl_; state.rate = rate; state.channels = channels; state.fft_size = fft_size;
   state.force_mono = force_mono; state.full_meter = full_meter; state.step_frames = std::max(1u, (rate + 5) / 10);
+  state.hops_per_step = std::min(momentary_hops_per_step, state.step_frames);
   state.history.resize(fft_size * channels); state.sample_peak.resize(channels); state.square.resize(channels);
   state.true_peak.resize(channels); state.clips.resize(channels);
   state.loudness = ebur128_init(channels, rate, full_meter ? EBUR128_MODE_SAMPLE_PEAK :
@@ -67,17 +74,21 @@ void AudioAnalysis::reset() {
 void AudioAnalysis::process(const float* samples, size_t frames, bool integrate) {
   auto& state = *impl_;
   while (frames) {
-    const size_t count = state.full_meter ? std::min(frames, state.step_frames - state.step_position) : frames;
+    // Subdivide each 100 ms stats step so all updates stay aligned to PCM, even at rates that round.
+    const size_t hop_end = (state.hop_index + 1) * state.step_frames / state.hops_per_step;
+    const size_t count = state.full_meter ? std::min(frames, hop_end - state.step_position) : frames;
     for (size_t i = 0; i < count; ++i) {
       for (unsigned channel = 0; channel < state.channels; ++channel) {
         const auto sample = samples[i * state.channels + channel];
         if (!std::isfinite(sample)) throw std::invalid_argument("Non-finite audio sample");
         state.history[state.position * state.channels + channel] = sample;
         if (!state.full_meter) state.sample_peak[channel] = std::max(state.sample_peak[channel], std::abs(sample));
-        state.square[channel] += double(sample) * sample;
+        const double energy = double(sample) * sample;
+        state.square[channel] += energy;
         if (state.full_meter) {
-          state.step_square += double(sample) * sample;
-          state.true_peak[channel] = std::max(state.true_peak[channel], static_cast<float>(state.cockos->sample(channel, sample)));
+          state.hop_energy.raw += energy;
+          const auto peak = state.cockos->sample(channel, sample, state.hop_energy.weighted);
+          state.true_peak[channel] = std::max(state.true_peak[channel], static_cast<float>(peak));
           if (std::abs(sample) > 1 && state.clips[channel] != UINT64_MAX) ++state.clips[channel];
         }
       }
@@ -91,22 +102,34 @@ void AudioAnalysis::process(const float* samples, size_t frames, bool integrate)
         state.sample_peak[channel] = std::max(state.sample_peak[channel], static_cast<float>(peak));
       }
       state.step_position += count;
-      if (state.step_position == state.step_frames) {
-        state.rms_blocks[state.rms_position] = state.step_square;
-        state.rms_position = (state.rms_position + 1) % state.rms_blocks.size();
-        double sum = 0; for (const auto value : state.rms_blocks) sum += value;
-        state.cockos->step(sum / (4 * state.step_frames), integrate);
-        if (state.processed_frames >= 4 * state.step_frames) {
-          state.rms_m = sum > 0 ? 10 * std::log10(sum / (4 * state.step_frames)) : -INFINITY;
+      if (state.step_position == hop_end) {
+        const size_t window_hops = momentary_steps * state.hops_per_step;
+        const size_t window_frames = momentary_steps * state.step_frames;
+        state.energy_blocks[state.energy_position] = state.hop_energy;
+        state.energy_position = (state.energy_position + 1) % window_hops;
+        state.hop_energy = {};
+        MeterEnergy window_energy;
+        for (size_t i = 0; i < window_hops; ++i) {
+          window_energy.raw += state.energy_blocks[i].raw;
+          window_energy.weighted += state.energy_blocks[i].weighted;
+        }
+        const double rms_energy = window_energy.raw / window_frames;
+        if (state.processed_frames >= window_frames) {
+          state.rms_m = rms_energy > 0 ? 10 * std::log10(rms_energy) : -INFINITY;
           state.max_rms_m = std::max(state.max_rms_m, state.rms_m);
-          state.lufs_momentary = state.cockos->lufs_momentary();
+          state.lufs_momentary = CockosMeter::loudness(window_energy.weighted / window_frames);
           state.max_lufs_m = std::max(state.max_lufs_m, state.lufs_momentary);
         }
-        if (state.processed_frames >= 30 * state.step_frames) {
-          state.lufs_short_term = state.cockos->lufs_short_term();
-          state.max_lufs_s = std::max(state.max_lufs_s, state.lufs_short_term);
+        ++state.hop_index;
+        if (state.step_position == state.step_frames) {
+          state.cockos->step(rms_energy, integrate);
+          if (state.processed_frames >= 30 * state.step_frames) {
+            state.lufs_short_term = state.cockos->lufs_short_term();
+            state.max_lufs_s = std::max(state.max_lufs_s, state.lufs_short_term);
+          }
+          state.step_position = 0;
+          state.hop_index = 0;
         }
-        state.step_square = 0; state.step_position = 0;
       }
     }
     samples += count * state.channels; frames -= count;

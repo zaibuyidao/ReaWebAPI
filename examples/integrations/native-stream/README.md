@@ -6,6 +6,8 @@ Choose PCM, Spectrum, Meter/Loudness, realtime Waveform, MIDI, or a registered s
 
 Meter displays Sample/True Peak, Channel RMS, separate sample/True Peak clip counts, channel/global peak maxima, RMS-M/I, LUFS-M/S/I, LRA bounds and analyzed duration. True Peak, RMS-I, LUFS-M/S/I and LRA follow Cockos loudness_meter. Clip counts are decoded as exact bigint values and displayed as decimal strings. **Meter history** selects playback-only (default) or continuous accumulation for RMS-I/LUFS-I/LRA. Channel-layout changes require reopening the meter. **Reset meter** clears history. **Meter mono analysis** applies Cockos −3 dB global RMS/LUFS calibration when opening a meter. Playback start, seek and capture discontinuities reset history. Stopping track playback holds the last result. Named third-party meters display their producer-defined values without assuming the built-in layout.
 
+The Meter view plots the latest five seconds of RMS-M and LUFS-M against analyzed audio time from the 30 Hz stream. ReaWebAPI v0.3.10.7 updates both 400 ms windows approximately every 20 ms. The plot connects the reported values directly.
+
 The page receives binary packets over the native transport and renders cached data through `requestAnimationFrame`. Detach affects only this page. Device/display queries and native folder watch are low-frequency controls. See [Native Streams](../../../docs/native-streams.md).
 
 ReaWebAPI v0.3.9.60 supports post-FX and post-fader playback analysis of tracks with an empty FX chain on compatible hosts.

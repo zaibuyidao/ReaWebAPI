@@ -72,11 +72,11 @@ Audio、Spectrum 和 Waveform 在轨道、聚合模式、采样率和更新频�
 | `B + 12` | `loudnessRangeLow` | 门限筛选后短时响度的第 10 百分位，LUFS |
 | `B + 13` | `loudnessRangeHigh` | 门限筛选后短时响度的第 95 百分位，LUFS |
 
-RMS-M、LUFS-M 使用 400 ms 窗口，LUFS-S 使用 3 s 窗口，窗口与最大值按固定 100 ms PCM 步进更新。RMS-I 累积线性窗口能量，包含启动时的补零窗口，累计四步后提供读数。全局 RMS 对通道能量求和，不平均或 K 加权。静音 RMS/LUFS 及未填满的 M/S 窗口返回负无穷。LRA、峰值、计数和时长初始为零，LRA 上下界初始为 -100 LUFS，再应用 Mono 标定。前缀计数保留 Float32 兼容读数，精确累计值应通过 `audio.decodeMeter` 读取。
+RMS-M、LUFS-M 及其最大值使用 400 ms 窗口，每处理约 20 ms PCM 更新一次。LUFS-S 及其最大值使用 3 s 窗口，每处理 100 ms PCM 更新一次。两种更新节奏均独立于推流频率。RMS-I 累积线性窗口能量，包含启动时的补零窗口，累计四步后提供读数。全局 RMS 对通道能量求和，不平均或 K 加权。静音 RMS/LUFS 及未填满的 M/S 窗口返回负无穷。LRA、峰值、计数和时长初始为零，LRA 上下界初始为 -100 LUFS，再应用 Mono 标定。前缀计数保留 Float32 兼容读数，精确累计值应通过 `audio.decodeMeter` 读取。
 
 True Peak 使用 Cockos 32 抽头窗函数 sinc 插值，低于 96 kHz 使用三个分数相位，其他采样率使用一个相位，滤波延迟为 16 个样本。True Peak 计数对延迟样本和插值相位取最大值，每个输入样本最多计一次。Sample Clip 与 True Peak Clip 独立统计。Sample Peak 及其每通道历史复用 libebur128，两个全局峰值最大值均由通道历史取最大值得到。
 
-LUFS-M/S/I 共用 Cockos K 加权，400 ms/3 s 窗口每 100 ms 更新。LUFS-I 在 0.1 LU 分桶中保留实际能量总和，执行官方绝对及相对门限。LRA 在 3 s 窗口填满后每 100 ms 采集一次 LUFS-S，使用官方绝对门限和 -20 LU 相对门限。门限后至少有 20 个统计值时更新上下界，第 10/95 百分位选择及分桶边界取值均与官方一致。
+LUFS-M/S/I 共用 Cockos K 加权。LUFS-I 每 100 ms 采集一个 400 ms 窗口，在 0.1 LU 分桶中保留实际能量总和，执行官方绝对及相对门限。LRA 在 3 s 窗口填满后每 100 ms 采集一次 LUFS-S，使用官方绝对门限和 -20 LU 相对门限。门限后至少有 20 个统计值时更新上下界，第 10/95 百分位选择及分桶边界取值均与官方一致。
 
 响度通道按 REAPER 的 L/R/C/LFE/环绕顺序解释。少于六通道时权重均为 1，从六通道开始排除 LFE，所有 LUFS 指标统一使用 sqrt(2) 环绕幅度权重。`forceMono` 将全局 RMS/LUFS、其最大值和 LRA 上下界减去 3 dB，不混合 PCM。
 

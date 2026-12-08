@@ -6,6 +6,11 @@
 <label>Source<select id="source"><option value="master">Master hardware output</option><option value="input">Hardware input</option><option value="selected-track">Selected track · pre-FX</option><option value="post-fx">Selected track · post-FX / pre-fader</option><option value="post-fader">Selected track · post-fader</option><option value="aggregate-track">Selected track · aggregate pre-FX sources</option></select></label>
 <label>MIDI input<select id="midi"><option value="-1">All inputs</option></select></label>
 <label>Stream name<input id="name" value="reagba.video"></label><label>Meter mono analysis<input id="mono" type="checkbox"></label><label>Meter history<select id="integrated"><option value="playback-only">During playback</option><option value="continuous">Continuous PCM</option></select></label><button id="open" disabled>Open</button><button id="close" disabled>Detach</button><button id="reset" disabled>Reset meter</button></div>
-<canvas id="view" width="900" height="320"></canvas><output id="status">Connecting…</output><pre id="info"></pre>
+<canvas id="view" width="900" height="320"></canvas><output id="status">Connecting…</output>
+<figure id="meter-history" hidden>
+  <figcaption><span class="rms">RMS-M · dBFS</span><span class="lufs">LUFS-M · LUFS</span></figcaption>
+  <canvas id="meter-plot" width="900" height="192" aria-label="Instantaneous RMS and loudness over the last five seconds of analyzed audio"></canvas>
+</figure>
+<pre id="info"></pre>
 <div class="controls"><button id="devices">Devices and displays</button><button id="watch">Watch folder</button><button id="unwatch" disabled>Stop watching</button></div><pre id="events"></pre>
 </main><script src="app.js"></script></html>
