@@ -1,10 +1,10 @@
 """Opt-in final-frame resolution and high-resolution transport acceptance."""
 import struct
 import sys
-import shutil
 from pathlib import Path
 import zlib
 import video_reaper as harness
+from video_preview_fixture import stage_video_preview_renderers
 
 SIZES = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160),
          (4096, 2160), (720, 1280), (800, 600), (2560, 1080), (997, 563)]
@@ -15,8 +15,7 @@ def fixtures(path, rgb):
     original_png(path, rgb)
     if path.name != 'red.png':
         return
-    shutil.copy2(Path(__file__).resolve().parents[1] / 'examples/integrations/video-preview/frame-renderer.js', path.parent / 'app/frame-renderer.js')
-    shutil.copy2(Path(__file__).resolve().parents[1] / 'examples/integrations/video-preview/canvas-renderer.js', path.parent / 'app/canvas-renderer.js')
+    stage_video_preview_renderers(path.parent / 'app')
     for width, height in SIZES:
         def chunk(kind, data):
             return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -33,8 +32,7 @@ def fixtures(path, rgb):
 harness.png = fixtures
 harness.PAGE = r'''<!doctype html><meta charset="utf-8"><title>Resolution acceptance</title>
 <canvas></canvas><script type="module">
-import { createFrameRenderer } from "./frame-renderer.js";
-import { createCanvasRenderer } from "./canvas-renderer.js";
+import { createFrameRenderer, createCanvasRenderer } from "./video-preview.js";
 (async()=>{
  const result={checks:[],outputs:[]};let stream,second,raf=0,pending,renderer,painter;
  const sleep=ms=>new Promise(r=>setTimeout(r,ms));

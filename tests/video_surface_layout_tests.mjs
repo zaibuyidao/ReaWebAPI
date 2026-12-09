@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-const source = await readFile(new URL('../examples/integrations/video-preview/native-surface.js', import.meta.url), 'utf8');
-const { surfaceLayout, createSurfaceLayout, nativePresentationRate } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+import { appSource as app, videoPreview } from './video_preview_module.mjs';
+const { surfaceLayout, createSurfaceLayout, nativePresentationRate } = videoPreview;
 
 test('Native presentation metrics preserve unavailable counters without inventing a draw rate', async () => {
   const unavailable = { presentationCounter: 'dxgi-observed', presentationAvailable: false, presentedFrames: null, presentationFPS: null };
@@ -13,7 +12,6 @@ test('Native presentation metrics preserve unavailable counters without inventin
   assert.equal(nativePresentationRate({ presentedFrames: 120 }, null, 1), null);
   assert.equal(nativePresentationRate({ presentedFrames: 120 }, 60, 1), 60);
   assert.equal(nativePresentationRate({ presentationCounter: 'dxgi-observed', presentationAvailable: true, presentationFPS: 59.94 }, null, 1), 59.94);
-  const app = await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8');
   const metrics = [];
   const context = vm.createContext({ metricData: { targetUpdateRate: 60, actualFPS: 60, width: 3840, height: 2160 },
     canvas: { getBoundingClientRect: () => ({ width: 1280, height: 720 }) }, stream: { readablePixels: false },
@@ -69,7 +67,6 @@ test('Native layout coalesces resize and scroll while preserving the newest pend
 });
 
 test('Demo native initialization failures restore the requested canvas profile and menu controls', async () => {
-  const app = (await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8')).replace(/^import .*;\r?\n/gm, '');
   for (const platform of ['macos', 'windows']) for (const code of ['VIDEO_FORMAT_UNSUPPORTED', 'VIDEO_RENDERER_UNAVAILABLE']) for (const mode of ['fit', 'source', 'custom']) {
     const classes = () => { const values = new Set(); return { add: value => values.add(value), remove: value => values.delete(value), contains: value => values.has(value), toggle: (value, on) => on ? values.add(value) : values.delete(value) }; };
     const element = () => ({ value: '', checked: false, disabled: false, hidden: false, style: {}, classList: classes(),
@@ -123,7 +120,6 @@ test('Demo native initialization failures restore the requested canvas profile a
 });
 
 test('Native windows share one source profile while aspect and viewport changes remain display-only', async () => {
-  const app = await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8');
   const optionsAndMatch = app.slice(app.indexOf('function options()'), app.indexOf('async function detach('));
   const reconcile = app.slice(app.indexOf('async function reconcile()'), app.indexOf('function schedule()'));
   const sharedProfile = { source: 'project', resolution: 'source', preserveAspect: true, updateRate: 'auto', format: 'i420' };
@@ -158,7 +154,6 @@ test('Native windows share one source profile while aspect and viewport changes 
 });
 
 test('Demo falls back after asynchronous renderer failure but keeps native presentation after normal close', async () => {
-  const app = await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8');
   const functions = app.slice(app.indexOf('function options()'), app.indexOf('async function detach(')) +
     app.slice(app.indexOf('async function reconcile()'), app.indexOf('function schedule()'));
   for (const errorCode of ['VIDEO_RENDERER_UNAVAILABLE', 'VIDEO_PROJECT_CHANGED', null]) {
@@ -195,7 +190,6 @@ test('Demo falls back after asynchronous renderer failure but keeps native prese
 });
 
 test('Canvas fit reconnect keeps the displayed canvas until the replacement draws', async () => {
-  const app = await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8');
   const functions = app.slice(app.indexOf('function discardRetainedFrame()'), app.indexOf('function layout()')) +
     app.slice(app.indexOf('async function detach('), app.indexOf('async function reconcile()'));
   const ready = new Set(['ready']), classes = new Set();
@@ -223,7 +217,6 @@ test('Canvas fit reconnect keeps the displayed canvas until the replacement draw
 
 
 test('Demo retries unsupported native I420 as native RGBA before considering a web fallback', async () => {
-  const app = await readFile(new URL('../examples/integrations/video-preview/app.js', import.meta.url), 'utf8');
   const begin = app.indexOf('    const connect = async () => {');
   const end = app.indexOf('\n    let next;', begin);
   assert.ok(begin >= 0 && end > begin);

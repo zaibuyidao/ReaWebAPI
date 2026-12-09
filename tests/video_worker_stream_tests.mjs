@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-const source = await readFile(new URL('../examples/integrations/video-preview/worker-stream.js', import.meta.url), 'utf8');
-const { connectVideoStream } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+import { videoPreview } from './video_preview_module.mjs';
+const { connectVideoStream } = videoPreview;
 let socket;
 globalThis.WebSocket = class {
   static OPEN = 1;

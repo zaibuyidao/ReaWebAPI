@@ -55,7 +55,7 @@ def payload(root, version, revision, reference=None):
     paths['ReaWebAPI/SDK/native/stream_extension.cpp'] = root / 'tests/native_stream_extension.cpp'
     for name in ('native-streams.md', 'native-streams.zh-CN.md'):
         paths[f'ReaWebAPI/docs/{name}'] = root / 'docs' / name
-    for name in ('reawebapi-native-stream.lua', 'index.html', 'app.js', 'style.css', 'README.md', 'app.json'):
+    for name in ('reawebapi-native-stream.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/native-stream/{name}'] = root / 'examples/integrations/native-stream' / name
     paths['ReaWebAPI/SDK/native/test_extension.cpp'] = root / 'tests/native_service_extension.cpp'
     for name in ('external-clients.md', 'external-clients.zh-CN.md'):

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from video_preview_fixture import stage_video_preview_renderers
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZES = [(1280, 720), (1920, 1080), (3840, 2160), (720, 1280)]
@@ -16,8 +17,7 @@ MODES = ('native-source', 'native-i420', 'fit', 'web-source', 'worker-source', '
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>Dynamic video acceptance</title>
 <style>html,body{margin:0;background:transparent;color:white}#label{position:absolute;z-index:2;background:#222;padding:8px}canvas{display:block;width:640px;height:480px;object-fit:contain}</style>
 <div id="label">Preparing</div><div id="stage"></div><script type="module">
-import { createCanvasRenderer } from './canvas-renderer.js';
-import { createVideoRenderer } from './video-renderer.js';
+import { createCanvasRenderer, createVideoRenderer } from './video-preview.js';
 const modes=__MODES__,sizes=__SIZES__,order=__ORDER__,clipSeconds=__SECONDS__;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const check=(condition,message)=>{if(!condition)throw Error(message);};
@@ -234,10 +234,7 @@ def main():
                         '-g', '1' if args.intra_only else '250',
                         '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
                         '-movflags', '+faststart', str(root / 'media' / f'{index}.mp4')], check=True)
-    app_source = ROOT / 'examples/integrations/video-preview'
-    for name in ('canvas-renderer.js', 'frame-renderer.js', 'i420-renderer.js', 'video-renderer.js',
-                 'video-worker.js', 'worker-stream.js'):
-        shutil.copy2(app_source / name, root / 'app' / name)
+    stage_video_preview_renderers(root / 'app')
     (root / 'app/app.json').write_text(json.dumps({'id': 'video-dynamic-acceptance', 'entry': 'index.html',
                                                 'videoHighRefreshRate': True}), encoding='utf-8')
     page = PAGE.replace('__MODES__', json.dumps(args.modes)).replace('__SIZES__', json.dumps(SIZES))

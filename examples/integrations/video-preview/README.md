@@ -16,7 +16,7 @@ Use EN / CN to switch the interface language. The web rendering path on Windows 
 
 Unmodified Space outside editable fields controls REAPER playback through the existing DAW keyboard routing.
 
-The demo opts into `videoHighRefreshRate: true` in `app.json`. On macOS, this disables WebKit's preference for near-60-Hz page updates when the relevant system feature is available. Reopen the window after changing this setting. It does not change the source frame rate or guarantee presentation beyond the display's refresh rate.
+On macOS, set `"videoHighRefreshRate": true` in an `app.json` beside `index.html` to disable WebKit's preference for near-60-Hz page updates when the relevant system feature is available. Reopen the window after changing this setting. The source frame rate and the display's refresh rate continue to limit presentation.
 
 Native I420 surfaces accept even frame dimensions, including widths that are not multiples of 16. Source row padding is removed before GPU upload. CPU conversion and pixel-stream restrictions are unchanged. Windows native I420 presentation prefers D3D11 video-processor scaling with source-resolution NV12 textures and retains the shader fallback for unsupported devices or dimensions. Windows shader fallbacks use area-weighted downscaling bounded to 16 source pixels per axis and bilinear enlargement. Metal and macOS/Linux I420 WebGL retain bilinear scaling. The system video processor does not use this application-level filter limit. CPU RGBA fit/custom output integrates the full source footprint when shrinking. REAPER's selected native renderer and driver can still produce different display pixels.
 

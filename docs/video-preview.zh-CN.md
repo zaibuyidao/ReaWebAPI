@@ -120,7 +120,7 @@ Canvas 预览在适配显示区域时如因缩放重新连接，Demo 会保留�
 
 `openWorkerStream(worker, options?)` 将 WebView2 视频映射直接交给专用 `Worker`，在工作线程接收和上传像素，省去页面主线程的整帧复制。返回连接提供 `info`、`closed`、`error`、`on('data'|'error'|'close', callback)` 和 `close()`。数据事件仅含帧元数据，不提供 `bytes`、`data`、`latest()` 或 `read()`。原有 `openStream()` 仍返回独立持有、内容稳定的数据包，默认格式为 RGBA。
 
-工作线程协议参考示例中的 `video-worker.js` 和 `worker-stream.js`。SDK 发送 `{type:'reaweb-video', port, descriptor, buffer}`，独立 `MessagePort` 传递 `ready`、元数据 `frame`、`error`、`closed` 响应及 `close` 请求。共享槽位在同步 GPU 上传完成或丢弃后才 ACK。关闭时清理队列，通过 `closed` 归还映射后再解除订阅。没有原生映射时使用现有二进制视频通道，不按页面数量限制连接。
+工作线程协议参考 Video Preview 示例的 `index.html` 中的 `video-worker` 和 `worker-stream` 区块。SDK 发送 `{type:'reaweb-video', port, descriptor, buffer}`，独立 `MessagePort` 传递 `ready`、元数据 `frame`、`error`、`closed` 响应及 `close` 请求。共享槽位在同步 GPU 上传完成或丢弃后才 ACK。关闭时清理队列，通过 `closed` 归还映射后再解除订阅。没有原生映射时使用现有二进制视频通道，不按页面数量限制连接。
 
 终止或复用工作线程前应等待 `connection.close()`。工作线程失败或关闭超过一秒时，SDK 终止该专用线程并解除订阅。页面隐藏和文档清理也会关闭连接。该方法需要 WebView2，其他引擎返回 `UNSUPPORTED_FORMAT`。Demo 将其用于 Windows 网页绘制路径。Windows 与 macOS 在可用时优先使用原生呈现，Linux 保留网页绘制。
 

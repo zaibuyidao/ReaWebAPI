@@ -1,16 +1,604 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Native Streams</title><link rel="stylesheet" href="style.css">
-<main><h1>Native Streams</h1><p>Binary analysis and third-party producers</p>
-<div class="controls"><label>Kind<select id="kind"><option>spectrum</option><option>meter</option><option>waveform</option><option>audio</option><option>midi</option><option>named stream</option></select></label>
-<label>Source<select id="source"><option value="master">Master hardware output</option><option value="input">Hardware input</option><option value="selected-track">Selected track · pre-FX</option><option value="post-fx">Selected track · post-FX / pre-fader</option><option value="post-fader">Selected track · post-fader</option><option value="aggregate-track">Selected track · aggregate pre-FX sources</option></select></label>
-<label>MIDI input<select id="midi"><option value="-1">All inputs</option></select></label>
-<label>Stream name<input id="name" value="reagba.video"></label><label>Meter mono analysis<input id="mono" type="checkbox"></label><label>Meter history<select id="integrated"><option value="playback-only">During playback</option><option value="continuous">Continuous PCM</option></select></label><button id="open" disabled>Open</button><button id="close" disabled>Detach</button><button id="reset" disabled>Reset meter</button></div>
-<canvas id="view" width="900" height="320"></canvas><output id="status">Connecting…</output>
-<figure id="meter-history" hidden>
-  <figcaption><span class="rms">RMS-M · dBFS</span><span class="lufs">LUFS-M · LUFS</span></figcaption>
-  <canvas id="meter-plot" width="900" height="192" aria-label="Instantaneous RMS and loudness over the last five seconds of analyzed audio"></canvas>
-</figure>
-<pre id="info"></pre>
-<div class="controls"><button id="devices">Devices and displays</button><button id="watch">Watch folder</button><button id="unwatch" disabled>Stop watching</button></div><pre id="events"></pre>
-</main><script src="app.js"></script></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Native Streams</title>
+
+  <!-- CSS / 页面样式：主题、布局、控件与图表 -->
+  <style id="native-stream-css">
+    :root {
+      color-scheme: dark;
+      font: 14px/1.45 system-ui, sans-serif;
+      --background: #171a18;
+      --panel: #222723;
+      --surface: #151a16;
+      --text: #e3e8e2;
+      --muted: #a6b1a7;
+      --line: #374139;
+      --hover: #303b32;
+      --accent: #d4e8d3;
+      --focus: #9dc5a0;
+      --rms: #ffc38a;
+      --lufs: #9cdbb0;
+      background: var(--background);
+      color: var(--text);
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; }
+    main {
+      width: min(100%, 1260px);
+      margin-inline: auto;
+      padding: 24px clamp(12px, 3vw, 32px) 36px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .page-header { padding: 2px 2px 6px; }
+    .product {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 620;
+      letter-spacing: .09em;
+    }
+    h1, h2, h3 { margin: 0; }
+    h1 {
+      font-size: clamp(24px, 4vw, 32px);
+      font-weight: 630;
+      letter-spacing: -.045em;
+    }
+    h2 { font-size: 15px; font-weight: 650; }
+    h3 { font-size: 13px; font-weight: 620; }
+
+    .panel {
+      min-width: 0;
+      padding: clamp(12px, 2vw, 20px);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--panel);
+    }
+    .section-heading {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button, select, input { font: inherit; }
+    button, select, input:not([type=checkbox]) {
+      min-height: 36px;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+    }
+    button, select, .check-field { cursor: pointer; }
+    button { white-space: nowrap; }
+    button:not(:disabled):hover { background: var(--hover); }
+    button:disabled { opacity: .48; cursor: default; }
+    button.primary {
+      padding-inline: 16px;
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #192b1e;
+      font-weight: 650;
+    }
+    button.primary:not(:disabled):hover { background: #e7f4e6; }
+    :is(button, select, input, pre):focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .stream-fields, .meter-settings {
+      display: grid;
+      grid-template-columns: minmax(145px, 200px) minmax(0, 1fr);
+      align-items: end;
+      gap: 10px 14px;
+      margin-top: 12px;
+    }
+    .field {
+      display: grid;
+      gap: 5px;
+      min-width: 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .field :is(input, select) {
+      width: 100%;
+      min-width: 0;
+      font-size: 13px;
+    }
+    .meter-settings {
+      grid-column: 1 / -1;
+      align-items: center;
+      margin-top: 2px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .check-field {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 36px;
+      color: var(--text);
+      font-size: 13px;
+    }
+    input[type=checkbox] {
+      width: 15px;
+      height: 15px;
+      margin: 0;
+      accent-color: var(--accent);
+    }
+    .stream-setup:has(#kind :is([value="midi"], [value="named stream"]):checked) .source-field,
+    .stream-setup:has(#kind option:checked:not([value="midi"])) .midi-field,
+    .stream-setup:has(#kind option:checked:not([value="named stream"])) .name-field,
+    .stream-setup:has(#kind option:checked:not([value="meter"])) .meter-settings {
+      display: none;
+    }
+
+    #status {
+      color: var(--muted);
+      font: 12px/1.5 ui-monospace, Consolas, monospace;
+      overflow-wrap: anywhere;
+    }
+    #empty-preview {
+      margin: 12px 0 0;
+      padding: 30px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: var(--muted);
+      background: var(--surface);
+      text-align: center;
+    }
+    .monitor:has(#signal-preview:not([hidden]), #info:not(:empty)) #empty-preview {
+      display: none;
+    }
+    figure { margin: 0; }
+    #meter-history, #signal-preview, .packet-output { margin-top: 12px; }
+    .chart-heading {
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+    }
+    .chart-labels, .legend {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+    }
+    .chart-labels small, .legend { color: var(--muted); font-size: 12px; }
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .legend span::before {
+      content: "";
+      width: 18px;
+      border-top: 2px solid var(--rms);
+    }
+    .legend .lufs::before { border-top: 2px dashed var(--lufs); }
+    canvas {
+      display: block;
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    #meter-plot {
+      height: clamp(370px, 54vh, 540px);
+      margin-top: 10px;
+    }
+    #signal-preview figcaption { margin-bottom: 6px; }
+    #view { height: clamp(220px, 40vh, 360px); }
+    #meter-history:not([hidden]) + #signal-preview #view { height: 118px; }
+
+    pre {
+      max-height: 190px;
+      overflow: auto;
+      margin: 8px 0 0;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      font: 12px/1.6 ui-monospace, Consolas, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .packet-output:has(#info:empty), #events:empty { display: none; }
+
+    @media (min-width: 900px) {
+      .stream-setup:has(#kind option[value="meter"]:checked) .stream-fields {
+        grid-template-columns: minmax(130px, .8fr) minmax(245px, 1.9fr) minmax(145px, .9fr) auto;
+      }
+      .meter-settings { display: contents; }
+    }
+
+    @media (max-width: 520px) {
+      .stream-fields, .meter-settings { grid-template-columns: minmax(0, 1fr); }
+      .meter-settings { gap: 4px; }
+      .chart-heading .actions { margin-left: auto; }
+    }
+  </style>
+</head>
+<body>
+  <!-- HTML / 页面结构：连接设置、监看与设备工具 -->
+  <main>
+    <header class="page-header">
+      <span class="product">ReaWebAPI</span>
+      <h1>Native Streams</h1>
+    </header>
+
+    <section class="panel stream-setup" aria-labelledby="setup-title">
+      <header class="section-heading">
+        <h2 id="setup-title">Stream setup</h2>
+        <div class="actions">
+          <button id="open" class="primary" type="button" disabled>Open stream</button>
+          <button id="close" type="button" disabled>Detach</button>
+        </div>
+      </header>
+      <div class="stream-fields">
+        <label class="field">Kind
+          <select id="kind">
+            <option value="spectrum">Spectrum</option>
+            <option value="meter">Meter</option>
+            <option value="waveform">Waveform</option>
+            <option value="audio">Audio PCM</option>
+            <option value="midi">MIDI</option>
+            <option value="named stream">Named stream</option>
+          </select>
+        </label>
+        <label class="field source-field">Source
+          <select id="source">
+            <option value="master">Master hardware output</option>
+            <option value="input">Hardware input</option>
+            <option value="selected-track">Selected track · pre-FX</option>
+            <option value="post-fx">Selected track · post-FX / pre-fader</option>
+            <option value="post-fader">Selected track · post-fader</option>
+            <option value="aggregate-track">Selected track · aggregate pre-FX sources</option>
+          </select>
+        </label>
+        <label class="field midi-field">MIDI input
+          <select id="midi"><option value="-1">All inputs</option></select>
+        </label>
+        <label class="field name-field">Stream name
+          <input id="name" value="reagba.video">
+        </label>
+        <div class="meter-settings">
+          <label class="field">Meter history
+            <select id="integrated">
+              <option value="playback-only">During playback</option>
+              <option value="continuous">Continuous PCM</option>
+            </select>
+          </label>
+          <label class="check-field"><input id="mono" type="checkbox">Meter mono analysis</label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel monitor" aria-labelledby="monitor-title">
+      <header class="section-heading">
+        <h2 id="monitor-title">Live monitor</h2>
+        <output id="status" aria-live="off">Connecting…</output>
+      </header>
+      <p id="empty-preview">Choose a kind and open a stream to see its output.</p>
+      <figure id="meter-history" hidden>
+        <figcaption class="section-heading chart-heading">
+          <div class="chart-labels">
+            <h3>Loudness history</h3>
+            <small>5-second window</small>
+          </div>
+          <div class="actions">
+            <div class="legend">
+              <span class="rms">RMS-M · dBFS</span>
+              <span class="lufs">LUFS-M · LUFS</span>
+            </div>
+            <button id="reset" type="button" disabled>Reset meter</button>
+          </div>
+        </figcaption>
+        <canvas id="meter-plot" width="900" height="400" aria-label="Momentary RMS and loudness over the last five seconds of analyzed audio"></canvas>
+      </figure>
+      <figure id="signal-preview" hidden>
+        <figcaption><h3>Signal preview</h3></figcaption>
+        <canvas id="view" width="900" height="320" aria-label="Live signal preview"></canvas>
+      </figure>
+      <section class="packet-output" aria-labelledby="packet-title">
+        <h3 id="packet-title">Stream data</h3>
+        <pre id="info" tabindex="0"></pre>
+      </section>
+    </section>
+
+    <section class="panel" aria-labelledby="tools-title">
+      <header class="section-heading">
+        <h2 id="tools-title">Device and folder tools</h2>
+        <div class="actions">
+          <button id="devices" type="button">Devices and displays</button>
+          <button id="watch" type="button">Watch folder</button>
+          <button id="unwatch" type="button" disabled>Stop watching</button>
+        </div>
+      </header>
+      <pre id="events" tabindex="0"></pre>
+    </section>
+  </main>
+
+  <!-- JavaScript / 示例脚本：图表、流连接与设备工具 -->
+  <script id="native-stream-js">
+    'use strict';
+
+    const el = id => document.getElementById(id);
+    const canvas = el('view'), ctx = canvas.getContext('2d');
+    const frameCanvas = document.createElement('canvas');
+    let current = null, watching = null, queued = false, builtinMeter = false;
+
+    const show = value => JSON.stringify(value, (_, item) => typeof item === 'bigint' ? String(item) : item, 2);
+    const report = error => { el('status').textContent = `${error.code || 'ERROR'}: ${error.message}`; };
+    const action = fn => async () => {
+      try {
+        await fn();
+      } catch (error) {
+        report(error);
+      }
+    };
+
+    // Meter history / 响度历史
+    const meterPlot = el('meter-plot'), plot = meterPlot.getContext('2d');
+    const meterHistory = [], historySeconds = 5;
+    const levelTicks = [0, -3, -6, -9, -18, -27, -36, -45, -54, -63];
+    const minLevel = -63, maxLevel = 6;
+    const chartStyle = getComputedStyle(meterPlot);
+    const series = [
+      ['rmsMomentary', chartStyle.getPropertyValue('--rms').trim(), []],
+      ['lufsMomentary', chartStyle.getPropertyValue('--lufs').trim(), [5, 4]],
+    ];
+    let meterValues = null;
+
+    function recordMeter({ data }, channels) {
+      meterValues = reaper.audio.decodeMeter(data, channels);
+      const { processedSeconds: time, rmsMomentary, lufsMomentary } = meterValues;
+      const last = meterHistory.at(-1);
+      if (last && time < last.time) meterHistory.length = 0;
+      if (time <= 0 || time === last?.time) return;
+      meterHistory.push({ time, rmsMomentary, lufsMomentary });
+      while (meterHistory.length > 1 && meterHistory[1].time < time - historySeconds) meterHistory.shift();
+    }
+
+    function drawMeterHistory() {
+      const width = meterPlot.clientWidth, height = meterPlot.clientHeight;
+      if (!width || !height) return;
+
+      const pixelRatio = window.devicePixelRatio || 1;
+      const pixelWidth = Math.round(width * pixelRatio);
+      const pixelHeight = Math.round(height * pixelRatio);
+      if (meterPlot.width !== pixelWidth) meterPlot.width = pixelWidth;
+      if (meterPlot.height !== pixelHeight) meterPlot.height = pixelHeight;
+      plot.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+      plot.clearRect(0, 0, width, height);
+
+      const left = 39, right = width - 13, top = 13, bottom = height - 28;
+      const latest = meterHistory.at(-1)?.time ?? 0;
+      const x = time => right - (latest - time) * (right - left) / historySeconds;
+      const y = value => bottom - (value - minLevel) * (bottom - top) / (maxLevel - minLevel);
+      plot.font = '12px ui-monospace, Consolas, monospace';
+      plot.textBaseline = 'middle';
+      plot.textAlign = 'right';
+      plot.fillStyle = '#a6b1a7';
+      for (const level of levelTicks) {
+        const row = y(level);
+        plot.strokeStyle = level === 0 ? '#536458' : '#303a32';
+        plot.beginPath();
+        plot.moveTo(left, row);
+        plot.lineTo(right, row);
+        plot.stroke();
+        plot.fillText(level ? `−${Math.abs(level)}` : '0', left - 7, row);
+      }
+      plot.strokeStyle = '#303a32';
+      for (let ago = historySeconds; ago >= 0; --ago) {
+        const column = x(latest - ago);
+        plot.beginPath();
+        plot.moveTo(column, top);
+        plot.lineTo(column, bottom);
+        plot.stroke();
+        plot.textAlign = ago === historySeconds ? 'left' : ago === 0 ? 'right' : 'center';
+        plot.fillText(ago ? `−${ago}s` : 'Now', column, bottom + 14);
+      }
+
+      plot.save();
+      plot.beginPath();
+      plot.rect(left, top, right - left, bottom - top);
+      plot.clip();
+      for (const [field, color, dash] of series) {
+        plot.strokeStyle = color;
+        plot.lineWidth = 2;
+        plot.lineJoin = 'round';
+        plot.setLineDash(dash);
+        plot.beginPath();
+        let connected = false;
+        for (const point of meterHistory) {
+          if (!Number.isFinite(point[field])) {
+            connected = false;
+            continue;
+          }
+          const column = x(point.time), row = y(point[field]);
+          if (connected) plot.lineTo(column, row);
+          else plot.moveTo(column, row);
+          connected = true;
+        }
+        plot.stroke();
+      }
+      plot.restore();
+    }
+
+    new ResizeObserver(drawMeterHistory).observe(meterPlot);
+
+    // Live preview / 实时预览
+    function draw() {
+      queued = false;
+      const packet = current?.latest();
+      if (!packet) return;
+      const info = current.info, data = packet.data;
+      el('status').textContent = `${info.kind} · sequence ${packet.sequence} · producer drops ${packet.producerDropped} · consumer drops ${current.dropped}`;
+      ctx.fillStyle = '#151a16';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (info.kind === 'frame') {
+        const pixels = new Uint8ClampedArray(info.width * info.height * 4);
+        for (let y = 0; y < info.height; ++y) {
+          pixels.set(packet.bytes.subarray(y * info.stride, y * info.stride + info.width * 4), y * info.width * 4);
+        }
+        if (info.format === 'bgra8') {
+          for (let i = 0; i < pixels.length; i += 4) [pixels[i], pixels[i + 2]] = [pixels[i + 2], pixels[i]];
+        }
+        if (frameCanvas.width !== info.width || frameCanvas.height !== info.height) {
+          frameCanvas.width = info.width;
+          frameCanvas.height = info.height;
+        }
+        frameCanvas.getContext('2d').putImageData(new ImageData(pixels, info.width, info.height), 0, 0);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(frameCanvas, 0, 0, canvas.width, canvas.height);
+      } else if (info.kind === 'midi') {
+        const view = new DataView(packet.bytes.buffer, packet.bytes.byteOffset, packet.bytes.byteLength);
+        el('info').textContent = `Device ${view.getUint32(0, true) & 65535}: ` +
+          Array.from(packet.bytes.subarray(16), byte => byte.toString(16).padStart(2, '0')).join(' ');
+        while (current.read()) {}
+      } else if (info.kind === 'meter') {
+        if (!builtinMeter) {
+          el('info').textContent = show({ source: info.source, values: Array.from(data) });
+          return;
+        }
+        ctx.fillStyle = '#9cdbb0';
+        for (let channel = 0; channel < info.channels; ++channel) {
+          ctx.fillRect(20, 20 + channel * (280 / info.channels), Math.min(1, data[channel]) * 820, Math.min(32, 240 / info.channels));
+        }
+        const values = { ...meterValues };
+        for (const [key, value] of Object.entries(values)) {
+          if (value instanceof Float32Array) values[key] = Array.from(value);
+          else if (typeof value === 'number') values[key] = Number.isFinite(value) ? Number(value.toFixed(3)) : '−∞';
+        }
+        el('info').textContent = show(values);
+        drawMeterHistory();
+      } else if (data instanceof Float32Array) {
+        const stride = info.kind === 'waveform' ? info.channels * 2 : info.channels || 1;
+        ctx.strokeStyle = '#9cdbb0';
+        ctx.beginPath();
+        for (let i = 0, count = Math.floor(data.length / stride); i < count; ++i) {
+          const x = i * canvas.width / Math.max(1, count - 1);
+          const value = info.kind === 'spectrum'
+            ? Math.max(-90, 20 * Math.log10(Math.max(1e-8, data[i * stride]))) / 90 + 1
+            : (data[i * stride] + 1) / 2;
+          const y = canvas.height * (1 - value);
+          if (i) ctx.lineTo(x, y);
+          else ctx.moveTo(x, y);
+        }
+        ctx.stroke();
+        if (info.kind === 'audio') while (current.read()) {}
+      } else {
+        el('info').textContent = `${packet.bytes.length} bytes`;
+      }
+    }
+
+    // Stream controls / 流连接与仪表控制
+    async function detach() {
+      if (current) await current.close();
+      current = null;
+      meterValues = null;
+      meterHistory.length = 0;
+      el('meter-history').hidden = true;
+      el('close').disabled = el('reset').disabled = true;
+    }
+
+    el('open').onclick = action(async () => {
+      await detach();
+      const kind = el('kind').value;
+      builtinMeter = kind === 'meter';
+      const selection = el('source').value;
+      const aggregate = selection === 'aggregate-track';
+      const tap = ['post-fx', 'post-fader'].includes(selection) ? selection : undefined;
+      current = kind === 'named stream' ? await reaper.stream.open(el('name').value)
+        : kind === 'midi' ? await reaper.system.openMIDIInput(Number(el('midi').value))
+        : await reaper.audio.openStream(kind, {
+          source: aggregate || tap ? 'selected-track' : selection,
+          ...(tap ? {tap} : {}),
+          aggregate,
+          fftSize: 2048,
+          updateRate: 30,
+          ...(kind === 'meter' ? { forceMono: el('mono').checked, integratedMode: el('integrated').value } : {}),
+        });
+      el('info').textContent = show(current.info);
+      el('close').disabled = false;
+      el('reset').disabled = kind !== 'meter';
+      const stream = current;
+      el('signal-preview').hidden = stream.info.kind === 'midi' || (stream.info.kind === 'meter' && !builtinMeter);
+      if (builtinMeter) {
+        el('meter-history').hidden = false;
+        drawMeterHistory();
+      }
+      const receive = packet => {
+        if (stream !== current) return;
+        if (builtinMeter) recordMeter(packet, stream.info.channels);
+        if (!queued) {
+          queued = true;
+          requestAnimationFrame(draw);
+        }
+      };
+      stream.on('data', receive);
+      const initial = stream.latest();
+      if (initial) receive(initial);
+      current.on('error', report);
+      current.on('close', error => {
+        el('status').textContent = error.code;
+        el('close').disabled = el('reset').disabled = true;
+      });
+    });
+    el('close').onclick = action(detach);
+    el('reset').onclick = action(async () => {
+      if (!current) return;
+      const stream = current;
+      await reaper.audio.resetMeter(stream.info.name);
+      if (stream === current) {
+        meterHistory.length = 0;
+        drawMeterHistory();
+      }
+    });
+
+    // Device queries and folder watch / 设备查询与文件夹监听
+    el('devices').onclick = action(async () => {
+      el('events').textContent = show({ devices: await reaper.system.getDevices(), displays: await reaper.system.getDisplays() });
+    });
+    el('watch').onclick = action(async () => {
+      const path = await reaper.dialog.selectFolder({ title: 'Watch folder' });
+      if (!path) return;
+      if (watching) await watching();
+      watching = await reaper.fs.watch(path, event => { el('events').textContent = show(event); });
+      el('unwatch').disabled = false;
+      el('events').textContent = `Watching ${path}`;
+    });
+    el('unwatch').onclick = action(async () => {
+      if (watching) await watching();
+      watching = null;
+      el('unwatch').disabled = true;
+    });
+
+    // ReaWebAPI initialization / 初始化
+    (async () => {
+      await reaper.lifecycle.ready;
+      for (const device of (await reaper.system.getDevices()).midiInputs) {
+        const option = document.createElement('option');
+        option.value = device.id;
+        option.textContent = `${device.name}${device.present ? '' : ' (offline)'}`;
+        el('midi').append(option);
+      }
+      el('open').disabled = false;
+      el('status').textContent = 'Ready';
+    })().catch(report);
+  </script>
+</body>
+</html>

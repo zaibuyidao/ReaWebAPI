@@ -77,6 +77,7 @@ Thumbs.db
 !/tests/*.cjs
 !/tests/video_renderer_tests.mjs
 !/tests/video_presenter_tests.mjs
+!/tests/video_preview_module.mjs
 !/tests/video_surface_layout_tests.mjs
 !/tests/video_worker_stream_tests.mjs
 !/tests/*.ts

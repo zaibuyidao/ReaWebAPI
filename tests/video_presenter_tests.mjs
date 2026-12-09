@@ -1,11 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-const root = new URL('../examples/integrations/video-preview/', import.meta.url);
-const moduleURL = text => `data:text/javascript;base64,${Buffer.from(text).toString('base64')}`;
-let source = await readFile(new URL('video-renderer.js', root), 'utf8');
-for (const file of ['frame-renderer.js', 'canvas-renderer.js', 'i420-renderer.js']) source = source.replace(`'./${file}'`, JSON.stringify(moduleURL(await readFile(new URL(file, root), 'utf8'))));
-source = source.replace("new URL('./video-worker.js', import.meta.url)", "'worker.js'");
-const { createVideoRenderer } = await import(moduleURL(source));
+import { videoPreview } from './video_preview_module.mjs';
+const { createCanvasRenderer, createVideoRenderer } = videoPreview;
 let now=0,next=0;const callbacks=new Map();
 globalThis.performance={now:()=>now};globalThis.requestAnimationFrame=fn=>{callbacks.set(++next,fn);return next};globalThis.cancelAnimationFrame=id=>callbacks.delete(id);
 const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve()};
@@ -92,7 +87,6 @@ console.log('Video worker ownership, backpressure, stale completion and bitmap o
 console.log('I420 single-upload layout, color validation, context recovery and texture limits passed');
 
 {
- const {createCanvasRenderer} = await import(moduleURL(await readFile(new URL('canvas-renderer.js', root), 'utf8')));
  const calls = [], events = {};
  const gl = new Proxy({getParameter: () => 64, getShaderParameter: () => true, getProgramParameter: () => true,
    getError: () => 0, NO_ERROR: 0, getAttribLocation: () => 0, getUniformLocation: (_, name) => name,

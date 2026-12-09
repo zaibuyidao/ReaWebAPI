@@ -9,12 +9,10 @@ import shutil
 import subprocess
 import sys
 import time
+from video_preview_fixture import stage_video_preview_renderers
 
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video cadence</title><canvas width="1280" height="720" style="width:1280px;height:720px"></canvas><script type="module">
-import { createFrameRenderer } from './frame-renderer.js';
-import { createCanvasRenderer } from './canvas-renderer.js';
-import { createI420Renderer } from './i420-renderer.js';
-import { createVideoRenderer } from './video-renderer.js';
+import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVideoRenderer } from './video-preview.js';
 (async()=>{
  const minimum=__MINIMUM__,maxSkipped=__MAX_SKIPPED__,modes=__PHASES__;
  const rendererMode=__RENDERER__,continuous=rendererMode==='continuous',barcode=__BARCODE__,pixelFormat=__FORMAT__;
@@ -225,9 +223,7 @@ def main():
  shutil.copy2(args.media,root/'motion.mp4')
  (root/'reaper.ini').write_text(config+'[reaper_video]\nvisible=0\nleft=1450\ntop=100\nright=1840\nbottom=432\nresize_vidwin=0\n')
  (root/'app/app.json').write_text('{"id":"video-cadence","entry":"index.html"}')
- shutil.copy2(Path(__file__).resolve().parents[1]/'examples/integrations/video-preview/frame-renderer.js',root/'app/frame-renderer.js')
- shutil.copy2(Path(__file__).resolve().parents[1]/'examples/integrations/video-preview/canvas-renderer.js',root/'app/canvas-renderer.js')
- for name in ('video-renderer.js','video-worker.js','worker-stream.js','i420-renderer.js'):shutil.copy2(Path(__file__).resolve().parents[1]/'examples/integrations/video-preview'/name,root/'app'/name)
+ stage_video_preview_renderers(root/'app')
  options={'resolution':'source','updateRate':'auto'} if args.source_resolution else {'width':1280,'height':720,'updateRate':'auto'}
  if args.video_format!='rgba8':options['format']=args.video_format
  page=PAGE.replace('__GPU__',str(args.gpu).lower()).replace('__FORMAT__',json.dumps(args.video_format)).replace('__VERIFY_PIXELS__',str(args.verify_pixels).lower()).replace('__OPTIONS__',json.dumps(options))

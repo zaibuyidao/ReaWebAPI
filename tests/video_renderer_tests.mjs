@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { videoPreview } from './video_preview_module.mjs';
 
-const source = await readFile(new URL('../examples/integrations/video-preview/frame-renderer.js', import.meta.url), 'utf8');
-const { createFrameRenderer } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const { createFrameRenderer } = videoPreview;
 let now = 0, next = 1;
 const callbacks = new Map();
 globalThis.performance = { now: () => now };

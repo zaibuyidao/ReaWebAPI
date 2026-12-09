@@ -96,6 +96,8 @@ class SdkTests(unittest.TestCase):
                 self.assertIn('ReaWebAPI/SDK/runtime-api.d.ts', files)
                 self.assertIn('ReaWebAPI/docs/runtime-api-inventory.md', files)
                 self.assertIn('ReaWebAPI/SDK/runtime-demo/app.js', files)
+                self.assertEqual({Path(name).name for name in files if name.startswith('ReaWebAPI/SDK/native-stream/')},
+                                 {'index.html', 'reawebapi-native-stream.lua', 'README.md'})
                 self.assertEqual({Path(name).name for name in files if name.startswith('ReaWebAPI/SDK/native-transport/')},
                                  {'index.html', 'reawebapi-native-transport.lua', 'README.md'})
                 self.assertIn('ReaWebAPI/SDK/lua-backend/reawebapi-lua-backend.lua', files)
@@ -106,7 +108,7 @@ class SdkTests(unittest.TestCase):
                             content = content.replace(b'../../../docs/', b'../../docs/')
                         self.assertEqual(files[f'ReaWebAPI/SDK/{demo}/{name}'], content)
                 self.assertIn('ReaWebAPI/SDK/tools/validate_app.py', files)
-                for app in ('starter', 'runtime-demo', 'web-runtime', 'modern/public', 'lua-backend', 'eel-backend', 'eel-mixer', 'native-service', 'native-stream'):
+                for app in ('starter', 'runtime-demo', 'web-runtime', 'modern/public', 'lua-backend', 'eel-backend', 'eel-mixer', 'native-service'):
                     manifest = json.loads(files[f'ReaWebAPI/SDK/{app}/app.json'])
                     self.assertRegex(manifest['id'], r'^[a-z0-9-]+$')
                 for name in ('LICENSE.md', 'COPYING', 'COPYING.LESSER', 'THIRD_PARTY.md'):
