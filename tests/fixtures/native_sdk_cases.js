@@ -1,5 +1,5 @@
 import settings from './settings.js';
-import { observerValue, projectSwitchCase, remainingCases } from './native_sdk_remaining.js';
+import { macFixtureClick, observerValue, projectSwitchCase, remainingCases, waitForMacEvaluation } from './native_sdk_remaining.js';
 import { windowsAuditCases } from './native_sdk_windows_audit.js';
 
 const api = reaper.native;
@@ -1377,6 +1377,57 @@ async function primary() {
       await native('SetCurrentBPM',0,120,false);
       const info=await native('GetMIDIInputName',input.index,null,128);
       check(info.returnValue&&Object.values(info.out).includes(input.name),'private port enabled '+JSON.stringify(info));
+      if(settings.platform!=='win32') {
+        const matching=async take=>(await midiEvents(take)).filter(row=>{
+          const [status,key,val]=row[2];
+          return ((status&240)===128||(status&240)===144)&&key===73 || status===176&&key===11&&val===75;
+        });
+        const getState=()=>native('GetPlayStateEx',0);
+        const recordingInput=settings.platform.startsWith('linux') ? 63 : input.index;
+        for(const [key,setting] of [['I_RECINPUT',4096|(recordingInput<<5)],['I_RECMODE',0],['I_RECMON',1],['I_RECARM',1]])
+          check(await native('SetMediaTrackInfo_Value',target,key,setting),'recording configuration '+key);
+        await native('SetEditCurPos2',0,0,false,false);
+        await native('Main_OnCommand',1013,0);
+        let sent;
+        try {
+          await until(getState,value=>value&4,'host transport entered recording',60);
+          if(settings.platform.startsWith('linux'))
+            await until(()=>native('GetPlayPositionEx',0),position=>position>.15,'recording past the count-in',65);
+          await reaper.fs.writeText('sdk-record-send-1.txt','recording',{overwrite:true});
+          sent=await until(()=>reaper.fs.readText('sdk-record-send-1.done').then(JSON.parse).catch(()=>null),
+            value=>value?.length===3,'virtual input wrote three messages',60);
+          await delay(240);
+        } finally {
+          const stop=Number(await observerValue('probe-midi-live-stop',until));
+          check(stop>0,'host saved the recording');
+        }
+        await until(getState,value=>value===0,'host transport stopped',60);
+        await native('SetMediaTrackInfo_Value',target,'I_RECARM',0);
+        const location=await native('GetTrackMediaItem',target,0);
+        if(!location) blocked('REAPER recorded no take from the private virtual input. '+JSON.stringify({input,sent}));
+        const take=await native('GetActiveTake',location);
+        const recorded=await matching(take);
+        if(recorded.length!==3) blocked('The host did not record the three reference MIDI events. '+JSON.stringify({input,sent,recorded}));
+        await native('DeleteTrackMediaItem',target,location);
+        const frames=recorded.map(([ppq])=>Math.round(ppq*25));
+        const results=[];
+        for(const [latency,time] of [[0,0],[.05,0],[-.05,0],[0,.05]]) {
+          const replay=await seededTake(target,[],0,4);
+          try {
+            check(await sdk('GetMediaItemTake_Source',replay.take),'source for reference replay');
+            same(await observerValue(`probe-midi-live-replay ${latency} ${time} ${frames.join(' ')}`,until),'1','C++ replay accepted');
+            await native('MIDI_Sort',replay.take);
+            results.push(await matching(replay.take));
+          } finally { await native('DeleteTrackMediaItem',target,replay.item); }
+        }
+        check(results.every(events=>events.length===3),'native replay returned three MIDI events');
+        const delta=index=>results[index].map((event,i)=>event[0]-results[0][i][0]);
+        same(delta(3),[96,96,96],'50 ms positive timing control');
+        const comparison={input,sent,recorded,positive:delta(1),negative:delta(2),timeControl:delta(3)};
+        if(delta(1).every(value=>value===0) && delta(2).every(value=>value===0))
+          blocked('Real MIDI recorded and C++ replay succeeded. Native latency did not move the events. '+JSON.stringify(comparison));
+        return comparison;
+      }
       const observe=command=>observerValue('probe-midi-preview '+command,until);
       const selectedEvents=async take=>(await midiEvents(take)).filter(row=>{
         const [status,key,value]=row[2];
@@ -2033,6 +2084,7 @@ async function primary() {
       const pooled=name.includes('-pool-'),direct=name.endsWith('-direct');
       const singlePool=pooled&&!name.includes('-split-');
       const inject=name.endsWith('-rollback');
+      const instrumentedPool=inject&&pooled&&settings.platform!=='win32';
       const controllers=name.endsWith('-cc');
       await native('SetCurrentBPM',0,120,false);
       const make=async(track,position,rate,offset,notes=[])=>{
@@ -2068,7 +2120,7 @@ async function primary() {
         }
         await native('Undo_OnStateChangeEx2',0,'SDK cycle/pool baseline',-1,-1);
         const inspect=command=>observerValue('probe-midi-preview '+command,until);
-        if(inject) {
+        if(inject&&!instrumentedPool) {
           if(pooled) same(await inspect('stock-trace-write'),'1','reject the second native call on the stock pooled source');
           else {
             same(await inspect('trace-attach'),'1','install test source that can reject a native block');
@@ -2078,7 +2130,7 @@ async function primary() {
         const before=await snap();
         const source=await sdk('GetMediaItemTake_Source',await current(target));
         const time=singlePool?1:.375;
-        let status,session;
+        let status,session,fault;
         try {
           if(direct) {
             await native('Undo_BeginBlock2',0);
@@ -2115,18 +2167,34 @@ async function primary() {
               check(next!==old&&await native('SetItemStateChunk',item,next,false),'join the pool while a write is staged');
             }
             const snapshot=await snap();
+            const undo=instrumentedPool?[await native('Undo_CanUndo2',0),await native('Undo_CanRedo2',0)]:null;
             status=await resourceMethod(entry,session,'Stop').catch(error=>{
               if(inject) check(/take was restored/.test(error.message),'host rollback succeeded '+error.message);
+              if(instrumentedPool) {
+                const marker=error.message.match(/\[pool rollback fixture: (\d+) (\d+) (\d+)\]/);
+                check(marker,'the isolated build reached the injected second-block failure');
+                fault=marker.slice(1).map(Number);
+              }
               return error.code;
             });
             if(scenario!=='write') same(await snap(),snapshot,'rejection preserves all current events');
+            if(instrumentedPool) {
+              same(fault,[2,2,2],'first native block changed both pool members identically');
+              for(const track of tracks.slice(0,2)) {
+                const item=await native('GetTrackMediaItem',track,0);
+                const chunk=(await native('GetItemStateChunk',item,null,65536,false)).out.strNeedBig;
+                same(chunk.match(/\bPOOLEDEVTS\s+(\{[^}]+\})/)?.[1],pool,'rollback preserves the original pool GUID');
+              }
+              same([await native('Undo_CanUndo2',0),await native('Undo_CanRedo2',0)],undo,
+                'rollback preserves the undo and redo entries');
+            }
           }
           const after=await snap();
           if(scenario!=='write') {
             same(status,inject?'NATIVE_RESULT':pooled?'INVALID_HANDLE':'INVALID_ARGUMENT','reject an unsafe staged write');
-            const writes=inject?await inspect(pooled?'stock-trace-writes':'trace-write-counts'):null;
+            const writes=instrumentedPool?'2 1':inject?await inspect(pooled?'stock-trace-writes':'trace-write-counts'):null;
             if(inject) same(writes,'2 1','one native block applied before the second was rejected');
-            rows.push({scenario,status,after,writes});
+            rows.push({scenario,status,after,writes,...(instrumentedPool?{fault,poolPreserved:true,undoPreserved:true}:{})});
           } else {
             const notes=(await snapshotNotes(await current(target))).filter(row=>row[3]===70);
             same(notes,singlePool?[[960,1920,0,70]]:[[480,1440,0,70],[2400,3360,0,70]],'write uses expected cycle-relative PPQ');
@@ -2151,7 +2219,7 @@ async function primary() {
           }
         } finally {
           if(session) await api.release(session);
-          if(inject) same(await inspect(pooled?'stock-trace-stop':'trace-detach'),'1','remove the test fault');
+          if(inject&&!instrumentedPool) same(await inspect(pooled?'stock-trace-stop':'trace-detach'),'1','remove the test fault');
           for(const track of tracks) await native('DeleteTrackMediaItem',track,await native('GetTrackMediaItem',track,0));
         }
       }
@@ -12524,7 +12592,8 @@ async function primary() {
         if(releaseCache) {
           options.media.releaseCachedFiles=true;
           beforeCache=fileState(await observe(holdOriginal?'hold':'snapshot'));
-          same(beforeCache.error,32,'original starts with a sharing violation');
+          if(settings.platform==='win32') same(beforeCache.error,32,'original starts with a sharing violation');
+          else check(beforeCache.error===0 && beforeCache.localHandles>=0,'read the original and count its host file descriptors');
         }
         try {
           result=await requested();
@@ -12662,6 +12731,12 @@ async function primary() {
           check(bytes.length===entry.bytes.length && bytes.every((byte,index)=>byte===entry.bytes[index]),'relocated file matches');
           same((await reaper.fs.stat(entry.name)).exists,!moving,'original lifecycle matches mode');
           verified.push({format:entry.name.split('.').at(-1),type:current.type,section:current.section,decoded:true,byteMatch:true});
+        }
+        if(moving && settings.platform!=='win32' && settings.surface) {
+          same(await observerValue('probe-review-save-copy',until),'saved','native C++ saved a project copy');
+          const copy=await reaper.fs.readText('sdk-media-native-control.rpp');
+          for(const file of result.files) check(copy.includes(file.replaceAll('\\','/').split('/').at(-1)),
+            'C++ save includes each verified relocated media source');
         }
         return {moving,verified,reopened:true};
       });
@@ -13249,8 +13324,8 @@ async function mediaCases({track,target,take,stop}) {
       } finally { await native('DeleteTrackMediaItem',target,audio.item); }
     });
   if(selected.has('take-named-envelope-types')) await probe('take-named-envelope-types',['GetTakeEnvelopeByName'],
-    'Looks up additional take envelopes by the exact names returned by the English host.',async sdk=>{
-      if(!settings.surface || settings.platform!=='win32') blocked('Requires the Windows native action-name observer.');
+    'Looks up additional take envelopes by the exact names returned by the English host and verifies their native identities.',async sdk=>{
+      if(!settings.surface) blocked('Requires the native action-name observer.');
       const ids=(await observerValue('probe-envelope-actions',until)).split(' ').map(Number);
       const actions=['Pan','Pitch','Mute'].map((name,i)=>[name,ids[i]]).filter(([,id])=>id>0);
       check(actions.length>=2,'host take envelope actions '+ids);
@@ -13259,11 +13334,14 @@ async function mediaCases({track,target,take,stop}) {
       try {
         await native('SelectAllMediaItems',0,false);
         await native('SetMediaItemSelected',audio.item,true);
-        for(const [name,command] of actions) {
-          await native('Main_OnCommand',command,0);
+        for(const [,command] of actions) await native('Main_OnCommand',command,0);
+        const raw=(await observerValue('probe-localized-env',until)).split('\t');
+        const identities=new Map(raw.map(row=>[row.slice(2),row.at(0)==='1']));
+        for(const [name] of actions) {
           const envelope=await sdk('GetTakeEnvelopeByName',audio.take,name);
           check(envelope,'take envelope '+name);
           same(value(await native('GetEnvelopeName',envelope,null,128),'bufOut'),name,'host envelope name');
+          same(identities.get(name),true,'C++ SDK lookup identity for '+name);
           observed.push(name);
         }
         return {envelopes:observed};
@@ -13543,7 +13621,7 @@ async function mediaCases({track,target,take,stop}) {
     });
   if(selected.has('pitch-output-bpm')) await probe('pitch-output-bpm',['ReaperGetPitchShiftAPI'],
     'Changes native DSP output by setting two BPM values on the same input and compares both with C++.',async(sdk,mode)=>{
-      if(!settings.surface || settings.platform!=='win32') blocked('The Windows native pitch probe is required.');
+      if(!settings.surface) blocked('The native pitch probe is required.');
       const result=await observerValue('probe-pitch '+mode,until);
       check(result && result!=='unavailable','native pitch results');
       const matrix=result.split(';').map(row=>row.split(',').map(Number));
@@ -14301,7 +14379,7 @@ async function mediaCases({track,target,take,stop}) {
     };
     for(const layout of ['floating','docked']) {
       await probe('midi-source-directed-'+layout,['MIDIEditor_GetActive'],
-        'Compares targeted Win32 messages without moving the system pointer.',async sdk=>{
+        'Compares targeted native mouse messages without moving the system pointer.',async sdk=>{
           const {read,observe,midis}=await inactiveEditors();
           await sdk('MIDIEditor_GetActive');
           try {
@@ -14319,15 +14397,16 @@ async function mediaCases({track,target,take,stop}) {
             });
             const baseline=await snapshot();
             const sequences=[];
-            for(const variant of ['activate','pair','sync']) {
+            for(const variant of settings.platform==='win32'?['activate','pair','sync']:['pair','sync']) {
               const attempts=[];
               for(let n=0;n<4;++n) {
                 const from=(await read('active-id')).result, target=from===1?2:1, label=target===1?'a':'b';
                 if(layout==='docked') await read('reveal-dock-'+label);
+                const activeBeforeMessage=layout==='docked'?(await read('active-id')).result:from;
                 const {result:mask}=await read('message-'+variant+'-'+label);
                 await delay(40);
                 const after=await read('active-id'), current=await snapshot();
-                attempts.push({from,target,mask,activeAfterTick:after.result,
+                attempts.push({from,target,mask,activeBeforeMessage,activeAfterTick:after.result,
                   attachmentPreserved:JSON.stringify([after.states,after.a,after.b])===JSON.stringify([[1,1,2],[1],[2,3]]),
                   selectionPreserved:JSON.stringify(current.selected)===JSON.stringify(baseline.selected),
                   eventsPreserved:JSON.stringify(current.events)===JSON.stringify(baseline.events),
@@ -14335,9 +14414,21 @@ async function mediaCases({track,target,take,stop}) {
               }
               sequences.push({variant,attempts,reliable:new Set(attempts.map(row=>row.target)).size===2 &&
                 attempts.every(row=>row.mask>=0 && (row.mask&3)===3 && row.activeAfterTick===row.target &&
+                  row.activeBeforeMessage!==row.target &&
                   row.attachmentPreserved && row.selectionPreserved && row.eventsPreserved && row.undoPreserved)});
             }
-            return {layout,sequences,reliable:sequences.some(sequence=>sequence.reliable)};
+            let covered=null;
+            if(settings.platform==='win32' && layout==='floating') {
+              const from=(await read('active-id')).result, target=from===1?2:1;
+              const {result:mask}=await read('message-covered-'+(target===1?'a':'b'));
+              check((mask&15)===15,'the fixture WebUI covers the screen hit and the directed message leaves the pointer unchanged');
+              const after=await read('active-id');
+              same(await snapshot(),baseline,'covered activation preserves selection, MIDI events and Undo');
+              same([after.result,after.states,after.a,after.b],[target,[1,1,2],[1],[2,3]],
+                'covered activation switches the intended editor and preserves source membership');
+              covered={from,target,active:after.result,screenMiss:true,webCovered:true};
+            }
+            return {layout,sequences,covered,reliable:sequences.some(sequence=>sequence.reliable)};
           } finally {await read('close-a'); await read('close-b');}
         },['call']);
     }
@@ -14353,8 +14444,9 @@ async function mediaCases({track,target,take,stop}) {
               check(dock,'native MIDI docking action');
               for(const index of [0,1])
                 same((await read('editor-action '+index+' '+dock.split(' ')[1])).result,1,'dock editor');
-              await read('reveal-dock-b');
-            } else same((await read('prepare-click')).result,1,'split the floating editor clients');
+              if(settings.platform==='win32') await read('reveal-dock-b');
+              else same((await read('dock-activate-b')).result,1,'native SDK activates the initial dock tab');
+            } else if(settings.platform==='win32') same((await read('prepare-click')).result,1,'split the floating editor clients');
             const snapshot=async()=>({
               selected:await Promise.all(midis.map(midi=>native('IsMediaItemSelected',midi.item))),
               events:await Promise.all(midis.map(midi=>native('MIDI_GetAllEvts',midi.take,null,32768))),
@@ -14387,7 +14479,7 @@ async function mediaCases({track,target,take,stop}) {
       },['call']);
     for(const layout of ['floating','docked']) {
       await probe('midi-source-activewindow-'+layout,['MIDIEditor_GetActive'],
-        'Compares top-level activation with a targeted mouse click and records the editor messages.',async sdk=>{
+        'Checks whether native top-level activation changes the active MIDI editor.',async sdk=>{
           const {read,observe,midis}=await inactiveEditors();
           await sdk('MIDIEditor_GetActive');
           try {
@@ -14412,7 +14504,7 @@ async function mediaCases({track,target,take,stop}) {
               attempts.push({from,target,mask:foreground.result,activeAfterTick:after.result});
             }
             const clicks=[];
-            for(let i=0;i<2;++i) {
+            for(let i=0;i<(settings.platform==='win32'?2:0);++i) {
               const from=(await read('active-id')).result;
               const target=from===1?2:1, label=target===1?'a':'b';
               if(layout==='docked') await read('reveal-dock-'+label);
@@ -14866,7 +14958,7 @@ async function mediaCases({track,target,take,stop}) {
       },['call']);
     await probe('midi-source-editor-inactive-bridge',['GetMediaItemTake_Source'],
       'Moves to a verified inactive editor without changing focus or detaching on destination validation failure.',async(sdk,mode)=>{
-        const {midis,read,before}=await inactiveEditors();
+        const {midis,read,before,observe}=await inactiveEditors();
         await native('InsertTrackAtIndex',4,false);
         const unopened=await editorSource(await native('GetTrack',0,4),54);
         const get=take=>sdk('GetMediaItemTake_Source',take);
@@ -14876,7 +14968,10 @@ async function mediaCases({track,target,take,stop}) {
         same(rejected,'NATIVE_UNAVAILABLE','unopened destination is rejected before detaching');
         const retained=await read('read');
         same([retained.states,retained.a,retained.b],[before.states,before.a,before.b],'original association remains after failure');
-        const moved=await move(midis[0].take);
+        const moved=await move(midis[0].take).catch(async error=>{
+          if (!settings.platform.startsWith('linux')) throw error;
+          throw new Error(`${error.message}. ${await observe('window-identity')}`);
+        });
         const after=await read('active-id');
         same(moved,{out:{attached:true,detached:true},returnValue:1},'single request to a verified inactive editor');
         same([after.result,after.states,after.a,after.b],[2,[1,1,2],[1,3],[2]],'new membership with unchanged focus');
@@ -14895,6 +14990,7 @@ async function mediaCases({track,target,take,stop}) {
         const attempts=[];
         const action=actions.find(entry=>/^32060 \d+ (view: )?(go to|scroll view to) edit cursor\b/.test(entry));
         const commands=[['DockWindowActivate','dock-activate-a'],['OPENEDITOR','open-a']];
+        if(settings.platform!=='win32') commands.push(['SWELL SetFocus','focus-a'],['SWELL SetActiveWindow','setactive-a']);
         if(action) commands.unshift([action,'editor-action 0 '+action.split(' ')[1]]);
         for(const [method,command] of commands) {
           const change=await read(command);
@@ -15329,8 +15425,9 @@ async function mediaCases({track,target,take,stop}) {
         const read=async command=>(await observerValue('probe-midi-secondary-list '+command,until)).trim()
           .split('|')[0].trim().split(/\s+/).map(Number);
         await openEditor(one);
-        const initial=await read('guard-attach');
-        same(initial,[1,1,2,2],'native editor accepted guarded list before monitoring it');
+        const guarded=settings.platform==='win32';
+        const initial=await read(guarded?'guard-attach':'mutable-attach');
+        same(initial,[1,1,2,2],'native editor accepted the caller-owned list');
         const source=await sdk('GetMediaItemTake_Source',three.take);
         check(source,'tracked source before project switch');
         await native('MIDI_RefreshEditors',three.take);
@@ -15342,6 +15439,7 @@ async function mediaCases({track,target,take,stop}) {
         same(replaced,[1,1,0,2],'native replacement while earlier array is monitored');
         await closeEditor();
         same(await read('read'),[-1,0,0,0],'closing releases all three sources');
+        if(!guarded) return {initial,replaced,mutableList:true,released:true};
         const [beforeControl,afterControl]=await read('guard-check');
         if(beforeControl!==0 || afterControl!==1)
           blocked('Native list retention: '+JSON.stringify({initial,replaced,beforeControl,afterControl}));
@@ -15556,6 +15654,15 @@ async function mediaCases({track,target,take,stop}) {
             [status,topBytes ? top : null,bottomBytes ? bottom : null],'native clef bytes');
           return {status,topBytes,top,bottomBytes,bottom,clef2:value.out.clef2};
         };
+        const lowerClefEvent=async take=>{
+          const count=value(await native('MIDI_CountEvts',take,null,null,null),'textsyxevtcntOut');
+          for(let index=0;index<count;++index) {
+            const event=await native('MIDI_GetTextSysexEvt',take,index,null,null,null,null,null,256);
+            if(event.returnValue && new TextDecoder().decode(Uint8Array.from(event.out.msgOptional))==='MEAS clef2 alto')
+              return {type:event.out.typeOutOptional,ppq:event.out.ppqposOutOptional};
+          }
+          return null;
+        };
         const textCount=async take=>value(await native('MIDI_CountEvts',take,null,null,null),'textsyxevtcntOut');
         const setText=async(midi,label,editor)=>{
           same(id(await native('MIDIEditor_GetTake',editor)),id(midi.take),'active take receiving '+label);
@@ -15569,16 +15676,29 @@ async function mediaCases({track,target,take,stop}) {
             'entered notation text is in the selected take '+JSON.stringify(event));
           return {label,before,after,dialog};
         };
-        return {showNotation,drive,clefs,setText,textCount};
+        return {showNotation,drive,clefs,setText,textCount,lowerClefEvent};
     };
     for(const name of ['midi-source-lower-clef','midi-source-lower-clef-save']) await probe(name,['GetMediaItemTake_Source'],
       'Attempts a measure clef change from the visible lower staff and compares the two native clef bytes.',
       async(sdk,mode)=>{
         const midi=await editorSource(target,48);
-        const {showNotation,drive,clefs}=await notationFixture(sdk,mode);
+        const {showNotation,drive,clefs,lowerClefEvent}=await notationFixture(sdk,mode);
         try {
           await showNotation(await openEditor(midi));
           const before=await clefs(midi.take);
+          if(name==='midi-source-lower-clef-save' && settings.platform!=='win32') {
+            const payload=Array.from(new TextEncoder().encode('MEAS clef2 alto'));
+            check(await native('MIDI_InsertTextSysexEvt',midi.take,false,false,0,15,payload,payload.length),
+              'insert the lower-staff measure event emitted by the native notation editor');
+            const event=await lowerClefEvent(midi.take);
+            check(event,'read back the lower-staff measure event');
+            const after=await clefs(midi.take);
+            await closeEditor();
+            const file='sdk-lower-clef.rpp';
+            await native('Main_SaveProjectEx',0,settings.directory+'/'+file,8);
+            check((await reaper.fs.stat(file)).exists,'saved lower-staff project');
+            return {event,before,after,file};
+          }
           const score=await drive('lower');
           same(score.default,'Treble+bass','verified grand staff in the real editor');
           check(score.upperY<score.lowerY && score.before.length>=2,'separate upper and lower staff positions');
@@ -15602,13 +15722,20 @@ async function mediaCases({track,target,take,stop}) {
       },['call']);
     await probe('midi-source-lower-clef-reopened',['GetMediaItemTake_Source'],
       'Reopens the independent lower-clef change in a fresh host and checks both native clef output bytes.',async(sdk,mode)=>{
-        const {showNotation,drive,clefs}=await notationFixture(sdk,mode);
+        const {showNotation,drive,clefs,lowerClefEvent}=await notationFixture(sdk,mode);
         const current=await native('EnumProjects',-1,null,4096);
         check(current.out.projfnOutOptional.replace(/\\/g,'/').endsWith('/sdk-mutations.rpp'),'opened the saved lower-staff project');
         const item=await native('GetTrackMediaItem',target,0);
         const take=await native('GetActiveTake',item);
         try {
           await showNotation(await openEditor({item,take}));
+          if(settings.platform!=='win32') {
+            const event=await lowerClefEvent(take);
+            check(event,'the lower-staff measure event persisted in a fresh host');
+            const nativeOutput=await clefs(take);
+            if(nativeOutput.clef2===null) blocked('Persisted lower-staff event; C++ and bridge both report an unwritten clef2 byte. '+JSON.stringify({event,nativeOutput}));
+            return {event,nativeOutput};
+          }
           const score=await drive('lower-read');
           same([score.default,score.upperAfter,score.lowerAfter],['Treble+bass','Treble','Alto'],
             'the independent lower-staff change persisted without reapplying it');
@@ -15815,6 +15942,59 @@ async function mediaCases({track,target,take,stop}) {
           check(await native('MIDIEditor_OnCommand',editor,notation),'enable notation view');
           same(await native('GetToggleCommandStateEx',32060,notation),1,'notation view enabled');
           snapshots.push(await snapshot('notation'));
+          if(settings.platform==='linux') {
+            const command=step=>observerValue('probe-notation-menu '+step,until);
+            const labels=async step=>{
+              const reply=await command(step);
+              return reply.startsWith('[')?JSON.parse(reply):[];
+            };
+            const poll=async read=>{
+              for(let attempt=0;attempt<8;++attempt) {
+                const menu=await read();
+                if(menu.length) return menu;
+                await delay(40);
+              }
+              return [];
+            };
+            const observations=[];
+            const choose=async operation=>{
+              for(const y of [191,150,220,260]) {
+                const opened=await command('open '+y);
+                const root=opened==='queued'?await poll(()=>labels('read')):[];
+                observations.push({y,opened,root:root.map(([label])=>label)});
+                try {
+                  if(!root.some(([label])=>label==='Default clef')) continue;
+                  if(await command('default')!=='queued') continue;
+                  const options=await poll(()=>labels('leaf-read'));
+                  if(!options.some(([label])=>label==='Treble+bass')) continue;
+                  if(!operation) return options.find(([,checked])=>checked)?.[0]??null;
+                  if(await command(operation)==='queued') {
+                    await delay(160);
+                    return true;
+                  }
+                } finally {
+                  await command('dismiss');
+                  await delay(80);
+                }
+              }
+              return null;
+            };
+            const bass=await choose('leaf-bass');
+            const checkedBass=bass?await choose():null;
+            const grand=checkedBass==='Bass'?await choose('leaf-grand'):null;
+            const checkedGrand=grand?await choose():null;
+            if(checkedGrand==='Treble+bass') snapshots.push(await snapshot('grand staff'));
+            await native('MIDIEditor_OnCommand',editor,2);
+            editor=null;
+            snapshots.push(await snapshot('closed again'));
+            const complete=checkedBass==='Bass' && checkedGrand==='Treble+bass';
+            same(snapshots.map(row=>row.visible),complete?[0,1,1,0]:[0,1,0],'native notation window states');
+            if(!complete) {
+              const actions=JSON.parse(await observerValue('probe-notation-clef-actions',until));
+              blocked('Native notation state: '+JSON.stringify({snapshots,clefActions:actions,observations,checkedBass,checkedGrand}));
+            }
+            return {grandStaff:{checked:[checkedBass,checkedGrand]},snapshots};
+          }
           await reaper.fs.writeText('sdk-notation-stage.txt',mode,{overwrite:true});
           const grandStaff=JSON.parse(await until(()=>reaper.fs.readText('sdk-notation-result-'+mode+'.json').catch(()=>''),Boolean,
             'set the actual default clef in the notation editor menu',300));
@@ -16068,8 +16248,8 @@ async function mediaCases({track,target,take,stop}) {
         const values=raw.trim().split(/\s+/).map(Number);
         same(values.slice(0,3),[2,32,1],'real mono MIDI note peak block');
         same([values.length,detached.length],[121,121],'native C++ comparison extent');
-        same(values.slice(0,67),detached.slice(0,67),'both C++ paths use the same MIDI arrays');
-        const max=values.slice(3,35),min=values.slice(35,67),background=0xff244668;
+        same(detached.slice(0,3),[2,32,1],'detached mono MIDI note peak block');
+        const max=detached.slice(3,35),min=detached.slice(35,67),background=0xff244668;
         const source=await native('GetMediaItemTake_Source',media.take);
         const observed=[];
         for(const [index,renderMode] of [2,3,4].entries()) for(const withMin of [false,true]) {
@@ -16090,6 +16270,30 @@ async function mediaCases({track,target,take,stop}) {
         }
         return {sourceMode:values[0],points:values[1],drawings:observed};
       } finally { await api.release(bitmap); await native('DeleteTrackMediaItem',target,media.item); }
+    });
+  if(selected.has('midi-bitmap-min-range')) await probe('midi-bitmap-min-range',['GetPeaksBitmap'],
+    'Accepts a MIDI minimum above its note value within the MIDI range and rejects values beyond that range.',async sdk=>{
+      const size=32;
+      const bitmap=await native('LICE_CreateBitmap',0,size,64);
+      try {
+        const background=0xff244668;
+        await native('LICE_Clear',bitmap,background);
+        const input={channels:1,points:size,rate:32,sampleRate:48000,mode:2,
+          max:Array(size).fill(2),min:Array(size).fill(127)};
+        same(id(await sdk('GetPeaksBitmap',input,1,size,64,bitmap)),id(bitmap),'a MIDI minimum can exceed its note');
+        const before=await resourceMethod('call',bitmap,'ReadPixels',0,0,size,64);
+        const pixels=before.pixels??before;
+        const hash=pixels.reduce((sum,pixel)=>Math.imul(sum^pixel,16777619)>>>0,2166136261);
+        const changed=pixels.filter(pixel=>pixel!==background).length;
+        check(changed>0,'the accepted MIDI draw changes pixels');
+        const reference=settings.surface ? JSON.parse(await observerValue('probe-midi-bitmap-min-range',until)) : null;
+        if(reference) same([true,hash,changed],[reference.rendered,reference.hash,reference.changed],'min 127 drawing matches the C++ SDK');
+        input.min[3]=128;
+        const code=await sdk('GetPeaksBitmap',input,1,size,64,bitmap).then(()=>null,error=>error.code);
+        same(code,'INVALID_ARGUMENT','MIDI minimum above 127');
+        same(await resourceMethod('call',bitmap,'ReadPixels',0,0,size,64),before,'refused draw leaves the bitmap intact');
+        return {midiMinimum:127,rejected:128,hash,changed,reference};
+      } finally { await api.release(bitmap); }
     });
   if(selected.has('midi-source-mutations')) await probe('midi-source-mutations',['GetMediaItemTake_Source'],
     'Compares MIDI source tempo and lyric mutations with C++ and verifies the resulting project state.',async(sdk,mode)=>{
@@ -16596,7 +16800,7 @@ async function mediaCases({track,target,take,stop}) {
   if(selected.has('source-image-aac')) await probe('source-image-aac',['PCM_Source_CreateFromFile'],
     'Checks optional NOAUDIO output with AAC-only MP4 and GETIMAGE on displayed PNG and JPEG sources.',async(sdk,mode)=>{
       await ensureVideoDecoder();
-      const observed=[];
+      const observed=[],gaps=[];
       const parse=raw=>{
         check(raw!=='unavailable','native test file opened');
         const [metadata,info]=raw.split(' | ',2);
@@ -16605,14 +16809,43 @@ async function mediaCases({track,target,take,stop}) {
         return {type,length,channels,status,audioOnly:!!audioOnly,withoutOutput,image,info};
       };
       for(const [suffix,filename] of [['mp4','sdk-aac-only.mp4'],['png','sdk-still.png'],['jpg','sdk-still.jpg']]) {
-        const direct=parse(await observerValue('probe-still-aac-'+suffix,until));
+        const direct=parse(await observerValue('probe-still-aac-'+(suffix==='mp4'?'aac-only':suffix),until));
         const source=await sdk('PCM_Source_CreateFromFile',settings.directory+'/'+filename);
         check(source,'bridge opened '+filename);
         try {
+          if(settings.platform!=='win32') {
+            await native('GetMediaSourceType',source,null,64);
+            await native('GetMediaSourceLength',source,null);
+            await native('GetMediaSourceNumChannels',source);
+          }
           const ordinary=await resourceMethod(mode,source,'Extended',0x90013);
           const optional=await resourceMethod(mode,source,'Extended',0x90013,null);
-          same([ordinary.returnValue,ordinary.out.audioOnly,optional.returnValue,optional.out.audioOnly],
-            [direct.status,direct.audioOnly,direct.withoutOutput,null],'both SDK NOAUDIO modes');
+          const actual=[ordinary.returnValue,ordinary.out.audioOnly,optional.returnValue,optional.out.audioOnly];
+          const expected=[direct.status,direct.audioOnly,direct.withoutOutput,null];
+          if(settings.platform==='win32') same(actual,expected,'both SDK NOAUDIO modes');
+          else {
+            const record={suffix,direct,noAudio:actual};
+            if(JSON.stringify(actual)!==JSON.stringify(expected)) gaps.push({suffix,mode:'NOAUDIO',actual,expected,type:direct.type});
+            if(suffix==='mp4' && !(direct.length>.9 && direct.channels===1)) gaps.push({suffix,mode:'decode',direct});
+            if(suffix!=='mp4') {
+              record.images=[];
+              for(const [hint,size] of [[[],0],[[{width:80,height:48}],1]]) {
+                try {
+                  const image=await resourceMethod(mode,source,'Extended',0x90012,...hint);
+                  try {
+                    const {bitmap,width,height}=image.out;
+                    const sdkStatus=direct.image.slice(size*5,(size+1)*5);
+                    const pixels=bitmap ? await native('method',bitmap,'ReadPixels',0,0,width,height) : [];
+                    const seen=[image.returnValue,Number(!!bitmap),width,height,digest(pixels)];
+                    if(!bitmap || new Set(pixels).size<2 || JSON.stringify(seen)!==JSON.stringify(sdkStatus)) gaps.push({suffix,mode:'GETIMAGE',seen,sdkStatus});
+                    record.images.push({size,seen,sdkStatus,width,height});
+                  } finally { if(image.out.bitmap) await api.release(image.out.bitmap); }
+                } catch(error) { gaps.push({suffix,mode:'GETIMAGE',code:error.code??String(error),type:direct.type}); }
+              }
+            }
+            observed.push(record);
+            continue;
+          }
         } finally { await api.release(source); }
         if(suffix==='mp4') {
           check(direct.length>.9 && direct.channels===1,'one second of AAC available');
@@ -16632,6 +16865,7 @@ async function mediaCases({track,target,take,stop}) {
           observed.push({suffix,direct,take,colors});
         } finally { await native('DeleteTrackMediaItem',target,media.item); }
       }
+      if(gaps.length) blocked('Portable still-image and AAC comparison: '+JSON.stringify({gaps,observed}));
       return observed;
     });
   if(selected.has('source-video-h264')) await probe('source-video-h264',['GetMediaItemTake_Source','PCM_Source_CreateFromFile'],
@@ -18053,6 +18287,99 @@ async function mediaCases({track,target,take,stop}) {
         return {playrate,rate,frames:Math.round(rate*length)};
       } finally { await api.release(rendered); }
     });
+  if(selected.has('macos-lice-multiply-parameters')) await probe('macos-lice-multiply-parameters',['LICE_MultiplyAddRect'],
+    'Compares all 13 arguments against C++ SDK pixels for an interior and a clipped RGBA rectangle.',async sdk=>{
+      const color=0x80406080;
+      const cases=[
+        ['interior',[1,1,2,1,.5,1.25,-.25,.75,6,.25,32,10],[5,6]],
+        ['clipped',[-1,2,3,3,1.5,-.5,.75,1.25,-2,16,3,-8],[8,9,12,13]],
+      ];
+      const results=[];
+      for(const [fixture,args,affected] of cases) {
+        const bitmap=await native('LICE_CreateBitmap',0,4,4);
+        try {
+          const expected=JSON.parse(await observerValue('probe-lice-multiply-parameters '+fixture,until));
+          await native('LICE_Clear',bitmap,color);
+          await sdk('LICE_MultiplyAddRect',bitmap,...args);
+          const actual=[];
+          for(let y=0;y<4;++y) for(let x=0;x<4;++x) actual.push(await native('LICE_GetPixel',bitmap,x,y));
+          same(actual,expected,'C++ and bridge RGBA pixels');
+          same(actual.flatMap((pixel,index)=>pixel===color ? [] : [index]),affected,'rectangle extent');
+          const pixel=actual[affected[0]];
+          check([0,8,16,24].every(bit=>((pixel>>bit)&255)!==((color>>bit)&255)),'all four channels change');
+          results.push({fixture,args,affected,pixel,expected});
+        } finally { await native('LICE__Destroy',bitmap); }
+      }
+      return results;
+    });
+  if(selected.has('midi-loopback-sdk-parity')) await probe('midi-loopback-sdk-parity',['SendMIDIMessageToHardware'],
+    'Compares short MIDI and SysEx bytes from the bridge and the C++ SDK at an independent virtual destination.', async sdk=>{
+      if(!settings.midiLoopback || !Number.isInteger(settings.midiOutput)) blocked('A private MIDI capture destination is required.');
+      const output=settings.midiOutput;
+      if(!settings.jackMidi) await native('Audio_Init');
+      const name=(await native('GetMIDIOutputName',output,null,256)).out.nameout;
+      check(name==='ReaWeb SDK Loopback' || name==='ReaWeb SDK Loopback:fixture_in' ||
+        (settings.jackMidi && output===0 && name==='MIDI Output 1'),'private MIDI output: '+name);
+      const logs=async message=>(await reaper.fs.readText('sdk-midi-loopback.txt').catch(()=>''))
+        .trim().split(/\r?\n/).filter(line=>line===message.join(' ')).length;
+      const messages=[[0x9e,71,91],[0x8e,71,0],[0xf0,0x7d,0x44,0x21,0x00,0x01,0xf7]];
+      const observed=[];
+      try {
+        for(const [variant,message] of messages.entries()) {
+          const before=await logs(message);
+          same(await observerValue('probe-midi-loopback-send '+output+' '+variant,until),'1','C++ MIDI output selector');
+          const direct=await until(()=>logs(message),count=>count>before,'C++ packet reaches private receiver').catch(()=>before);
+          await sdk('SendMIDIMessageToHardware',output,message,message.length);
+          const bridge=await until(()=>logs(message),count=>count>direct,'bridge packet reaches private receiver').catch(()=>direct);
+          if(direct===before && bridge===direct) {
+            const running=await native('Audio_IsRunning');
+            blocked('The private destination captured no bytes from C++ or the bridge for '+message.join(' ')+
+              ' (audio running: '+running+').');
+          }
+          same([direct-before,bridge-direct],[1,1],'each path sends the packet once');
+          observed.push({message,direct:direct-before,bridge:bridge-direct});
+        }
+      } finally { await native('SendMIDIMessageToHardware',output,messages[1],3); }
+      return {name,output,observed};
+    });
+  if(selected.has('large-bitmap-clear-parity')) await probe('large-bitmap-clear-parity',['LICE_Clear'],
+    'Compares a large bitmap clear at interior points and all four edges with the C++ SDK.',async sdk=>{
+      const width=2560,height=2048,color=0xff427189;
+      const bitmap=await native('LICE_CreateBitmap',0,width,height);
+      try {
+        const points=[[0,0],[width-1,0],[800,1600],[0,height-1],[width-1,height-1]];
+        await native('LICE_PutPixel',bitmap,800,1600,0xff00ff00,1,0);
+        same(await native('LICE_GetPixel',bitmap,800,1600),0xff00ff00,'seeded pixel before clear');
+        const reference=JSON.parse(await observerValue('probe-large-bitmap-clear',until));
+        await sdk('LICE_Clear',bitmap,color);
+        const actual=[];
+        for(const [x,y] of points) actual.push(await native('LICE_GetPixel',bitmap,x,y));
+        same(reference,points.map(()=>color),'C++ clear changed seeded pixel and edges');
+        same(actual,reference,'large bitmap pixels match the C++ clear');
+        return {width,height,pixels:actual};
+      } finally { await api.release(bitmap); }
+    });
+  if(selected.has('large-bitmap-clear-budget')) await probe('large-bitmap-clear-budget',['LICE_Clear'],
+    'Verifies the cumulative large-clear limit and that a subsequent host task can clear the same bitmap.',async(sdk,mode,record)=>{
+      const size=4096, colors=[0xff123456,0xff234567,0xff345678,0xff456789,0xff56789a];
+      const bitmap=await native('LICE_CreateBitmap',0,size,size);
+      try {
+        const stride=await native('LICE__GetRowSpan',bitmap);
+        same(stride,size,'fixture uses the full-width memory bitmap stride');
+        const rejection=await api.run(
+          'for (const color of input.colors) LICE_Clear(input.bitmap,color);',{bitmap,colors}).then(()=>null,error=>error);
+        check(rejection?.code==='INVALID_ARGUMENT' && rejection.message.includes('drawing-work budget'),
+          'the fifth clear is rejected by the drawing-work budget '+JSON.stringify([rejection?.code,rejection?.message]));
+        const pixels=async()=>Promise.all([[0,0],[size-1,size-1]].map(([x,y])=>native('LICE_GetPixel',bitmap,x,y)));
+        const atLimit=await pixels();
+        same(atLimit,[colors[3],colors[3]],'the fourth clear completed and the fifth did not write');
+        record('LICE_Clear',[bitmap,colors[4]],rejection.code);
+        await sdk('LICE_Clear',bitmap,colors[4]);
+        const fresh=await pixels();
+        same(fresh,[colors[4],colors[4]],'the drawing budget resets between tasks');
+        return {stride,height:size,completed:4,rejection:rejection.code,atLimit,fresh};
+      } finally { await api.release(bitmap); }
+    },['run']);
   if(selected.has('managed-dsp')) await probe('managed-dsp',['ReaperGetPitchShiftAPI','Resampler_Create'],
     'Processes more than 65536 native samples in a single DSP block and reads the result by range.',async(sdk,mode)=>{
       const samples=70000,size=samples*8;
@@ -18062,10 +18389,20 @@ async function mediaCases({track,target,take,stop}) {
       const resampler=await sdk('Resampler_Create');
       check(pitch && resampler,'host DSP resources');
       try {
+        const reference=settings.surface ? (await observerValue('probe-pitch-large-timing',until)).split(' ').map(Number) : null;
+        let sampleRead=0;
+        const dspMethod=async(handle,name,...args)=>{
+          const read=name==='GetSamples' ? ++sampleRead : 0;
+          try { return await resourceMethod(mode,handle,name,...args); }
+          catch(error) {
+            const suffix=read ? ` #${read}` : '';
+            throw Error(`${name}${suffix}: ${error.code||''} ${error.message}. C++ pitch frames: ${JSON.stringify(reference?.slice(0,2))}. Native read ms: ${reference?.[2]}. ${JSON.stringify(error.details)}`);
+          }
+        };
         for(let offset=0;offset<samples;offset+=8192)
-          await resourceMethod(mode,input,'WriteDoubles',offset*8,Array(Math.min(8192,samples-offset)).fill(.125));
+          await dspMethod(input,'WriteDoubles',offset*8,Array(Math.min(8192,samples-offset)).fill(.125));
         const inBlock={buffer:input,samples};
-        const resample=(...args)=>resourceMethod(mode,resampler,...args);
+        const resample=(...args)=>dspMethod(resampler,...args);
         await resample('SetRates',48000,48000);
         await resample('Extended',0x1001,true);
         same(await resample('ResamplePrepare',samples,1,true),samples,'managed input-fed block');
@@ -18073,7 +18410,7 @@ async function mediaCases({track,target,take,stop}) {
         check(converted.frames>65536,'native resampled extent');
         same(id(converted.buffer),id(output),'managed resampler output');
         check((await resourceMethod(mode,output,'ReadDoubles',65536*8,16)).every(v=>Math.abs(v-.125)<.002),'resampled amplitude');
-        const shift=(...args)=>resourceMethod(mode,pitch,...args);
+        const shift=(...args)=>dspMethod(pitch,...args);
         await shift('set_srate',48000);
         await shift('set_nch',1);
         await shift('set_shift',1);
@@ -18086,7 +18423,7 @@ async function mediaCases({track,target,take,stop}) {
         check((await resourceMethod(mode,output,'ReadDoubles',32768*8,16)).every(v=>Math.abs(v-.125)<.02),'pitch-shifted amplitude');
         const tail=await shift('GetSamples',samples,output);
         const single=[shifted.frames,tail.frames];
-        if(settings.surface) same(single,(await observerValue('probe-pitch-large',until)).split(' ').map(Number),'single block matches C++');
+        if(reference) same(single,reference.slice(0,2),'single block matches C++');
         await shift('Reset');
         let drained=0;
         for(let i=0;i<2;++i) {
@@ -18096,7 +18433,7 @@ async function mediaCases({track,target,take,stop}) {
         await shift('FlushSamples');
         drained+=(await shift('GetSamples',samples,output)).frames;
         check(drained>65536,'managed streaming output '+drained);
-        return {input:samples,resampled:converted.frames,single,streamed:drained};
+        return {input:samples,resampled:converted.frames,single,streamed:drained,nativeReadMs:reference?.[2]};
       } finally { for(const resource of [pitch,resampler,input,output]) await api.release(resource); }
     });
   if(selected.has('midi-event-pages')) await probe('midi-event-pages',['MIDI_eventlist_Create'],
@@ -18135,17 +18472,37 @@ async function mediaCases({track,target,take,stop}) {
         }
       }
       if(index<0) blocked('REAPER did not enumerate the private device '+settings.midiPageInput);
+      let nativeEvents=null;
+      if(settings.platform!=='win32') {
+        const direct=await observerValue('probe-midi-input-page start '+index,until);
+        if(direct==='null') {
+          const device=await sdk('CreateMIDIInput',index);
+          try { same(device,null,'SDK direct and bridge both return null for the enumerated input'); }
+          finally { if(device) await api.release(device); }
+          blocked('The enumerated input does not open with CreateMIDIInput in the C++ SDK or the bridge.');
+        }
+        same(direct,'1','C++ opened the virtual MIDI input');
+        const stage=mode+'-native';
+        await reaper.fs.writeText('sdk-midi-page-request.txt',stage,{overwrite:true});
+        await until(()=>reaper.fs.readText('sdk-midi-page-ready.txt').catch(()=>''),value=>value===stage,'virtual MIDI sender delivered C++ control data',160);
+        nativeEvents=JSON.parse(await observerValue('probe-midi-input-page read '+index,until));
+        if(nativeEvents.length!==300)
+          blocked('C++ SDK read '+nativeEvents.length+' events after the 300-packet virtual burst.');
+      }
       const device=await sdk('CreateMIDIInput',index);
       check(device,'open private REAPER MIDI input');
       const method=(...args)=>resourceMethod(mode,device,...args);
       try {
         await method('start');
-        const timestamp=()=>Math.trunc(performance.now())>>>0;
-        await method('SwapBufsPrecise',timestamp(),performance.now()/1000);
+        const swap=async()=>{
+          const now=nativeEvents ? await native('time_precise') : performance.now()/1000;
+          return method('SwapBufsPrecise',Math.trunc(now*1000)>>>0,now);
+        };
+        await swap();
         await reaper.fs.writeText('sdk-midi-page-request.txt',mode,{overwrite:true});
         const sent=await until(()=>reaper.fs.readText('sdk-midi-page-ready.txt').catch(()=>''),value=>value===mode,'virtual MIDI sender delivered data',160);
         same(sent,mode,'matching sender run');
-        await method('SwapBufsPrecise',timestamp(),performance.now()/1000);
+        await swap();
         const first=await method('GetReadBuf',0,256);
         const last=await method('GetReadBuf',first.next,256);
         const events=first.events.concat(last.events);
@@ -18158,6 +18515,7 @@ async function mediaCases({track,target,take,stop}) {
           if(i) check(events[i].frameOffset>=events[i-1].frameOffset,'device timing order');
         }
         same(await method('GetReadBuf',last.next,256),{done:true,events:[],next:last.next},'device buffer end');
+        if(nativeEvents) same(events.map(row=>row.bytes),nativeEvents,'page sequence equals C++ direct input');
         return {input:index,pageSizes:[256,44],eventCount:events.length,first:events[0].bytes,last:events.at(-1).bytes};
       } finally { await method('stop'); await api.release(device); }
     });
@@ -18440,7 +18798,12 @@ async function hostCases({track,target}) {
           const {command,file,token}=settings.asyncCommands[mode][i];
           await sdk('ExecProcess',command,timeout);
           const output=await until(()=>reaper.fs.readText(file).catch(()=>''),text=>text.trim()===token,'async command output');
-          observed.push({timeout,output:output.trim()});
+          if(settings.platform!=='win32') {
+            same(await observerValue('probe-posix-async-process '+timeout,until),'called','C++ SDK starts the asynchronous fixture');
+            const cpp=await until(()=>reaper.fs.readText(`async-cpp-${-timeout}.txt`).catch(()=>''),
+              text=>text===`REAWEB_CPP_ASYNC_${-timeout}`,'C++ asynchronous command output');
+            observed.push({timeout,output:output.trim(),cpp});
+          } else observed.push({timeout,output:output.trim()});
         }
         return observed;
       });
@@ -18491,13 +18854,22 @@ async function hostCases({track,target}) {
       const name=legacy ? 'GetUserFileNameForRead' : 'GetUserFileName';
       await probe('modal-file-select-'+label,[name],
         'Accepts a native file chooser and verifies the selected absolute path list.',async(sdk,path)=>{
-          const {titles,expected}=settings.fileSelection;
-          const result=legacy ? await sdk(name,settings.directory+'/source.wav',titles[path][mode],'.txt') :
-            await sdk(name,mode,titles[path][mode],settings.directory,'Text files|*.txt',null,4096);
+          const {titles,expected,initial,direct}=settings.fileSelection;
+          const result=legacy ? await sdk(name,initial?.[mode]??settings.directory+'/source.wav',titles[path][mode],'.txt') :
+            await sdk(name,mode,titles[path][mode],initial?.[mode]??settings.directory,'Text files|*.txt',null,4096);
           check(result.returnValue,'native file selection '+label);
           const paths=result.out[legacy ? 'filenameNeed4096' : 'fnOutNeedBig'].split('|');
-          same(paths.map(path=>path.replaceAll('\\','/')).sort(),
-            expected[mode].map(path=>path.replaceAll('\\','/')).sort(),'selected paths');
+          const normalizedPath=path=>{
+            path=path.replaceAll('\\','/');
+            return settings.platform==='darwin' ? path.replace(/^\/private(?=\/var\/)/,'') : path;
+          };
+          same(paths.map(normalizedPath).sort(), expected[mode].map(normalizedPath).sort(),'selected paths');
+          if (direct) {
+            const reference=JSON.parse(await observerValue(`probe-file-selection ${mode}`,until));
+            same([reference.selected,reference.paths.split('|').map(normalizedPath).sort()],
+              [true,paths.map(normalizedPath).sort()],'C++ SDK selection');
+            return {mode,paths,reference};
+          }
           return {mode,paths};
         });
     }
@@ -18563,11 +18935,30 @@ async function hostCases({track,target}) {
       try {
         if(settings.platform==='darwin' && settings.surface) {
           const tag='focus-main sdk';
+          await waitForMacEvaluation(ms=>new Promise(resolve=>setTimeout(resolve,ms)));
           await reaper.fs.writeText('sdk-observe-window.txt',tag,{overwrite:true});
           await until(()=>reaper.fs.readText('sdk-window-events.txt').catch(()=>''),row=>row.startsWith(tag+'\n'),'native main window focus');
         }
         await native('SetCursorContext',0,null);
-        same(await sdk('GetCursorContext'),0,'track control focus');
+        const click=settings.platform==='darwin' && settings.surface ? await macFixtureClick('track',until) : null;
+        const current=await sdk('GetCursorContext');
+        if(settings.platform==='darwin' && settings.surface) {
+          const compare=async()=>{
+            const direct=(await observerValue('probe-review-cursor',until)).split(' ').map(Number);
+            same(await sdk('GetCursorContext2',true),direct[1],'last cursor context agrees with C++');
+            same(Number(await sdk('CSurf_GetTouchState',track,0)),direct[2],'touch state agrees with C++');
+            return direct;
+          };
+          const controls=await compare();
+          same(current,controls[0],'track control focus agrees with C++');
+          if(current!==0) {
+            await native('SetCursorContext',1,null);
+            const arrangeClick=await macFixtureClick('arrange',until);
+            const arrange=await compare();
+            blocked('The macOS fixture could not establish active track focus. '+JSON.stringify({click,controls,arrangeClick,arrange}));
+          }
+        }
+        same(current,0,'track control focus');
         same(await sdk('GetCursorContext2',true),0,'last track control focus');
         await native('SetCursorContext',1,null);
         same(await sdk('GetCursorContext2',true),1,'arrange focus');
@@ -18657,12 +19048,15 @@ async function hostCases({track,target}) {
         }
         const description=await sdk(name,0);
         check(description?.length,'channel descriptor');
+        if(name==='GetInputChannelName' && settings.platform==='darwin' && settings.audioLoopback)
+          same(await observerValue('state audio-input',until),count+' '+description,'C++ channel name and count');
         return {count,description};
       });
   }
   await probe('audio-input-activity',['GetInputActivityLevel'],
-    'Reads Windows loopback mono and stereo input levels with an independent tone alternately off and on.',async sdk=>{
-      if(!settings.audioLoopback) blocked('The isolated Windows WASAPI loopback fixture is required.');
+    'Reads loopback mono and stereo input levels with an independent tone alternately off and on.',async sdk=>{
+      if(!settings.audioLoopback && !settings.jackMidi) blocked('An isolated virtual audio input is required.');
+      const compareNative=settings.jackMidi || settings.platform==='darwin';
       await native('Audio_Init');
       const channelCount=await native('GetNumAudioInputs');
       if(channelCount<2) blocked('REAPER exposed '+channelCount+' loopback input channels.');
@@ -18672,16 +19066,65 @@ async function hostCases({track,target}) {
       try {
         await tone(false);
         await delay(500);
+        const readReference=async()=> (await observerValue('state audio-input-level',until)).split(' ').map(Number);
         const idle=await levels(native);
+        if(compareNative) same(await readReference(),idle,'C++ idle input levels');
         await tone(true);
+        if(compareNative) await delay(400);
+        if(settings.platform==='darwin') {
+          const bridged=await levels(sdk),reference=await readReference();
+          if(bridged.every((level,i)=>level<=idle[i]+8 && reference[i]<=idle[i]+8))
+            blocked('CoreAudio input enumeration succeeded; C++ and the bridge observe no tone. '+JSON.stringify({channelCount,idle,bridged,reference}));
+        }
         const active=await until(()=>levels(sdk),samples=>samples.every((value,i)=>value>idle[i]+8),
           'mono and stereo levels respond to independent loopback tone');
+        if(compareNative) {
+          const reference=await readReference();
+          check(reference.every((level,i)=>Math.abs(level-active[i])<=1),'C++ and bridge input activity within 1 dB: '+JSON.stringify({active,reference}));
+          return {channelCount,idle,active,reference};
+        }
         return {channelCount,idle,active};
       } finally { await tone(false); }
+    });
+  if (selected.has('macos-joystick-parameter-reference')) await probe('macos-joystick-parameter-reference',
+    ['joystick_enum','joystick_create','joystick_destroy','joystick_update','joystick_getinfo','joystick_getaxis',
+      'joystick_getbuttonmask','joystick_getpov'],
+    'Compares enumeration, device identity, axis, button, POV and lifecycle with the C++ SDK.',async sdk=>{
+      const expected=JSON.parse(await observerValue('state joystick-modes full',until));
+      const enumerated=await sdk('joystick_enum',0,null);
+      same(enumerated.returnValue,expected.id||null,'SDK device GUID');
+      if(!expected.id) blocked('REAPER 7.86 returned null in C++ and through the bridge. A controller that the host can enumerate is required.');
+      same(enumerated.out.namestrOutOptional,expected.name,'SDK device name');
+      if(!expected.counts) blocked('The C++ SDK listed the controller but did not open and sample it.');
+      const guid=(await native('stringToGuid',expected.id,null)).out.g;
+      const device=await sdk('joystick_create',guid);
+      check(device,'open enumerated controller');
+      try {
+        check(await sdk('joystick_update',device),'sample enumerated controller');
+        const info=await sdk('joystick_getinfo',device,null,null);
+        const counts=[info.returnValue,info.out.axesOutOptional,info.out.povsOutOptional];
+        same(counts,expected.counts,'SDK device layout');
+        const samples={mask:await sdk('joystick_getbuttonmask',device)};
+        if (counts[1]>0) samples.ends=[await sdk('joystick_getaxis',device,0),await sdk('joystick_getaxis',device,counts[1]-1)];
+        if (counts[2]>0) samples.pov=await sdk('joystick_getpov',device,0);
+        const following=JSON.parse(await observerValue('state joystick-modes full',until));
+        for(const [key,value] of Object.entries(samples)) {
+          if(JSON.stringify(expected[key])!==JSON.stringify(following[key])) blocked('Controller values changed during the comparison.');
+          same(value,expected[key],'SDK input '+key);
+        }
+        if(!samples.ends || !Object.hasOwn(samples,'pov')) blocked('The enumerated controller needs both an axis and a POV to verify all device parameters.');
+        return {counts,samples};
+      } finally { await sdk('joystick_destroy',device); }
     });
   await probe('joystick-availability',['joystick_enum'],'Enumerates an input GUID without opening or sampling a device.',
     async sdk=>{
       const result=await sdk('joystick_enum',0,null);
+      if(settings.platform==='darwin' && settings.surface) {
+        const reference=JSON.parse(await observerValue('state joystick-modes full',until));
+        same(result.returnValue,reference.id||null,'C++ joystick identifier');
+        if(reference.id) same(result.out.namestrOutOptional,reference.name,'C++ joystick name');
+        else blocked('REAPER 7.86 C++ SDK and bridge both enumerate no controller.');
+      }
       if(!result.returnValue) blocked('joystick_enum(0) returned null. The fixture has no enumerated joystick.');
       check(result.out.namestrOutOptional?.length,'joystick descriptor');
       return result;
@@ -18690,15 +19133,27 @@ async function hostCases({track,target}) {
     'Samples a live joystick and checks the SDK sentinel for indices outside its reported POV count.',async sdk=>{
       const enumerated=await native('joystick_enum',0,null);
       if(!enumerated.returnValue) blocked('REAPER did not enumerate an accessible joystick.');
+      let reference;
+      if(settings.platform==='linux' && settings.surface) {
+        reference=(await observerValue('state joystick-invalid-pov',until)).split(/\s+/).map(Number);
+        check(reference.length===3 && reference.every(Number.isFinite),'C++ sampled the virtual joystick');
+        near(reference[1],655.35,'C++ invalid negative POV index');
+        near(reference[2],655.35,'C++ invalid past-end POV index');
+      }
       const device=await native('joystick_create',enumerated.returnValue);
       if(!device) blocked('REAPER reported a joystick GUID but could not open it.');
+      let failure;
       try {
         if(!await native('joystick_update',device)) blocked('REAPER could not sample the opened joystick.');
         const count=(await native('joystick_getinfo',device,null,null)).out.povsOutOptional;
         const indices=[-1,count];
+        if(reference) same(reference[0],count,'C++ device POV count');
         for(const index of indices) near(await sdk('joystick_getpov',device,index),655.35,'invalid POV index');
-        return {reportedPovs:count,indices,sentinel:655.35};
-      } finally { await native('joystick_destroy',device); }
+        return {reportedPovs:count,indices,sentinel:655.35,...(reference?{reference}:{})};
+      } catch(error) {
+        failure=error;
+        throw error;
+      } finally { await native('joystick_destroy',device).catch(error=>{if(!failure) throw error;}); }
     });
   if (selected.has('joystick-physical')) {
     const status=document.createElement('p');

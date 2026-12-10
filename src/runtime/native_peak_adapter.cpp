@@ -364,10 +364,10 @@ Json draw_peaks(NativeTask& task,const Json& args,void* address,DecodedExtrema* 
   const auto validate_sample=[&](size_t i,bool with_min) {
     if (!std::isfinite(high[i]) || (with_min && !std::isfinite(low[i])))
       throw Error("INVALID_ARGUMENT", "Expected finite peak values");
-    if (midi && (high[i]<0 || high[i]>127 || (with_min && low[i]<0)))
+    if (midi && (high[i]<0 || high[i]>127 || (with_min && (low[i]<0 || low[i]>127))))
       throw Error("INVALID_ARGUMENT", "MIDI peak drawing requires values from 0 to 127");
     if (std::abs(high[i]) > amplitude * 4096 ||
-        (with_min && (low[i] > high[i] || std::abs(low[i]) > amplitude * 4096)))
+        (with_min && ((!midi && low[i] > high[i]) || std::abs(low[i]) > amplitude * 4096)))
       throw Error("INVALID_ARGUMENT", "Invalid peak extrema or display scale");
   };
   PCM_source* source=nullptr;

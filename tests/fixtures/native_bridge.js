@@ -1,5 +1,14 @@
 const completed = {call:new Set(),run:new Set()};
 const native = reaper.native;
+const registrySamples = {};
+function auditValue(value) {
+  if (typeof value==='string') return value.length<=220 ? value : {textPrefix:value.slice(0,160),length:value.length};
+  if (Array.isArray(value)) return value.length<=12 ? value.map(auditValue)
+    : {arrayLength:value.length,prefix:value.slice(0,4).map(auditValue)};
+  if (!value || typeof value!=='object') return value;
+  if (Object.hasOwn(value,'handle')) return {handle:true};
+  return Object.fromEntries(Object.entries(value).slice(0,25).map(([key,item])=>[key,auditValue(item)]));
+}
 async function runProgram(source,input) {
   for(let attempt=0;;++attempt) {
     try {
@@ -31,7 +40,17 @@ const api = {
         if(attempt===2 || name!=='GetActiveTake' || error.code!=='NATIVE_TIMEOUT') throw error;
       }
     }
-    if (name in matrix) completed[mode].add(name);
+    if (name in matrix) {
+      completed[mode].add(name);
+      if (registryReport) {
+        const samples=(registrySamples[name]??={call:[],run:[]})[mode];
+        if (samples.length<3) {
+          const sample={args:args.map(auditValue),result:auditValue(result)};
+          const input=JSON.stringify(sample.args);
+          if (!samples.some(previous=>JSON.stringify(previous.args)===input)) samples.push(sample);
+        }
+      }
+    }
     return result;
   },
   async run(source,input=null) {
@@ -451,6 +470,12 @@ async function verifyFixture() {
   const hostVersion = await api.direct('GetAppVersion');
   report.host = hostVersion;
   report.sdk = {available: 0, unavailable: [], excluded: 0};
+  let descriptions = [];
+  let registryPart = 0;
+  const saveDescriptions = async () => {
+    await reaper.fs.writeText(`sdk-registry-${++registryPart}.json`, JSON.stringify(Object.fromEntries(descriptions)));
+    descriptions = [];
+  };
   for (const [name, exclusion] of Object.entries(matrix)) {
     const d = await api.describe(name);
     assert(d.available === d.runAvailable, 'API parity ' + name);
@@ -461,7 +486,12 @@ async function verifyFixture() {
       assert(d.reason === 'HOST_UNAVAILABLE', name + ': ' + d.reason);
       report.sdk.unavailable.push(name);
     } else report.sdk.available++;
+    if (registryReport) {
+      descriptions.push([name,d]);
+      if (descriptions.length===50) await saveDescriptions();
+    }
   }
+  if (descriptions.length) await saveDescriptions();
   if(fxContract || mediaContract || projectContract) {
     report.verifiedScenarios={call:[],run:[]};
     report.readbacks=[];
@@ -942,4 +972,9 @@ async function verifyFixture() {
 try { await verifyFixture(); }
 catch(e) { report.error=[e.code,e.details?.api,e.message].filter(Boolean).join(' '); report.stack=e.stack; }
 report.completedCalls=Object.fromEntries(Object.entries(completed).map(([mode,names])=>[mode,[...names].sort()]));
+if (registryReport && !report.error) {
+  const samples=Object.entries(registrySamples);
+  for (let i=0;i<samples.length;i+=30)
+    await reaper.fs.writeText(`sdk-samples-${i}.json`,JSON.stringify(Object.fromEntries(samples.slice(i,i+30))));
+}
 await reaper.fs.writeText('report.json',JSON.stringify(report));

@@ -5,6 +5,7 @@
 #include <reaper_plugin.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,6 +90,7 @@ struct Snapshot {
   HWND target=nullptr;
   unsigned command=0;
   bool shortcut=false;
+  std::string value;
 };
 
 BOOL visit_window(HWND window, LPARAM context) {
@@ -117,6 +119,32 @@ BOOL visit_window(HWND window, LPARAM context) {
     strings(file,menu_labels(window));
     std::fputs(",\"help\":",file);
     strings(file,contents);
+  }
+  std::string lower_title=title;
+  std::transform(lower_title.begin(),lower_title.end(),lower_title.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+  if (lower_title.find("customiz")!=std::string::npos && lower_title.find("menu")!=std::string::npos) {
+    std::vector<std::string> choices;
+    EnumChildWindows(window,[](HWND child,LPARAM context)->BOOL {
+      char kind[32]{};
+      GetClassName(child,kind,sizeof(kind));
+      if (std::strcmp(kind,"combobox") && std::strcmp(kind,"ComboBox") && std::strcmp(kind,"COMBOBOX")) return TRUE;
+      auto& choices=*reinterpret_cast<std::vector<std::string>*>(context);
+      const int count=static_cast<int>(SendMessage(child,CB_GETCOUNT,0,0));
+      for (int i=0;i<count && i<512;++i) {
+        char label[1024]{};
+#ifdef __APPLE__
+        SWELL_CB_GetItemText(GetParent(child),GetWindowLong(child,GWL_ID),i,label,sizeof(label));
+#else
+        const auto length=SendMessage(child,CB_GETLBTEXTLEN,i,0);
+        if (length>0 && length<static_cast<LRESULT>(sizeof(label)))
+          SendMessage(child,CB_GETLBTEXT,i,reinterpret_cast<LPARAM>(label));
+#endif
+        if (label[0]) choices.emplace_back(label);
+      }
+      return TRUE;
+    },reinterpret_cast<LPARAM>(&choices));
+    std::fputs(",\"menuChoices\":",file);
+    strings(file,choices);
   }
   if (title=="ReaScript console output" || title.find("Performance Meter")!=std::string::npos) {
     std::string combined;
@@ -148,9 +176,17 @@ NSButton* find_button(NSView* view, NSString* title) {
     if (NSButton* button=find_button(child,title)) return button;
   return nil;
 }
+
+NSTextField* find_edit(NSView* view) {
+  if ([view isKindOfClass:[NSTextField class]] && [(NSTextField*)view isEditable]) return (NSTextField*)view;
+  for (NSView* child in view.subviews)
+    if (NSTextField* field=find_edit(child)) return field;
+  return nil;
+}
+
 #endif
 
-void answer(HWND window, unsigned command) {
+void answer(HWND window, unsigned command, const std::string& value) {
   if (command==VK_ESCAPE) {
 #ifdef __APPLE__
     NSWindow* menu=((NSView*)window).window;
@@ -166,15 +202,55 @@ void answer(HWND window, unsigned command) {
 #ifdef __APPLE__
   NSView* view=(NSView*)window;
   NSWindow* native_window=view.window;
+  if (!value.empty()) {
+    if (command==IDOK && value.rfind("file:",0)==0 && [native_window.title isEqualToString:@"Save Project"]) {
+      if (![native_window isKindOfClass:[NSSavePanel class]]) {
+        std::fprintf(stderr,"SDK Save Project uses window class %s\n",NSStringFromClass(native_window.class).UTF8String);
+        return;
+      }
+      auto* panel=(NSSavePanel*)native_window;
+      NSString* path=[NSString stringWithUTF8String:value.c_str()+5];
+      if (!path.isAbsolutePath) return;
+      NSURL* folder=[NSURL fileURLWithPath:path.stringByDeletingLastPathComponent isDirectory:YES];
+      if (![panel.directoryURL.path.stringByStandardizingPath isEqualToString:folder.path.stringByStandardizingPath])
+        panel.directoryURL=folder;
+      panel.nameFieldStringValue=path.lastPathComponent;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if (!panel.isVisible) return;
+        if (NSButton* save=find_button(panel.contentView,@"Save")) {
+          [save performClick:nil];
+          return;
+        }
+        NSButtonCell* cell=panel.defaultButtonCell;
+        if (cell.isEnabled && [cell.title isEqualToString:@"Save"]) {
+          [cell performClick:cell.controlView];
+          return;
+        }
+        std::fprintf(stderr,"SDK Save Project has no enabled Save control\n");
+      });
+      return;
+    }
+    if (command!=IDOK || text(window)!="Save project as (ReaWebAPI)") return;
+    NSTextField* field=find_edit(view);
+    if (!field) return;
+    [native_window makeFirstResponder:nil];
+    field.stringValue=[NSString stringWithUTF8String:value.c_str()];
+  }
   if (!command) {
     [native_window performClose:nil];
     return;
   }
-  if (command==IDOK && native_window==NSApp.modalWindow) {
+  if (native_window==NSApp.modalWindow) {
     const auto contents=visible_text(window);
-    if (std::find(contents.begin(),contents.end(),"API test")!=contents.end() &&
-        std::find(contents.begin(),contents.end(),"Hello, world!")!=contents.end()) {
+    const auto has=[&](const char* label) {
+      return std::find(contents.begin(),contents.end(),label)!=contents.end();
+    };
+    if (command==IDOK && has("API test") && has("Hello, world!")) {
       [NSApp stopModalWithCode:NSModalResponseOK];
+      return;
+    }
+    if (has("ReaWebAPI project save") && ((command==IDOK && has("OK")) || (command==IDNO && has("No")))) {
+      [NSApp stopModalWithCode:command==IDOK ? NSAlertDefaultReturn : NSAlertAlternateReturn];
       return;
     }
   }
@@ -188,6 +264,36 @@ void answer(HWND window, unsigned command) {
     return;
   }
 #else
+#ifdef __linux__
+  if (command==IDOK && (value.rfind("file:",0)==0 || value.rfind("file-multiple:",0)==0)) {
+    HWND edit=nullptr;
+    if (text(window)=="Save project as (ReaWebAPI)") {
+      EnumChildWindows(window,[](HWND child,LPARAM data)->BOOL {
+        char name[32]{};
+        if (!GetClassName(child,name,sizeof(name)) || std::strcmp(name,"Edit")) return TRUE;
+        *reinterpret_cast<HWND*>(data)=child;
+        return FALSE;
+      },reinterpret_cast<LPARAM>(&edit));
+    } else edit=GetDlgItem(window,0x100);
+    if (!edit) return;
+    if (value.rfind("file-multiple:",0)==0) {
+      const auto list=GetDlgItem(window,0x104);
+      if (!list) return;
+      const auto names=value.substr(14);
+      const auto separator=names.find('|');
+      if (separator==std::string::npos) return;
+      const auto first=names.substr(0,separator), second=names.substr(separator+1);
+      for (int i=0;i<ListView_GetItemCount(list);++i) {
+        char name[256]{};
+        ListView_GetItemText(list,i,0,name,sizeof(name));
+        const bool select=first==name || second==name;
+        ListView_SetItemState(list,i,select ? LVIS_SELECTED : 0,LVIS_SELECTED);
+      }
+      if (ListView_GetSelectedCount(list)!=2) return;
+      SetWindowText(edit,"");
+    } else SetWindowText(edit,value.c_str()+5);
+  }
+#endif
   if (!command) {
     HWND close_button=nullptr;
     EnumChildWindows(window,[](HWND child, LPARAM value) -> BOOL {
@@ -238,7 +344,11 @@ void tick(HWND,UINT,UINT_PTR,DWORD) {
   Snapshot snapshot{file,main_window ? main_window() : nullptr,{}};
   if (auto request=std::fopen((directory+"/sdk-swell-action.txt").c_str(),"r")) {
     char line[128]{};
-    if (std::fgets(line,sizeof(line),request) && line!=last_action) snapshot.action=line;
+    if (std::fgets(line,sizeof(line),request) && line!=last_action) {
+      snapshot.action=line;
+      char value[4096]{};
+      if (std::fgets(value,sizeof(value),request)) snapshot.value.assign(value,std::strcspn(value,"\r\n"));
+    }
     std::fclose(request);
   }
   POINT cursor{};
@@ -260,7 +370,7 @@ void tick(HWND,UINT,UINT_PTR,DWORD) {
   }
   if (snapshot.target) {
     last_action=snapshot.action;
-    answer(snapshot.target,snapshot.command);
+    answer(snapshot.target,snapshot.command,snapshot.value);
   }
 }
 }
@@ -336,6 +446,33 @@ void focus_sdk_window(HWND window) {
   [NSApp activateIgnoringOtherApps:YES];
   [native_window makeKeyAndOrderFront:nil];
   [native_window makeFirstResponder:view];
+}
+
+bool click_sdk_window(HWND window,int x,int y) {
+  id object=(id)window;
+  NSView* view=[object isKindOfClass:[NSWindow class]] ? [(NSWindow*)object contentView] : (NSView*)object;
+  NSWindow* native_window=view.window;
+  if (!native_window || !native_window.isVisible) return false;
+  const NSPoint point=[native_window convertPointFromScreen:NSMakePoint(x,y)];
+  const NSPoint local=[native_window.contentView convertPoint:point fromView:nil];
+  if (!NSPointInRect(local,native_window.contentView.bounds)) return false;
+  focus_sdk_window(window);
+  const auto now=NSProcessInfo.processInfo.systemUptime;
+  for (NSEventType type:{NSEventTypeLeftMouseDown,NSEventTypeLeftMouseUp}) {
+    NSEvent* event=[NSEvent mouseEventWithType:type location:point modifierFlags:0 timestamp:now
+      windowNumber:native_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    [native_window sendEvent:event];
+  }
+  return true;
+}
+
+bool sdk_is_separate_key_window(HWND target,HWND main) {
+  const auto get_window=[](HWND window) -> NSWindow* {
+    id obj=(id)window;
+    return [obj isKindOfClass:[NSWindow class]] ? (NSWindow*)obj : [(NSView*)obj window];
+  };
+  auto* native_window=get_window(target);
+  return native_window && native_window!=get_window(main) && native_window==NSApp.keyWindow;
 }
 #endif
 

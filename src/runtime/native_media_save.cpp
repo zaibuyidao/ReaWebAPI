@@ -229,9 +229,6 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
   const bool release_cached=media.value("releaseCachedFiles",false);
   if (release_cached && !(task.access&512))
     throw Error("PERMISSION_DENIED","Releasing cached files requires shared host configuration access");
-#ifndef _WIN32
-  if (release_cached) throw Error("NATIVE_UNAVAILABLE","Releasing cached media on move is available only on Windows");
-#endif
   std::error_code error;
   if (fs::symlink_status(destination,error).type()!=fs::file_type::not_found || destination.extension()!=".rpp")
     invalid("Choose a new .rpp file for media relocation");

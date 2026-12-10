@@ -1396,9 +1396,12 @@ export async function windowsAuditCases({track, target, item, take},
           if(kind==='polygon') await sdk(api,dst,[-40000000,40000000,0],[-20000000,0,4],3,0xff42301c,.001,1);
           else if(kind==='line') await sdk(api,dst,'-2e19',3,'2e19',3,0xff42301c,0,1,1);
           else if(kind==='blit') {
+            const scaled=Number(await reference('probe-audit-aligned-drawing blit-scaled'));
+            check(scaled>0,'scaled C++ channel-copy digest');
+            await sdk(api,dst,src,2,1,5,4,0,0,4,4,1,0xf1);
+            same(bitmapDigest(await native('method',dst,'ReadPixels',0,0,12,8)),scaled,'scaled channel transfer matches C++');
+            await native('LICE_Clear',dst,0xff705038);
             await sdk(api,dst,src,2,1,4,4,0,0,4,4,1,0xf1);
-            same(await sdk(api,dst,src,2,1,5,4,0,0,4,4,1,0xf1).then(()=>null,e=>e.code),
-              'INVALID_ARGUMENT','channel transfers require the unscaled SDK branch');
           } else await sdk(api,dst,src,-20000000,1,20000004,4,0,1,5,4,1,0);
           const pixels=await native('method',dst,'ReadPixels',0,0,12,8);
           const digest=bitmapDigest(pixels);
@@ -2392,6 +2395,18 @@ export async function windowsAuditCases({track, target, item, take},
           const value=await sdk('WDL_VirtualWnd_ScaledBlitBG',dst,background,1,1,8,6,...args,1,0);
           const pixels=await native('method',dst,'ReadPixels',0,0,12,8);
           actual.push([value,pixels.filter(pixel=>pixel!==0xff705038).length]);
+        }
+        if(platform==='darwin' && variant!=='wide') {
+          const raw=JSON.parse(await reference('probe-audit-background-result raw '+variant));
+          const repeated=JSON.parse(await reference('probe-audit-background-result raw '+variant));
+          const [visible]=JSON.parse(await reference('probe-audit-background-result raw '+(sliced?'sliced-visible':'matrix')));
+          check(visible[1]>0,'the C++ SDK paints when the clip overlaps the destination');
+          const pixelCounts=rows=>rows.map(row=>row[1]);
+          same([pixelCounts(raw),pixelCounts(repeated)], [pixelCounts(actual),pixelCounts(actual)],
+            'Repeated C++ SDK calls and bridge change the same pixels');
+          if([...raw,...repeated].some(row=>row[0]>1))
+            blocked('The SDK return byte falls outside the bool ABI. '+JSON.stringify({actual,expected,raw,repeated,visible}));
+          same(actual,repeated.map(([value,changed])=>[Boolean(value),changed]),'second C++ boolean readback');
         }
         same(actual,expected,'native boolean and pixels for each disjoint clip');
         return {actual};

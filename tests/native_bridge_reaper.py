@@ -23,6 +23,7 @@ def main():
     suites.add_argument("--media-contract", action="store_true", help="Exercise media objects, sources and accessors in both entrypoints")
     suites.add_argument("--project-contract", action="store_true", help="Exercise project editing and bitmap operations in both entrypoints")
     cli.add_argument("--wdl",type=Path,help="WDL include directory for the macOS dialog test extension")
+    cli.add_argument("--registry-report", type=Path, help="Save the host's SDK descriptions after a successful run.")
     cli.add_argument("--batch-size", type=int, choices=(10, 20, 50, 100),
                      default=20 if sys.platform == "win32" else 100)
     args = cli.parse_args()
@@ -37,8 +38,9 @@ def main():
         subprocess.run(["codesign", "--force", "--sign", "-", str(binary)], check=True)
         if args.dialogs and args.wdl:
             helper=plugins/"reaper_native_dialog_test.dylib"
+            wdl = args.wdl.resolve()
             subprocess.run(["xcrun","clang++","-std=c++17","-fobjc-arc","-dynamiclib","-framework","Cocoa",
-                            "-I"+str(args.wdl.resolve()),"-I"+str(src/"src/vendor/reaper-sdk/sdk"),
+                            "-I"+str(wdl),"-I"+str(wdl/"WDL"),"-I"+str(src/"src/vendor/reaper-sdk/sdk"),
                             str(src/"tests/fixtures/native_dialog_mac.mm"),"-o",str(helper)],check=True)
             subprocess.run(["codesign","--force","--sign","-",str(helper)],check=True)
     if sys.platform.startswith("linux"):
@@ -137,8 +139,9 @@ def main():
     settings = dict(repeats=args.repeats, batchSize=args.batch_size, matrix=matrix,readbacks=readbacks,
                     swapEntrypoints=args.swap_entrypoints, fxContract=args.fx_contract, mediaContract=args.media_contract,
                     projectContract=args.project_contract,
+                    registryReport=bool(args.registry_report),
                     dialogTitle=profile.name if args.dialogs else None)
-    (app / "test.js").write_text("const {repeats,batchSize,matrix,readbacks,swapEntrypoints,fxContract,mediaContract,projectContract,dialogTitle}="+json.dumps(settings)+";\n" + fixture.read_text(encoding="utf-8"), encoding="utf-8")
+    (app / "test.js").write_text("const {repeats,batchSize,matrix,readbacks,swapEntrypoints,fxContract,mediaContract,projectContract,registryReport,dialogTitle}="+json.dumps(settings)+";\n" + fixture.read_text(encoding="utf-8"), encoding="utf-8")
     effect = profile / "Effects" / "NativeAcceptance"
     effect.mkdir(parents=True)
     (effect / "tone.jsfx").write_text("desc:Native Acceptance Tone\nslider1:0.5<0,1>Gain\n@sample\nspl0*=slider1; spl1*=slider1;\n")
@@ -234,6 +237,20 @@ await reaper.fs.writeText("denied.json",JSON.stringify([e.code,await reaper.nati
                         if (app/"snapshot-check.json").is_file():
                             snapshot = Path(json.loads((app/"snapshot-check.json").read_bytes()))
                             assert not snapshot.exists() and not snapshot.parent.exists(), "PCM snapshot was not released"
+                        if args.registry_report:
+                            descriptions = {}
+                            for part in sorted(app.glob('sdk-registry-*.json')):
+                                chunk = json.loads(part.read_bytes())
+                                assert not (chunk.keys() & descriptions.keys()), part
+                                descriptions.update(chunk)
+                            assert descriptions.keys() == entries.keys(), 'Incomplete SDK descriptions'
+                            samples = {}
+                            for part in sorted(app.glob('sdk-samples-*.json')):
+                                chunk = json.loads(part.read_bytes())
+                                assert not (chunk.keys() & samples.keys()), part
+                                samples.update(chunk)
+                            args.registry_report.write_text(json.dumps(dict(host=report['host'], rows=descriptions,
+                                samples=samples, extensionSha256=extension_digest), ensure_ascii=False), encoding='utf-8')
                         print(json.dumps(report), flush=True)
                         assert not dialogs, "Expected native dialogs did not open"
                         return

@@ -2,5 +2,9 @@
 
 ## 版本更新
 
-- 优化 Native Streams 测试界面，加大 RMS 和响度历史图的绘图区。
-- 将 Native Streams 和 Video Preview 示例的 CSS 与 JavaScript 整合进各自的 HTML 文件。
+- 修复大位图 `LICE_Clear` 耗尽 JavaScript 执行时限的问题，并限制单次 Native 执行的累计清除工作量。
+- 修复托管读取大块原生变调输出时的超时。
+- macOS 和 Linux 的工程媒体移动支持 `releaseCachedFiles` 选项。
+- 修复 MIDI 峰值绘图在同位置的 `min` 大于 `max` 时被桥接拒绝的问题。
+- macOS 和 Linux 支持将次级 MIDI 源移到已验证的非活动编辑器，并在清空次级列表时保留其他编辑器也在使用的源。
+- macOS 支持激活已验证的停靠 MIDI 编辑器。

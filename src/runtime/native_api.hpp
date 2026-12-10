@@ -90,6 +90,7 @@ struct NativeTask {
   std::string api;
   double init_ms = 0;
   std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+  std::chrono::steady_clock::duration dsp_read_allowance = std::chrono::milliseconds(50);
   std::function<void()> notify_interaction;
   std::function<void(bool, const std::string&, int)> undo_block;
   std::function<void(const std::string&, void*)> check_undo_scope;
@@ -104,6 +105,7 @@ struct NativeTask {
   unsigned project_selections = 0;
   using SortComparator = std::function<int(const unsigned char*, const unsigned char*, size_t)>;
   const SortComparator* sort_comparator = nullptr;
+  uint64_t bitmap_clear_host_pixels = 0;
   uint64_t thick_line_host_pixels = 0;
   template<class F> decltype(auto) interact(F&& operation) {
     if (auto notify=std::move(notify_interaction)) notify();

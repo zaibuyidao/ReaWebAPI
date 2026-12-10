@@ -21,6 +21,15 @@ export async function observerValue(operation,until) {
     },value=>value!==undefined,'native observer sample '+operation);
   } finally { await writeObserverRequest(''); }
 }
+export async function macFixtureClick(region,until) {
+  const request=await observerValue('probe-mac-click '+region,until);
+  if(!request.startsWith('queued ')) return request;
+  const [,sequence]=request.split(' ');
+  return until(async()=>{
+    const [completed,result]=(await reaper.fs.readText('sdk-foreground-click.reply').catch(()=>'' )).trim().split(/\r?\n/);
+    return completed===sequence ? result : undefined;
+  },Boolean,'system click '+region);
+}
 async function cppReference(operation,until,delay) {
   const request='sdk-observe-window.txt';
   const tag='reference '+operation+' '+(++referenceSequence);
@@ -42,7 +51,7 @@ async function cppReference(operation,until,delay) {
   } finally { await reaper.fs.writeText(request,'',{overwrite:true}); }
 }
 
-async function waitForMacEvaluation(delay) {
+export async function waitForMacEvaluation(delay) {
   if(!macEvaluationWait) macEvaluationWait=(async()=>{
     for(let i=0;i<40;++i) {
       const state=await reaper.fs.readText('sdk-swell-ui.json').then(JSON.parse,()=>null);
@@ -493,6 +502,19 @@ async function lifecycleCases({track,target,item,stop}, {probe,native,check,near
       }
       const oldMode=await native('GetMediaTrackInfo_Value',track,'I_FREEMODE');
       if(name==='UpdateTimeline') {
+        let fixtureHit;
+        if(settings.platform==='darwin' && settings.surface) {
+          await waitForMacEvaluation(delay);
+          const position=await native('GetMediaItemInfo_Value',item,'D_POSITION');
+          await observerValue('focus-main timeline',until);
+          await native('SetOnlyTrackSelected',track);
+          await native('SetMediaTrackInfo_Value',track,'B_SHOWINTCP',1);
+          await native('GetSet_ArrangeView2',0,true,0,0,Math.max(0,position-.25),position+5);
+          await native('TrackList_AdjustWindows',false);
+          await native('UpdateArrange');
+          await delay(180);
+          fixtureHit=await macFixtureClick('arrange',until);
+        }
         const read=async()=>({
           y:await native('GetMediaItemInfo_Value',item,'I_LASTY'),
           height:await native('GetMediaItemInfo_Value',item,'I_LASTH'),
@@ -505,6 +527,23 @@ async function lifecycleCases({track,target,item,stop}, {probe,native,check,near
           await native('SetMediaItemInfo_Value',item,'F_FREEMODE_Y',.42);
           await native('SetMediaItemInfo_Value',item,'F_FREEMODE_H',.42);
           await sdk(name);
+          if(settings.platform==='darwin' && settings.surface) {
+            await delay(180);
+            const bridge=await read();
+            if(before.height>0) {
+              await native('SetMediaTrackInfo_Value',track,'I_FREEMODE',oldMode);
+              await native('UpdateArrange');
+              await native('SetMediaTrackInfo_Value',track,'I_FREEMODE',1);
+              await native('SetMediaItemInfo_Value',item,'F_FREEMODE_Y',.42);
+              await native('SetMediaItemInfo_Value',item,'F_FREEMODE_H',.42);
+            }
+            await cppReference('timeline',until,delay);
+            await delay(180);
+            const reference=await read();
+            if(bridge.height<=0 && reference.height<=0)
+              blocked('Bridge and C++ leave the fixture item outside measurable arrange geometry. '+JSON.stringify({fixtureHit,before,bridge,reference}));
+            same(bridge,reference,'same arrange geometry after direct C++ SDK refresh');
+          }
           const after=await until(read,g=>g.y>before.y && g.height<before.height,'free item position redrawn');
           return {before,after};
         } finally {
@@ -781,8 +820,12 @@ async function transportAndDisplayCases({target,item,take,stop}, {probe,native,c
         return {playing:true,handled};
       } finally { await stop(); }
     });
-  for(const name of ['CSurf_OnRecord','StuffMIDIMessage','MIDI_GetRecentInputEvent']) {
-    if(settings.platform && settings.platform!=='win32' && name!=='StuffMIDIMessage') {
+  for(const name of ['CSurf_OnRecord','StuffMIDIMessage','MIDI_GetRecentInputEvent','StuffMIDIMessage-native']) {
+    const cppOnly=name==='StuffMIDIMessage-native';
+    const sending=name==='StuffMIDIMessage' || cppOnly;
+    const compareTransport=['linux','darwin'].includes(settings.platform);
+    if(cppOnly && (!compareTransport || !settings.cases.includes(name))) continue;
+    if(settings.platform && settings.platform!=='win32' && !sending) {
       const signal=name==='CSurf_OnRecord' ? 'The host transport enters recording and advances from the seeded cursor.'
         : 'Reads the fixed status, note and velocity sent to the native virtual MIDI input.';
       await probe(name,[name],signal,async sdk=>{
@@ -810,14 +853,16 @@ async function transportAndDisplayCases({target,item,take,stop}, {probe,native,c
       });
       continue;
     }
-    await probe(name,[name],'Records a known note through the virtual MIDI keyboard in the isolated REAPER project.',async sdk=>{
+    await probe(name,[cppOnly?'StuffMIDIMessage':name],'Records a known note through the virtual MIDI keyboard in the isolated REAPER project.',async(sdk,_mode,record)=>{
       await stop();
       const keys=['I_RECINPUT','I_RECARM','I_RECMODE'];
       const saved=[];
       for(const key of keys) saved.push(await native('GetMediaTrackInfo_Value',target,key));
       const cursor=await native('GetCursorPosition');
       const start=name==='CSurf_OnRecord'?sdk:native;
-      const send=name==='StuffMIDIMessage'?sdk:native;
+      const sendCpp=async(_name,_device,status)=>
+        same(await observerValue('probe-review-stuff-midi '+status,until),'sent','C++ SDK sent virtual keyboard event');
+      const send=cppOnly?sendCpp:name==='StuffMIDIMessage'?sdk:native;
       const before=await native('CountTrackMediaItems',target);
       try {
         await native('SetEditCurPos',8,false,false);
@@ -826,6 +871,8 @@ async function transportAndDisplayCases({target,item,take,stop}, {probe,native,c
         await native('SetMediaTrackInfo_Value',target,'I_RECARM',1);
         await start('CSurf_OnRecord');
         await until(()=>native('GetPlayState'),s=>(s&4)!==0,'recording transport');
+        const compare=sending && compareTransport && settings.surface;
+        if(compare) await until(()=>native('GetPlayPosition'),position=>position>8.05,'advancing recording cursor');
         await send('StuffMIDIMessage',0,0x90,61,97);
         if(name==='MIDI_GetRecentInputEvent') {
           const recent=await until(()=>sdk(name,0,null,256,null,null,null,null),
@@ -836,12 +883,29 @@ async function transportAndDisplayCases({target,item,take,stop}, {probe,native,c
         await send('StuffMIDIMessage',0,0x80,61,0);
         await delay(70);
         await stop();
-        const count=await native('CountTrackMediaItems',target);
+        let count=await native('CountTrackMediaItems',target);
+        if(compare && !cppOnly && count===before) {
+          await native('SetEditCurPos',8,false,false);
+          await start('CSurf_OnRecord');
+          await until(()=>native('GetPlayPosition'),position=>position>8.05,'advancing C++ control recording');
+          await sendCpp('StuffMIDIMessage',0,144);
+          await delay(150);
+          await sendCpp('StuffMIDIMessage',0,128);
+          await delay(70);
+          await stop();
+          count=await native('CountTrackMediaItems',target);
+          if(count===before) blocked('The virtual MIDI input created no recording through the bridge or the C++ SDK.');
+          throw Error('C++ SDK produced a recording in the control, while the bridge did not.');
+        }
         check(count>before,'created recorded MIDI item');
         const recorded=await native('GetActiveTake',await native('GetTrackMediaItem',target,count-1));
         const note=await native('MIDI_GetNote',recorded,0,null,null,null,null,null,null,null);
         check(note.returnValue,'recorded MIDI note');
         same([note.out.pitchOut,note.out.velOut],[61,97],'recorded note and velocity');
+        if(cppOnly) {
+          record('StuffMIDIMessage',[0,144,61,97],null);
+          record('StuffMIDIMessage',[0,128,61,0],null);
+        }
         return {pitch:61,velocity:97,source:'REAPER virtual MIDI keyboard'};
       } finally {
         await stop();
@@ -1092,7 +1156,8 @@ async function actionCases({track,target,take}, {probe,native,check,same,id,unti
       const event=await until(async()=> (await snapshot()).events['custom-menu-named-section '+mode],Boolean,'native menu customization snapshot');
       const options=event?.menuChoices??[];
       if(!options.some(name=>name.includes(title)) || !options.some(name=>name.includes(reference)))
-        blocked('The bridge and C++ accepted the registered section, but neither the menu bar nor the customization list exposed both menus. Observed '+options.length+' customization entries.');
+        blocked('The bridge and C++ accepted the registered section. '+(event?.title || 'The customization dialog')+
+          ' did not expose both menus. Observed '+options.length+' customization entries.');
       return {section,title,reference,customization:true};
     });
   await probe('DeleteActionShortcut',['DeleteActionShortcut'],'Removes one known factory action shortcut in the isolated profile and observes the new count.',async(sdk,mode)=>{
@@ -1209,7 +1274,7 @@ async function actionCases({track,target,take}, {probe,native,check,same,id,unti
     await probe(name,[name],'Observes a real floating JSFX window and verifies its track and FX identity through the SDK.',async sdk=>{
       observe();
       try {
-        if(settings.platform==='darwin' && (name==='GetFocusedFX' || name==='GetFocusedFX2'))
+        if(settings.platform==='darwin' && (name==='GetFocusedFX' || name==='GetFocusedFX2' || name==='GetTouchedOrFocusedFX'))
           await waitForMacEvaluation(ms=>new Promise(resolve=>setTimeout(resolve,ms)));
         await native('TrackFX_Show',track,0,3);
         const floating=await until(async()=>{
@@ -1230,7 +1295,13 @@ async function actionCases({track,target,take}, {probe,native,check,same,id,unti
             'native floating FX focus action');
         }
         if(name==='GetTouchedOrFocusedFX') {
+          const click=settings.platform==='darwin' && settings.surface ? await macFixtureClick('fx',until) : null;
           const r=await sdk(name,1,null,null,null,null,null);
+          if(settings.platform==='darwin' && settings.surface) {
+            const direct=(await observerValue('probe-review-focused-fx',until)).split(' ').map(Number);
+            same([Number(r.returnValue),r.out.trackidxOut,r.out.itemidxOut,r.out.fxidxOut],direct,'focused FX matches C++ SDK');
+            if(!r.returnValue) blocked('Both the bridge and the C++ SDK returned no focused track FX. '+JSON.stringify({click,direct}));
+          }
           check(r.returnValue,'focused FX '+JSON.stringify(r));
           same([r.out.trackidxOut,r.out.itemidxOut,r.out.fxidxOut],[0,-1,0],'focused track FX');
           return {focusedTrack:1,fx:0};
@@ -1614,28 +1685,75 @@ async function observedCases({track,item,take}, {probe,native,check,same,until,d
   });
   await probe('DockWindowRefresh',['DockWindowRefresh'],'Records actual host layout messages while refreshing a visible native Docker.',async(sdk,mode)=>{
     requireObserver();
+    const macOS=settings.platform==='darwin';
+    if(macOS) await waitForMacEvaluation(delay);
+    let openedEditor=false;
     try {
       await native('DockWindowAdd','self','SDK fixture Docker refresh',0,true);
       await until(()=>reaper.window.isDocked(),Boolean,'fixture in Docker');
-      const r=await observe('main docker-'+mode,'paint',()=>sdk('DockWindowRefresh'));
+      if(macOS) {
+        await native('SetMediaItemSelected',item,true);
+        await native('Main_OnCommand',40153,0);
+        await until(()=>native('MIDIEditor_GetActive'),Boolean,'fixture MIDI editor');
+        openedEditor=true;
+        same(await observerValue('dock-midi',until),'docked','native control tab is present');
+        await native('DockWindowActivate','self');
+        await delay(160);
+        const observed=await observerValue('dock-invalidate setup hierarchy',until);
+        if(observed!=='unavailable' || await observerValue('dock-invalidate setup',until)!=='unavailable') {
+          const read=async()=> (await observerValue('dock-invalidate read',until)).split(' ').map(Number);
+          const before=await read();
+          await delay(160);
+          same(await read(),before,'quiet AppKit Docker baseline');
+          await sdk('DockWindowRefresh');
+          await delay(180);
+          const bridge=await read();
+          await cppReference('dock-refresh',until,delay);
+          await delay(180);
+          const reference=await read();
+          const grew=(next,prior)=>next.some((value,index)=>value>prior[index]);
+          if(!grew(bridge,before) && !grew(reference,bridge))
+            blocked('Visible Web Docker tab did not invalidate the monitored AppKit controls through either path. '+JSON.stringify({before,bridge,reference}));
+          check(grew(bridge,before) && grew(reference,bridge),'both bridge and C++ invalidate the Web Docker tab');
+          check(await reaper.window.isDocked(),'Web Docker tab remains docked');
+          return {before,bridge,reference};
+        }
+      }
+      let r;
+      try { r=await observe('main docker-'+mode,'paint',()=>sdk('DockWindowRefresh')); }
+      catch(error) {
+        if(settings.platform!=='darwin' || !error.message.startsWith('SDK native paint event')) throw error;
+        const reference=await cppReference('dock-refresh',until,delay);
+        if(!reference.paint && !reference.layout)
+          blocked('The docked window emits no monitored SWELL paint/layout messages through either path. '+JSON.stringify(reference));
+        throw Error('C++ Docker reference produced a paint or layout event. '+JSON.stringify(reference));
+      }
       check(await reaper.window.isDocked(),'window remains docked');
       return r;
-    } finally { if(await reaper.window.isDocked()) await native('DockWindowRemove','self'); }
+    } finally {
+      if(macOS) await observerValue('dock-invalidate stop',until);
+      if(await reaper.window.isDocked()) await native('DockWindowRemove','self');
+      if(openedEditor) {
+        const editor=await native('MIDIEditor_GetActive');
+        if(editor) await native('MIDIEditor_OnCommand',editor,2);
+      }
+    }
   });
   if(settings.cases.includes('dock-own-window-refresh-effect')) await probe('dock-own-window-refresh-effect',['DockWindowRefreshForHWND'],
-    'Observes Windows paint messages after refreshing a docked Web window and compares the identical HWND in C++.',async(sdk,mode)=>{
+    'Observes native paint after refreshing a docked Web window and compares the identical HWND in C++.',async(sdk,mode)=>{
       requireObserver();
-      if(settings.platform!=='win32') blocked('This case uses a Windows paint observer.');
+      if(settings.platform==='darwin') await waitForMacEvaluation(delay);
       try {
+        if(settings.platform!=='win32') await reaper.window.setTitle('SDK own refresh');
         await native('DockWindowAdd','self','SDK own refresh',0,true);
         await until(()=>reaper.window.isDocked(),Boolean,'fixture in Docker');
         let bridge;
         try { bridge=await observe('dock-own-watch '+mode,'paint',()=>sdk('DockWindowRefreshForHWND','self')); }
         catch(error) { if(!error.message.startsWith('SDK native paint event')) throw error; }
         const reference=await cppReference('dock-own-refresh '+mode,until,delay);
-        same(reference.status,'called','C++ receives the same docked HWND');
+        if(reference.status!=='called') blocked('The native observer could not resolve the docked Web window for C++ comparison.');
         if(!bridge && !reference.paint)
-          blocked('Both the bridge and C++ returned without WM_PAINT in the unchanged Docker; a repaint-triggering native tab state is required.');
+          blocked('Neither the bridge nor C++ produced a monitored native paint event for the unchanged Docker.');
         check(bridge && reference.paint>0,'both bridge and C++ trigger a paint '+JSON.stringify({bridge,reference}));
         return {bridge,reference};
       } finally { if(await reaper.window.isDocked()) await native('DockWindowRemove','self'); }
@@ -1839,6 +1957,7 @@ async function observedCases({track,item,take}, {probe,native,check,same,until,d
   if(settings.cases.includes('screenset_updateLastFocus')) await probe('screenset_updateLastFocus',['screenset_updateLastFocus'],
     'Checks the restored focus after saving and reloading a window set with and without the SDK call.',async(sdk,mode)=>{
       requireObserver();
+      if(settings.platform==='darwin') await waitForMacEvaluation(delay);
       const section=await native('SectionFromUniqueID',0);
       const actions=[];
       for(let start=0;start<5000 && actions.length<2;start+=100) {
@@ -1864,8 +1983,19 @@ async function observedCases({track,item,take}, {probe,native,check,same,until,d
       try {
         await native('TrackFX_Show',track,0,3);
         await until(()=>native('TrackFX_GetFloatingWindow',track,0),Boolean,'floating native FX');
+        if(settings.platform==='darwin') {
+          const focus=await mark('focus-fx preflight '+mode);
+          if(focus!=='fx') {
+            const click=await macFixtureClick('fx',until);
+            await cppReference('focus-fx',until,delay);
+            const reference=await mark('screenset preflight '+mode);
+            if(reference!=='fx') blocked('The floating FX window exists, but the fixture cannot give it observable focus. '+JSON.stringify({focus,click,reference}));
+          }
+        }
         const round=async(variant,operation)=>{
+          if(settings.platform==='darwin') await macFixtureClick('fx',until);
           same(await mark('focus-fx '+variant+' '+mode),'fx','floating FX window focused');
+          if(settings.platform==='darwin') await macFixtureClick('midi',until);
           same(await mark('focus-midi '+variant+' '+mode),'midi','MIDI editor focused');
           same(await mark('focus-main '+variant+' '+mode),'main','main window focused');
           await operation();
@@ -2304,17 +2434,30 @@ async function observedCases({track,item,take}, {probe,native,check,same,until,d
         if(/^Track:.*(?:toggle mute|mute\/unmute).*track/i.test(label)) { command=id; break; }
       }
       check(command>0,'find the stock track mute action');
-      if(!(await native('CountActionShortcuts',section,command))) {
+      const binding=async()=>{
+        const count=await native('CountActionShortcuts',section,command);
+        for(let i=0;i<count;++i) {
+          const desc=await native('GetActionShortcutDesc',section,command,i,null,256);
+          if(Object.values(desc.out).some(value=>typeof value==='string' && value.includes('/reaweb-sdk/test-action'))) return true;
+        }
+        return false;
+      };
+      if(!(await binding())) {
         await reaper.fs.writeText('sdk-osc-learn.txt','learn SDK fixture address',{overwrite:true});
         check(await native('DoActionShortcutDialog',await native('GetMainHwnd'),section,command,-1),'learn dedicated mute mapping');
       }
+      check(await binding(),'exact OSC mute shortcut is present');
       await native('SetOnlyTrackSelected',track);
       const read=()=>native('GetMediaTrackInfo_Value',track,'B_MUTE');
       const before=await read();
       try {
         await sdk(name,'/reaweb-sdk/test-action',1,...extra);
         const after=await until(read,value=>value!==before,'OSC mapped track mute changes');
-        return {command,before,after,route:'learned OSC action'};
+        await native('SetMediaTrackInfo_Value',track,'B_MUTE',before);
+        same(await observerValue('probe-osc-mute-shortcut '+(extra.length?2:1),until),'called','C++ OSC callback');
+        const cpp=await until(read,value=>value!==before,'C++ OSC mapped track mute changes');
+        same(after,cpp,'bridge mute state equals direct C++');
+        return {command,before,after,cpp,route:'learned OSC action'};
       } finally { await native('SetMediaTrackInfo_Value',track,'B_MUTE',before); }
     });
   }

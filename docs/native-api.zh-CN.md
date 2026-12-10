@@ -301,7 +301,7 @@ const sorted = await reaper.native.run(`
 
 在该宿主上，`HiresPeaksFromSource` 对实测单声道 WAV 的第一槽 `g` 和 `G` 请求返回了实际频谱图字节。同一用例中的 `s`、`r` 和第二槽请求均未返回附加点。实测 AAC 的峰值缓存通过 FFmpeg 和 VLC 解码均可返回 16 个 `s` 点。
 
-`GetPeaksBitmap` 接受 `{channels, rate, points, max, min?, sampleRate?, mode?}`，可绘制到最大 1024 × 1024 的文档自有位图。默认宽度不能超过 `points`。模式 `0`、`1` 分别绘制峰值、波形，模式 `2`、`3`、`4` 分别绘制 MIDI 音符、鼓点、三角鼓点。MIDI 绘图接受单声道，数值范围为 0–127。Windows REAPER 7.86 上，实测三种 MIDI 模式省略 `min` 时仍可绘制，所测音频峰值与波形模式则返回空值且像素保持原值。矩形像素读写每次最多传输 8,192 个像素。
+`GetPeaksBitmap` 接受 `{channels, rate, points, max, min?, sampleRate?, mode?}`，可绘制到最大 1024 × 1024 的文档自有位图。默认宽度不能超过 `points`。模式 `0`、`1` 分别绘制峰值、波形，模式 `2`、`3`、`4` 分别绘制 MIDI 音符、鼓点、三角鼓点。MIDI 绘图接受单声道，数值范围为 0–127。可选的 `min` 数组提供 MIDI 绘图数据，其值可以大于同位置的 `max`。Windows REAPER 7.86 上，实测三种 MIDI 模式省略 `min` 时仍可绘制，所测音频峰值与波形模式则返回空值且像素保持原值。矩形像素读写每次最多传输 8,192 个像素。
 
 目标位图参数传 `null` 时由文档分配托管位图。Windows 实测的像素与 SDK 默认位图一致。
 
@@ -362,6 +362,8 @@ const sorted = await reaper.native.run(`
 宽度大于 1 的远端点斜线沿用 SDK 的原步进轴。裁剪坐标、定点游标和抗锯齿权重须在有效范围内。模式整数交给 SDK。Windows 软件绘制路径在已验证的未识别混合编号下保持像素原值。
 
 `method(bitmap, 'SetDrawingScale', scale)` 调整自有系统位图的物理分配。使用 SDK 缩放单位，`128` 表示半尺寸，`0` 或 `256` 恢复默认值。物理尺寸须为正且符合位图预算。调整缩放需要 Native 写权限，现有像素视图随之失效。`LICE__GetBits`、`ReadPixels` 和 `WritePixels` 使用物理尺寸，宽高查询仍返回逻辑尺寸。缩放绘制支持 `LICE_Clear`、`LICE_FillRect`、`LICE_ThickFLine`、`LICE_FillConvexPolygon`、`LICE_ScaledBlit` 和 `WDL_VirtualWnd_ScaledBlitBG`。
+
+`LICE_Clear` 清除超过 4,194,304 个存储像素时，宿主绘制耗时单独计量。单次 Native 执行内此类清除的累计工作量受文档位图分配上限约束，按含行尾填充的像素计算。
 
 缩放系统位图也支持 `LICE_Arc`、`LICE_RoundRect`、`LICE_DrawChar`、`LICE_DrawText`、`LICE_DrawGlyph`、`LICE_GradRect`、`LICE_Blit` 和 `LICE_RotatedBlit`。圆弧和圆角矩形使用 WDL 的物理裁剪。默认文字和渐变按逻辑尺寸裁剪。缩小位图时，这两类绘制的裁剪区域须位于物理存储内，翻转位图还需计入行偏移。位图拷贝同时检查源边界和定点采样范围。
 
@@ -443,7 +445,7 @@ Vorbis 在 1–399 Hz 支持最多八声道，在 400–999 Hz 支持最多 16 �
 
 `method(pitch, 'Extended', 1)` 查询 `REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS`，返回 `{returnValue, out: {minimum, maximum}}`。两个输出参数可省略或传 `null` 以读取对应值。传 `{omit: true}` 可跳过对应输出，跳过或不可用的值返回 `null`。第三个原生指针可省略或显式传 `null`。
 
-`BufferDone` 和 `ResampleOut` 的输入可传 `{buffer, samples}`，其中 `samples` 是交错采样值数量。`GetSamples(frames, outputBuffer)` 与 `ResampleOut(input, outputFrames, outputBuffer)` 返回实际写入的 `{frames, buffer}`。用 `ResamplePrepare(frames, channels, true)` 准备较大的托管块。托管块最多 131,072 个双精度值。实际帧数由 SDK 返回，变调输出可能需要分多次读取。
+`BufferDone` 和 `ResampleOut` 的输入可传 `{buffer, samples}`，其中 `samples` 是交错采样值数量。`GetSamples(frames, outputBuffer)` 与 `ResampleOut(input, outputFrames, outputBuffer)` 返回实际写入的 `{frames, buffer}`。用 `ResamplePrepare(frames, channels, true)` 准备较大的托管块。托管块最多 131,072 个双精度值。实际帧数由 SDK 返回，变调输出可能需要分多次读取。常规执行预算为 25 ms。托管变调读取在 SDK 内的耗时另计，每个 `run()` 任务最多另计 50 ms。
 
 如需分步提交变调输入，用 `method(pitch, 'GetBuffer', frames, inputBuffer)` 准备交错采样块。从文档缓冲区的字节偏移 0 开始写入，再用 `method(pitch, 'BufferDone', framesFilled)` 提交前缀帧。`Reset` 可取消待提交的块。
 
@@ -520,11 +522,11 @@ const result = await reaper.native.run(
 
 `SETASSECONDARYSOURCE` 需要写权限及宿主界面权限。两个源应分别来自当前工程的不同 MIDI take。默认模式要求接收方的编辑器状态为 `0`，目标编辑器处于活动状态。
 
-传入 `{move: true}` 可在一次请求中解除次级源，再挂接到目标编辑器。Windows 在另一个 MIDI 编辑器处于活动状态时，也可指定已打开的非活动目标。桥接先验证目标，再解除源，并保留当前焦点。Windows 会拒绝归属不明确的源。确认挂接后返回 `1`，挂接未完成时返回 `0`。解除成功但挂接失败时，`out.detached` 为 `true`，`out.attached` 为 `false`，可用同一模式重试。源已挂接到目标时直接返回成功。
+传入 `{move: true}` 可在一次请求中解除次级源，再挂接到目标编辑器。另一个 MIDI 编辑器处于活动状态时，可以指定已打开的非活动目标。桥接先验证目标和源的归属，再解除源，并保留当前焦点。确认挂接后返回 `1`，挂接未完成时返回 `0`。解除成功但挂接失败时，`out.detached` 为 `true`，`out.attached` 为 `false`，可用同一模式重试。源已挂接到目标时直接返回成功。
 
 文件型 MIDI 源可先交给工程 take，再挂接到编辑器。此后由 take 持有源，删除 take 时释放。
 
-Windows 支持用 `method(primaryTake, "ActivateMidiEditor")` 激活该 take 的已打开编辑器。需要宿主界面权限，目标编辑器必须有可见区域。停靠时先选中目标标签页，再向已校验的编辑器发送激活消息，光标保持原位。宿主确认目标已活动时返回 `true`。
+`method(primaryTake, "ActivateMidiEditor")` 需要宿主界面权限。REAPER 确认目标编辑器活动时返回 `true`。Windows 支持浮动和停靠编辑器，激活时保持鼠标位置。macOS 需已有活动 MIDI 编辑器才能查找其他编辑器，可切换已验证的停靠标签页，目标为非活动的未停靠编辑器时返回 `false`。
 
 `method(track, "AttachMidiFile", path, primaryTake, position)` 在当前工程的指定轨道创建临时媒体项和 take，把文件型 MIDI 源交给 take，再挂接到 `primaryTake` 所在的已打开编辑器。路径须为绝对路径，位置以秒为单位，默认为零。该方法需要写权限、宿主界面权限和宿主文件权限，沿用 `{move: true}` 的编辑器校验。
 
@@ -569,7 +571,7 @@ const result = await reaper.native.run('return Main_SaveProjectEx(...input)', [
 
 `mode: 'move'` 还须传入 `exclusive: true`，声明源文件只供此工程使用。移动要求工程从未保存、Undo 和 Redo 历史为空，且源文件位于应用目录内。其他已打开工程的引用、硬链接和不支持的包装源会阻止移动。验证已保存的引用及文件字节后才移除原文件。返回 `files`、`removed` 和 `retained` 路径数组。
 
-Windows 移动可另传 `releaseCachedFiles: true`，需要宿主共享配置权限（512）。遇到共享冲突时，桥接调用一次 `reduce_open_files(2)` 释放 REAPER 共享缓存中可关闭的文件，重新核验工程引用、文件身份和字节后再尝试删除。其他句柄仍占用的文件继续列于 `retained`。
+移动可传入 `releaseCachedFiles: true`，需要宿主共享配置权限（512）。Windows 遇到共享冲突时调用一次 `reduce_open_files(2)`，重新核验工程引用、文件身份和字节后再尝试删除。macOS 和 Linux 使用常规文件删除，文件打开时也可解除目录项。无法删除的文件保留在 `retained` 中。
 
 移动返回 `retry` 时，可调用 `method(retry, 'Retry')` 继续移除保留的原件，无需再次保存。句柄归当前文档和原工程所有。重试检查已保存工程未被更改、打开工程的引用、同目录备份、撤销历史、文件身份和字节，返回 `removed` 和 `retained`。完成后释放句柄。
 
@@ -584,7 +586,7 @@ if (result.retry) {
 
 `SETSECONDARYSOURCELIST` 同样需要写权限及宿主界面权限，通过当前活动 MIDI 编辑器的主 take 源调用。数组中的源须各不相同，来自当前工程的 MIDI take，且处于关闭状态或已挂接到该编辑器。`closeUnlisted` 默认 `false`，接受布尔值或 `0`／`1`。非空列表传 `true` 会解除列表之外的次级源。
 
-桥接收到 `[], true` 后逐个解除工程内 MIDI 次级 take 源。主编辑器仍打开且次级源已清空时返回 `1`，清空不完整时返回 `0`。`out.closed` 是确认已解除的数量，无法确认最终编辑器状态时 `out.remaining` 为 `null`。已解除的源在重试时保持关闭。Windows 下若另一编辑器也枚举到同一 take，桥接会保留该源。Windows REAPER 7.86 的原生空列表调用会保留现有挂接。
+桥接收到 `[], true` 后逐个解除工程内 MIDI 次级 take 源。主编辑器仍打开且次级源已清空时返回 `1`，清空不完整时返回 `0`。`out.closed` 是确认已解除的数量，无法确认最终编辑器状态时 `out.remaining` 为 `null`。已解除的源在重试时保持关闭。若另一已验证的编辑器也枚举到同一 take，桥接会保留该源。Windows REAPER 7.86 的原生空列表调用会保留现有挂接。
 
 `PCM_Source_BuildPeaks` 可为文档自有 WAV 快照以及用宿主文件权限打开的文档自有源创建缓存。获得宿主文件权限后，借用的 WAVE、AIFF、FLAC、MP3、Ogg Vorbis、Opus、WavPack 和已校验的 MIDI take 源使用独立副本。音频副本保留最多 20 层 `SECTION` 各自的裁切边界和反向状态。模式 `0` 返回 0 时无需继续构建。启动后，用模式 `1` 持续构建，再用模式 `2` 结束。对活动的借用源构建调用 `release(handle)` 可结束构建并释放副本，媒体项删除后也可调用。启动新的借用源构建时，会回收此前失效的副本。
 

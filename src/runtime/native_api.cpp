@@ -2219,6 +2219,29 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       bitmap_reservation=check_bitmap_allocation(task,resizing_bitmap,std::get<1>(native),std::get<2>(native));
     }
   }
+  if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_Clear)>) {
+    if (task.api=="LICE_Clear") {
+      const auto& [bitmap,color]=native;
+      if (bitmap && bitmap->getWidth()>0 && bitmap->getHeight()>0 && bitmap->getRowSpan()>0) {
+        const auto scale=bitmap->Extended(LICE_EXT_GET_SCALING,nullptr);
+        const auto height=bitmap_physical_extent(bitmap->getHeight(),scale);
+        const auto work=uint64_t(bitmap->getRowSpan())*std::max(0,height);
+        if (work>4*1024*1024) {
+          if (auto* bits=bitmap->getBits()) {
+            const auto pixels=bitmap_pixels(task,bitmap,bits);
+            const auto stored_pixels=uint64_t(pixels.stride)*pixels.height;
+            if (stored_pixels>bitmap_pixel_budget(task)-task.bitmap_clear_host_pixels)
+              invalid("Bitmap clears exceed the native task drawing-work budget");
+            task.check();
+            task.bitmap_clear_host_pixels+=stored_pixels;
+            ++task.calls;
+            task.interact([&]{address(bitmap,color);});
+            return nullptr;
+          }
+        }
+      }
+    }
+  }
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_ScaledBlit)>) {
     if (task.api=="LICE_ScaledBlit") {
       auto& [dest,source,x,y,w,h,sx,sy,sw,sh,alpha,mode]=native;
@@ -3976,12 +3999,37 @@ std::vector<HWND> midi_editor_peers(HWND editor) {
   EnumWindows(Search::root,reinterpret_cast<LPARAM>(&search));
   return search.peers;
 }
+#else
+std::vector<HWND> midi_editor_peers(HWND editor) {
+  // SWELL window class names can be generic. Match the dialog procedure
+  // against the SDK-verified editor in this process.
+  const auto dialog=GetWindowLong(editor,DWL_DLGPROC);
+  if (!dialog) return {};
+  struct Search {
+    HWND current;
+    LONG_PTR dialog;
+    std::vector<HWND> peers;
+    static BOOL visit(HWND window,LPARAM data) {
+      auto& search=*reinterpret_cast<Search*>(data);
+      if (window!=search.current && GetWindowLong(window,DWL_DLGPROC)==search.dialog)
+        search.peers.push_back(window);
+      return TRUE;
+    }
+    static BOOL root(HWND window,LPARAM data) {
+      visit(window,data);
+      EnumChildWindows(window,visit,data);
+      return TRUE;
+    }
+  } search{editor,dialog,{}};
+  EnumWindows(Search::root,reinterpret_cast<LPARAM>(&search));
+  return search.peers;
+}
 #endif
 
 Json activate_midi_editor(NativeTask& task,const Json& args) {
   if (args.size()!=2) invalid("Expected a primary MIDI take handle");
   if (!(task.access&16)) throw Error("PERMISSION_DENIED","Activating a MIDI editor requires host UI access");
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
   const auto take=static_cast<MediaItem_Take*>(task.resolve(args[0],"MediaItem_Take*"));
   const auto active=reinterpret_cast<decltype(sdk_MIDIEditor_GetActive)>(task.host.native_function("MIDIEditor_GetActive"));
   const auto editor_take=reinterpret_cast<decltype(sdk_MIDIEditor_GetTake)>(task.host.native_function("MIDIEditor_GetTake"));
@@ -3989,8 +4037,12 @@ Json activate_midi_editor(NativeTask& task,const Json& args) {
   auto previous=active();
   if (previous && editor_take(previous)==take) return true;
   if (!previous) {
+#ifdef _WIN32
     const auto main_window=reinterpret_cast<decltype(sdk_GetMainHwnd)>(task.host.native_function("GetMainHwnd"));
     previous=main_window ? main_window() : nullptr;
+#else
+    return false;
+#endif
   }
   HWND target=nullptr;
   for (auto editor:midi_editor_peers(previous)) {
@@ -3999,11 +4051,13 @@ Json activate_midi_editor(NativeTask& task,const Json& args) {
     if (target) throw Error("NATIVE_UNAVAILABLE","Multiple MIDI editors match the take");
     target=editor;
   }
-  if (!target || GetWindowThreadProcessId(target,nullptr)!=GetCurrentThreadId()) return false;
+  if (!target) return false;
   const auto dock=reinterpret_cast<decltype(sdk_DockIsChildOfDock)>(task.host.native_function("DockIsChildOfDock"));
   const auto select=reinterpret_cast<decltype(sdk_DockWindowActivate)>(task.host.native_function("DockWindowActivate"));
   if (!dock || !select) throw Error("NATIVE_UNAVAILABLE","MIDI editor dock verification is unavailable");
   bool floating=false;
+#ifdef _WIN32
+  if (GetWindowThreadProcessId(target,nullptr)!=GetCurrentThreadId()) return false;
   if (dock(target,&floating)>=0) select(target);
   task.check();
   RECT client{};
@@ -4022,10 +4076,14 @@ Json activate_midi_editor(NativeTask& task,const Json& args) {
     SendMessageW(receiver,WM_MOUSEACTIVATE,reinterpret_cast<WPARAM>(GetAncestor(receiver,GA_ROOT)),
                  MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN));
   });
+#else
+  if (dock(target,&floating)<0) return false;
+  task.interact([&] { select(target); });
+#endif
   task.check();
   return IsWindow(target) && active()==target && editor_take(target)==take;
 #else
-  throw Error("NATIVE_UNAVAILABLE","Programmatic MIDI editor activation is available only on Windows");
+  throw Error("NATIVE_UNAVAILABLE","Programmatic MIDI editor activation is unavailable on this platform");
 #endif
 }
 
@@ -7562,7 +7620,6 @@ Json resource_method(NativeTask& task,const Json& args) {
       auto editor=focused;
       if (!editor_take || !editor || editor_take(editor)!=primaryTake) {
         editor=nullptr;
-#ifdef _WIN32
         if (move && focused && editor_take && editor_status(primary)==1) {
           for (auto peer:midi_editor_peers(focused)) {
             task.check();
@@ -7571,7 +7628,6 @@ Json resource_method(NativeTask& task,const Json& args) {
             editor=peer;
           }
         }
-#endif
         if (!editor)
           throw Error("NATIVE_UNAVAILABLE","The destination MIDI editor could not be verified");
       }
@@ -7608,18 +7664,13 @@ Json resource_method(NativeTask& task,const Json& args) {
         };
         const auto peer_count=[&] {
           int count=0;
-#ifdef _WIN32
           for (auto peer:midi_editor_peers(editor)) if (contains_source(peer)) ++count;
-#endif
           return count;
         };
         const bool in_target=contains_source(editor);
         const int elsewhere=peer_count();
         if (elsewhere+(in_target ? 1 : 0)>1 || (status==0 && (in_target || elsewhere))
-#ifdef _WIN32
-            || (status==2 && !in_target && !elsewhere)
-#endif
-            )
+            || (status==2 && !in_target && !elsewhere))
           throw Error("NATIVE_UNAVAILABLE","The source's editor membership is ambiguous");
         bool detached=false,attached=status==2 && in_target;
         if (!attached) {
@@ -7629,10 +7680,7 @@ Json resource_method(NativeTask& task,const Json& args) {
             detached=still_owned(sourceTake,source) && editor_status(source)==0;
           }
           const auto target_live=[&] {
-            bool live=active()==editor;
-#ifdef _WIN32
-            if (editor!=focused) live=IsWindow(editor)!=FALSE;
-#endif
+            const bool live=editor==focused ? active()==editor : IsWindow(editor)!=FALSE;
             return live && still_owned(primaryTake,primary) && editor_take(editor)==primaryTake;
           };
           if ((status==0 || detached) && target_live() && still_owned(sourceTake,source) &&
@@ -7675,7 +7723,6 @@ Json resource_method(NativeTask& task,const Json& args) {
         };
         const auto same_editor=[&] {return active()==editor && editor_take(editor)==primaryTake;};
         std::set<MediaItem_Take*> otherEditorTakes;
-#ifdef _WIN32
         for (auto peer:midi_editor_peers(editor)) {
           for (int i=0;i<4096;++i) {
             task.check();
@@ -7684,7 +7731,6 @@ Json resource_method(NativeTask& task,const Json& args) {
             otherEditorTakes.insert(item);
           }
         }
-#endif
         std::vector<std::pair<MediaItem_Take*,PCM_source*>> secondaries;
         for (auto* take:currentTakes) {
           if (take==primaryTake || otherEditorTakes.count(take)) continue;
@@ -8697,7 +8743,15 @@ Json resource_method(NativeTask& task,const Json& args) {
       int frames=integer(args[2],1,(managed?managed_dsp_values:dsp_values)/object.channels);
       const auto destination=managed ? byte_buffer(task,args[3],frames*object.channels*sizeof(double)) : nullptr;
       std::vector<double> samples(frames*object.channels);
+      using Clock=std::chrono::steady_clock;
+      task.check();
+      const auto started=Clock::now();
       int read=dsp->GetSamples(frames,samples.data());
+      if (managed && task.deadline!=Clock::time_point::max()) {
+        const auto allowance=std::min(task.dsp_read_allowance,Clock::now()-started);
+        task.dsp_read_allowance-=allowance;
+        task.deadline+=allowance;
+      }
       if (read<0 || read>frames) throw Error("NATIVE_RESULT","Invalid pitch-shifter output extent");
       task.check();
       return dsp_output(samples,read,object.channels,destination,managed ? args[3] : Json{});

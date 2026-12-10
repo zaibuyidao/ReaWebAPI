@@ -117,6 +117,7 @@ MODAL_TESTS = {
     "windows-audit-evidence-render-action": (r"^finished in", "close"),
     "CSurf_OnRecord": (r"^select files to save or delete$", "save"),
     "StuffMIDIMessage": (r"^select files to save or delete$", "save"),
+    "StuffMIDIMessage-native": (r"^select files to save or delete$", "save"),
     "MIDI_GetRecentInputEvent": (r"^select files to save or delete$", "save"),
     "CrossfadeEditor_OnCommand": (r"^actions\b", "close"),
     "screenset_updateLastFocus": (r"^save windows screenset #1$", "save-screenset"),
@@ -645,7 +646,7 @@ def replace_fixture_peak(app, step):
         reply.write_text(f"{mode}\n{type(error).__name__}: {error}\n")
 
 
-def observe_swell(app, step, events, prompts):
+def observe_swell(app, step, events, prompts, file_panel=None):
     snapshot = app / "sdk-swell-ui.json"
     try:
         state = json.loads(snapshot.read_bytes().decode("utf-8", errors="replace"))
@@ -654,20 +655,39 @@ def observe_swell(app, step, events, prompts):
     name = step.split(" ", 1)[0]
     dialogs = [row for row in state["windows"] if row["class"] != "REAPERwnd"]
 
-    def press(row, command):
+    def press(row, command, value=None):
         action = app / "sdk-swell-action.txt"
         pending = action.with_suffix(".tmp")
-        pending.write_text(f"{row['token']} {command} {time.monotonic_ns()}\n")
+        request = f"{row['token']} {command} {time.monotonic_ns()}\n"
+        pending.write_text(request if value is None else request + value + "\n", encoding="utf-8")
         pending.replace(action)
 
     if prompts and dialogs:
-        title, body, command = prompts[0]
+        title, body, command, *values = prompts[0]
         current = next((row for row in dialogs if (row["title"] == title or title in row["texts"]) and
                         (body is None or body in [s.replace("\r\n","\n") for s in row["texts"]])), None)
         if current and events.get("lastPrompt") != (current["token"], title, body):
-            press(current, command)
-            events["lastPrompt"] = (current["token"], title, body)
-            prompts.pop(0)
+            confirmed = True
+            if file_panel and name.startswith("modal-file-select-"):
+                helper, pid = file_panel
+                action, names = {
+                    "save": ("Save", ["select-new.txt"]), "open": ("Open", ["select-a.txt"]),
+                    "multiple": ("Open", ["select-a.txt", "select-b.txt"]),
+                    "directory": ("Open", ["select-folder"]), "legacy": ("Open", ["select-legacy.txt"]),
+                }[name.removeprefix("modal-file-select-")]
+                try:
+                    reply = subprocess.run([str(helper), str(pid), title, action, *names],
+                                           capture_output=True, text=True, timeout=1.5)
+                    confirmed = reply.returncode == 0
+                    if not confirmed:
+                        (app/"sdk-file-panel-error.txt").write_text(reply.stdout.strip() or str(reply.returncode))
+                except subprocess.TimeoutExpired:
+                    confirmed = False
+            else:
+                press(current, command, values[0] if values else None)
+            if confirmed:
+                events["lastPrompt"] = (current["token"], title, body)
+                prompts.pop(0)
         elif not current:
             events.pop("lastPrompt", None)
     if name in RENDER_STATISTICS_CASES and not events.get("renderPreference"):
@@ -693,6 +713,13 @@ def observe_swell(app, step, events, prompts):
                             "Hello, world!" in row["texts"]) or
                         (name!="APITest" and operation!="menu" and re.search(pattern,row["title"],re.I))), None)
         if dialog and events.get(step,{}).get("token") != dialog["token"]:
+            if name=="custom-menu-named-section":
+                mode=step.split()[1]
+                choices=dialog.get("menuChoices",[])
+                ready=all(any(label in choice for choice in choices) for label in
+                          (f"SDK Bridge Named {mode}",f"SDK C++ Named {mode}"))
+                if not ready and time.monotonic()-events.setdefault("wait:"+step,time.monotonic())<1.5:
+                    return
             command = {"ok":1,"close":0,"save":1,"save-screenset":1,"menu":27}[operation]
             if name in ("DoActionShortcutDialog","EditTempoTimeSigMarker","GR_SelectColor"):
                 command = 2
@@ -1630,13 +1657,18 @@ gmem[1800]=frame_index+1;
         (app / "sdk-update-hook-check.txt").touch()
     if args.observe_ui and sys.platform != "win32":
         (app / "sdk-swell-observe.txt").touch()
-        if sys.platform=="darwin" and any(case in ("APITest","context-focus","GetFocusedFX","GetFocusedFX2",
-                "UpdateTimeline","UpdateTimeline-update-hook","DockWindowRefresh","DockWindowRefresh-cocoa","mac-live-cursor-context",
-                "screenset-registered-focus") for case in args.case):
-            (app / "sdk-activate-fixture.txt").touch()
-        if sys.platform=="darwin" and {"GetFocusedFX","GetFocusedFX2","mac-live-cursor-context",
-                                       "DockWindowRefresh-cocoa"}.intersection(args.case):
-            (app / "sdk-dismiss-evaluation.txt").touch()
+        if args.mac_foreground_helper:
+            (app / "sdk-foreground-input.txt").touch()
+        if sys.platform=="darwin":
+            focus_cases = {"DockWindowRefresh", "GetTouchedOrFocusedFX", "UpdateTimeline", "context-focus",
+                           "screenset_updateLastFocus", "GetFocusedFX", "GetFocusedFX2", "mac-live-cursor-context",
+                           "DockWindowRefresh-cocoa", "midi-source-native-save-actions", "midi-source-lower-clef-save",
+                           "midi-source-save-as-callbacks", "midi-source-save-callbacks"}
+            file_selection = any(name.startswith("modal-file-select-") for name in args.case)
+            if focus_cases.intersection(args.case) or file_selection:
+                (app / "sdk-dismiss-evaluation.txt").touch()
+            if (focus_cases | {"APITest", "UpdateTimeline-update-hook", "screenset-registered-focus"}).intersection(args.case) or file_selection:
+                (app / "sdk-activate-fixture.txt").touch()
     if OSC_LEARN_CASES.intersection(args.case):
         (app/"sdk-osc-observer.txt").write_text("learn fixture OSC shortcut\n")
     if "kbd_ProcessActionsMenu" in args.case:
@@ -1861,6 +1893,11 @@ gmem[1800]=frame_index+1;
         codecs=(("wv","wavpack"),) if "source-metadata-in-place-wavpack" in args.case else (
             (("mp3","libmp3lame"),("ogg","libvorbis")) if "source-metadata-in-place-codecs" in args.case else (("flac","flac"),("wav","pcm_s16le")))
         for suffix,codec in codecs:
+            fixture=app/f"sdk-tagged.{suffix}"
+            prebuilt=args.decoder_fixtures/fixture.name if args.decoder_fixtures else None
+            if prebuilt and prebuilt.is_file():
+                shutil.copyfile(prebuilt,fixture)
+                continue
             subprocess.run(quiet+["-i",str(app/"source.wav"),"-c:a",codec,
                 "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",
                 str(app/f"sdk-tagged.{suffix}")],check=True,timeout=25)
@@ -2136,7 +2173,8 @@ gmem[1800]=frame_index+1;
     if args.config_layouts:
         shutil.copyfile(args.config_layouts, app / "sdk-config-layouts.txt")
     settings = {"cases":args.case, "directory":str(app), "surface":bool(args.surface), "observeUI":args.observe_ui,
-                "mode":args.mode, "platform":sys.platform, "audioLoopback":args.wasapi_loopback is not None}
+                "mode":args.mode, "platform":sys.platform,
+                "audioLoopback":args.wasapi_loopback is not None or args.coreaudio_loopback}
     if args.midi_drag_point:
         settings["midiDragPoint"] = args.midi_drag_point
     if args.video_decoder:
@@ -2193,12 +2231,15 @@ gmem[1800]=frame_index+1;
                     target.writestr(name,image)
     prompts = []
     can_answer = sys.platform == "win32" or args.observe_ui
-    if sys.platform=="win32" and "midi-source-native-save-actions" in args.case:
+    if can_answer and "midi-source-native-save-actions" in args.case:
         picker="Save project as (ReaWebAPI)"
         error="ReaWebAPI project save"
-        prompts.extend([(picker,None,2),(picker,None,1,str(app/"sdk-action-existing.rpp")),
-                        (error,None,7),(picker,None,2),(picker,None,1,str(app/"sdk-action-refused.rpp")),
-                        (error,None,1),(error,None,1),(picker,None,1,str(app/"sdk-action-save-as.rpp"))])
+        prefix="file:" if sys.platform=="linux" else ""
+        prompts.extend([(picker,None,2),(picker,None,1,prefix+str(app/"sdk-action-existing.rpp")),
+                        (error,None,7),(picker,None,2),(picker,None,1,prefix+str(app/"sdk-action-refused.rpp")),
+                        (error,None,1),(error,None,1),(picker,None,1,prefix+str(app/"sdk-action-save-as.rpp"))])
+    if sys.platform in ("darwin", "linux") and can_answer and "midi-source-save-as-callbacks" in args.case:
+        prompts.append(("Save Project",None,1,"file:"+str(app/"sdk-save-as.rpp")))
     if args.save_runtime_control:
         prompts.append(("Save Project",None,1,str(app/"sdk-runtime-save-as.rpp")))
     if can_answer and "guarded-process" in args.case:
@@ -2219,15 +2260,23 @@ gmem[1800]=frame_index+1;
             (app / f"sdk-audit-process-{kind}.txt").write_text(command, encoding="utf-8")
         prompts.extend(("ReaWebAPI","Run command line?\n\n"+json.dumps(command),6)
                        for _ in range(1 if args.mode else 2) for command in settings["processEdges"].values())
-    if sys.platform == "win32" and "guarded-process-async" in args.case:
-        shell = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    if can_answer and "guarded-process-async" in args.case:
+        if sys.platform != "win32":
+            writer = app / "sdk-async-writer.py"
+            writer.write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text(sys.argv[2], encoding='utf-8')\n",
+                              encoding="utf-8")
+        else:
+            shell = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
         settings["asyncCommands"] = {}
         for mode in ((args.mode,) if args.mode else ("call", "run")):
             commands = settings["asyncCommands"][mode] = []
             for index in (1,2):
                 file = f"async-{mode}-{index}.txt"
                 token = f"REAWEB_ASYNC_{mode}_{index}"
-                command = f'"{shell}" /d /c echo {token}>"{app/file}"'
+                if sys.platform != "win32":
+                    command = f'"/usr/bin/python3" "{writer}" "{app/file}" {token}'
+                else:
+                    command = f'"{shell}" /d /c echo {token}>"{app/file}"'
                 commands.append(dict(command=command,file=file,token=token))
                 prompts.append(("ReaWebAPI","Run command line?\n\n"+json.dumps(command),6))
     if can_answer and "guarded-script" in args.case:
@@ -2255,7 +2304,8 @@ gmem[1800]=frame_index+1;
         prompts += [(title,None,2) for _ in range(1 if args.mode else 2) for title in titles]
     labels = ("save","open","multiple","directory","legacy")
     file_modes = [label for label in labels if "modal-file-select-"+label in args.case]
-    if sys.platform == "win32" and file_modes:
+    if file_modes and (sys.platform=="win32" or sys.platform=="darwin" and args.mac_file_panel_helper and can_answer
+                       or sys.platform=="linux" and can_answer and args.surface):
         paths = (args.mode,) if args.mode else ("call","run")
         titles = {path:[f"{profile.name} {path} select {label}" for label in labels] for path in paths}
         first, second, new = (app/name for name in ("select-a.txt","select-b.txt","select-new.txt"))
@@ -2265,9 +2315,37 @@ gmem[1800]=frame_index+1;
         second.write_text("second\n")
         expected = [[str(new)],[str(first)],[str(first),str(second)],[str(folder)],[str(first)]]
         values = [str(new),str(first),f'"{first}" "{second}"',str(folder),str(first)]
-        settings["fileSelection"] = dict(titles=titles,expected=expected)
-        prompts += [(titles[path][labels.index(label)],None,1,values[labels.index(label)])
-                    for label in file_modes for path in paths]
+        initial = None
+        if sys.platform == "darwin":
+            container = app/"file-selection"
+            directories = [container/label for label in labels]
+            for path in directories:
+                path.mkdir(parents=True)
+            first = directories[1]/"select-a.txt"
+            first.write_text("first\n")
+            multiple = [directories[2]/name for name in ("select-a.txt","select-b.txt")]
+            for index,path in enumerate(multiple):
+                path.write_text(f"{index}\n")
+            legacy = directories[4]/"select-legacy.txt"
+            legacy.write_text("legacy\n")
+            folder = directories[3]/"select-folder"
+            folder.mkdir()
+            new = directories[0]/"select-new.txt"
+            expected = [[str(new)],[str(first)],[str(path) for path in multiple],[str(folder)],[str(legacy)]]
+            initial = [str(new), str(first), str(multiple[0]), str(folder)+"/", str(legacy)]
+            values = ["select-new.txt","open","multiple","directory","open"]
+        linux_direct = sys.platform == "linux"
+        if linux_direct:
+            initial = [str(app),str(app),str(app)+"/",str(folder)+"/",str(app/"source.wav")]
+            expected[3] = [str(folder)+"/"]
+            values = ["file:"+str(new),"file:"+str(first),"file-multiple:select-a.txt|select-b.txt","file:","file:"+str(first)]
+        settings["fileSelection"] = dict(titles=titles,expected=expected,initial=initial,direct=linux_direct)
+        for label in file_modes:
+            index = labels.index(label)
+            for path in paths:
+                prompts.append((titles[path][index],None,1,values[index]))
+                if linux_direct:
+                    prompts.append((f"SDK direct file selection {index}",None,1,values[index]))
     if can_answer and "modal-message" in args.case:
         settings["messageTitle"] = f"{profile.name} message"
         prompts += [(settings["messageTitle"],None,1)]*(1 if args.mode else 2)
@@ -2531,6 +2609,7 @@ def main():
     cli.add_argument("--config-candidates", type=Path, help="One SDK configuration candidate key per line for the Windows inventory.")
     cli.add_argument("--config-layouts", type=Path, help="SDK configuration layouts to verify in the isolated Windows host.")
     cli.add_argument("--midi-loopback", type=Path, help="Output log from the isolated CoreMIDI fixture.")
+    cli.add_argument("--coreaudio-loopback", action="store_true", help="Observe a temporary CoreAudio test input.")
     cli.add_argument("--midi-page-input", help="Name of a private MIDI input controlled by the paging fixture sender.")
     cli.add_argument("--midi-record-input", type=Path, help="Name and index of a private virtual MIDI recording input.")
     cli.add_argument("--midi-record-blocks", type=Path, help="Recorded MIDI blocks for the isolated C++ replay.")
@@ -2560,6 +2639,8 @@ def main():
     cli.add_argument("--decoder-fixtures", type=Path, help="Reuse generated sdk-decoder audio fixtures.")
     cli.add_argument("--midi-source-project", type=Path, help="Open the saved source-mutation fixture in a clean profile.")
     cli.add_argument("--observe-ui", action="store_true", help="Observe the isolated Windows process's native windows.")
+    cli.add_argument("--mac-foreground-helper", type=Path, help="Route test clicks through a system input helper in an unlocked macOS session.")
+    cli.add_argument("--mac-file-panel-helper", type=Path, help="Select fixture files through the macOS native file panel.")
     cli.add_argument("--save-runtime-control", choices=("stock","bridge"), help="Run native Save As with no observer or managed attachment.")
     cli.add_argument("--save-runtime-stack", type=Path, help="Windows stack collector for the isolated Save As dialog thread.")
     cli.add_argument("--lang-pack",type=Path,help="Copy this language pack into the isolated profile and select it.")
@@ -2575,6 +2656,10 @@ def main():
             cli.error("State readbacks require a measured REAPER 7.86 image and --surface")
     if args.observe_ui and sys.platform != "win32" and not args.surface:
         cli.error("--observe-ui requires --surface outside Windows")
+    if args.mac_foreground_helper and (sys.platform!="darwin" or not args.observe_ui or not args.mac_foreground_helper.is_file()):
+        cli.error("--mac-foreground-helper requires macOS, --observe-ui and a test helper executable")
+    if args.mac_file_panel_helper and (sys.platform!="darwin" or not args.observe_ui or not args.mac_file_panel_helper.is_file()):
+        cli.error("--mac-file-panel-helper requires macOS, --observe-ui and a test helper executable")
     if args.midi_output_index is not None and not args.midi_loopback:
         cli.error("--midi-output-index requires --midi-loopback")
     if args.midi_enable_on_demand and (args.midi_output_index is None or not args.surface):
@@ -2626,6 +2711,9 @@ def main():
             project_switch = app/"sdk-project-switch.txt"
             if current["name"] == "SelectProjectInstance" and project_switch.is_file():
                 reason += ". The independent host observer saw the alternate project selected"
+            file_panel_error = app/"sdk-file-panel-error.txt"
+            if current["name"].startswith("modal-file-select-") and file_panel_error.is_file():
+                reason += ". File panel: " + file_panel_error.read_text()
             if current["name"] in RENDER_STATISTICS_CASES and (app/"sdk-ui.json").is_file():
                 native_errors = [line for window in json.loads((app/"sdk-ui.json").read_bytes())["windows"]
                                  for line in window.get("error",[])]
@@ -2674,7 +2762,22 @@ def main():
             tone_state = False
             osc_request = profile/"App/sdk-osc-pattern.txt"
             last_osc_request = ""
+            foreground_request=profile/"App/sdk-foreground-click.txt"
+            foreground_click=""
             while time.monotonic()<deadline:
+                if args.mac_foreground_helper and foreground_request.is_file():
+                    sequence,x,y=foreground_request.read_text().split()
+                    if sequence!=foreground_click:
+                        foreground_click=sequence
+                        try:
+                            response=subprocess.run([str(args.mac_foreground_helper.resolve()),str(process.pid),x,y],
+                                capture_output=True,text=True,timeout=4)
+                            result=response.stdout.strip() or response.stderr.strip() or f"input helper status {response.returncode}"
+                        except subprocess.TimeoutExpired:
+                            result="system input helper timed out"
+                        temporary=foreground_request.with_suffix('.reply-tmp')
+                        temporary.write_text(f'{sequence}\n{result}\n',encoding='utf-8')
+                        temporary.replace(foreground_request.with_suffix('.reply'))
                 try:
                     step = checkpoint.read_text().strip()
                 except (FileNotFoundError, PermissionError):
@@ -2814,7 +2917,8 @@ def main():
                     if sys.platform=="win32":
                         observe_windows(process.pid,profile/"App/sdk-ui.json",step,events)
                     else:
-                        observe_swell(profile/"App",step,events,prompts)
+                        file_panel = (args.mac_file_panel_helper, process.pid) if args.mac_file_panel_helper else None
+                        observe_swell(profile/"App",step,events,prompts,file_panel)
                     last_snapshot = time.monotonic()
                 if prompts and sys.platform=="win32":
                     from native_dialog_driver import answer
