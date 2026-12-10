@@ -22,6 +22,18 @@ Guid object_guid(Host& host, void* object, const char* function) {
   if (!guid) throw Error("FX_STALE", "JSFX owner identity is unavailable");
   return *static_cast<Guid*>(guid);
 }
+void* master_track(const Host& host, void* project) {
+  const auto master = host.native_function ?
+    reinterpret_cast<void* (*)(void*)>(host.native_function("GetMasterTrack")) : nullptr;
+  return master && project ? master(project) : nullptr;
+}
+}
+JsfxTarget JsfxTarget::identify_monitoring(const Host& host, void* project) const {
+  if (monitoring || !input || take || !track) return *this;
+  return {track, nullptr, true, track == master_track(host, project)};
+}
+JsfxTarget JsfxTarget::for_project(const Host& host, void* project) const {
+  return monitoring ? JsfxTarget{master_track(host, project), nullptr, true, true} : *this;
 }
 std::string JsfxTarget::config(const Host& host, int fx, const std::string& key) const {
   char buffer[4096]{};
@@ -107,11 +119,14 @@ std::optional<JsfxAssociation> jsfx_association(const fs::path& effects, const s
 JsfxBinding::JsfxBinding(Host& host, void* track, int fx)
   : JsfxBinding(host, JsfxTarget{track, nullptr, bool(fx & 0x1000000)}, fx) {}
 JsfxBinding::JsfxBinding(Host& host, JsfxTarget target, int fx)
-  : host_(host), project_(host.current_project()), target_(target), index_(fx) {
-  if (!host_.valid_track(project_, target_.track) || fx < 0 || (target_.take && target_.input))
+  : host_(host), project_(host.current_project()), target_(target.identify_monitoring(host, project_)), index_(fx) {
+  if (fx < 0 || (target_.take && target_.input) ||
+      (!target_.monitoring && !host_.valid_track(project_, target_.track)))
     throw Error("FX_STALE", "JSFX instance is no longer available");
-  track_guid_ = host_.track_guid(target_.track);
-  generation_ = host_.project_generation ? host_.project_generation() : 0;
+  if (!target_.monitoring) {
+    track_guid_ = host_.track_guid(target_.track);
+    generation_ = host_.project_generation ? host_.project_generation() : 0;
+  }
   if (target_.take) {
     if (!api<bool (*)(void*, void*, const char*)>(host_, "ValidatePtr2")(project_, target_.take, "MediaItem_Take*"))
       throw Error("FX_STALE", "JSFX take is no longer available");
@@ -129,6 +144,16 @@ JsfxBinding::JsfxBinding(Host& host, JsfxTarget target, int fx)
   ident_ = target_.config(host_, index_, "fx_ident");
 }
 void JsfxBinding::validate_owner() {
+  if (target_.monitoring) {
+    // Monitoring FX are shared; each project's master is an API handle for the same chain.
+    const auto project = host_.current_project();
+    const auto target = target_.for_project(host_, project);
+    if (!target.track || !host_.valid_track(project, target.track))
+      throw Error("FX_STALE", "Monitoring FX chain is unavailable");
+    project_ = project;
+    target_ = target;
+    return;
+  }
   if (host_.current_project() != project_ || (host_.project_generation && host_.project_generation() != generation_) ||
       !host_.valid_track(project_, target_.track) || host_.track_guid(target_.track) != track_guid_)
     throw Error("FX_STALE", "JSFX project or track identity changed");
@@ -153,9 +178,13 @@ int JsfxBinding::resolve() {
     throw Error("FX_STALE", "JSFX instance was removed or replaced");
   return index_;
 }
+bool JsfxBinding::same_instance(const JsfxBinding& other) const {
+  return target_ == other.target_ && fx_guid_ == other.fx_guid_ &&
+    (target_.monitoring || project_ == other.project_);
+}
 bool JsfxBinding::editor_matches(const JsfxEditor& editor) {
   const auto fx = resolve();
-  if (editor.target() != target_ || !editor.host || !editor.host->valid()) return false;
+  if (editor.target().identify_monitoring(host_, project_) != target_ || !editor.host || !editor.host->valid()) return false;
   if (!editor.floating) {
     if (target_.api<void* (*)(void*, int)>(host_, "GetFloatingWindow")(target_.object(), fx)) return false;
     const auto selected = editor.host->selected_fx();
@@ -167,7 +196,8 @@ bool JsfxBinding::editor_matches(const JsfxEditor& editor) {
 }
 std::string JsfxBinding::ident() { return target_.config(host_, resolve(), "fx_ident"); }
 int JsfxBinding::parameter_count() {
-  const int count = target_.api<int (*)(void*, int)>(host_, "GetNumParams")(target_.object(), resolve());
+  const auto fx = resolve();
+  const int count = target_.api<int (*)(void*, int)>(host_, "GetNumParams")(target_.object(), fx);
   if (count < 0 || count > max_parameters) throw Error("FX_LIMIT", "JSFX Web UI supports at most 259 host parameters");
   return count;
 }

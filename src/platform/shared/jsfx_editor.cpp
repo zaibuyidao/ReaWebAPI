@@ -421,7 +421,10 @@ std::optional<FocusedFx> focused_fx(Host& host, HWND owner) {
   if (item >= 0) {
     auto media = item_at(target.track, item);
     if (!media || take < 0 || !(target.take = take_at(media, take))) return {};
-  } else target.input = bool(fx & 0x1000000);
+  } else {
+    target.input = bool(fx & 0x1000000);
+    target = target.identify_monitoring(host, project);
+  }
   const auto floating = target.api<void* (*)(void*, int)>(host, "GetFloatingWindow")(target.object(), fx);
   if (floating != owner && target.selected(host) != fx) {
     bool verified = false;
@@ -438,13 +441,15 @@ std::optional<FocusedFx> focused_fx(Host& host, HWND owner) {
 }
 std::optional<FocusedFx> known_floating_fx(Host& host, HWND owner) {
   // Floating windows can become visible before focus leaves their previous chain.
+  const auto project = host.current_project();
   for (const auto& entry : chain_layouts) {
     const auto& layout = *entry.second;
-    if (!layout.alive || layout.active_fx < 0 || !host.valid_track(host.current_project(), layout.target.track)) continue;
-    const auto target = layout.target;
+    if (!layout.alive || layout.active_fx < 0) continue;
+    const auto target = layout.target.for_project(host, project);
+    if (!target.track || !host.valid_track(project, target.track)) continue;
     if (target.take) {
       auto valid = reinterpret_cast<bool (*)(void*, void*, const char*)>(host.native_function("ValidatePtr2"));
-      if (!valid || !valid(host.current_project(), target.take, "MediaItem_Take*")) continue;
+      if (!valid || !valid(project, target.take, "MediaItem_Take*")) continue;
     }
     for (int depth = 0, fx = layout.active_fx; fx >= 0 && depth < 64; ++depth) {
       if (target.api<void* (*)(void*, int)>(host, "GetFloatingWindow")(target.object(), fx) == owner)
@@ -467,6 +472,8 @@ std::optional<FocusedFx> focused_chain_fx(Host& host, HWND owner) {
   return {};
 }
 std::shared_ptr<ChainLayout> chain_layout(HWND owner, Host& host, JsfxTarget target, int fx, JsfxEditorDiscovery::Match match) {
+  auto project = host.current_project();
+  target = target.for_project(host, project);
   auto it = chain_layouts.find(owner);
   if (it != chain_layouts.end() && it->second->target != target) {
     auto previous = it->second;
@@ -479,9 +486,8 @@ std::shared_ptr<ChainLayout> chain_layout(HWND owner, Host& host, JsfxTarget tar
   auto state = observing ? it->second : std::make_shared<ChainLayout>();
   state->frame_only = false;
   state->owner = state->size_owner = owner; state->target = target; state->remember();
-  auto project = host.current_project();
   const auto generation = host.project_generation ? host.project_generation() : 0;
-  const auto track_guid = host.track_guid(target.track);
+  const auto track_guid = target.monitoring ? Guid{} : host.track_guid(target.track);
   const auto position = chain_position(host, target, owner, fx);
   if (!position) return {};
   state->size_owner = position->root;
@@ -516,10 +522,14 @@ std::shared_ptr<ChainLayout> chain_layout(HWND owner, Host& host, JsfxTarget tar
   const auto fx_guid = target.api<Guid* (*)(void*, int)>(host, "GetFXGUID");
   auto initial_guid = fx_guid(target.object(), fx);
   if (!initial_guid) return {};
-  state->selected = [&host, project, generation, target, track_guid, take_guid, item_guid, item, info, item_info, take_item, item_track, valid, owner, container_chain, container_fx, container_guid,
+  state->selected = [&host, project, generation, original = target, track_guid, take_guid, item_guid, item, info, item_info, take_item, item_track, valid, owner, container_chain, container_fx, container_guid,
                      weak = std::weak_ptr<ChainLayout>(state), retained_fx = fx, retained_guid = *initial_guid, fx_guid]() mutable {
-    if (host.current_project() != project || (host.project_generation && host.project_generation() != generation) ||
-        !host.valid_track(project, target.track) || host.track_guid(target.track) != track_guid) return -1;
+    const auto active_project = host.current_project();
+    if (!original.monitoring && (active_project != project ||
+        (host.project_generation && host.project_generation() != generation))) return -1;
+    const auto target = original.for_project(host, active_project);
+    if (!target.track || !host.valid_track(active_project, target.track) ||
+        (!target.monitoring && host.track_guid(target.track) != track_guid)) return -1;
     if (target.take) {
       if (!valid(project, target.take, "MediaItem_Take*") || !valid(project, item, "MediaItem*") ||
           take_item(target.take) != item || item_track(item) != target.track) return -1;
@@ -558,9 +568,11 @@ std::shared_ptr<ChainLayout> chain_layout(HWND owner, Host& host, JsfxTarget tar
     }
     return target.selected(host);
   };
-  state->selected = [selected = std::move(state->selected), &host, target] {
+  state->selected = [selected = std::move(state->selected), &host, original = target] {
     const int fx = selected();
-    return fx >= 0 && target.api<void* (*)(void*, int)>(host, "GetFloatingWindow")(target.object(), fx) ? -1 : fx;
+    if (fx < 0) return -1;
+    const auto target = original.for_project(host, host.current_project());
+    return target.api<void* (*)(void*, int)>(host, "GetFloatingWindow")(target.object(), fx) ? -1 : fx;
   };
   state->applies = [selected = state->selected, target, match = std::move(match)] {
     const auto fx = selected();
@@ -869,7 +881,8 @@ public:
   void* parent() const override { return state_->editor; }
   void read_parameter_metadata(Host& host, int fx, Json& parameters) const override {
     if (!valid()) return;
-    const auto guid = state_->target.api<Guid* (*)(void*, int)>(host, "GetFXGUID")(state_->target.object(), fx);
+    const auto target = state_->target.for_project(host, host.current_project());
+    const auto guid = target.api<Guid* (*)(void*, int)>(host, "GetFXGUID")(target.object(), fx);
     if (guid && *guid == state_->fx_guid) jsfx_editor_enum_metadata(state_->editor, parameters);
   }
   void on_destroy(std::function<void()> callback) override { state_->on_destroy = std::move(callback); }
@@ -940,7 +953,8 @@ public:
   void* parent() const override { return layout_->backdrop; }
   void read_parameter_metadata(Host& host, int fx, Json& parameters) const override {
     if (!valid() || layout_->selected() != fx) return;
-    const auto guid = target_.api<Guid* (*)(void*, int)>(host, "GetFXGUID")(target_.object(), fx);
+    const auto target = target_.for_project(host, host.current_project());
+    const auto guid = target.api<Guid* (*)(void*, int)>(host, "GetFXGUID")(target.object(), fx);
     if (!guid) return;
     HWND window = nullptr;
     for (const auto& entry : attachments) {
@@ -1001,7 +1015,8 @@ void select_chain(const std::shared_ptr<ChainLayout>& layout, const JsfxEditorDi
   layout->active_host = host;
   host->request_size(size->width, size->height, size->exact);
   layout->handoff();
-  found.push_back({layout->target.track, fx, false, layout->owner, std::move(host), layout->target.take, layout->target.input});
+  found.push_back({layout->target.track, fx, false, layout->owner, std::move(host),
+    layout->target.take, layout->target.input, layout->target.monitoring});
 }
 struct Search {
   Host& host;
@@ -1072,7 +1087,7 @@ BOOL CALLBACK inspect(HWND editor, LPARAM parameter) {
     is_floating = !chain_list(owner) &&
       target.api<void* (*)(void*, int)>(search.host, "GetFloatingWindow")(target.object(), fx) == owner;
   } else if (auto known = chain_layouts.find(owner); known != chain_layouts.end() && known->second->alive && !known->second->frame_only) {
-    target = known->second->target; fx = known->second->selected();
+    target = known->second->target.for_project(search.host, search.host.current_project()); fx = known->second->selected();
   } else {
     ObserverTiming::Scope hit_timing(search.timing, ObserverTiming::HitTest);
     using Hit = void* (*)(int, int, char*, int);
@@ -1095,6 +1110,7 @@ BOOL CALLBACK inspect(HWND editor, LPARAM parameter) {
       char* end = nullptr; const auto index = std::strtol(info + 3, &end, 10);
       if (end && !*end && index >= 0 && index <= INT_MAX) {
         fx = int(index); target.input = bool(fx & 0x1000000);
+        target = target.identify_monitoring(search.host, search.host.current_project());
         const auto frame = static_cast<HWND>(target.api<void* (*)(void*, int)>(search.host, "GetFloatingWindow")(target.object(), fx));
         if (!frame || !chain_list(owner) || (frame != owner && !IsChild(frame, owner)) ||
             target.config(search.host, fx, "fx_type") != "Container") {
@@ -1124,7 +1140,7 @@ BOOL CALLBACK inspect(HWND editor, LPARAM parameter) {
       select_chain(layout, search.match, search.found);
     } else {
       { ObserverTiming::Scope size_timing(search.timing, ObserverTiming::RestoreSize); host->request_size(size->width, size->height, size->exact); }
-      search.found.push_back({target.track, fx, is_floating, owner, std::move(host), target.take, target.input});
+      search.found.push_back({target.track, fx, is_floating, owner, std::move(host), target.take, target.input, target.monitoring});
     }
   }
   catch (...) {}

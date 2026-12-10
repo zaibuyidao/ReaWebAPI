@@ -8,11 +8,14 @@ namespace {
 struct Fx { Guid guid; std::string type = "JS"; double raw = -42; std::vector<int> children; };
 struct Owner { Guid guid; std::map<int, Fx> fx; bool valid = true; Owner* track = nullptr; Owner* item = nullptr; };
 Owner track{Guid{1}}, master{Guid{2}}, item{Guid{3}}, take{Guid{4}}, other_take{Guid{5}};
-int project, writes = 0, ends = 0;
+Owner other_master{Guid{6}};
+int project, other_project, writes = 0, ends = 0;
 bool expect_take = false;
+const Owner* expected_parameter_owner = nullptr;
 Fx& effect(void* owner, int fx) { return static_cast<Owner*>(owner)->fx.at(fx); }
 void* native(const char* name) {
 #define FN(n, f) if (!std::strcmp(name, n)) return reinterpret_cast<void*>(+f)
+  FN("GetMasterTrack", [](void* p) -> void* { return p == &project ? &master : &other_master; });
   FN("ValidatePtr2", [](void*, void* p, const char*) { return p && static_cast<Owner*>(p)->valid; });
   FN("GetMediaItemTake_Item", [](void* p) -> void* { return static_cast<Owner*>(p)->item; });
   FN("GetMediaItem_Track", [](void* p) -> void* { return static_cast<Owner*>(p)->track; });
@@ -34,7 +37,10 @@ void* native(const char* name) {
     else return false;
     std::strcpy(out, text.c_str()); return true;
   });
-  FN("GetNumParams", [](void*, int) { return 1; });
+  FN("GetNumParams", [](void* owner, int) {
+    CHECK(!expected_parameter_owner || owner == expected_parameter_owner);
+    return 1;
+  });
   FN("GetParamEx", [](void* p, int f, int, double* lo, double* hi, double* mid) { *lo = -60; *hi = 12; *mid = -42; return effect(p, f).raw; });
   FN("GetParamNormalized", [](void* p, int f, int) { return std::sqrt((effect(p, f).raw + 60) / 72); });
   if (!std::strcmp(name, "GetParamName") || !std::strcmp(name, "GetParamIdent") || !std::strcmp(name, "GetFormattedParamValue"))
@@ -56,8 +62,14 @@ void populate(Owner& o, int mask) {
 }
 int main() {
   try {
-    Host h; h.current_project = []() -> void* { return &project; };
-    h.valid_track = [](void*, void* p) { return (p == &track || p == &master) && static_cast<Owner*>(p)->valid; };
+    void* active_project = &project;
+    uint64_t generation = 0;
+    Host h; h.current_project = [&] { return active_project; };
+    h.project_generation = [&] { return generation; };
+    h.valid_track = [](void* project_ptr, void* p) {
+      return project_ptr == &project ? (p == &track || p == &master) && static_cast<Owner*>(p)->valid
+                                    : p == &other_master && other_master.valid;
+    };
     h.track_guid = [](void* p) { return static_cast<Owner*>(p)->guid; }; h.native_function = native;
     item.track = &track; take.item = other_take.item = &item;
     for (const auto target : {JsfxTarget{&track}, JsfxTarget{&master}, JsfxTarget{&track, nullptr, true},
@@ -90,6 +102,34 @@ int main() {
       }
     }
     CHECK(ends == 5);
+    expect_take = false;
+    constexpr int input = 0x1000000;
+    master.fx.clear();
+    populate(master, input);
+    other_master.fx = master.fx;
+    other_master.fx[input | 1].raw = -30;
+    JsfxBinding monitor(h, &master, input | 1);
+    JsfxBinding track_input(h, &track, input | 1);
+    active_project = &other_project;
+    ++generation;
+    expected_parameter_owner = &other_master;
+    const auto state = monitor.state();
+    expected_parameter_owner = nullptr;
+    CHECK(state["count"] == 1 && state["parameters"].size() == 1);
+    CHECK(state["parameters"][0]["value"] == -30);
+    CHECK(state["parameters"][0]["defaultNormalized"] == .5);
+    CHECK(monitor.parameter(0)["value"] == -30);
+    CHECK(monitor.project() == &other_project && monitor.track() == &other_master);
+    JsfxBinding rediscovered(h, &other_master, input | 1);
+    CHECK(monitor.same_instance(rediscovered));
+    CHECK(!track_input.same_instance(rediscovered));
+    stale([&] { track_input.set(0, -10, false); });
+    monitor.set(0, -12, false);
+    CHECK(other_master.fx[input | 1].raw == -12 && master.fx[input | 1].raw == -42);
+    other_master.fx[input | 1].guid = Guid{99};
+    stale([&] { monitor.set(0, -10, false); });
+    active_project = &project;
+    CHECK(monitor.parameter(0)["value"] == -42);
     std::cout << "Track/master/input/monitor/take nested identity and shaped raw parameters passed\n";
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

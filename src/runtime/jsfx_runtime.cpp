@@ -475,7 +475,7 @@ void Runtime::tick_jsfx() {
         auto& candidate = *entry.second;
         if (!candidate.jsfx || candidate.closing || candidate.window->closed() || candidate.jsfx->editor.host) continue;
         auto& previous = *candidate.jsfx->instance->binding;
-        if (previous.project() == binding->project() && previous.target() == binding->target() && previous.guid() == binding->guid() &&
+        if (previous.same_instance(*binding) &&
             candidate.entry == association->entry && candidate.jsfx->daw_keyboard == association->daw_keyboard) { cached = &candidate; break; }
       }
       if (cached) {
@@ -496,7 +496,7 @@ void Runtime::tick_jsfx() {
         try { (*identity)->binding->resolve(); }
         catch (const Error&) { identity = jsfx_instances_.erase(identity); continue; }
         auto& previous = *(*identity)->binding;
-        if (previous.project() == binding->project() && previous.target() == binding->target() && previous.guid() == binding->guid())
+        if (previous.same_instance(*binding))
           ui->instance = *identity;
         ++identity;
       }

@@ -27,6 +27,7 @@ public:
   JsfxBinding(Host& host, void* track, int fx);
   JsfxBinding(Host& host, JsfxTarget target, int fx);
   int resolve();
+  bool same_instance(const JsfxBinding& other) const;
   bool editor_matches(const JsfxEditor& editor);
   std::string ident();
   Json state();
