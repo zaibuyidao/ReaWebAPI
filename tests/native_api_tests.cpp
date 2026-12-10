@@ -198,6 +198,16 @@ void test_secondary_move() {
 #else
   static std::array<char,2> windows;
   move_editors={reinterpret_cast<HWND>(&windows[0]),reinterpret_cast<HWND>(&windows[1])};
+  IsWindow=[](HWND window) { return window==move_editors[0] || window==move_editors[1]; };
+  GetWindowLong=[](HWND window,int index) -> LONG_PTR {
+    return index==DWL_DLGPROC && IsWindow(window) ? 1 : 0;
+  };
+  EnumWindows=[](BOOL (*visit)(HWND,LPARAM),LPARAM context) {
+    return visit(move_editors[0],context);
+  };
+  EnumChildWindows=[](HWND window,BOOL (*visit)(HWND,LPARAM),LPARAM context) -> BOOL {
+    return window==move_editors[0] ? visit(move_editors[1],context) : TRUE;
+  };
 #endif
   auto host=editor_test_host();
   for (bool script:{false,true}) {
