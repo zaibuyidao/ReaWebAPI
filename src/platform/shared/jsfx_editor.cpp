@@ -360,6 +360,38 @@ HWND chain_list(HWND window) {
   const auto list = GetDlgItem(window, 1076);
   return list && GetParent(list) == window ? list : nullptr;
 }
+std::optional<FocusedFx> restored_monitoring_fx(Host& host, HWND owner) {
+  const auto list = chain_list(owner);
+  if (!list) return {};
+
+  // REAPER can restore this global chain without a focused FX or a track hit.
+  char title[512]{};
+#ifdef _WIN32
+  wchar_t wide[256]{};
+  if (!GetWindowTextW(owner, wide, 256) ||
+      !WideCharToMultiByte(CP_UTF8, 0, wide, -1, title, sizeof(title), nullptr, nullptr)) return {};
+#else
+  if (!GetWindowText(owner, title, sizeof(title))) return {};
+#endif
+  const auto localize = reinterpret_cast<const char* (*)(const char*, const char*, int)>(host.native_function("LocalizeString"));
+  const auto fx_text = [&](const char* text) {
+    const auto localized = localize ? localize(text, "fx", 0) : nullptr;
+    return localized ? localized : text;
+  };
+  const auto monitoring_title = std::string(fx_text("FX: ")) + fx_text("Monitoring");
+  const std::string caption(title);
+  if (caption != monitoring_title && caption != monitoring_title + fx_text(" [BYPASSED]") &&
+      caption != "FX: Monitoring" && caption != "FX: Monitoring [BYPASSED]") return {};
+
+  const auto project = host.current_project();
+  const auto target = JsfxTarget{nullptr, nullptr, true, true}.for_project(host, project);
+  if (!target.track || !host.valid_track(project, target.track)) return {};
+  const auto selected = target.selected(host);
+  if (selected < 0) return {};
+  const auto count = target.api<int (*)(void*)>(host, "GetRecCount")(target.object());
+  if ((selected & ~0x1000000) >= count || ListView_GetItemCount(list) != count) return {};
+  return FocusedFx{target, selected};
+}
 struct ChainPosition { HWND root; int container, selected; };
 std::optional<ChainPosition> chain_position(Host& host, JsfxTarget target, HWND owner, int hint, bool retain = false) {
   std::vector<HWND> path;
@@ -1088,6 +1120,8 @@ BOOL CALLBACK inspect(HWND editor, LPARAM parameter) {
       target.api<void* (*)(void*, int)>(search.host, "GetFloatingWindow")(target.object(), fx) == owner;
   } else if (auto known = chain_layouts.find(owner); known != chain_layouts.end() && known->second->alive && !known->second->frame_only) {
     target = known->second->target.for_project(search.host, search.host.current_project()); fx = known->second->selected();
+  } else if (const auto monitoring = restored_monitoring_fx(search.host, owner)) {
+    target = monitoring->target; fx = monitoring->fx;
   } else {
     ObserverTiming::Scope hit_timing(search.timing, ObserverTiming::HitTest);
     using Hit = void* (*)(int, int, char*, int);

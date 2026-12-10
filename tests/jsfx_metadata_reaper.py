@@ -12,20 +12,14 @@ parser = argparse.ArgumentParser(description=__doc__)
 for name in ('reaper', 'extension', 'output'):
     parser.add_argument('--' + name, type=Path, required=True)
 parser.add_argument('--chain', action='store_true', help='Use FX chain editors instead of floating editors')
+parser.add_argument('--cold-monitoring', action='store_true',
+                    help='Restore a selected Monitoring FX at startup without clicking its editor')
 args = parser.parse_args()
 source = Path(__file__).resolve().parents[1]
 root = args.output.resolve()
 root.mkdir(parents=True, exist_ok=False)
 (root / 'ReaWebAPI.ini').write_text('[ReaWebAPI]\nIdleWebViews=0\n')
 (root / 'UserPlugins').mkdir()
-binary = root / 'UserPlugins' / args.extension.name
-shutil.copy2(args.extension, binary)
-if sys.platform == 'darwin':
-    subprocess.run(['codesign', '--force', '--sign', '-', str(binary)], check=True)
-elif sys.platform.startswith('linux'):
-    helper = args.extension.parent / ('reawebapi-webview-' + args.extension.stem.split('reaper_reawebapi-', 1)[1])
-    shutil.copy2(helper, root / 'UserPlugins' / helper.name)
-    (root / 'UserPlugins' / helper.name).chmod(0o755)
 effect = root / 'Effects/metadata'
 effect.mkdir(parents=True)
 shutil.copy2(source / 'runtime/jsfx-webui.mjs', effect)
@@ -53,10 +47,11 @@ spl0=0; spl1=0;
 <pre id="status">Connecting</pre><script type="module">
 import {connectJSFX} from './jsfx-webui.mjs';
 const check=(value,message)=>{if(!value)throw Error(message);};
-const report=async e=>{await reaper.SetExtState('Metadata','error',e.stack||e.message,false);};
+const reportValue=(key,value)=>reaper.native.run('return SetExtState(...input)', ['Metadata',key,value,false]);
+const report=e=>reportValue('error',e.stack||e.message);
 try {
   const fx=await connectJSFX(reaper,report), initial=fx.params.snapshot;
-  await reaper.SetExtState('Metadata','initial',JSON.stringify(initial),false);
+  await reportValue('initial',JSON.stringify(initial));
   const metadata=p=>JSON.stringify([p.name,p.ident,p.min,p.max,p.defaultNormalized,p.enum]);
   const baseline=initial.parameters.map(metadata);
   const verify=state=>{
@@ -80,7 +75,7 @@ try {
   await fx.params.onChange(state=>{try {verify(state);changes++;}catch(e){report(e);}});
   await fx.params.beginEdit(0); await fx.params.set(0,1); await fx.params.endEdit();
   check(fx.params.snapshot.parameters[0].formatted==='High','Enum write');
-  await reaper.SetExtState('Metadata','ready','1',false);
+  await reportValue('ready','1');
   const deadline=Date.now()+15000;
   while(fx.params.snapshot.parameters[0].formatted!=='Low'){
     check(Date.now()<deadline,'Host update timed out');await new Promise(r=>setTimeout(r,50));
@@ -89,7 +84,7 @@ try {
   const refreshed=await fx.params.getState();verify(refreshed);
   const result={initial,final:refreshed,changes};
   document.getElementById('status').textContent=JSON.stringify(result);
-  await reaper.SetExtState('Metadata','result',JSON.stringify(result),false);
+  await reportValue('result',JSON.stringify(result));
 }catch(e){await report(e);}
 </script>''', encoding='utf-8')
 (root / 'EmptyVST').mkdir()
@@ -109,9 +104,46 @@ resource = Path.home() / 'Library/Application Support/REAPER' if sys.platform ==
 for name in ('reaper-install-rev.txt', 'reaper-license.rk'):
     if (resource / name).is_file():
         shutil.copy2(resource / name, root / name)
+launch_args = [str(args.reaper), '-newinst', '-cfgfile', str(root / 'reaper.ini'), '-new', '-ignoreerrors', '-nosplash']
+options = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
+if args.cold_monitoring:
+    seed = root / 'seed.lua'
+    seed.write_text(r'''
+local ready=reaper.time_precise()+0.75
+local function seed()
+  if reaper.time_precise()<ready then reaper.defer(seed);return end
+  local master=reaper.GetMasterTrack(0)
+  for index=0,2 do
+    assert(reaper.TrackFX_AddByName(master,'metadata/probe.jsfx',true,-1)==index)
+    if index<2 then reaper.TrackFX_SetParam(master,0x1000000|index,0,2) end
+  end
+  reaper.TrackFX_Show(master,0x1000002,1)
+  local shown=reaper.time_precise()+0.5
+  local function quit()
+    if reaper.time_precise()<shown then reaper.defer(quit);return end
+    assert(reaper.TrackFX_GetRecChainVisible(master)==2,'Unexpected selection in Monitoring FX')
+    reaper.Main_OnCommand(40004,0)
+  end
+  reaper.defer(quit)
+end
+reaper.defer(seed)
+''', encoding='utf-8')
+    with (root / 'seed.log').open('w') as log:
+        subprocess.run([*launch_args, str(seed)], check=True, timeout=15, stdout=log, stderr=log, **options)
+    state = (root / 'reaper-hwoutfx.ini').read_text(encoding='utf-8').splitlines()
+    assert 'SHOW 3' in state and 'LASTSEL 2' in state, 'Monitoring FX window state was not saved'
+binary = root / 'UserPlugins' / args.extension.name
+shutil.copy2(args.extension, binary)
+if sys.platform == 'darwin':
+    subprocess.run(['codesign', '--force', '--sign', '-', str(binary)], check=True)
+elif sys.platform.startswith('linux'):
+    helper = args.extension.parent / ('reawebapi-webview-' + args.extension.stem.split('reaper_reawebapi-', 1)[1])
+    shutil.copy2(helper, root / 'UserPlugins' / helper.name)
+    (root / 'UserPlugins' / helper.name).chmod(0o755)
 lua = r'''
 local root=ROOT
 local chain=CHAIN
+local cold_monitoring=COLD_MONITORING
 local function write(name,text) local f=assert(io.open(root..'/'..name,'w'));f:write(text);f:close() end
 write('version.txt',reaper.GetAppVersion())
 local function quit()
@@ -130,6 +162,7 @@ local function main()
   local cases={{kind='track',owner=track,prefix='TrackFX_'},{kind='take',owner=take,prefix='TakeFX_'},
     {kind='input',owner=track,prefix='TrackFX_',input=true},{kind='master',owner=master,prefix='TrackFX_'},
     {kind='monitoring',owner=master,prefix='TrackFX_',input=true}}
+  if cold_monitoring then cases={cases[#cases]} end
   local sourcefile=root..'/Effects/metadata/probe.jsfx'
   local f=assert(io.open(sourcefile,'r'));local original=f:read('*a');f:close()
   local function source(text) local out=assert(io.open(sourcefile,'w'));out:write(text);out:close() end
@@ -139,6 +172,12 @@ local function main()
     index=index+1
     local c=cases[index]
     if not c then write('done.txt','PASS');quit();return end
+    if cold_monitoring then
+      assert(reaper.TrackFX_GetRecChainVisible(master)==2,'REAPER did not restore the selected Monitoring FX')
+      c.fx=0x1000002
+      deadline=reaper.time_precise()+10
+      return
+    end
     for _,key in ipairs({'ready','result','error','initial'}) do reaper.DeleteExtState('Metadata',key,false) end
     source(original)
     local add=reaper[c.prefix..'AddByName']
@@ -181,11 +220,11 @@ local function start()
 end
 reaper.defer(start)
 '''
-(root / 'launch.lua').write_text(lua.replace('ROOT', '[[' + root.as_posix() + ']]').replace('CHAIN', str(args.chain).lower()), encoding='utf-8')
+(root / 'launch.lua').write_text(lua.replace('ROOT', '[[' + root.as_posix() + ']]')
+    .replace('CHAIN', str(args.chain or args.cold_monitoring).lower())
+    .replace('COLD_MONITORING', str(args.cold_monitoring).lower()), encoding='utf-8')
 with (root / 'process.log').open('w') as log:
-    options = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
-    process = subprocess.Popen([str(args.reaper), '-newinst', '-cfgfile', str(root / 'reaper.ini'),
-                                '-new', '-ignoreerrors', '-nosplash', str(root / 'launch.lua')],
+    process = subprocess.Popen([*launch_args, str(root / 'launch.lua')],
                                stdout=log, stderr=log, **options)
     try:
         if sys.platform == 'darwin':
@@ -207,7 +246,7 @@ with (root / 'process.log').open('w') as log:
                 process.kill(); process.wait()
 assert not (root / 'error.txt').exists(), (root / 'error.txt').read_text()
 assert (root / 'done.txt').exists(), 'REAPER did not complete metadata acceptance'
-for kind in ('track', 'take', 'input', 'master', 'monitoring'):
+for kind in (('monitoring',) if args.cold_monitoring else ('track', 'take', 'input', 'master', 'monitoring')):
     result = json.loads((root / (kind + '.json')).read_text(encoding='utf-8'))
     assert result['initial']['parameters'][0]['formatted'] == 'Off'
     assert result['final']['parameters'][0]['formatted'] == 'Low'
