@@ -2,5 +2,4 @@
 
 ## Release Notes
 
-- Keep the JSFX Web UI for Monitoring FX bound to the same FX instance when switching REAPER project tabs, in both the FX chain and floating editors.
-- Use the active project's master track for the first full Monitoring FX parameter read after switching tabs.
+- Fix JSFX Web UI data streams so they can reconnect when REAPER's actual sample rate changes, including for Monitoring FX when switching project tabs.

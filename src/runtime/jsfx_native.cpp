@@ -61,12 +61,21 @@ struct JsfxNativeHub::Node::Impl {
   std::string error;
   explicit Impl(std::shared_ptr<Engine> e,StreamHub& s):engine(std::move(e)),streams(s){}
   void retire() {if(retired)retired->add(engine,lease);lease={};}
-  void close(int window=0) {
+  unsigned sample_rate() const {
+    const double rate=status.empty()?0:status[5];
+    return rate>=1 && rate<=768000 && std::floor(rate)==rate?static_cast<unsigned>(rate):0;
+  }
+  template<class Predicate>
+  void close_outputs(Predicate should_close) {
     for(auto it=outputs.begin();it!=outputs.end();) {
-      if(!window || (*it)->window==window) {
-        (*it)->enabled=false;streams.close((*it)->handle);it=outputs.erase(it);
+      auto& out=**it;
+      if(should_close(out)) {
+        out.enabled=false;streams.close(out.handle);it=outputs.erase(it);
       } else ++it;
     }
+  }
+  void close(int window=0) {
+    close_outputs([window](const Stream& out) {return !window || out.window==window;});
   }
   void publish(Stream& out,const Engine::Packet& packet) {
     if(!out.enabled || packet.id!=out.index)return;
@@ -115,13 +124,14 @@ JsfxNativeHub::Node::~Node() {impl_->close();impl_->retire();}
 bool JsfxNativeHub::Node::refresh(JsfxBinding& binding) {
   auto& p=*impl_;std::lock_guard<std::mutex> lock(p.mutex);
   const auto now=Time::now();
-  for(auto it=p.outputs.begin();it!=p.outputs.end();) {
-    auto& out=**it;const auto count=p.streams.consumers(out.handle);
+  const auto sample_rate=p.sample_rate();
+  p.close_outputs([&](Impl::Stream& out) {
+    // Descriptors keep their original rate. Close on the main thread so managed consumers reopen with a new descriptor.
+    if(sample_rate && out.rate!=sample_rate)return true;
+    const auto count=p.streams.consumers(out.handle);
     out.attached=out.attached || count>0;
-    if((out.attached && !count) || (!out.attached && now-out.created>std::chrono::seconds(10))) {
-      out.enabled=false;p.streams.close(out.handle);it=p.outputs.erase(it);
-    } else ++it;
-  }
+    return (out.attached && !count) || (!out.attached && now-out.created>std::chrono::seconds(10));
+  });
   if(p.lease.epoch && p.engine->valid(p.lease,binding,declaration.parameter))return false;
   const bool changed=p.lease.epoch!=0;
   if(changed) {
@@ -213,15 +223,18 @@ Json JsfxNativeHub::Node::open_stream(const std::string& id,const Json& options,
   for(auto it=options.begin();it!=options.end();++it)if(it.key()!="updateRate")throw Error("INVALID_ARGUMENT", "Unknown JSFX stream option");
   if(!available())throw Error("DSP_UNAVAILABLE", "The JSFX audio processor is not scheduled");
   auto& p=*impl_;std::lock_guard<std::mutex> lock(p.mutex);
+  const auto sample_rate=p.sample_rate();
+  if(!sample_rate)throw Error("DSP_UNAVAILABLE", "The JSFX audio processor has no current sample rate");
   const auto& list=declaration.value["streams"];
   auto found=std::find_if(list.begin(),list.end(),[&](const Json& item){return item["id"]==id;});
   if(found==list.end())throw Error("CAPABILITY_UNAVAILABLE", "The JSFX stream is not declared");
   const unsigned index=unsigned(found-list.begin());
+  p.close_outputs([sample_rate](const Impl::Stream& out) {return out.rate!=sample_rate;});
   for(const auto& out:p.outputs)if(out->index==index && out->window==window && out->document==document)
     return {{"streamName",out->name},{"descriptor",out->descriptor}};
   if(p.outputs.size()>=8)throw Error("RESOURCE_LIMIT", "Too many JSFX stream consumers");
   auto out=std::make_shared<Impl::Stream>();out->index=index;out->window=window;out->document=document;
-  out->channels=(*found)["channels"];out->rate=unsigned(p.status[5]);
+  out->channels=(*found)["channels"];out->rate=sample_rate;
   out->kind=kind_of((*found)["kind"]);out->fft=found->value("fftSize",2048u);out->points=std::min(out->fft,found->value("points",512u));
   const auto rate=options.value("updateRate",found->value("updateRate",Json(30)));
   if(!rate.is_number() || !std::isfinite(rate.get<double>()) || rate<1 || rate>120)throw Error("INVALID_ARGUMENT", "JSFX update rate must be in [1,120]");
