@@ -524,7 +524,7 @@ const result = await reaper.native.run(
 
 Pass `{move: true}` to detach a secondary source and attach it to the destination editor in one request. The destination can be an open inactive editor while another MIDI editor is active. The bridge verifies the destination before detaching, rejects ambiguous editor membership, and preserves the current focus. `returnValue` is `1` when attachment is verified and `0` otherwise. If detaching succeeds and attaching fails, the result has `out.detached: true` and `out.attached: false`. Retry from the detached state with the same option. A source already attached to the destination returns success without another detach.
 
-`method(primaryTake, "ActivateMidiEditor")` requires host UI access and returns `true` when REAPER reports the requested editor as active. Windows supports floating and docked editors and sends an activation message without moving the mouse. On macOS, an active MIDI editor is required to locate peers. The method can select a verified dock tab and returns `false` for an inactive undocked editor.
+`method(primaryTake, "ActivateMidiEditor")` requires host UI access and returns `true` when REAPER reports the requested editor as active. Windows and Linux support floating and docked editors without moving the mouse. Linux and macOS require an active MIDI editor to locate peers. On macOS, the method can select a verified dock tab and returns `false` for an inactive undocked editor.
 
 For file-backed MIDI, assign the source to a project take before using editor attachment. The take then owns the source and its deletion releases it.
 

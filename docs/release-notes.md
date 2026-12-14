@@ -2,4 +2,4 @@
 
 ## Release Notes
 
-- Fix JSFX Web UIs failing to appear when REAPER restores the Monitoring FX chain at startup with a JSFX already selected.
+- Support switching between open floating and docked MIDI editors with `ActivateMidiEditor` on Linux.

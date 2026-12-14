@@ -23,6 +23,7 @@
 #include <wrl/client.h>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -2405,6 +2406,13 @@ private:
     } else if (command=="active-id") {
       const auto editor=active();
       result=editor && editor==live(0) ? 1 : editor && editor==live(1) ? 2 : 0;
+    } else if (command=="keyboard-id") {
+      const auto focus=GetFocus();
+      result=0;
+      for (size_t i=0;focus && i<2;++i) {
+        const auto editor=live(i);
+        if (editor && (focus==editor || IsChild(editor,focus))) result=static_cast<int>(i+1);
+      }
 #ifdef __linux__
     } else if (command=="window-identity") {
       modeProbeResult="SWELL";
@@ -2546,7 +2554,10 @@ private:
       if (root && localForeground && GetWindowThreadProcessId(root,nullptr)==GetCurrentThreadId()) SetActiveWindow(root);
       result=(localForeground ? 1 : 0) | (root && GetActiveWindow()==root ? 2 : 0) |
         (active()==target ? 4 : 0) | (root==target ? 8 : 0);
-    } else if (command.rfind("focus-",0)==0) {
+#endif
+    } else if (command.rfind("focus-front-",0)==0 || command.rfind("focus-notify-",0)==0 ||
+               command.rfind("focus-window-",0)==0 || command.rfind("focus-child-",0)==0 ||
+               command.rfind("focus-dock-",0)==0) {
       const size_t index=command.back()=='a' ? 0 : 1;
       const auto target=live(index), peer=live(1-index);
       if (!target || !peer) return;
@@ -2563,9 +2574,14 @@ private:
         const auto activate=reinterpret_cast<void(*)(HWND)>(sdkFunction("DockWindowActivate"));
         if (!activate) return;
         activate(target);
+        if (live(index)!=target) return;
       }
       auto receiver=target;
-      if (command.find("-child-")!=command.npos) {
+      if (command.find("-roll-")!=command.npos) {
+        receiver=GetDlgItem(target,1001);
+        if (receiver && !IsChild(target,receiver)) receiver=nullptr;
+      } else if (command.find("-child-")!=command.npos) {
+#ifdef _WIN32
         for (int i=0;i<8;++i) {
           RECT area{};
           if (!GetClientRect(receiver,&area)) break;
@@ -2575,16 +2591,33 @@ private:
           receiver=child;
         }
         if (receiver==target) receiver=nullptr;
+#else
+        RECT area{};
+        GetClientRect(target,&area);
+        POINT point{area.right*3/4,area.bottom/2};
+        ClientToScreen(target,&point);
+        const auto child=WindowFromPoint(point);
+        receiver=child && IsChild(target,child) ? child : nullptr;
+#endif
       }
+#ifdef _WIN32
       const bool sameThread=receiver && GetWindowThreadProcessId(receiver,nullptr)==GetCurrentThreadId();
+#else
+      const bool sameThread=receiver && IsWindow(receiver) && IsWindowEnabled(receiver);
+#endif
       const bool visible=receiver && IsWindowVisible(receiver);
-      if (sameThread && visible) SetFocus(receiver);
+      if (sameThread && visible) {
+#ifdef __linux__
+        if (command.find("-notify-")!=command.npos) SendMessage(receiver,WM_MOUSEACTIVATE,0,0);
+#endif
+        if (command.find("-front-")!=command.npos) focusWindow(receiver);
+        else if (IsWindow(receiver)) SetFocus(receiver);
+      }
       const auto focused=GetFocus();
       result=(receiver && (focused==receiver || IsChild(receiver,focused)) ? 1 : 0) |
         (active()==target && live(index)==target ? 2 : 0) |
         (live(index)==target && live(1-index)==peer ? 4 : 0) | (before==selection() ? 8 : 0) |
         (sameThread ? 16 : 0) | (visible ? 32 : 0);
-#endif
     } else if (command=="reopen-a" || command=="reopen-b") {
       const size_t index=command.back()=='a' ? 0 : 1;
       const auto target=live(index), peer=live(1-index);
@@ -2946,7 +2979,7 @@ private:
     if (format!="wav" && format!="aiff") return;
     namespace fs=std::filesystem;
     const auto app=fs::u8path(request).parent_path();
-    const auto old=app/("sdk-relocate."+std::string(format));
+    auto old=app/("sdk-relocate."+std::string(format));
     const auto replacement=app/("sdk-direct-copy."+std::string(format));
     const auto saved=app/"sdk-direct-relocation.rpp";
 #ifdef _WIN32
@@ -3046,6 +3079,25 @@ private:
       return std::to_string(present ? 0 : 2)+",-1,"+std::to_string(getpid())+","+std::to_string(count);
     };
     if (step=="snapshot") { modeProbeResult=state(); return; }
+    if (step=="hold" || step=="release") {
+      // POSIX allows unlink of open files. Deny removal only in the private retry fixture.
+      const auto dir=app/"sdk-retry";
+      const int fd=open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+      if (fd<0) return;
+      struct stat info{};
+      const bool hold=step=="hold";
+      const bool changed=fstat(fd,&info)==0 && info.st_uid==geteuid() &&
+        (info.st_mode&0777)==(hold ? 0700 : 0500) && fchmod(fd,hold ? 0500 : 0700)==0;
+      close(fd);
+      if (!changed) return;
+      old=dir/old.filename();
+      modeProbeResult=state();
+      return;
+    }
+    if (step=="clear-backup") {
+      modeProbeResult=unlink((app/"sdk-relocated-move.rpp-bak").c_str())==0 ? "1" : "0";
+      return;
+    }
 #endif
     if (step=="reduce") {
       const auto reduce=reinterpret_cast<int(*)(int)>(sdkFunction("reduce_open_files"));

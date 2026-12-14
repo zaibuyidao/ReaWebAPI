@@ -4029,7 +4029,7 @@ std::vector<HWND> midi_editor_peers(HWND editor) {
 Json activate_midi_editor(NativeTask& task,const Json& args) {
   if (args.size()!=2) invalid("Expected a primary MIDI take handle");
   if (!(task.access&16)) throw Error("PERMISSION_DENIED","Activating a MIDI editor requires host UI access");
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
   const auto take=static_cast<MediaItem_Take*>(task.resolve(args[0],"MediaItem_Take*"));
   const auto active=reinterpret_cast<decltype(sdk_MIDIEditor_GetActive)>(task.host.native_function("MIDIEditor_GetActive"));
   const auto editor_take=reinterpret_cast<decltype(sdk_MIDIEditor_GetTake)>(task.host.native_function("MIDIEditor_GetTake"));
@@ -4076,6 +4076,21 @@ Json activate_midi_editor(NativeTask& task,const Json& args) {
     SendMessageW(receiver,WM_MOUSEACTIVATE,reinterpret_cast<WPARAM>(GetAncestor(receiver,GA_ROOT)),
                  MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN));
   });
+#elif defined(__linux__)
+  const auto ready=[&] {
+    return IsWindow(target) && IsWindowVisible(target) && IsWindowEnabled(target) && editor_take(target)==take;
+  };
+  if (dock(target,&floating)>=0) task.interact([&] { select(target); });
+  task.check();
+  if (!ready()) return false;
+  task.interact([&] {
+    // SWELL keyboard focus alone does not update REAPER's active MIDI editor.
+    SendMessage(target,WM_MOUSEACTIVATE,0,0);
+    if (ready()) SetFocus(target);
+  });
+  if (!ready()) return false;
+  const auto focused=GetFocus();
+  if (focused!=target && (!focused || !IsChild(target,focused))) return false;
 #else
   if (dock(target,&floating)<0) return false;
   task.interact([&] { select(target); });

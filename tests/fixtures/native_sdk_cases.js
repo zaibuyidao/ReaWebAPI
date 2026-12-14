@@ -12558,7 +12558,9 @@ async function primary() {
         const releaseCache=scenario==='cache-release'||scenario==='external-lock'||retry;
         const holdOriginal=scenario==='external-lock'||retry;
         const app=settings.directory;
-        const name=mode==='run'?'sdk-relocate.aiff':'sdk-relocate.wav';
+        const filename=mode==='run'?'sdk-relocate.aiff':'sdk-relocate.wav';
+        const posixRetry=retry && settings.platform!=='win32';
+        const name=posixRetry?'sdk-retry/'+filename:filename;
         const sourceFile=app+'/'+name;
         const create=async position=>{
           const mediaItem=await native('AddMediaItemToTrack',target);
@@ -12600,7 +12602,7 @@ async function primary() {
           if(retry) {
             check(result.retry?.handle,'retained original created a move retry handle');
             const locked=await resourceMethod(mode,result.retry,'Retry');
-            same([locked.removed.length,locked.retained.length],[0,1],'a live handle blocks retry');
+            same([locked.removed.length,locked.retained.length],[0,1],'the original remains protected on retry');
           }
         }
         finally {if(holdOriginal) afterRelease=fileState(await observe('release'));}
@@ -12624,7 +12626,7 @@ async function primary() {
           near(await native('GetMediaItemTakeInfo_Value',handle,'D_STARTOFFS'),.025,'take source offset');
         }
         const rpp=await reaper.fs.readText(output);
-        check(rpp.includes('1-'+name),'saved project references the relocated file');
+        check(rpp.includes('1-'+filename),'saved project references the relocated file');
         if(retry) {
           const backup=output+'-bak';
           const content=rpp.replace(/^([ \t]*)FILE [^\r\n]*1-sdk-relocate[^\r\n]*/m, `$1FILE "${name}"`);
@@ -12657,7 +12659,7 @@ async function primary() {
         same(reopened,[copy,copy],'actual reopened project reads both relocated takes');
         return {relocation,format:name.split('.').at(-1),uniqueFiles:1,relinked:2,removed:result.removed.length,retained:result.retained.length,
           byteMatch:true,reopened:true,...(releaseCache?{beforeCache,afterRelease}:{}),
-          ...(retry?{retryRemoved:true,lockProtected:true,backupProtected:true,idempotent:true,released:true}:{})};
+          ...(retry?{retryRemoved:true,lockProtected:!posixRetry,directoryProtected:posixRetry,backupProtected:true,idempotent:true,released:true}:{})};
       });
   for(const scenario of ['formats','section']) if(selected.has('project-save-media-'+scenario))
     await probe('project-save-media-'+scenario,['Main_SaveProjectEx'],
@@ -14459,6 +14461,11 @@ async function mediaCases({track,target,take,stop}) {
               const after=await read('active-id');
               same([accepted,after.result,after.states,after.a,after.b],[true,next,[1,1,2],[1],[2,3]],
                 'SDK focus and unchanged attachment membership');
+              if(settings.platform==='linux') {
+                same((await read('keyboard-id')).result,next,'keyboard focus remains in the activated editor');
+                const editor=await native('MIDIEditor_GetActive');
+                same(id(await native('MIDIEditor_GetTake',editor)),id(midis[next-1].take),'active editor take');
+              }
               same(await snapshot(),baseline,'selection, MIDI, Undo and pointer unchanged');
               destinations.push(next);
             }
@@ -14539,8 +14546,10 @@ async function mediaCases({track,target,take,stop}) {
       },['call']);
     for(const layout of ['floating','docked']) {
       await probe('midi-source-editor-setfocus-'+layout,['MIDIEditor_GetActive'],
-        'Compares Windows keyboard focus with the REAPER active MIDI editor and preserves project selection.',async sdk=>{
-          const {read,observe}=await inactiveEditors();
+        'Compares keyboard focus with the REAPER active MIDI editor and preserves project selection.',async sdk=>{
+          if(settings.platform==='darwin' && settings.observeUI && !await waitForMacEvaluation(delay))
+            blocked('The macOS startup dialog has not cleared. Check the foreground session.');
+          const {read,observe,midis}=await inactiveEditors();
           await sdk('MIDIEditor_GetActive');
           try {
             if(layout==='docked') {
@@ -14553,6 +14562,11 @@ async function mediaCases({track,target,take,stop}) {
             const docks=[(await read('dock-state-a')).result,(await read('dock-state-b')).result];
             check(docks.every(n=>layout==='docked'?n>=0:n<0),'expected editor docking');
             const variants=layout==='docked'?['window','child','dock-window','dock-child']:['window','child'];
+            if(settings.platform!=='win32') {
+              const prefix=layout==='docked'?'dock-':'';
+              variants.push(prefix+'front-window',prefix+'front-roll',prefix+'front-child');
+              if(settings.platform==='linux') variants.push(prefix+'notify-window',prefix+'notify-roll',prefix+'notify-child');
+            }
             const sequences=[];
             for(const variant of variants) {
               const attempts=[];
@@ -14561,15 +14575,20 @@ async function mediaCases({track,target,take,stop}) {
                 const target=from===1?2:1;
                 const focus=await read('focus-'+variant+'-'+(target===1?'a':'b'));
                 const after=await read('active-id');
+                const keyboardAfterTick=(await read('keyboard-id')).result;
+                const editor=await native('MIDIEditor_GetActive');
+                const take=editor && await native('MIDIEditor_GetTake',editor);
+                const bridgeAfterTick=midis.findIndex(midi=>id(midi.take)===id(take))+1;
                 check(focus.result>=0,'focus returned verification bits');
                 const mask=focus.result;
-                attempts.push({from,target,receiver:!!(mask&16),visible:!!(mask&32),winFocus:!!(mask&1),
+                attempts.push({from,target,keyboardAfterTick,bridgeAfterTick,receiver:!!(mask&16),visible:!!(mask&32),winFocus:!!(mask&1),
                   sdkFocus:!!(mask&2),activeAfterTick:after.result,windowsPreserved:!!(mask&4),
                   selectionPreserved:!!(mask&8),attachmentPreserved:JSON.stringify([after.states,after.a,after.b])===
                     JSON.stringify([[1,1,2],[1],[2,3]])});
               }
               const reliable=new Set(attempts.map(row=>row.target)).size===2 && attempts.every(row=>
                 row.receiver && row.visible && row.winFocus && row.sdkFocus && row.activeAfterTick===row.target &&
+                row.keyboardAfterTick===row.target && row.bridgeAfterTick===row.target &&
                 row.windowsPreserved && row.selectionPreserved && row.attachmentPreserved);
               sequences.push({variant,attempts,reliable});
             }

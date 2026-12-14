@@ -526,7 +526,7 @@ const result = await reaper.native.run(
 
 文件型 MIDI 源可先交给工程 take，再挂接到编辑器。此后由 take 持有源，删除 take 时释放。
 
-`method(primaryTake, "ActivateMidiEditor")` 需要宿主界面权限。REAPER 确认目标编辑器活动时返回 `true`。Windows 支持浮动和停靠编辑器，激活时保持鼠标位置。macOS 需已有活动 MIDI 编辑器才能查找其他编辑器，可切换已验证的停靠标签页，目标为非活动的未停靠编辑器时返回 `false`。
+`method(primaryTake, "ActivateMidiEditor")` 需要宿主界面权限。REAPER 确认目标编辑器活动时返回 `true`。Windows 和 Linux 支持浮动和停靠编辑器，激活时保持鼠标位置。Linux 和 macOS 需已有活动 MIDI 编辑器才能查找其他编辑器。macOS 可切换已验证的停靠标签页，目标为非活动的未停靠编辑器时返回 `false`。
 
 `method(track, "AttachMidiFile", path, primaryTake, position)` 在当前工程的指定轨道创建临时媒体项和 take，把文件型 MIDI 源交给 take，再挂接到 `primaryTake` 所在的已打开编辑器。路径须为绝对路径，位置以秒为单位，默认为零。该方法需要写权限、宿主界面权限和宿主文件权限，沿用 `{move: true}` 的编辑器校验。
 

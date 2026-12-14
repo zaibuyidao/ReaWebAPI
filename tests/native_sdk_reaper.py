@@ -1663,7 +1663,8 @@ gmem[1800]=frame_index+1;
             focus_cases = {"DockWindowRefresh", "GetTouchedOrFocusedFX", "UpdateTimeline", "context-focus",
                            "screenset_updateLastFocus", "GetFocusedFX", "GetFocusedFX2", "mac-live-cursor-context",
                            "DockWindowRefresh-cocoa", "midi-source-native-save-actions", "midi-source-lower-clef-save",
-                           "midi-source-save-as-callbacks", "midi-source-save-callbacks"}
+                           "midi-source-save-as-callbacks", "midi-source-save-callbacks",
+                           "midi-source-editor-setfocus-floating", "midi-source-editor-setfocus-docked"}
             file_selection = any(name.startswith("modal-file-select-") for name in args.case)
             if focus_cases.intersection(args.case) or file_selection:
                 (app / "sdk-dismiss-evaluation.txt").touch()
@@ -1774,6 +1775,11 @@ gmem[1800]=frame_index+1;
         fmt=struct.pack(">HIH",1,24000,16)+bytes.fromhex("40 0e bb 80 00 00 00 00 00 00")
         body=b"AIFFCOMM"+struct.pack(">I",len(fmt))+fmt+b"SSND"+struct.pack(">III",len(pcm)+8,0,0)+pcm
         (app/"sdk-relocate.aiff").write_bytes(b"FORM"+struct.pack(">I",len(body))+body)
+        if os.name == "posix" and "project-save-media-retry" in args.case:
+            retry_dir = app/"sdk-retry"
+            retry_dir.mkdir(mode=0o700)
+            for ext in ("wav", "aiff"):
+                shutil.copy2(app/f"sdk-relocate.{ext}", retry_dir)
     if "project-save-media-section" in args.case:
         with wave.open(str(app/"sdk-section.wav"),"wb") as source:
             source.setparams((1,2,48000,24000,"NONE",""))
