@@ -1747,6 +1747,28 @@ async function observedCases({track,item,take}, {probe,native,check,same,until,d
         if(settings.platform!=='win32') await reaper.window.setTitle('SDK own refresh');
         await native('DockWindowAdd','self','SDK own refresh',0,true);
         await until(()=>reaper.window.isDocked(),Boolean,'fixture in Docker');
+        if(settings.platform==='darwin') {
+          const read=async()=> (await observerValue('dock-invalidate read',until)).split(' ').map(Number);
+          await delay(400);
+          try {
+            if(await observerValue('dock-invalidate setup own',until)==='unavailable')
+              blocked('Cannot monitor the docked Web content and its parent.');
+            const start=await read();
+            await delay(200);
+            const idle=await read();
+            await sdk('DockWindowRefreshForHWND','self');
+            await delay(200);
+            const bridge=await read();
+            const reference=await cppReference('dock-own-refresh '+mode,until,delay);
+            await delay(200);
+            const end=await read();
+            const result={start,idle,bridge,reference,end};
+            const grew=(a,b)=>a.some((v,i)=>b[i]>v);
+            if(reference.status!=='called'||grew(start,idle)||!grew(idle,bridge)||!grew(bridge,end))
+              blocked('No isolated invalidation after both calls. '+JSON.stringify(result));
+            return result;
+          } finally {await observerValue('dock-invalidate stop',until);}
+        }
         let bridge;
         try { bridge=await observe('dock-own-watch '+mode,'paint',()=>sdk('DockWindowRefreshForHWND','self')); }
         catch(error) { if(!error.message.startsWith('SDK native paint event')) throw error; }

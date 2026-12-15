@@ -1221,6 +1221,11 @@ double finite_range(const Json& v,double low,double high) {
 }
 }
 
+double native_preview_tempo(const Json& value) {
+  // Zero requests the source's native project clock, including on a preview copy.
+  return value.is_number() && value==0 ? 0 : finite_range(value,1,2400);
+}
+
 void init_managed_midi_endpoints(bool (*output_name)(int,char*,int)) {
   midi_endpoint_main_thread=std::this_thread::get_id();
   midi_endpoint_output_name=output_name;
@@ -1783,7 +1788,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     if (structure && !args[0].is_null() && !buttons && !skins && !read_background && !standalone_bitmap &&
         !(select_button && (read_skin || copy_layer || copy_bitmap)))
       invalid("Expected null, 'buttons', 'skins' or a button skin query");
-    const int dpi=dpi_query ? number(args[1],0,8192) : 256;
+    const int dpi=dpi_query ? number(args[1],INT32_MIN,INT32_MAX) : 256;
     if (args[0].is_object() && !select_button && !scaled_skins && !read_background &&
         ((!copy_bitmap && !read_skin && !copy_layer) || args[0].size()!=(copy_layer ? 3u : 2u) || !args[0].contains("name")))
       invalid("Expected a named icon with a supported bitmap or skin mode");
@@ -2580,7 +2585,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
           task.resolve(Json{{"handle",parent->first}},"MediaItem_Take*");
         } else {
           if (std::strcmp(source_type,"REX") || it==task.handles.resources.end() || !source_path || !*source_path)
-            invalid("A fixed slice preview tempo requires an owned file-backed REX source");
+            invalid("A slice preview tempo requires an owned file-backed REX source");
         }
         const auto destroy=reinterpret_cast<decltype(sdk_PCM_Source_Destroy)>(task.host.native_function("PCM_Source_Destroy"));
         if (!destroy) throw Error("NATIVE_UNAVAILABLE","Host PCM source destruction is unavailable");
@@ -2589,10 +2594,11 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         p->source=std::shared_ptr<PCM_source>(duplicate,destroy);
         src=duplicate;
         if (midi_tempo || slice_tempo) {
-          double bpm=finite_range(descriptor.at(midi_tempo ? "midiTempo" : "sliceTempo"),1,2400);
+          double bpm=native_preview_tempo(descriptor.at(midi_tempo ? "midiTempo" : "sliceTempo"));
+          const bool fixed=bpm>0;
           if (src->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr)<=0)
-            throw Error("NATIVE_UNAVAILABLE","The preview source did not accept a fixed tempo");
-          if (slice_tempo && !track_flags && track_sync==0) {
+            throw Error("NATIVE_UNAVAILABLE","The preview source did not accept the requested tempo");
+          if (slice_tempo && fixed && !track_flags && track_sync==0) {
             p->slice_tempo=rex_preview_tempo(*src);
             if (std::abs(p->slice_tempo-bpm)<=1e-6)
               p->resume_track=reinterpret_cast<decltype(sdk_PlayTrackPreview2Ex)>(address);

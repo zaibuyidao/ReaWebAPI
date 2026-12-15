@@ -1237,9 +1237,6 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
     if (task.api=="OpenMediaExplorer" && v.is_object()) {
       if (v.size()!=2 || !v.contains("file") || v.value("returnWindow",Json())!=true)
         invalid("Expected {file,returnWindow:true}");
-#ifndef _WIN32
-      throw Error("API_UNAVAILABLE","Media Explorer window handles require Windows");
-#endif
       input=&v.at("file");
     }
     const auto& text = string_arg(*input);
@@ -1332,11 +1329,7 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
     if (p["direction"] == "out") { if (!v.is_null()) invalid("Expected null for output rectangle"); return &slot.rect; }
     if (v.is_null() && p.value("nullable",false)) return nullptr;
     if (!v.is_array() || v.size() != 4) invalid("Expected four rectangle coordinates");
-#ifdef _WIN32
     const bool full=p.value("fullWindowsCoordinates",false);
-#else
-    constexpr bool full=false;
-#endif
     const int minimum=full ? INT32_MIN : -65536, maximum=full ? INT32_MAX : 65536;
     slot.rect = {integer(v[0],minimum,maximum), integer(v[1],minimum,maximum),
                  integer(v[2],minimum,maximum), integer(v[3],minimum,maximum)};
@@ -1971,6 +1964,7 @@ struct OwnedResource {
   std::shared_ptr<void> parent;
   int* midi_stream_delay=nullptr;
   bool transferable=false;
+  bool file_source=false;
   bool immutable_decoder=false;
   int bitmap_padding_revision=-1;
   int manual_peak_channels=0;
@@ -2001,6 +1995,12 @@ struct OwnedResource {
   }
 };
 thread_local std::list<std::weak_ptr<void>> pending_preview_completion;
+// A stop status does not acknowledge list release. Keep editor snapshots across page teardown.
+struct EditorAuditions {
+  std::vector<std::shared_ptr<MIDI_eventlist>> lists;
+  size_t bytes=0;
+};
+thread_local std::map<HWND,EditorAuditions> editor_auditions;
 template<class T> Release releaser(NativeTask& t, const Json& meta) {
   using Fn = void(*)(T);
   auto address = t.host.native_function(meta.at("release").get_ref<const std::string&>().c_str());
@@ -2099,24 +2099,31 @@ Json window_object(NativeTask& t, HWND window, const std::string& role, const Js
   if (t.handles.objects.size() >= 4096) throw Error("HANDLE_LIMIT", "Document handle table is full");
   auto token = external_token();
   NativeHandles::Object object{window, "HWND", role, parent, 0, 0, index, std::move(guid)};
-#ifdef _WIN32
   if (role=="OpenMediaExplorer") {
     struct WindowIdentity {
       HWND window;
+#ifdef _WIN32
+      std::basic_string<TCHAR> property;
+#else
       std::string property;
-      bool alive() const { return IsWindow(window) && GetPropA(window,property.c_str())==this; }
-      ~WindowIdentity() { if (alive()) RemovePropA(window,property.c_str()); }
+#endif
+      bool alive() const { return IsWindow(window) && GetProp(window,property.c_str())==this; }
+      ~WindowIdentity() { if (alive()) RemoveProp(window,property.c_str()); }
     };
+    if (!IsWindow(window)) throw Error("INVALID_HANDLE","Media Explorer window has closed");
+#ifdef _WIN32
+    DWORD process=0;
+    if (!GetWindowThreadProcessId(window,&process) || process!=GetCurrentProcessId())
+      throw Error("INVALID_HANDLE","Expected a host Media Explorer window");
+#endif
     auto identity=std::make_shared<WindowIdentity>();
     identity->window=window;
-    identity->property="ReaWebAPI.Borrowed."+token;
-    DWORD process=0;
-    if (!GetWindowThreadProcessId(window,&process) || process!=GetCurrentProcessId() ||
-        !SetPropA(window,identity->property.c_str(),identity.get()))
+    const auto property="ReaWebAPI.Borrowed."+token;
+    identity->property.assign(property.begin(),property.end());
+    if (!SetProp(window,identity->property.c_str(),identity.get()) || !identity->alive())
       throw Error("INVALID_HANDLE","Could not bind the Media Explorer window");
     object.window_alive=[identity]{return identity->alive();};
   }
-#endif
   t.handles.objects[token] = std::move(object);
   t.handles.tokens[key] = token;
   return {{"handle",token}};
@@ -2246,8 +2253,6 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
     if (task.api=="LICE_ScaledBlit") {
       auto& [dest,source,x,y,w,h,sx,sy,sw,sh,alpha,mode]=native;
       const int blend=mode&LICE_BLIT_MODE_MASK;
-      if (blend>LICE_BLIT_MODE_HSVADJ && blend<LICE_BLIT_MODE_CHANCOPY)
-        invalid("Unsupported scaled blit blend operation");
       if (!dest || !source || !w || !h || alpha==0) {
         ++task.calls;
         return nullptr;
@@ -3692,6 +3697,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         deleter.sink_low_input_rate=sink_low_input_rate;
       }
       if constexpr (std::is_same_v<R, PCM_source*>) {
+        deleter.file_source=task.api=="PCM_Source_CreateFromFile" || task.api=="PCM_Source_CreateFromFileEx";
         deleter.source_item_context=declarations.item_context.matches(raw);
         deleter.source_owned_slices=declarations.slices.matches(raw);
         if (declarations.midi_preview.matches(raw)) deleter.source_midi_preview=declarations.midi_preview.contract;
@@ -4092,8 +4098,15 @@ Json activate_midi_editor(NativeTask& task,const Json& args) {
   const auto focused=GetFocus();
   if (focused!=target && (!focused || !IsChild(target,focused))) return false;
 #else
-  if (dock(target,&floating)<0) return false;
-  task.interact([&] { select(target); });
+  if (dock(target,&floating)>=0) {
+    task.interact([&] { select(target); });
+  } else {
+    if (!IsWindowVisible(target) || !IsWindowEnabled(target)) return false;
+    task.interact([&] { SetFocus(target); });
+    if (!IsWindow(target)) return false;
+    const auto focused=GetFocus();
+    if (focused!=target && (!focused || !IsChild(target,focused))) return false;
+  }
 #endif
   task.check();
   return IsWindow(target) && active()==target && editor_take(target)==take;
@@ -4173,6 +4186,9 @@ struct ManagedMidiTake {
   }
 };
 
+// A temporary take can be visible to other documents before its owner releases it.
+thread_local std::list<std::weak_ptr<ManagedMidiTake>> temporary_midi_takes;
+
 Json attach_managed_midi(NativeTask& task,const Json& args,bool memory) {
   if (args.size()!=4 && args.size()!=5)
     invalid("Expected a track, MIDI source, primary take and optional position");
@@ -4243,6 +4259,8 @@ Json attach_managed_midi(NativeTask& task,const Json& args,bool memory) {
   }
   task.check();
   const auto attachment=std::make_shared<NativeMidiAttachment>();
+  temporary_midi_takes.remove_if([](const auto& entry){return entry.expired();});
+  temporary_midi_takes.emplace_back(state);
   attachment->project=task.project;
   attachment->release=[state]{return state->release();};
   attachment->release_for_save=[state]{return state->release(true);};
@@ -7593,6 +7611,51 @@ Json resource_method(NativeTask& task,const Json& args) {
       if (args.size()!=2) invalid("Expected a MIDI source handle");
       return convert_midi_to_in_project(task,project_midi(true),source);
     }
+    if (operation==PCM_SOURCE_EXT_OPENEDITOR || (operation==PCM_SOURCE_EXT_SETASSECONDARYSOURCE && contract)) {
+      if ((task.access&18)!=18)
+        throw Error("PERMISSION_DENIED","Opening a MIDI editor requires write and host UI access");
+      const auto type=source->GetType();
+      if (!contract || !contract->transferable || contract->transferred || contract->snapshot ||
+          source_resource->second.get()!=source || !type || std::strcmp(type,"MIDI") || source->GetSource())
+        throw Error("NATIVE_UNAVAILABLE","Expected an independently owned MIDI source");
+      const auto status=[](PCM_source* s) {
+        return s->Extended(PCM_SOURCE_EXT_ISOPENEDITOR,nullptr,nullptr,nullptr);
+      };
+      if (status(source)!=0) throw Error("RESOURCE_BUSY","The MIDI source already has an editor");
+      void* destination=nullptr;
+      if (operation==PCM_SOURCE_EXT_OPENEDITOR) {
+        if (args.size()<4 || args.size()>6 || (args.size()>4 && !args[4].is_null()) ||
+            (args.size()>5 && !args[5].is_null())) invalid("Expected the main window and optional null arguments");
+        const auto main_window=reinterpret_cast<decltype(sdk_GetMainHwnd)>(task.host.native_function("GetMainHwnd"));
+        destination=task.resolve(args[3],"HWND");
+        if (!main_window || !destination || destination!=main_window()) invalid("Expected REAPER's main window");
+      } else {
+        if (args.size()!=4) invalid("Expected a primary MIDI take source or null");
+        if (!args[3].is_null()) {
+          auto* primary=static_cast<PCM_source*>(task.resolve(args[3],"PCM_source*"));
+          const auto& entry=task.handles.objects.at(string_arg(args[3].at("handle")));
+          const auto parent=task.handles.objects.find(entry.parent);
+          if (!primary->GetType() || std::strcmp(primary->GetType(),"MIDI") ||
+              parent==task.handles.objects.end() || parent->second.type!="MediaItem_Take*" || status(primary)!=1)
+            throw Error("NATIVE_UNAVAILABLE","Expected an open primary MIDI take source");
+          destination=primary;
+        }
+      }
+      // Keep the source alive across document teardown until the editor confirms detachment.
+      auto guard=std::make_shared<NativeMidiAttachment>();
+      guard->project=nullptr;
+      guard->attached=[owner=source_resource->second,status] {return status(static_cast<PCM_source*>(owner.get()))!=0;};
+      guard->release=[source,live=guard->attached] {
+        if (live()) source->Extended(PCM_SOURCE_EXT_ISOPENEDITOR,reinterpret_cast<void*>(1),nullptr,nullptr);
+        return !live();
+      };
+      guard->release_for_save=[] {return true;};
+      auto& pins=task.handles.midi_attachments;
+      pins[token]=guard;
+      const int response=task.interact([&]{return source->Extended(operation,destination,nullptr,nullptr);});
+      if (!guard->attached()) pins.erase(token);
+      return Json{{"returnValue",response}};
+    }
     Json out;
     int result;
     switch (operation) {
@@ -7624,18 +7687,20 @@ Json resource_method(NativeTask& task,const Json& args) {
       const auto primaryTake=list ? sourceTake : take_of(primary,entry_of(args[3]));
       const auto active=reinterpret_cast<decltype(sdk_MIDIEditor_GetActive)>(task.host.native_function("MIDIEditor_GetActive"));
       const auto editor_take=reinterpret_cast<decltype(sdk_MIDIEditor_GetTake)>(task.host.native_function("MIDIEditor_GetTake"));
-      bool move=false;
+      bool move=false,share=false;
       if (!list && args.size()==5) {
         const auto& options=args[4];
-        if (!options.is_object() || options.size()!=1 || !options.contains("move") || !options.at("move").is_boolean())
-          invalid("Expected an optional {move: boolean} attachment mode");
-        move=options.at("move").get<bool>();
+        if (!options.is_object() || options.size()!=1 || (!options.contains("move") && !options.contains("share")) ||
+            !options.begin().value().is_boolean())
+          invalid("Expected either {move: boolean} or {share: boolean}");
+        move=options.value("move",false);
+        share=options.value("share",false);
       }
       const auto focused=active ? active() : nullptr;
       auto editor=focused;
       if (!editor_take || !editor || editor_take(editor)!=primaryTake) {
         editor=nullptr;
-        if (move && focused && editor_take && editor_status(primary)==1) {
+        if ((move || share) && focused && editor_take && editor_status(primary)==1) {
           for (auto peer:midi_editor_peers(focused)) {
             task.check();
             if (editor_take(peer)!=primaryTake) continue;
@@ -7648,10 +7713,10 @@ Json resource_method(NativeTask& task,const Json& args) {
       }
       if (!list) {
         const int status=editor_status(source);
-        if (!move && status!=0)
+        if (!move && !share && status!=0)
           throw Error("NATIVE_UNAVAILABLE","Close the secondary source's current editor association before attaching it");
         const auto attach=[&]{return source->Extended(operation,primary,nullptr,nullptr);};
-        if (!move) {
+        if (!move && !share) {
           result=task.interact(attach);
           break;
         }
@@ -7684,6 +7749,16 @@ Json resource_method(NativeTask& task,const Json& args) {
         };
         const bool in_target=contains_source(editor);
         const int elsewhere=peer_count();
+        if (share) {
+          if (status!=2 || in_target || elsewhere!=1 || editor_status(primary)!=1 ||
+              !still_owned(sourceTake,source) || !still_owned(primaryTake,primary))
+            throw Error("NATIVE_UNAVAILABLE","Sharing requires a secondary take in exactly one other editor");
+          for (const auto& entry:temporary_midi_takes)
+            if (auto temp=entry.lock(); temp && (temp->take==sourceTake || temp->take==primaryTake))
+              throw Error("NATIVE_UNAVAILABLE","Temporary MIDI takes cannot be shared across editors");
+          result=task.interact(attach);
+          break;
+        }
         if (elsewhere+(in_target ? 1 : 0)>1 || (status==0 && (in_target || elsewhere))
             || (status==2 && !in_target && !elsewhere))
           throw Error("NATIVE_UNAVAILABLE","The source's editor membership is ambiguous");
@@ -7927,13 +8002,29 @@ Json resource_method(NativeTask& task,const Json& args) {
     }
     case PCM_SOURCE_EXT_WRITE_METADATA: {
       if (args.size()<5 || args.size()>6 || !args[4].is_array() || args[4].size()>256)
-        invalid("Expected a new output path, ordered metadata pairs and optional SDK flags 2 or 3");
+        invalid("Expected an output path, ordered metadata pairs and optional SDK flags 0 to 3");
       if ((task.access&(native_host_files|2))!=(native_host_files|2))
         throw Error("PERMISSION_DENIED","Writing source metadata requires write and host file access");
-      auto path=app_path(task.handles.app_root,string_arg(args[3]));
-      if (fs::symlink_status(fs::u8path(path)).type()!=fs::file_type::not_found)
+      const int flags=args.size()==6 ? integer(args[5],0,3) : 2;
+      const auto& root=task.handles.app_root;
+      auto path=app_path(root,string_arg(args[3]));
+      bool same_path=false;
+      if (!(flags&2)) {
+        // The decoder may edit the input even when given a different output path.
+        if (!contract || !contract->file_source || contract->snapshot || contract->transferred ||
+            source_resource->second.get()!=source || source->GetSource())
+          throw Error("NATIVE_UNAVAILABLE","In-place metadata requires an owned file source");
+        const char* filename=source->GetFileName();
+        if (!filename || !*filename) invalid("Expected a file-backed source");
+        const auto input=fs::u8path(filename);
+        const auto local=app_path(root,input.lexically_relative(root).generic_u8string());
+        if (fs::u8path(local)!=input || !fs::is_regular_file(fs::symlink_status(input)) ||
+            fs::hard_link_count(input)!=1)
+          invalid("In-place metadata requires a regular file with a single link inside the app directory");
+        same_path=fs::u8path(path)==input;
+      }
+      if (!same_path && fs::symlink_status(fs::u8path(path)).type()!=fs::file_type::not_found)
         invalid("Source metadata output must be a new file");
-      const int flags=args.size()==6 ? integer(args[5],2,3) : 2;
       std::vector<std::string> fields;
       fields.reserve(args[4].size()*2);
       size_t bytes=0;
@@ -7951,7 +8042,24 @@ Json resource_method(NativeTask& task,const Json& args) {
       for (auto& field:fields) pointers.push_back(field.data());
       pointers.push_back(nullptr);
       result=source->Extended(operation,path.data(),pointers.data(),opaque(flags));
-      if (result==2) throw Error("NATIVE_RESULT","Source updated in place despite the SDK no-in-place flag");
+      if (result==2 && (flags&2)) throw Error("NATIVE_RESULT","Source updated in place despite the SDK no-in-place flag");
+      out=Json::object();
+      break;
+    }
+    case PCM_SOURCE_EXT_SETPREVIEWTEMPO: {
+      if (args.size()!=4) invalid("Expected a preview tempo in BPM or zero for project tempo");
+      if (!(task.access&2)) throw Error("PERMISSION_DENIED","Changing preview tempo requires write access");
+      double bpm=native_preview_tempo(args[3]);
+      result=source->Extended(operation,&bpm,nullptr,nullptr);
+      out=Json::object();
+      break;
+    }
+    case PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS: {
+      if (args.size()!=4) invalid("Expected a preview position in seconds or null for stop");
+      if (!(task.access&2)) throw Error("PERMISSION_DENIED","Preview notifications require write access");
+      const bool stopped=args[3].is_null();
+      double position=stopped ? 0 : finite(args[3]);
+      result=source->Extended(operation,stopped ? nullptr : &position,nullptr,nullptr);
       out=Json::object();
       break;
     }
@@ -8079,7 +8187,8 @@ Json resource_method(NativeTask& task,const Json& args) {
       const auto& spec=args[3];
       if (!spec.contains("events") || !spec.contains("frames") || !spec.contains("sampleRate") ||
           spec.size()!=3+spec.contains("time")+spec.contains("itemTime")+spec.contains("playRate")+
-            spec.contains("mode")+spec.contains("quantize")+spec.contains("pooled")+spec.contains("quantizeCutoff"))
+            spec.contains("mode")+spec.contains("quantize")+spec.contains("pooled")+spec.contains("quantizeCutoff")+
+            spec.contains("latency"))
         invalid("Invalid MIDI write descriptor");
       const int mode=integer(spec.value("mode",Json(-1)),-2,0x1ffff);
       if (mode>1 && mode<=0x10000) invalid("Invalid MIDI overwrite mode or channel mask");
@@ -8094,6 +8203,7 @@ Json resource_method(NativeTask& task,const Json& args) {
           size>native_bulk_buffer_capacity) invalid("Expected a bounded owned MIDI event list");
       write.length=integer(spec.at("frames"),1,native_bulk_buffer_capacity);
       write.srate=integer(spec.at("sampleRate"),1,768000);
+      if (spec.contains("latency")) write.latency=finite(spec.at("latency"));
       write.global_time=spec.contains("time") ? finite(spec.at("time")) : 0;
       write.global_item_time=spec.contains("itemTime") ? finite(spec.at("itemTime")) : 0;
       write.item_playrate=spec.contains("playRate") ? finite(spec.at("playRate")) : 1;
@@ -8183,16 +8293,41 @@ Json resource_method(NativeTask& task,const Json& args) {
       if (args.size()!=4) invalid("Expected a MIDI event list or null for scoped stop");
       if ((task.access&18)!=18)
         throw Error("PERMISSION_DENIED","Audition requires write and host UI access");
-      if (!contract || !contract->source_midi_preview || contract->transferred || source_resource->second.get()!=source)
+      if (args[3].is_null() && !contract) {
+        project_midi(false);
+        result=task.interact([&]{return source->Extended(operation,nullptr,nullptr,nullptr);});
+        break;
+      }
+      HWND editor=nullptr;
+      if (!contract) {
+        const auto take=project_midi(false);
+        const auto active=reinterpret_cast<decltype(sdk_MIDIEditor_GetActive)>(task.host.native_function("MIDIEditor_GetActive"));
+        const auto enumerate=reinterpret_cast<decltype(sdk_MIDIEditor_EnumTakes)>(task.host.native_function("MIDIEditor_EnumTakes"));
+        const auto contains=[&](HWND window) {
+          for (int i=0;i<4096;++i) {
+            task.check();
+            const auto member=enumerate(window,i,false);
+            if (!member) return false;
+            if (member==take) return true;
+          }
+          throw Error("NATIVE_UNAVAILABLE","MIDI editor membership exceeds the verification limit");
+        };
+        editor=active ? active() : nullptr;
+        if (!editor || !enumerate || !contains(editor))
+          throw Error("NATIVE_UNAVAILABLE","Audition requires a take in the active MIDI editor");
+        for (auto other:midi_editor_peers(editor))
+          if (contains(other)) throw Error("NATIVE_UNAVAILABLE","The audition take belongs to multiple editors");
+      } else if (!contract->source_midi_preview || contract->transferred || source_resource->second.get()!=source)
         throw Error("NATIVE_UNAVAILABLE","This owned PCM source did not declare a MIDI preview contract");
       auto* events=args[3].is_null() ? nullptr : static_cast<MIDI_eventlist*>(task.resolve(args[3],"MIDI_eventlist*"));
       task.check();
-      if (contract->source_midi_preview==REAWEB_SOURCE_MIDI_PREVIEW_COPY_V1) {
+      if (contract && contract->source_midi_preview==REAWEB_SOURCE_MIDI_PREVIEW_COPY_V1) {
         result=source->Extended(operation,events,nullptr,nullptr);
         break;
       }
-      contract->poll_preview_completion(*source);
+      if (contract) contract->poll_preview_completion(*source);
       if (!events) {
+        if (!contract) invalid("Expected a MIDI event list");
         result=source->Extended(operation,nullptr,nullptr,nullptr);
         if (result<=0 && contract->preview_events)
           throw Error("RESOURCE_BUSY","The PCM source has not released its audition list");
@@ -8214,6 +8349,15 @@ Json resource_method(NativeTask& task,const Json& args) {
         bytes+=sizeof(MIDI_event_t)+event->size;
         if (bytes>native_buffer_capacity) throw Error("HANDLE_LIMIT","The audition event list exceeds its private copy budget");
         copy->AddItem(event);
+      }
+      if (editor) {
+        auto& held=editor_auditions[editor];
+        if (held.lists.size()>=2048 || held.bytes+bytes>native_document_buffer_budget)
+          throw Error("HANDLE_LIMIT","Close the MIDI editor to retire its audition lists");
+        held.lists.push_back(copy);
+        held.bytes+=bytes;
+        result=task.interact([&]{return source->Extended(operation,copy.get(),nullptr,nullptr);});
+        break;
       }
       if (contract->preview_events && source->Extended(operation,nullptr,nullptr,nullptr)<=0)
         throw Error("RESOURCE_BUSY","The PCM source has not released its audition list");
@@ -9269,11 +9413,15 @@ bool is_native_script_name(const std::string& name) {
 
 void tick_native_source_auditions() {
   using Clock=std::chrono::steady_clock;
-  if (pending_preview_completion.empty()) return;
+  if (pending_preview_completion.empty() && editor_auditions.empty()) return;
   static thread_local Clock::time_point next;
   const auto now=Clock::now();
   if (now<next) return;
   next=now+std::chrono::milliseconds(50);
+  for (auto it=editor_auditions.begin();it!=editor_auditions.end();) {
+    if (IsWindow(it->first)) ++it;
+    else it=editor_auditions.erase(it);
+  }
   for (std::size_t count=std::min<std::size_t>(pending_preview_completion.size(),8);count;--count) {
     auto entry=pending_preview_completion.begin();
     auto owner=entry->lock();
@@ -9529,6 +9677,12 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
     if (!args.is_array() || args.size()!=1 || !args[0].is_object() || args[0].size()!=1 || !args[0].contains("handle") || !args[0]["handle"].is_string()) invalid("Expected one owned handle");
     const auto token=args[0]["handle"].get<std::string>();
     auto midi=handles.midi_attachments.find(token);
+    if (midi!=handles.midi_attachments.end() && handles.resources.count(token) && name=="release") {
+      if (midi->second && midi->second->attached())
+        throw Error("RESOURCE_BUSY","Close the MIDI source editor before releasing its source");
+      handles.midi_attachments.erase(midi);
+      midi=handles.midi_attachments.end();
+    }
     if (midi!=handles.midi_attachments.end()) {
       ++calls;
       auto& attachment=midi->second;

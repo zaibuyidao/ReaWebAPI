@@ -553,7 +553,7 @@ export async function windowsAuditCases({track, target, item, take},
           await native('LICE_Clear',dst,base);
           const error=await sdk('LICE_ScaledBlit',dst,source,x,1,width,1,sx,0,sw,1,gain,mode)
             .then(()=>'',problem=>problem.code);
-          same(error,name==='unknown-blend'?'INVALID_ARGUMENT':'',name+' dispatch');
+          same(error,'',name+' dispatch');
           same(await native('method',dst,'ReadPixels',0,0,4,4),pixels,name+' C++ pixels');
         }
         const [name,x,width,sx,sw,gain,mode]=comparisons.find(row=>row[0]==='alpha-copy');
@@ -7938,25 +7938,57 @@ export async function windowsAuditCases({track, target, item, take},
       } finally { if(owned.handle) await reaper.native.release(owned); }
     });
 
-  await probe('windows-audit-icon-large-dpi',['GetIconThemePointerForDPI'],
-    'Compares a complete owned icon at an SDK scale greater than the old ceiling.',async sdk=>{
-      const expected=(await reference('probe-audit-icon-theme scaled-full toolbar_save 8192')).trim().split(/\s+/).map(Number);
-      check(expected.length===5&&expected[0]>0&&expected[1]>0,'native icon loaded');
-      const response=await sdk('GetIconThemePointerForDPI',{name:'toolbar_save',mode:'bitmap'},8192);
-      const bitmap=response?.bitmap;
-      check(bitmap?.handle,'owned icon');
-      const owned={handle:bitmap.handle};
+  await probe('windows-audit-scaled-blit-reserved',['LICE_ScaledBlit'],
+    'Compares reserved blend values in the scaler and the integer alpha path, including the border.',async sdk=>{
+      const expected=(await reference('probe-scaled-blit-reserved all')).trim().split(/\s+/).map(Number);
+      const src=await native('LICE_CreateBitmap',0,4,2),dst=await native('LICE_CreateBitmap',0,6,236);
       try {
-        let digest=2166136261;
-        const step=Math.max(1,Math.floor(8192/bitmap.width));
-        for(let y=0;y<bitmap.height;y+=step) {
-          const pixels=await native('method',owned,'ReadPixels',0,y,bitmap.width,Math.min(step,bitmap.height-y));
-          for(const pixel of pixels) digest=Math.imul(digest^pixel,16777619)>>>0;
+        await native('LICE_Clear',src,0x7f304500);
+        await native('LICE_Clear',dst,0xff061234);
+        for(let mode=6;mode<240;mode++) {
+          await sdk('LICE_ScaledBlit',dst,src,1,mode-5,2,1,.25,0,3,1,1,mode);
+          await sdk('LICE_ScaledBlit',dst,src,3,mode-5,2,1,0,0,2,1,.5,mode|0x10000);
         }
-        same([bitmap.width,bitmap.height,digest],[expected[0],expected[1],expected[4]],'exact SDK bitmap');
-        return {dpi:8192,width:bitmap.width,height:bitmap.height,digest};
-      } finally { await reaper.native.release(owned); }
+        const pixels=await native('method',dst,'ReadPixels',0,0,6,236);
+        const hash=bitmapDigest(pixels),changed=pixels.filter(v=>v!==0xff061234).length;
+        same([hash,changed],expected,'C++ scaled and integer-copy pixels');
+        return {modes:234,hash,changed};
+      } finally {
+        await native('LICE__Destroy',dst);
+        await native('LICE__Destroy',src);
+      }
     });
+
+  for(const [name,scales] of [['large',[8192]],['signed',[8193,16384,65536,2147483647,-1,-2147483648]]])
+    await probe('windows-audit-icon-'+name+'-dpi',['GetIconThemePointerForDPI'],
+      'Compares owned toolbar bitmaps for explicit SDK scales.',async sdk=>{
+        const results=[];
+        for(const dpi of scales) {
+          const raw=(await reference('probe-audit-icon-theme scaled-full toolbar_save '+dpi)).trim();
+          const response=await sdk('GetIconThemePointerForDPI',{name:'toolbar_save',mode:'bitmap'},dpi);
+          if(raw==='absent') {
+            same(response,null,'absent native theme icon');
+            results.push({dpi,absent:true});
+            continue;
+          }
+          const expected=raw.split(/\s+/).map(Number);
+          check(expected.length===5&&expected[0]>0&&expected[1]>0,'native icon loaded');
+          const bitmap=response?.bitmap;
+          check(bitmap?.handle,'owned icon');
+          const owned={handle:bitmap.handle};
+          try {
+            let digest=2166136261;
+            const step=Math.max(1,Math.floor(8192/bitmap.width));
+            for(let y=0;y<bitmap.height;y+=step) {
+              const pixels=await native('method',owned,'ReadPixels',0,y,bitmap.width,Math.min(step,bitmap.height-y));
+              for(const pixel of pixels) digest=Math.imul(digest^pixel,16777619)>>>0;
+            }
+            same([bitmap.width,bitmap.height,digest],[expected[0],expected[1],expected[4]],'exact SDK bitmap');
+            results.push({dpi,width:bitmap.width,height:bitmap.height,digest});
+          } finally { await reaper.native.release(owned); }
+        }
+        return scales.length===1?results[0]:results;
+      });
 
   const compareIcon=(actual,referenceResult)=>{
     if(referenceResult==='absent') { same(actual,null,'missing icon'); return null; }
@@ -8841,6 +8873,34 @@ export async function windowsAuditCases({track, target, item, take},
         await ref('destroy');
         await reference('probe-host-docker-set '+id+' '+original);
       }
+    });
+
+  await probe('windows-audit-explorer-borrow',['OpenMediaExplorer'],
+    'Checks the SDK docking state, close, re-open and explicit release of the borrowed Media Explorer.',async sdk=>{
+      const input={file:directory+'/source.wav',returnWindow:true};
+      const inspect=async()=>{
+        const referenceDock=await reference('probe-audit-explorer-window inspect');
+        check(/^-?\d+$/.test(referenceDock),'C++ Media Explorer window '+referenceDock);
+        const token=await sdk('OpenMediaExplorer',input,false);
+        check(typeof token?.handle==='string','borrowed window');
+        const dock=await native('DockIsChildOfDock',token,null);
+        same(dock.returnValue,Number(referenceDock),'C++ dock state');
+        return token;
+      };
+      const invalid=token=>native('DockIsChildOfDock',token,null).then(()=>false,e=>e.code==='INVALID_HANDLE');
+      const first=await inspect();
+      same(await sdk('OpenMediaExplorer',input,true),first,'play preserves window identity');
+      await until(()=>native('MediaExplorerGetLastPlayedFileInfo',null,1024,null,null,null,null,null,null,null,null,512),
+        r=>r.returnValue && (r.out.filenameOut||'').endsWith('source.wav'),'selected WAV reached native preview');
+      same(await native('GetToggleCommandStateEx',0,50124),1,'Media Explorer is open');
+      await native('Main_OnCommand',50124,0);
+      await until(()=>invalid(first),Boolean,'closed window token');
+      const second=await inspect();
+      check(second.handle!==first.handle && await invalid(first),'no token revival');
+      await reaper.native.release(second);
+      check(await invalid(second),'release revokes token');
+      same(await native('GetToggleCommandStateEx',0,50124),1,'release leaves host window open');
+      return {selected:true,played:true,closed:true,reopened:true,released:true};
     });
 
   await probe('windows-audit-explorer-window',['OpenMediaExplorer'],
@@ -11740,6 +11800,31 @@ export async function windowsAuditCases({track, target, item, take},
       const actual=[out.mode,out.nb,out.nbMax,out.bs];
       same(actual,expected,'direct SDK mode, initial and maximum buffers, and block size');
       return {mode:out.mode,initial:out.nb,maximum:out.nbMax,blockSize:out.bs};
+    });
+
+  for(const [name,rect] of [['wide',[750000,-700000,750120,-699900]],['default',null]])
+    await probe('windows-audit-viewport-'+name,['my_getViewport'],
+      'Compares the full screen and work area for a distant or null reference rectangle.',async sdk=>{
+        const outputs=[];
+        for(const workArea of [true,false]) {
+          const variant=rect?(workArea?'f':'s'):(workArea?'w':'m');
+          const expected=JSON.parse(await reference('probe-viewport-optional '+variant));
+          check(expected[2]>expected[0] && expected[3]>expected[1],'real native monitor extent');
+          const result=await sdk('my_getViewport',null,rect,workArea);
+          same(result.out.r,expected,'SDK viewport bounds');
+          outputs.push(expected);
+        }
+        return {outputs};
+      });
+
+  await probe('windows-audit-explorer-select',['OpenMediaExplorer'],
+    'Compares select-only mode and the default Boolean result to a live C++ window.',async sdk=>{
+      const dock=await reference('probe-audit-explorer-window inspect');
+      check(/^-?\d+$/.test(dock),'C++ select-only window '+dock);
+      const selected=await sdk('OpenMediaExplorer',directory+'/source.wav',false);
+      same(selected,true,'default return reflects a live window');
+      same(await native('GetToggleCommandStateEx',0,50124),1,'Media Explorer visible');
+      return {selected,cppDock:Number(dock)};
     });
 
   await probe('windows-audit-viewport-optional',['my_getViewport'],

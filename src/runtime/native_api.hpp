@@ -133,6 +133,7 @@ Json save_project_media(NativeTask&,const fs::path&,const Json&,void*);
 const std::vector<const char*>& native_script_names();
 bool is_native_script_name(const std::string& name);
 Json native_registration(NativeTask&, const Json&, const Json&, void*);
+double native_preview_tempo(const Json& value);
 void* published_native_object(NativeTask&,const Json&,int,const char*);
 std::shared_ptr<void> retain_published_native_object(NativeTask&,const Json&,int,const char*);
 #ifdef _WIN32

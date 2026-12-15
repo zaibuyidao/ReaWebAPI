@@ -318,7 +318,7 @@ def constrained_contract(e):
     if name == "OpenMediaExplorer":
         ps[0]["encoding"] = "existing-app-file"
         e.update(returnEncoding="opened-window",windowRole=name,hostInteraction=True)
-        return limit("Selects or plays an entry-local file or an authorized host path and returns success. On Windows, pass {file, returnWindow:true} for a borrowed Media Explorer window handle or null.", grant=1040, read=False)
+        return limit("Selects or plays an entry-local file or an authorized host path and returns success. Pass {file, returnWindow:true} for a borrowed Media Explorer window handle or null.", grant=1040, read=False)
     if name == "LICE__GetBits":
         e.update(returnEncoding="pixels", adapterRequires=["LICE__GetWidth", "LICE__GetHeight", "LICE__GetRowSpan", "LICE__IsFlipped"])
         return limit("Copies up to 8192 pixels. Pass 'view' for live visible rows or 'storage' for spans across the physical stride, including initialized padding. Storage changes invalidate either view.")
@@ -439,7 +439,10 @@ def classify(e):
         registrations[key] = (0,"Registration accepts null, inline bytes or a {buffer,offset} range. Wrap the value in {scope:'sdk',data} for SDK resize behavior and document-local stack clearing. Native registrations remain synchronous.")
     registrations["GetColorThemeStruct"] = (0,"Copies enumerable integer colors and the native structure size. On Windows, pass 'fonts' for timeline and item fonts or 'fields' for the verified scalar structure prefix, or {indices} for a checked batch of scalar slots.")
     for key in ("GetIconThemePointer","GetIconThemePointerForDPI"):
-        registrations[key] = (0,"Queries named theme icons or verified button states. Use {name,mode:'bitmap'} for an owned icon or background image, 'skin' for metadata or 'skinPreview' for sampled pixels. Pass {name,mode:'background'} to include verified background margins and alpha flags.")
+        hint = "Queries named theme icons or verified button states. Use {name,mode:'bitmap'} for an owned icon or background image, 'skin' for metadata or 'skinPreview' for sampled pixels. Pass {name,mode:'background'} to include verified background margins and alpha flags."
+        if key == "GetIconThemePointerForDPI":
+            hint += " Scale is a signed SDK integer, with 256 representing 1:1."
+        registrations[key] = (0, hint)
     registrations["GetIconThemeStruct"] = (0,"Copies verified icon metadata and returns the SDK byte size. Pass 'buttons', 'skins' or {button,state,mode:'skinPreview'}. Pass {name,mode:'bitmap'} for an owned icon or background image. Pass {background:name} to include verified background margins and alpha flags.")
     registrations["screenset_register"] = (16,"Uses the typed screenset_registerNew callback ABI for managed state or published {nativeScreenset:id} callbacks.")
     registrations["LICE__GetDC"] = (0,"Returns a borrowed drawing target for a system bitmap with a device context. Use it with LICE bitmap operations. The context and bitmap are revalidated on every use.")
@@ -570,7 +573,7 @@ def classify(e):
                 p.update(nullable=True, fullWindowsCoordinates=True)
             if name == "EnsureNotCompletelyOffscreen":
                 p["fullWindowsCoordinates"] = True
-                e["constraint"] = "On Windows, accepts signed SDK coordinates for saved rectangles with representable extents."
+                e["constraint"] = "Accepts signed SDK coordinates for saved rectangles with representable extents."
             continue
         if name.startswith("LICE_"):
             if name == "LICE_ClipLine" and typ == "int":
@@ -785,7 +788,7 @@ def classify(e):
     if name == "LICE_ScaledBlit":
         args[0]["nullable"] = args[1]["nullable"] = True
         deps.update({"LICE__GetWidth", "LICE__GetHeight", "LICE__GetRowSpan", "LICE__IsFlipped"})
-        e["constraint"] = "Supports signed destination extents and fractional source geometry. Near-limit reverse sampling can use multiple samples if every sample stays in storage and the final 16.16 cursor fits. Null bitmaps, zero destination extents, and rectangles outside the destination leave pixels unchanged. Physical edge contact without pixel overlap also leaves pixels unchanged. Uses WDL's fixed-point blend ranges. For nearest-neighbor copy, add, and dodge with source alpha and separate unscaled software bitmaps, the actual source alpha can permit wider gain. For supported blend and channel-copy operations, mode flags are forwarded to the SDK. Channel copies can use different scales within pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler."
+        e["constraint"] = "Supports signed destination extents and fractional source geometry. Near-limit reverse sampling can use multiple samples if every sample stays in storage and the final 16.16 cursor fits. Null bitmaps, zero destination extents, and rectangles outside the destination leave pixels unchanged. Physical edge contact without pixel overlap also leaves pixels unchanged. Uses WDL's fixed-point blend ranges. For nearest-neighbor copy, add, and dodge with source alpha and separate unscaled software bitmaps, the actual source alpha can permit wider gain. Forwards mode flags and reserved blend operations to the SDK. Channel copies can use different scales within pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler."
     if name == "LICE_ThickFLine":
         args[0]["nullable"] = True
         e["constraint"] = "Accepts SDK mode integers. Unknown blends leave the Windows software bitmap unchanged. One-pixel endpoints can use SDK integer clipping. Axis-aligned copy and low-channel additive strokes can use wider gains when actual products fit. Clipped copies on unscaled software bitmaps can retain visible antialiased edges. Expanded work is limited to 33,554,432 for opaque axis-aligned copy and 20,971,520 for half-opacity and shallow diagonal copy, within the bitmap budget. Diagonal work counts visible pixels and spans. Fixed-point and storage checks still apply."

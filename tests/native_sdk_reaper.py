@@ -888,6 +888,10 @@ local function launch()
   assert(reaper.TrackFX_AddByName(first,"SDKFocus/tone.jsfx",false,-1)>=0)
   assert(reaper.TakeFX_AddByName(take,"SDKFocus/tone.jsfx",-1)>=0)
   assert(reaper.CreateTrackSend(first,second)==0)
+  if fileStopFixture then
+    reaper.SetMediaItemSelected(midi,false)
+    assert(reaper.CreateTrackSend(reaper.GetTrack(0,2),second)==0)
+  end
   if pointerPropertyFixture then
     assert(reaper.GetFXEnvelope(first,0,0,true))
     assert(reaper.SetMediaTrackInfo_Value(first,"I_FOLDERDEPTH",1))
@@ -1285,9 +1289,11 @@ def prepare(args):
                                "source-midi-editor-audition","source-midi-editor-matched-audition",
                                "source-midi-editor-route","source-midi-tempo-follow","source-midi-tempo-context",
                                "source-midi-tempo-take-context","source-midi-audition-secondary",
-                               "source-midi-audition-file","source-midi-tempo-file-context",
+                               "source-midi-audition-file","source-midi-tempo-file-context","source-midi-file-stop",
                                "source-midi-editor-insert-route","source-midi-editor-drag-route",
                                "source-midi-editor-drag-stock","source-midi-editor-show-direct",
+                               "source-midi-watch-main","source-midi-watch-file",
+                               "source-midi-submit-main","source-midi-submit-file",
                                "source-midi-editor-drag-native-trace","source-midi-editor-drag-render-trace","source-midi-editor-output-route",
                                "source-media-explorer-midi-clock",
                                "source-media-explorer-midi-late","source-slice-preview-clock","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
@@ -1317,7 +1323,7 @@ def prepare(args):
             "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position",
                                "source-slice-clock-seek","source-slice-clock-notify",
                                "source-midi-overlap-raw","source-midi-preview-project-binding",
-                               "source-midi-preview-native-clock"}.intersection(args.case))
+                               "source-midi-preview-native-clock","source-midi-preview-context-trace"}.intersection(args.case))
     if probe_run_fx:
         ini += "runallonstop=0\nrunafterstop=0\n"
     if probe_preview_midi:
@@ -1664,7 +1670,8 @@ gmem[1800]=frame_index+1;
                            "screenset_updateLastFocus", "GetFocusedFX", "GetFocusedFX2", "mac-live-cursor-context",
                            "DockWindowRefresh-cocoa", "midi-source-native-save-actions", "midi-source-lower-clef-save",
                            "midi-source-save-as-callbacks", "midi-source-save-callbacks",
-                           "midi-source-editor-setfocus-floating", "midi-source-editor-setfocus-docked"}
+                           "midi-source-editor-setfocus-floating", "midi-source-editor-setfocus-docked",
+                           "midi-source-managed-activation-floating"}
             file_selection = any(name.startswith("modal-file-select-") for name in args.case)
             if focus_cases.intersection(args.case) or file_selection:
                 (app / "sdk-dismiss-evaluation.txt").touch()
@@ -1775,7 +1782,7 @@ gmem[1800]=frame_index+1;
         fmt=struct.pack(">HIH",1,24000,16)+bytes.fromhex("40 0e bb 80 00 00 00 00 00 00")
         body=b"AIFFCOMM"+struct.pack(">I",len(fmt))+fmt+b"SSND"+struct.pack(">III",len(pcm)+8,0,0)+pcm
         (app/"sdk-relocate.aiff").write_bytes(b"FORM"+struct.pack(">I",len(body))+body)
-        if os.name == "posix" and "project-save-media-retry" in args.case:
+        if os.name == "posix" and {"project-save-media-retry","project-save-media-external-lock"}.intersection(args.case):
             retry_dir = app/"sdk-retry"
             retry_dir.mkdir(mode=0o700)
             for ext in ("wav", "aiff"):
@@ -1834,11 +1841,12 @@ gmem[1800]=frame_index+1;
                 output.writeframes(b"".join(struct.pack("<h",sample) for sample in frames))
     midi_text_fixtures = {
         "peak-text.mid": {"peak-slot-recheck","midi-slot-channel-recheck"},
-        "sdk-independent.mid": {"midi-source-independent-file","midi-source-independent-file-peaks",
+        "sdk-independent.mid": {"midi-source-clone-editor","midi-source-independent-file","midi-source-independent-file-peaks",
                                 "midi-source-temporary-file-take","midi-source-temporary-file-take-bridge",
                                 "midi-source-managed-file","midi-source-managed-file-project","midi-source-managed-file-close",
                                 "midi-source-managed-save","midi-source-save-callbacks","midi-source-save-as-callbacks",
                                 "midi-source-independent-implicit","midi-source-independent-openeditor",
+                                "midi-source-own-explicit","midi-source-own-implicit","midi-source-own-open",
                                 "midi-source-native-save-actions"},
         "sdk-alternate.mid": {"midi-source-managed-save"},
     }
@@ -1907,7 +1915,26 @@ gmem[1800]=frame_index+1;
             subprocess.run(quiet+["-i",str(app/"source.wav"),"-c:a",codec,
                 "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",
                 str(app/f"sdk-tagged.{suffix}")],check=True,timeout=25)
-    if "source-metadata-in-place-padded" in args.case:
+    if {"source-metadata-codec-flags","source-metadata-codec-paths","source-metadata-mp3-title"}.intersection(args.case):
+        for suffix,codec in (("mp3","libmp3lame"),("ogg","libvorbis"),("wav","pcm_s16le")):
+            if suffix!="mp3" and "source-metadata-mp3-title" in args.case:
+                continue
+            fixture=app/f"sdk-tagged.{suffix}"
+            prebuilt=args.decoder_fixtures/fixture.name if args.decoder_fixtures else None
+            if prebuilt and prebuilt.is_file():
+                shutil.copyfile(prebuilt,fixture)
+            elif suffix=="wav":
+                shutil.copyfile(app/"source.wav",fixture)
+            else:
+                ffmpeg=os.environ.get("REAWEB_SDK_FFMPEG") or shutil.which("ffmpeg")
+                if not ffmpeg:
+                    raise RuntimeError("Metadata comparison needs tagged MP3 and Ogg fixtures or FFmpeg")
+                subprocess.run([ffmpeg,"-loglevel","error","-nostdin","-i",str(app/"source.wav"),"-c:a",codec,
+                    "-metadata","title=SDK original internal title","-metadata","artist=SDK retained artist",
+                    str(fixture)],check=True,timeout=25)
+            for flag in (0,1):
+                shutil.copyfile(fixture,app/f"sdk-bridge-{flag}.{suffix}")
+    if {"source-metadata-in-place-padded","source-metadata-codec-paths"}.intersection(args.case):
         def riff_chunk(kind, data):
             return kind+struct.pack("<I",len(data))+data+(b"\0" if len(data)%2 else b"")
         wave_data=(app/"source.wav").read_bytes()
@@ -1915,6 +1942,12 @@ gmem[1800]=frame_index+1;
         info+=riff_chunk(b"IART",b"SDK retained artist\0")
         contents=wave_data[8:]+riff_chunk(b"LIST",info)+riff_chunk(b"JUNK",b"\0"*16384)
         (app/"sdk-tagged.wav").write_bytes(b"RIFF"+struct.pack("<I",len(contents))+contents)
+        if "source-metadata-codec-paths" in args.case:
+            for flag in (0,1):
+                shutil.copyfile(app/"sdk-tagged.wav",app/f"sdk-bridge-{flag}.wav")
+            shutil.copyfile(app/"sdk-tagged.wav",profile/"outside.wav")
+            os.link(profile/"outside.wav",app/"linked.wav")
+            shutil.copyfile(app/"sdk-tagged.wav",profile/"outside-single.wav")
     if "source-metadata-in-place-mp3-padding" in args.case:
         fixture=app/"sdk-tagged.mp3"
         subprocess.run(quiet+["-i",str(app/"source.wav"),"-ar","48000","-c:a","libmp3lame","-id3v2_version","3",
@@ -2121,8 +2154,10 @@ gmem[1800]=frame_index+1;
                  bytes.fromhex("00 90 3c 64 81 70 80 3c 00 00 90 4c 64 81 70 80 4c 00 83 60 ff 2f 00"))
         (app/"source-tempo.mid").write_bytes(b"MThd"+struct.pack(">IHHH",6,1,2,480)+
             b"".join(b"MTrk"+struct.pack(">I",len(track))+track for track in (conductor,notes)))
-    if {"source-midi-audition-file","source-midi-tempo-file-context","source-midi-preview-native-clock",
-        "source-midi-staged-file","source-midi-file-embed-direct","source-midi-file-embed-bridge",
+    if {"source-midi-preview-context-trace","source-midi-audition-file","source-midi-tempo-file-context","source-midi-preview-native-clock","source-midi-file-stop",
+        "source-midi-staged-file","source-midi-file-block","source-midi-file-embed-direct","source-midi-file-embed-bridge",
+        "source-midi-write-split-file","source-midi-watch-file","source-midi-clock-offset",
+        "source-midi-submit-file",
         "source-midi-preview-project-binding","source-media-explorer-midi-clock","source-media-explorer-midi-late"}.intersection(args.case):
         events=bytes.fromhex("00 ff 51 03 0a 2c 2b 3c 90 41 60 78 80 41 00 "
                              "82 68 90 42 60 78 80 42 00 82 2c ff 51 03 06 1a 80 "
@@ -2541,7 +2576,8 @@ await reaper.window.close();
                                        ("true" if {"midi-source-editor-lifetime","midi-source-editor-list-retention",
                                                    "midi-source-managed-file-project"}.intersection(args.case)
                                         else "false")+"\nlocal probePreviewMidi="+
-                                       ("true" if probe_preview_midi else "false")+"\nlocal probeAsioStereoTrack="+
+                                       ("true" if probe_preview_midi else "false")+"\nlocal fileStopFixture="+
+                                       ("true" if {"source-midi-file-stop","source-midi-watch-file","source-midi-submit-file"}.intersection(args.case) else "false")+"\nlocal probeAsioStereoTrack="+
                                        ("true" if ASIO_STEREO_CASES.intersection(args.case) else "false")+
                                        "\nlocal probeAsioSigned="+("true" if ASIO_SIGNED_CASES.intersection(args.case) else "false")+
                                        "\nlocal probePairedRex="+("true" if "source-slice-wasapi-paired-restart" in args.case else "false")+"\nlocal probeSliceClock="+
@@ -2566,7 +2602,7 @@ await reaper.window.close();
                                                    "source-midi-bezier-14-adjacent","source-midi-bezier-14-priority",
                                                    "source-midi-bezier-14-budget","source-midi-bezier-14-seam",
                                                    "source-midi-bezier-14-multi-cycle","source-midi-bezier-14-late-window","source-midi-bezier-14-late-pairs","source-midi-bezier-14-regions","source-midi-bezier-14-sparse-cycles","source-midi-bezier-14-multi-window","source-midi-bezier-14-window-budget","source-midi-bezier-block-compaction","source-midi-bezier-earlier-compaction","source-midi-bezier-mixed-compaction","source-midi-bezier-explicit-tail","source-midi-bezier-fragmented","source-midi-bezier-fractional-compaction","source-midi-bezier-subframe-seam","source-midi-notes-subframe-seam","source-midi-retrigger-subframe","source-midi-retrigger-subframe-stop","source-midi-mixed-subframe","source-midi-mixed-subframe-two-channels","source-midi-retrigger-mixed-subframe","source-midi-retrigger-mixed-subframe-prepared","source-midi-mixed-subframe-prepared","source-midi-retrigger-cc-prepared-blocks","source-midi-retrigger-mixed-stop","source-midi-retrigger-overlap","source-midi-retrigger-overlap-reopened","source-midi-retrigger-overlap-stop-reference","source-midi-bezier-gap-compaction","source-midi-bezier-offgrid-compaction","source-midi-bezier-ordered-overlap-compaction","source-midi-bezier-fragmented-bounds","source-midi-bezier-unanchored-both","source-midi-bezier-unanchored-both-reopened","source-midi-bezier-window-join","source-midi-bezier-extended-budget","source-midi-bezier-upper-budget","source-midi-bezier-prepared-full","source-midi-prepare-window-capacity","source-midi-prepare-window-limit","source-midi-prepare-window-timing","source-midi-prepare-controller-resume","source-midi-prepare-trace-short","source-midi-prepare-trace-long","source-midi-prepare-trace-profile","source-midi-prepare-phase-profile","source-midi-prepare-decoder-reuse","source-midi-prepare-shared-reference","source-midi-prepare-shared-reference-invalid","source-midi-prepare-shared-prefix","source-midi-prepare-shared-prefix-partial","source-midi-bezier-prepared-late-tolerance","source-midi-bezier-seam-native","source-midi-bezier-seam-unanchored-control","source-midi-bezier-seam-anchored","source-midi-bezier-seam-reset","source-midi-bezier-seam-overlap"}.intersection(args.case) else "false")+"\nlocal previewProjectBinding="+
-                                       ("true" if {"source-midi-preview-project-binding","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
+                                       ("true" if {"source-midi-preview-context-trace","source-midi-preview-project-binding","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
                                                    "source-midi-clap-drain","source-midi-clap-external-release",
                                                    "source-midi-clap-managed-release","source-midi-clap-managed-disconnect",
                                                    "source-midi-clap-managed-update","source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice",
@@ -2704,6 +2740,11 @@ def main():
         cli.error("--midi-source-project requires a single reopened MIDI source or notation case")
     profile,digest,prompts,osc_port = prepare(args)
     print(profile,flush=True)
+    if os.name == "posix" and "project-save-media-external-lock" in args.case:
+        import fcntl
+        ext = "wav" if args.mode == "call" else "aiff"
+        held_media = (profile/"App"/"sdk-retry"/f"sdk-relocate.{ext}").open("rb")
+        fcntl.flock(held_media, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
     def report_interruption(reason):
         app = profile/"App"

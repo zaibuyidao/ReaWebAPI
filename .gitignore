@@ -15,6 +15,12 @@
 !/docs/
 /docs/*
 !/docs/*.md
+!/docs/native-api/
+/docs/native-api/*
+!/docs/native-api/validation/
+/docs/native-api/validation/*
+!/docs/native-api/validation/*.json
+!/docs/native-api/validation/*.md
 /docs/VALIDATION*.md
 /docs/SMOKE_TEST*.md
 /docs/*-isolation-validation*.md
@@ -37,6 +43,8 @@
 !/tools/native_policy.py
 !/tools/native_config_fields.py
 !/tools/native_coverage.py
+!/tools/generate_native_validation.py
+!/tools/native_validation_xlsx.mjs
 !/tools/update_reaper_sdk.py
 !/tools/quickjs_limits.py
 !/tools/clean_retired_mirror.py

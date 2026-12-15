@@ -36,7 +36,7 @@ For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` pass
 
 `GetTrackName`, `GetTrackSendName` and `GetTrackReceiveName` return `false` on Windows when the name buffer is omitted with `null, 0`, including for an existing track or route. If a fixed UTF‑8 text buffer splits the last character, the text contains only the complete characters. A document buffer retains the SDK's original bytes.
 
-On Windows, `EnsureNotCompletelyOffscreen` accepts signed SDK coordinates for saved rectangles. Extended coordinates require ordered edges and dimensions that fit in signed SDK integers.
+`EnsureNotCompletelyOffscreen` accepts signed 32-bit coordinates. If any coordinate lies outside ±65536, the rectangle must have ordered edges and its width and height must fit in signed 32-bit integers.
 
 `GetItemEditingTime2` accepts `{omit: true}` for either output. A returned source handle remains valid only for the current edit and project revision.
 
@@ -179,7 +179,7 @@ Each script task allows 32 KiB of source, 256 KiB each of input and result, 8 Mi
 
 The local Web example uses `ReaWeb_Open` and filters selected tracks by volume. For the JSFX demo, copy the SDK’s `jsfx/examples/native-api` directory under `Effects` and open the effect editor. Its toggle changes the first FX on the first selected track.
 
-`OpenMediaExplorer(file, play)` returns whether the host opened a window. On Windows, pass `{file, returnWindow:true}` for a borrowed Media Explorer window handle or `null`. `release(handle)` drops the handle. REAPER owns the window. The file must belong to the entry or be an authorized SDK path.
+`OpenMediaExplorer(file, play)` returns whether the host opened a window. Pass `{file, returnWindow:true}` for a borrowed Media Explorer window handle or `null`. Closing the window invalidates its handle. `release(handle)` drops the handle and leaves the host window open. The file must belong to the entry or be an authorized SDK path.
 
 `MediaExplorerGetLastPlayedFileInfo` accepts `{omit: true}` for individual output pointers. Use a capacity of `0` for an omitted text buffer.
 
@@ -187,7 +187,7 @@ The local Web example uses `ReaWeb_Open` and filters selected tracks by volume. 
 
 On Windows, `{takeNativeFont:id}` with SDK ownership flag `512` consumes an HFONT offered with `REAWEB_NATIVE_OWNED_FONT`. Replacing or destroying the LICE font releases the original handle.
 
-`Dock_UpdateDockID(id, -1)` resets the Docker preference for the entry-scoped identifier. `my_getViewport(null, null, wantWorkArea)` queries the default monitor. On Windows, a reference rectangle can use signed 32-bit coordinates.
+`Dock_UpdateDockID(id, -1)` resets the Docker preference for the entry-scoped identifier. `my_getViewport(null, null, wantWorkArea)` queries the default monitor. A reference rectangle can use signed 32-bit coordinates.
 
 `GetPreferredDiskWriteMode` returns the initial write buffer count in `out.nb` and the maximum in `out.nbMax`. The SDK mode and block size are in `out.mode` and `out.bs`.
 
@@ -215,7 +215,7 @@ When the host confirms their indices, the color fields also include `docker`, `m
 
 Verified Windows fields also cover transport colors, VU indicators, routing-window and list-view colors, and zoom marquee drawing mode.
 
-`GetIconThemeStruct(null)` returns verified bitmap dimensions and the native structure size. `GetIconThemePointer(name)` reports presence and includes a sampled preview for recognized toolbar, transport and track icons, such as `transport_stop` and `track_io`. Named queries forward UTF-8 names to the SDK. `GetIconThemePointerForDPI(name, scale)` uses SDK scale units, with `256` representing 1:1. Pass `null` for the icon snapshot at that scale.
+`GetIconThemeStruct(null)` returns verified bitmap dimensions and the native structure size. `GetIconThemePointer(name)` reports presence and includes a sampled preview for recognized toolbar, transport and track icons, such as `transport_stop` and `track_io`. Named queries forward UTF-8 names to the SDK. `GetIconThemePointerForDPI(name, scale)` forwards a signed 32-bit scale to the SDK. `256` represents 1:1. The host selects the available image size. Pass `null` for the icon snapshot at that scale.
 
 `projectconfig_var_addr` copies project time, grid, sample-rate, selection-lock, crossfade, recording, metronome and tempo-envelope settings by verified SDK offset and field width. Use `projectconfig_var_getoffs` to look up the offset. Grid and sample-rate fields include `projgriddiv`, `projgridframe`, `projgridmin` and `projsrate`. Selection lock uses `projsellock`. With write access, `{offset, value}` updates the low five flags at the verified `projmetroen` offset and preserves the other bits. For `projtimeoffs`, `value` is a signed offset in seconds, verified against `GetProjectTimeOffset`.
 
@@ -425,7 +425,7 @@ The registry contains 879 REAPER 7.86 declarations. `describe(name).constraint` 
 
 `TrackFX_GetPreset` returns the full `.vstpreset` path when REAPER reports a file-backed VST3 preset. Read the string from `out.presetnameOut`. Its byte capacity includes the terminating null.
 
-LICE blits accept WDL blend modes and the bilinear, source-alpha, and ignore-scaling flags. At the SDK's 1/256 gain resolution, `LICE_ScaledBlit` accepts −32895.5 to 32897.5 for plain copy and ±32896.5 for add and dodge. With source alpha, those three modes accept −32768 to 32767.99609375. Multiply accepts −127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts −174.01171875 to 174.0078125. Channel-copy modes copy pixels through `LICE_Blit` and the `LICE_ScaledBlit` integer path. Channel modes that require resampling follow the host renderer. The Windows software renderer leaves those pixels unchanged. `SetMouseModifier` accepts the SDK's reset value `-1` and the `1024` bit for command selection and movement flags. Pass a Boolean to write a `B_*` property through `GetSetRegionOrMarkerInfo`.
+LICE blits accept WDL blend modes and the bilinear, source-alpha, and ignore-scaling flags. `LICE_ScaledBlit` forwards reserved operation values 6–239 to the SDK. REAPER 7.86 software bitmaps remained unchanged in the tested modes. At the SDK's 1/256 gain resolution, `LICE_ScaledBlit` accepts −32895.5 to 32897.5 for plain copy and ±32896.5 for add and dodge. With source alpha, those three modes accept −32768 to 32767.99609375. Multiply accepts −127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts −174.01171875 to 174.0078125. Channel-copy modes copy pixels through `LICE_Blit` and the `LICE_ScaledBlit` integer path. Channel modes that require resampling follow the host renderer. The Windows software renderer leaves those pixels unchanged. `SetMouseModifier` accepts the SDK's reset value `-1` and the `1024` bit for command selection and movement flags. Pass a Boolean to write a `B_*` property through `GetSetRegionOrMarkerInfo`.
 
 `WDL_VirtualWnd_ScaledBlitBG` accepts a bitmap or `{bitmap, margins?, outside?, alphaFlags?}` and WDL region flags. Sliced margins use one-based `[left, top, right, bottom]` values. A nonpositive value on any side selects whole-image scaling and ignores `outside`. An outside margin may exceed its corresponding inner margin when both bands fit within the source. Keyboard accelerator messages accept `{key, down, system?, repeat?, scanCode?, extended?, altContext?, previous?, time?, point?}`. `AddCustomizableMenu` accepts the name of a registered native `accel_section` or `null` for the main action section. An out-of-range `joystick_getpov` index on a valid device returns the SDK sentinel `655.35`.
 
@@ -459,21 +459,22 @@ Use `method(source, 'Extended', operation, ...args)` on a live PCM source. The r
 
 | Selector | Additional arguments | Output |
 | --- | --- | --- |
+| `0x10001` (`OPENEDITOR`) | Independent MIDI source only. Pass `GetMainHwnd()`, optionally followed by two `null` values. | `returnValue` |
 | `0x10002` (`GETEDITORSTRING`) | Index `0` or `1`, optional `null` to omit editor history | `returnValue`, `out.description`, `out.hadEditor` (null when skipped) |
 | `0x10006` (`GETASSOCIATED_RPP`) | — | `out.path` (requires host file access) |
 | `0x10007` (`GETMETADATA`) | Key, byte capacity | `out.value` |
-| `0x10008` (`SETASSECONDARYSOURCE`) | Source handle of the destination editor's primary take, optional `{move: true}` | `returnValue`. Move also returns `out.detached` and `out.attached`. |
+| `0x10008` (`SETASSECONDARYSOURCE`) | Destination editor's primary take source. Independent sources also accept `null`. Project takes optionally accept `{move: true}` or `{share: true}`. | `returnValue`. Move also returns `out.detached` and `out.attached`. |
 | `0x1000B` (`SETSECONDARYSOURCELIST`) | Array of secondary MIDI take source handles, optional `closeUnlisted` flag. Pass `[], true` to clear. | `returnValue`. Clear also returns `out.closed` and `out.remaining`. |
 | `0x1000C` (`ISOPENEDITOR`) | Omit or pass `0` to query, `1` to close. Optional final `null` omits flags. | `returnValue` (SDK status), `out.flags`, `out.hidden` |
 | `0x1000D` (`SETEDITORGRID`) | Whole-note division, integer swing mode, swing amount | `returnValue` |
 | `0x10010` (`GETITEMCONTEXT`) | — | `out.item`, `out.take`, `out.track` (validated project handles or null) |
 | `0x10004` (`SETITEMCONTEXT`) | Item and its take from the current project, for a source declaring synchronous access | SDK status |
-| `0x10005` (`ADDMIDIEVENTS`) | `{events, frames, sampleRate, time?, itemTime?, playRate?, mode?, quantize?, quantizeCutoff?, pooled?}` | `returnValue` |
+| `0x10005` (`ADDMIDIEVENTS`) | `{events, frames, sampleRate, time?, itemTime?, playRate?, latency?, mode?, quantize?, quantizeCutoff?, pooled?}` | `returnValue` |
 | `0x10012` (`GETBITRATE`) | — | `out.bitrate` |
 | `0x10013` (`ENUMMETADATA`) | Index | `out.key`, `out.value` |
 | `0x10014` (`GETINFOSTRING`) | Byte capacity | `out.value` |
 | `0x10009` (`SHOWMIDIPREVIEW`) | Owned MIDI event list or `null` to stop | `returnValue` |
-| `0x20008` (`WRITE_METADATA`) | New entry-relative path, ordered `[key, value]` pairs, flags `2` or `3` | `returnValue` |
+| `0x20008` (`WRITE_METADATA`) | Entry-relative path, ordered `[key, value]` pairs, flags `0–3` (default `2`) | SDK status in `returnValue` |
 | `0x40000` (`GETBPMANDINFO`) | — | `out.bpm`, `out.offset` (seconds) |
 | `0x80000` (`GETNTRACKS`) | — | `returnValue` (track count), `out.channelMask` |
 | `0x80001` (`GETTITLE`) | — | `out.title` |
@@ -482,7 +483,9 @@ Use `method(source, 'Extended', operation, ...args)` on a live PCM source. The r
 | `0x90001` (`WANT_TRIM`) | — | `out.samples` (decimal string), `out.start`, `out.end` |
 | `0x90004` (`EXPORTTOFILE`) | New `.mid` or `.midi` inside the app directory | `returnValue` |
 | `0x90006` (`ENUMSLICES`) | `null` for count, a slice index for its beat-snap offset, or index and `true` for an owned decoder | `out.count`, `out.bpm`, `out.offset`, optional `out.decoder` |
+| `0x90008` (`SETPREVIEWTEMPO`) | `0` requests project tempo, or specify 1–2,400 BPM. Requires write access. | `returnValue` (source status) |
 | `0x90009` (`GETRAWMIDIEVENTS`) | `{sampleRate, frames, start?, bpm?}` and SDK `RAWMIDI` flags | `out.events` (owned list) |
+| `0x9000B` (`NOTIFYPREVIEWPLAYPOS`) | Preview position in seconds or `null` on stop. Requires write access. | `returnValue` (source status) |
 | `0x9000C` (`SETSIZE`) | Start and end quarter-note positions, optional `true` to edit the shared pool | `returnValue`, `out.start`, `out.end` |
 | `0x9000D` (`GETSOURCETEMPO`) | — | `out.bpm`, `out.timeSignature` (numerator in the high byte), `out.previewTempo` |
 | `0x9000E` (`ISABNORMALAUDIO`) | — | `returnValue` (SDK export classification) |
@@ -520,11 +523,15 @@ const result = await reaper.native.run(
 
 `ISOPENEDITOR` query statuses are `0` for closed, `1` for open and `2` for a secondary source. Flag bit 0 indicates a hidden editor. Closing requires write and host UI access. Query again to verify the resulting state. `SETEDITORGRID` requires write access. For example, pass `0.25, 1, 0.37` for a quarter-note grid with 37% swing. `GETSETMIDICHANFILTER` uses bit 0 for MIDI channel 1 through bit 15 for channel 16. Mask `0x8001` enables channels 1 and 16.
 
-`SETASSECONDARYSOURCE` requires write and host UI access. Use two distinct, project-owned MIDI take sources from the active project. The default mode requires editor status `0` on the receiver and an active destination editor.
+`OPENEDITOR` and `SETASSECONDARYSOURCE` require write and host UI access. A document-owned, detached MIDI source can request an editor or pass an open primary MIDI take source or `null` to request attachment without creating a take. REAPER 7.86 returned `0` for independent memory and file sources in these tests. Check `ISOPENEDITOR` before relying on the association. Close any active association with `ISOPENEDITOR(1)` before releasing the source.
+
+For project takes, use two distinct MIDI take sources from the active project. The default attachment mode requires editor status `0` on the receiver and an active destination editor.
+
+Pass `{share: true}` to attach a secondary take to a second open editor without detaching it from the first. The take must be secondary in exactly one other editor. Sharing excludes temporary managed takes. The call returns the SDK status. Close either editor to keep the association in the other.
 
 Pass `{move: true}` to detach a secondary source and attach it to the destination editor in one request. The destination can be an open inactive editor while another MIDI editor is active. The bridge verifies the destination before detaching, rejects ambiguous editor membership, and preserves the current focus. `returnValue` is `1` when attachment is verified and `0` otherwise. If detaching succeeds and attaching fails, the result has `out.detached: true` and `out.attached: false`. Retry from the detached state with the same option. A source already attached to the destination returns success without another detach.
 
-`method(primaryTake, "ActivateMidiEditor")` requires host UI access and returns `true` when REAPER reports the requested editor as active. Windows and Linux support floating and docked editors without moving the mouse. Linux and macOS require an active MIDI editor to locate peers. On macOS, the method can select a verified dock tab and returns `false` for an inactive undocked editor.
+`method(primaryTake, "ActivateMidiEditor")` requires host UI access. It activates an open floating or docked MIDI editor without moving the pointer. macOS and Linux require an active MIDI editor to locate the target. It returns `true` only when REAPER confirms the active editor and take.
 
 For file-backed MIDI, assign the source to a project take before using editor attachment. The take then owns the source and its deletion releases it.
 
@@ -598,11 +605,19 @@ An unwrapped, file-backed `VIDEO` source can build audio peaks for media with an
 
 `GETIMAGE` synchronously copies a PNG or JPEG still-source bitmap when its storage is verified to belong to a loaded module. Approximate and returned dimensions are limited to 1024 × 1024. The returned document bitmap can be read independently of the source and released with `reaper.native.release`.
 
-`SHOWMIDIPREVIEW` accepts an owned MIDI event list or `null` to stop. It requires write and host UI access and a document-owned PCM source registered through `ReaWeb_DeclareSourceMidiPreview`. Under `REAWEB_SOURCE_MIDI_PREVIEW_COPY_V1`, the provider copies the required events before returning. Under `REAWEB_SOURCE_MIDI_PREVIEW_RETAIN_V1`, the provider may read a private bridge copy asynchronously. The provider must acknowledge stop before the copy can be reclaimed. A stop or replacement awaiting acknowledgement returns `RESOURCE_BUSY`. Release the original list after the start call. The provider must stop all readers before its source destructor returns.
+`SHOWMIDIPREVIEW` requires write and host UI access. Pass `null` on a project take's `MIDI` source to request all notes off and read the SDK status. This status alone does not confirm audible output.
+
+A project MIDI take open exclusively in the active editor accepts an event list. Release the original after the call. The bridge keeps a private copy until the editor window closes, with a limit of 2048 copies and a 16 MiB event budget per window. In REAPER 7.86 tests the primary source read the list and the secondary source returned `0`. Neither produced track MIDI events.
+
+Document-owned PCM sources require a preview contract registered through `ReaWeb_DeclareSourceMidiPreview`. Under `REAWEB_SOURCE_MIDI_PREVIEW_COPY_V1`, the provider copies the required events before returning. Under `REAWEB_SOURCE_MIDI_PREVIEW_RETAIN_V1`, the provider may read a private bridge copy asynchronously. Pass `null` to stop. The provider must acknowledge stop before the copy can be reclaimed. A stop or replacement awaiting acknowledgement returns `RESOURCE_BUSY`. Release the original list after the start call. The provider must stop all readers before its source destructor returns.
 
 `REAWEB_SOURCE_MIDI_PREVIEW_COMPLETION_V1` also lets the provider acknowledge natural completion for the generation it copied at start. `method(source, 'AuditionStatus')` polls the provider on the host thread and returns `{active, generation}`. The generation is a decimal string, and `active` means the provider has yet to acknowledge release of the current list. The host polls outstanding lists during its normal ticks, including when the page makes no calls. The bridge releases its private list after the matching generation is acknowledged or the provider confirms stop.
 
-`WRITE_METADATA` requires write and host file access. It saves to a new file below the entry directory. Flag `2` replaces metadata and is the default. Flag `3` merges supplied metadata. Use metadata keys appropriate to the source format. The bridge accepts up to 256 pairs and 64 KiB of key and value storage.
+`WRITE_METADATA` requires write and host file access. Bit `1` merges metadata. Bit `2` requires a new file and prevents in-place updates. Use `2` (default) or `3` to preserve the input.
+
+Flags `0` and `1` allow the decoder to **modify the original even when given a different output path**. The document must own a file source opened from a regular file under the entry directory with no additional hard links. An existing output path must match that source. The SDK returns `1` for a new file, `2` for an in-place update and `0` if no update was made. Use format-specific keys. The limit is 256 pairs and 64 KiB of key and value storage.
+
+For MP3, use `TITLE` to write the standard ID3v2 `TIT2` frame. REAPER 7.86 can store `ID3:TIT2` as a custom text field.
 
 For MIDI sources, `GETNOTATIONSETTINGS` selector `0` copies up to 8,192 native key-map values in groups of four. Selector `1` reads the display transposition in semitones. Selector `2` returns the raw unsigned clef bytes. An unwritten clef is `null`. Windows REAPER 7.86 wrote only `clef1`, including after reopening a project that retained an independent lower-staff clef change.
 
@@ -610,7 +625,7 @@ For MIDI sources, `GETNOTATIONSETTINGS` selector `0` copies up to 8,192 native k
 
 `GETRAWMIDIEVENTS` reads a project-owned MIDI take with up to 65,536 frames. Pass `1` for notes, `2` for unfiltered events or `3 | (channelMask << 4)` for filtered channels. Release the result list after reading it.
 
-`ADDMIDIEVENTS` uses a document-owned event list. `mode` defaults to `-1` (literal append). Use `-2` to append without applying default CC curves, `0` for overdub, `1` for replacement or `0x10000 | channelMask` for channel-targeted replacement. Overdub and replacement require ordered events with at least three bytes per event and complete note pairs within one block. Set `pooled: true` to apply these modes to a shared event pool.
+`ADDMIDIEVENTS` uses a document-owned event list. `latency` passes signed seconds to the SDK and defaults to `0`. The source determines event placement. `mode` defaults to `-1` (literal append). Use `-2` to append without applying default CC curves, `0` for overdub, `1` for replacement or `0x10000 | channelMask` for channel-targeted replacement. Overdub and replacement require ordered events with at least three bytes per event and complete note pairs within one block. Set `pooled: true` to apply these modes to a shared event pool.
 
 For overdub and replacement, pass a positive quarter-note grid as `quantize`, or pass `{quantamt, quantstrength?, swingamt?, range_min?, range_max?, sizemode?, movemode?}`. Strength is 1–100 with a default of 100. Swing is 0–100 and defaults to 0. The range limits are ordered percentages and default to 0–100. Size mode `0` preserves length and `1` quantizes the note end. Move mode `-1` moves earlier, `0` allows either direction and `1` moves later.
 
@@ -713,13 +728,15 @@ With host file access, `PlayTrackPreview2` and `PlayTrackPreview2Ex` accept an e
 
 `PlayTrackPreview2Ex` can preview a copy of a project-local MIDI take with a destination track handle. Omitting `midiTempo` uses REAPER's default preview tempo. Pass `midiTempo` from 1 to 2,400 BPM for a fixed tempo. Pass `null` as the project argument to use the current project. Use `StopTrackPreview2` or release the preview handle to stop. Start a new preview to change its BPM.
 
+`midiTempo: 0` and `sliceTempo: 0` request native project tempo on the preview copy. Output depends on the decoder. The built-in MIDI source in REAPER 7.86 can accept zero without producing notes.
+
 `PlayPreviewEx` passes finite `measure_align` values to REAPER. `PlayTrackPreview2Ex` accepts nonnegative values through `131072.5`, including fractional values. REAPER schedules the onset. Both APIs accept a negative value for immediate playback.
 
 With host file access, a project take's file-backed `SECTION` can preview from an independent copy that retains its section settings.
 
 With an owned file-backed REX source and a destination track handle, pass `sliceTempo` from 1 to 2,400 BPM. The bridge applies this tempo to a private preview copy. `position` is the offset in seconds at the specified tempo. The host must decode the file as `REX`. In the tested REAPER 7.86 macOS arm64 and Linux x86-64 installations, the SDK opened the REX2 sample as a zero-length `WAVE` source with no audio, so these installations cannot use this mode with that sample.
 
-With both `PlayTrackPreview2Ex` scheduling arguments set to zero, `method(preview, 'SetSliceTempo', bpm)` stops and restarts that copy at the same source beat. Looping previews preserve the beat within the current source cycle. The result is `{bpm, position, sourceBeat}`. A failed restart keeps the preview stopped at its source beat. Retry with the same handle or cancel with `StopTrackPreview2` or release.
+With a fixed `sliceTempo` and both `PlayTrackPreview2Ex` scheduling arguments set to zero, `method(preview, 'SetSliceTempo', bpm)` stops and restarts that copy at the same source beat. Looping previews preserve the beat within the current source cycle. The result is `{bpm, position, sourceBeat}`. A failed restart keeps the preview stopped at its source beat. Retry with the same handle or cancel with `StopTrackPreview2` or release.
 
 While the project is playing, `method(preview, 'SetSliceTempo', 0)` follows its tempo map, including ramps and live edits. The bridge subdivides ramps using a default planning tolerance of 0.012 quarter notes and reschedules after confirmed seeks. An initial plan that cannot satisfy the tolerance within the scheduler limits fails before replacing the current schedule. Use the options object with `rampStep` or `rampToleranceBeats` to control subdivision. Audible timing also depends on the host clock and preview restarts.
 

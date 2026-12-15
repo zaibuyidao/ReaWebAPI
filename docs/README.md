@@ -12,6 +12,7 @@ Reference for building WebView tools in REAPER.
 | [SDK](../runtime/README.md) | Type declarations, templates and examples |
 | [Runtime API](runtime-api.md) | Windows, events, files, audio and App services |
 | [Native Services](native-services.md) | Native events, monitor payloads and C/C++ service integration |
+| [Native SDK validation](https://github.com/zaibuyidao/ReaWebAPI/tree/main/docs/native-api/validation) | Windows, macOS and Linux results, host behavior and remaining bridge limitations |
 | [JSFX Web UI](jsfx-webui.md) | Native JSFX editor hosting and bound parameter service / 原生 JSFX 编辑器托管与参数服务 |
 | [External Clients](external-clients.md) | Authenticated localhost access to named services, events and streams |
 | [API inventory](runtime-api-inventory.md) | Runtime namespace and method index |

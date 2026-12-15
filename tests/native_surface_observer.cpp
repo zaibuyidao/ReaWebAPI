@@ -25,6 +25,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <signal.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -69,6 +71,7 @@ void start_sdk_ui_observer(const char* app, HWND (*main_window)(), HWND (*midi_e
 void stop_sdk_ui_observer();
 #ifdef __APPLE__
 void focus_sdk_window(HWND window);
+std::string sdk_clef_menu(HWND editor,int y,int choice);
 bool click_sdk_window(HWND window,int x,int y);
 bool sdk_is_separate_key_window(HWND target,HWND main);
 bool observe_dock_invalidations(const std::vector<HWND>& views);
@@ -1192,6 +1195,82 @@ HWND dockedDocument(HWND main) {
 
 void observeUpdate() { ++updateHookCount; }
 
+#ifndef _WIN32
+// The retention fixture runs in a dedicated host. Arm one page only after Extended returns.
+struct SecondaryReadProbe {
+#ifdef __APPLE__
+  static constexpr int fault=SIGBUS;
+#else
+  static constexpr int fault=SIGSEGV;
+#endif
+  inline static struct sigaction previous{};
+  inline static std::atomic<std::uintptr_t> page{0};
+  inline static size_t length=0;
+  inline static volatile sig_atomic_t touched=0;
+  PCM_source** slots=nullptr;
+  bool armed=false;
+  static void onAccess(int signal,siginfo_t* info,void* context) {
+    const auto address=reinterpret_cast<std::uintptr_t>(info->si_addr);
+    const auto base=page.load();
+    if (base && address>=base && address-base<length && !mprotect(reinterpret_cast<void*>(base),length,PROT_READ|PROT_WRITE)) {
+      touched=1;
+      return;
+    }
+    sigaction(signal,&previous,nullptr);
+    if (previous.sa_handler==SIG_DFL || previous.sa_handler==SIG_IGN) raise(signal);
+    else if (previous.sa_flags&SA_SIGINFO) previous.sa_sigaction(signal,info,context);
+    else previous.sa_handler(signal);
+  }
+  bool prepare() {
+    if (slots || page.load()) return false;
+    const auto bytes=sysconf(_SC_PAGESIZE);
+    if (bytes<=0) return false;
+    length=static_cast<size_t>(bytes);
+    auto* data=mmap(nullptr,length,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if (data==MAP_FAILED) return false;
+    slots=static_cast<PCM_source**>(data);
+    return true;
+  }
+  bool arm() {
+    struct sigaction action{};
+    action.sa_flags=SA_SIGINFO;
+    action.sa_sigaction=onAccess;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(fault,&action,&previous)) return false;
+    armed=true;
+    touched=0;
+    page=reinterpret_cast<std::uintptr_t>(slots);
+    return mprotect(slots,length,PROT_NONE)==0;
+  }
+  void disarm() {
+    if (!armed) return;
+    mprotect(slots,length,PROT_READ|PROT_WRITE);
+    sigaction(fault,&previous,nullptr);
+    page=0;
+    armed=false;
+  }
+  ~SecondaryReadProbe() {
+    disarm();
+    if (slots) munmap(slots,length);
+  }
+};
+#endif
+
+struct AuditionListProbe final : MIDI_eventlist {
+  std::unique_ptr<MIDI_eventlist,void(*)(MIDI_eventlist*)> data;
+  std::atomic<unsigned> items{}, sizes{}, edits{};
+  AuditionListProbe(MIDI_eventlist* list,void(*destroy)(MIDI_eventlist*)) : data(list,destroy) {}
+  MIDI_event_t* EnumItems(int* pos) override {
+    auto* event=data->EnumItems(pos);
+    if (event) ++items;
+    return event;
+  }
+  int GetSize() override { ++sizes; return data->GetSize(); }
+  void AddItem(MIDI_event_t* e) override { ++edits; data->AddItem(e); }
+  void DeleteItem(int pos) override { ++edits; data->DeleteItem(pos); }
+  void Empty() override { ++edits; data->Empty(); }
+};
+
 struct MidiPreviewTrace {
   struct Block {
     double sourceTime{}, absoluteTime{}, bpm{}, rate{};
@@ -1199,6 +1278,8 @@ struct MidiPreviewTrace {
   };
   std::atomic<unsigned> count{};
   std::atomic<unsigned> show{}, positions{}, stopped{}, tempo{};
+  std::atomic<double> requestedBpm{-1};
+  std::atomic<unsigned> midiBlocks{};
   struct Recorded {
     double latency{}, time{}, itemTime{}, rate{}, playRate{};
     int frames{}, mode{}, events{};
@@ -1209,7 +1290,7 @@ struct MidiPreviewTrace {
   };
   std::atomic<unsigned> recorded{};
   std::atomic<unsigned> rejectWrite{}, acceptedWrites{};
-  std::array<Recorded,64> writes{};
+  std::array<Recorded,128> writes{};
   std::atomic<double> firstPosition{}, lastPosition{};
   std::array<Block,512> blocks{};
 };
@@ -1476,6 +1557,7 @@ public:
       block->nch,block->length,-1,before,0};
     source_->GetSamples(block);
     values.midiBytes=block->midi_events ? block->midi_events->GetSize() : -1;
+    if (values.midiBytes>before) ++trace_->midiBlocks;
     values.samplesOut=block->samples_out;
     if (index<trace_->blocks.size()) trace_->blocks[index]=values;
   }
@@ -1496,7 +1578,10 @@ public:
           trace_->lastPosition.store(position);
         } else ++trace_->stopped;
       }
-      if (call==PCM_SOURCE_EXT_SETPREVIEWTEMPO) ++trace_->tempo;
+      if (call==PCM_SOURCE_EXT_SETPREVIEWTEMPO) {
+        trace_->requestedBpm.store(first ? *static_cast<double*>(first) : -1);
+        ++trace_->tempo;
+      }
       if (call==PCM_SOURCE_EXT_ADDMIDIEVENTS && first) {
         const auto& input=*static_cast<const midi_realtime_write_struct_t*>(first);
         const auto index=trace_->recorded.fetch_add(1,std::memory_order_relaxed);
@@ -1505,7 +1590,11 @@ public:
           capture={input.latency,input.global_time,input.global_item_time,input.srate,input.item_playrate,input.length,input.overwritemode};
           capture.cutoff=input.do_not_quantize_past_sec;
           capture.hasActive=input.overwrite_actives!=nullptr;
-          if (capture.hasActive) std::copy_n(input.overwrite_actives,capture.active.size(),capture.active.begin());
+          if (capture.hasActive) {
+            // The recording fixture sends notes and channel 1 expression only.
+            std::copy_n(input.overwrite_actives,64,capture.active.begin());
+            capture.active[64]=input.overwrite_actives[64]&(1u<<11);
+          }
           if (input.events) for (int cursor=0;capture.events<static_cast<int>(capture.midi.size());) {
             auto* event=input.events->EnumItems(&cursor);
             if (!event) break;
@@ -1613,7 +1702,14 @@ public:
 #endif
       }
 #ifdef __APPLE__
-      if (target.rfind("dock-invalidate setup hierarchy ",0)==0) {
+      if (target.rfind("dock-invalidate setup own ",0)==0) {
+        std::vector<HWND> controls;
+        if (const auto document=fixtureDockedWeb()) {
+          controls.push_back(document);
+          if (const auto parent=GetParent(document)) controls.push_back(parent);
+        }
+        dockMonitor=observe_dock_invalidations(controls);
+      } else if (target.rfind("dock-invalidate setup hierarchy ",0)==0) {
         std::vector<HWND> controls;
         auto parent=midiWindow ? midiWindow() : nullptr;
         for (int depth=0;parent && depth<10;parent=GetParent(parent),++depth) {
@@ -2198,7 +2294,20 @@ private:
     } else
 #endif
 #ifndef _WIN32
-    if (command=="mutable-attach") {
+    if (command=="guard-attach") {
+      if (!sources[1] || !sources[2] || !listProbe.prepare()) return;
+      listProbe.slots[0]=sources[1];
+      listProbe.slots[1]=sources[2];
+      result=sources[0]->Extended(PCM_SOURCE_EXT_SETSECONDARYSOURCELIST,listProbe.slots,
+        reinterpret_cast<void*>(2),reinterpret_cast<void*>(1));
+      if (!listProbe.arm()) return;
+    } else if (command=="guard-check" && listProbe.armed) {
+      const int before=listProbe.touched;
+      (void)*reinterpret_cast<volatile unsigned char*>(listProbe.slots);
+      modeProbeResult=std::to_string(before)+" "+std::to_string(listProbe.touched);
+      listProbe.disarm();
+      return;
+    } else if (command=="mutable-attach") {
       if (!sources[1] || !sources[2] || secondaryListsUsed==secondaryLists.size()) return;
       auto& list=secondaryLists[secondaryListsUsed++];
       list[0]=sources[1];
@@ -2807,6 +2916,8 @@ private:
       if (std::sscanf(std::string(command).c_str(),"editor-action %d %d",&index,&actionId)!=2 ||
           index<0 || index>=2 || !live(index)) return;
       result=action(live(index),actionId);
+    } else if (command=="stop-a" || command=="stop-b" || command=="stop-c") {
+      result=sources[command.back()-'a']->Extended(PCM_SOURCE_EXT_SHOWMIDIPREVIEW,nullptr,nullptr,nullptr);
     } else if (command=="attach-a" || command=="attach-b") {
       const size_t index=command.back()=='a' ? 0 : 1;
       if (!live(index)) return;
@@ -2872,7 +2983,13 @@ private:
       return sourceFileDescriptors(std::filesystem::u8path(path))==0 ? 1 : 0;
 #endif
     };
-    if (command=="create" || command=="create-memory") {
+    if (command=="create-duplicate") {
+      if (independentMidiSource) return;
+      auto* clone=primary->Duplicate();
+      if (!clone || clone==primary) return;
+      source=independentMidiSource=clone;
+      result=1;
+    } else if (command=="create" || command=="create-memory") {
       if (independentMidiSource) return;
       if (command=="create") independentMidiSource=create(path.c_str(),true);
       else {
@@ -3316,68 +3433,9 @@ private:
     } else if (!std::strcmp(command,"trace-write-counts")) {
       if (!previewTrace || !observedMidiSource) return;
       modeProbeResult=std::to_string(previewTrace->recorded.load())+" "+std::to_string(previewTrace->acceptedWrites.load());
-    } else if (!std::strcmp(command,"trace-record")) {
-      if (!previewTrace) return;
-      const auto count=previewTrace->recorded.load();
-      modeProbeResult="{\"calls\":"+std::to_string(count)+",\"sameSource\":"+std::to_string(source==observedMidiSource)+",\"writes\":[";
-      for (unsigned i=0;i<std::min<std::size_t>(count,previewTrace->writes.size());++i) {
-        const auto& row=previewTrace->writes[i];
-        if (i) modeProbeResult+=",";
-        modeProbeResult+="{\"timing\":["+std::to_string(row.latency)+","+std::to_string(row.time)+","+
-          std::to_string(row.itemTime)+","+std::to_string(row.rate)+","+std::to_string(row.playRate)+","+
-          std::to_string(row.frames)+","+std::to_string(row.mode)+"],\"events\":[";
-        for (int j=0;j<row.events;++j) {
-          const auto& event=row.midi[j];
-          if (j) modeProbeResult+=",";
-          modeProbeResult+="["+std::to_string(event[0])+","+std::to_string(event[1])+","+
-            std::to_string(event[2])+","+std::to_string(event[3])+"]";
-        }
-        modeProbeResult+="],\"cutoff\":"+std::to_string(row.cutoff)+",\"active\":";
-        if (!row.hasActive) modeProbeResult+="null";
-        else {
-          modeProbeResult+="[";
-          for (std::size_t j=0;j<row.active.size();++j) if (row.active[j]) {
-            if (modeProbeResult.back()!='[') modeProbeResult+=",";
-            modeProbeResult+="["+std::to_string(j)+","+std::to_string(row.active[j])+"]";
-          }
-          modeProbeResult+="]";
-        }
-        modeProbeResult+="}";
-      }
-      modeProbeResult+="]}";
-    } else if (!std::strcmp(command,"editor-actions") || !std::strcmp(command,"record-actions")) {
-      const bool editing=command[0]=='e';
-      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
-      if (!section || !enumerate) return;
-      auto* group=section(editing ? 32060 : 0);
-      if (!group) return;
-      modeProbeResult="actions";
-      for (int i=0;i<10000;++i) {
-        const char* name=nullptr;
-        const auto id=enumerate(group,i,&name);
-        if (!id || !name) break;
-        std::string label=name;
-        std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-        if ((editing && (label.find("insert note")!=std::string::npos || label.find("preview notes")!=std::string::npos)) ||
-            (!editing && label.find("record")!=std::string::npos && label.find("replace")!=std::string::npos))
-          modeProbeResult+=" | "+std::to_string(id)+" "+label;
-      }
-    } else if (!std::strcmp(command,"record-stop")) {
-      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
-      const auto action=reinterpret_cast<void(*)(int,int)>(sdkFunction("Main_OnCommand"));
-      if (!section || !enumerate || !action) return;
-      int stopCommand=1016;
-      auto* main=section(0);
-      if (main) for (int i=0;i<10000;++i) {
-        const char* label=nullptr;
-        const auto id=enumerate(main,i,&label);
-        if (!id || !label) break;
-        if (!std::strcmp(label,"Transport: Stop (save all recorded media)")) { stopCommand=id; break; }
-      }
-      action(stopCommand,0);
-      modeProbeResult=std::to_string(stopCommand);
+    } else if (!std::strcmp(command,"trace-record") || !std::strcmp(command,"record-actions") ||
+               !std::strcmp(command,"editor-actions") || !std::strcmp(command,"record-stop")) {
+      probeRecordingControl(command,source);
     } else if (!std::strcmp(command,"rec-replay")) {
       double latency=0;
       int noteOn=0,controller=0,noteOff=0;
@@ -8722,123 +8780,6 @@ private:
       return true;
     }
 #endif
-    if (target.rfind("probe-audit-icon-theme ",0)==0) {
-      char kind[16]{}, key[64]{};
-      int dpi=0;
-      if (std::sscanf(target.c_str(),"probe-audit-icon-theme %15s %63s %d",kind,key,&dpi)!=3 || dpi<0 || dpi>8192)
-        return true;
-      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetIconThemeStruct"));
-      const auto named=reinterpret_cast<void*(*)(const char*)>(sdkFunction("GetIconThemePointer"));
-      const auto scaled=reinterpret_cast<void*(*)(const char*,int)>(sdkFunction("GetIconThemePointerForDPI"));
-      const auto width=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetWidth"));
-      const auto height=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetHeight"));
-      const auto pixel=reinterpret_cast<uint32_t(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
-      if (!structure || !named || !scaled || !width || !height || !pixel) return true;
-      const std::string_view type=kind;
-      const bool metadata=type=="button-skin" || type=="scaled-skin";
-      const bool all_pixels=type=="button-pixels" || type=="scaled-pixels";
-      const bool thumbnail=type=="button-thumb" || type=="scaled-thumb" || all_pixels;
-      const bool scale=type=="scaled" || type=="scaled-full" || type=="scaled-index" || type=="scaled-skin" ||
-        type=="scaled-thumb" || type=="scaled-pixels";
-      const bool full=type=="named-full" || type=="scaled-full";
-      const bool all=type=="structure" || !std::strcmp(key,"all");
-      int size=0;
-      auto base=static_cast<const unsigned char*>(structure(&size));
-      if (scale) base=static_cast<const unsigned char*>(scaled(nullptr,dpi));
-      if (!base) { modeProbeResult="absent"; return true; }
-      if (type=="mixer-anchors") {
-        std::ostringstream out;
-        for (const auto name:{"mcp_io","mcp_folder","mcp_phase","mcp_phase_norm","mcp_fx","mcp_fx_norm",
-                               "mcp_recarm","mcp_recarm_on","mcp_mute","mcp_mute_off","mcp_solo","mcp_solo_on",
-                               "mcp_monitor","mcp_recmode","classic_fader_bitmap_h"}) {
-          const auto entry=named(name);
-          int index=-1;
-          if (entry) for (int i=87;i<110 && (i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)<=static_cast<size_t>(std::max(0,size));++i) {
-            WDL_VirtualIconButton_SkinConfig icon{};
-            const auto field=base+i*sizeof(icon);
-            std::memcpy(&icon,field,sizeof(icon));
-            if (entry==field || entry==icon.image) { index=i; break; }
-          }
-          out << name << '=' << (entry ? index : -2) << ' ';
-        }
-        modeProbeResult=out.str();
-        return true;
-      }
-      if (type=="button-index" || type=="scaled-index" || metadata || thumbnail) {
-        char* end=nullptr;
-        const auto index=std::strtol(key,&end,10);
-        if (!end || *end || index<((metadata || thumbnail) ? 0 : 7) || index>=110 ||
-            static_cast<size_t>(index+1)*sizeof(WDL_VirtualIconButton_SkinConfig)>static_cast<size_t>(std::max(0,size))) return true;
-        WDL_VirtualIconButton_SkinConfig button{};
-        std::memcpy(&button,base+index*sizeof(button),sizeof(button));
-        if (thumbnail) {
-          std::ostringstream out;
-          out << size;
-          for (auto image:{button.image,button.olimage}) {
-            if (!image) {out << " 0 0 0 0 0";continue;}
-            const int w=width(image),h=height(image);
-            if (w<1 || h<1 || w>65536 || h>65536) return true;
-            const int pw=all_pixels ? w : std::min(32,w),ph=all_pixels ? h : std::min(32,h);
-            if (uint64_t(pw)*ph>1024*1024) return true;
-            uint32_t digest=2166136261u;
-            for (int y=0;y<ph;++y) for (int x=0;x<pw;++x)
-              digest=(digest^pixel(image,x*w/pw,y*h/ph))*16777619u;
-            out << ' ' << w << ' ' << h << ' ' << pw << ' ' << ph << ' ' << digest;
-          }
-          modeProbeResult=out.str();
-          return true;
-        }
-        if (metadata) {
-          std::ostringstream out;
-          out << size << ' ' << button.image_issingle << ' ' << static_cast<int>(static_cast<unsigned char>(button.image_ltrb_used.flags));
-          for (const auto value:button.image_ltrb_main) out << ' ' << value;
-          for (const auto value:button.image_ltrb_ol) out << ' ' << value;
-          for (auto image:{button.image,button.olimage})
-            out << ' ' << (image ? width(image) : 0) << ' ' << (image ? height(image) : 0);
-          modeProbeResult=out.str();
-          return true;
-        }
-        if (!button.image) {modeProbeResult="absent"; return true;}
-        const int w=width(button.image),h=height(button.image);
-        if (w<1 || h<1 || w>1024 || h>1024) return true;
-        uint32_t digest=2166136261u;
-        for (int y=0;y<h;++y) for (int x=0;x<w;++x) digest=(digest^pixel(button.image,x,y))*16777619u;
-        modeProbeResult=std::to_string(w)+" "+std::to_string(h)+" "+std::to_string(digest);
-        return true;
-      }
-      if (all) {
-        std::ostringstream out;
-        out << size;
-        for (int i=0;i<7 && (i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)<=static_cast<size_t>(std::max(0,size));++i) {
-          WDL_VirtualIconButton_SkinConfig icon{};
-          std::memcpy(&icon,base+i*sizeof(icon),sizeof(icon));
-          out << ' ' << (icon.image ? width(icon.image) : 0) << ' ' << (icon.image ? height(icon.image) : 0);
-        }
-        modeProbeResult=out.str();
-        return true;
-      }
-      const auto entry=scale ? scaled(key,dpi) : named(key);
-      if (!entry) { modeProbeResult="absent"; return true; }
-      const int fields[]={0,1,2,3,4,5,6,37,38,39,46,47,87,109};
-      for (const int i:fields) {
-        if ((i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)>static_cast<size_t>(std::max(0,size))) break;
-        WDL_VirtualIconButton_SkinConfig icon{};
-        const auto field=base+i*sizeof(icon);
-        std::memcpy(&icon,field,sizeof(icon));
-        if (!icon.image || (entry!=field && entry!=icon.image)) continue;
-        const int w=width(icon.image),h=height(icon.image);
-        if (w<1 || h<1 || w>65536 || h>65536) return true;
-        const int pw=full ? w : std::min(32,w),ph=full ? h : std::min(32,h);
-        if (uint64_t(pw)*ph>1024*1024) return true;
-        uint32_t hash=2166136261u;
-        for (int y=0;y<ph;++y) for (int x=0;x<pw;++x) hash=(hash^pixel(icon.image,x*w/pw,y*h/ph))*16777619u;
-        modeProbeResult=std::to_string(w)+" "+std::to_string(h)+" "+std::to_string(pw)+" "+
-                        std::to_string(ph)+" "+std::to_string(hash);
-        return true;
-      }
-      modeProbeResult="present";
-      return true;
-    }
     if (target.rfind("probe-audit-object-text ",0)==0) {
       char kind[16]{};
       int capacity=0,undo=0;
@@ -10395,16 +10336,6 @@ private:
       }
       return true;
     }
-    if (target.rfind("probe-audit-explorer-window ",0)==0) {
-      const auto open=reinterpret_cast<HWND(*)(const char*,bool)>(sdkFunction("OpenMediaExplorer"));
-      if (!open || !getDock) return true;
-      const auto media=request.substr(0,request.find_last_of('/'))+"/source.wav";
-      const auto hwnd=open(media.c_str(),false);
-      if (!hwnd || !IsWindow(hwnd)) return true;
-      bool floating=false;
-      modeProbeResult=std::to_string(getDock(hwnd,&floating));
-      return true;
-    }
     if (target.rfind("probe-published-dock ",0)==0) {
       char action[24]{};
       if (std::sscanf(target.c_str(),"probe-published-dock %23s",action)!=1) return true;
@@ -11423,37 +11354,6 @@ private:
       modeProbeResult=result.str();
       return true;
     }
-    if (target.rfind("probe-signed-window-rect ",0)==0) {
-#ifdef _WIN32
-      auto correct=reinterpret_cast<void(*)(RECT*)>(sdkFunction("EnsureNotCompletelyOffscreen"));
-      auto viewport=reinterpret_cast<void(*)(RECT*,const RECT*,bool)>(sdkFunction("my_getViewport"));
-      if (!correct || !viewport) return true;
-      const std::array<RECT,4> inputs{{
-        {-240000,-180000,-239800,-179850}, {300000,240000,300200,240150},
-        {INT32_MIN+1000,64,INT32_MIN+1200,214}, {64,INT32_MAX-1000,264,INT32_MAX-850}
-      }};
-      const auto emit=[](std::ostringstream& out,const RECT& r) {
-        out << '[' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << ']';
-      };
-      std::ostringstream result;
-      result << '[';
-      for (size_t i=0;i<inputs.size();++i) {
-        if (i) result << ',';
-        auto rect=inputs[i];
-        correct(&rect);
-        RECT work{};
-        viewport(&work,&rect,true);
-        result << '[';
-        emit(result,rect);
-        result << ',';
-        emit(result,work);
-        result << ']';
-      }
-      result << ']';
-      modeProbeResult=result.str();
-#endif
-      return true;
-    }
     if (target.rfind("probe-routing-name-status ",0)==0) {
       auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
       auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
@@ -12032,17 +11932,6 @@ private:
       std::ostringstream result;
       result << '[' << mode << ',' << counts[0] << ',' << counts[1] << ',' << size << ']';
       modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-viewport-optional ",0)==0) {
-      auto viewport=reinterpret_cast<void(*)(RECT*,const RECT*,bool)>(sdkFunction("my_getViewport"));
-      if (!viewport) return true;
-      RECT result{}, reference_rect{750000,-700000,750120,-699900};
-      const auto variant=target[sizeof("probe-viewport-optional ")-1];
-      viewport(&result,variant=='f' ? &reference_rect : nullptr,variant!='m');
-      std::ostringstream json;
-      json << '[' << result.left << ',' << result.top << ',' << result.right << ',' << result.bottom << ']';
-      modeProbeResult=json.str();
       return true;
     }
     if (target.rfind("probe-docker-reset ",0)==0) {
@@ -13701,6 +13590,10 @@ private:
     const auto path=std::filesystem::path(request).parent_path()/"sdk-recording-tempo.mid";
     std::unique_ptr<PCM_source> source(open(path.c_str(),true));
     if (!source) return;
+    if (target.rfind("probe-midi-preview traced-project ",0)==0) {
+      previewTrace=std::make_shared<MidiPreviewTrace>();
+      source=std::make_unique<MidiFixtureSource>(std::move(source),nullptr,previewTrace);
+    }
     auto preview=std::make_unique<preview_register_t>();
     if (pthread_mutex_init(&preview->mutex,nullptr)) return;
     preview->src=source.get();
@@ -16037,6 +15930,198 @@ private:
       return true;
     }
 #endif
+    if (target.rfind("probe-audit-icon-theme ",0)==0) {
+      char kind[16]{}, key[64]{};
+      int dpi=0;
+      if (std::sscanf(target.c_str(),"probe-audit-icon-theme %15s %63s %d",kind,key,&dpi)!=3)
+        return true;
+      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetIconThemeStruct"));
+      const auto named=reinterpret_cast<void*(*)(const char*)>(sdkFunction("GetIconThemePointer"));
+      const auto scaled=reinterpret_cast<void*(*)(const char*,int)>(sdkFunction("GetIconThemePointerForDPI"));
+      const auto width=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetWidth"));
+      const auto height=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetHeight"));
+      const auto pixel=reinterpret_cast<uint32_t(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      if (!structure || !named || !scaled || !width || !height || !pixel) return true;
+      const std::string_view type=kind;
+      const bool metadata=type=="button-skin" || type=="scaled-skin";
+      const bool all_pixels=type=="button-pixels" || type=="scaled-pixels";
+      const bool thumbnail=type=="button-thumb" || type=="scaled-thumb" || all_pixels;
+      const bool scale=type=="scaled" || type=="scaled-full" || type=="scaled-index" || type=="scaled-skin" ||
+        type=="scaled-thumb" || type=="scaled-pixels";
+      const bool full=type=="named-full" || type=="scaled-full";
+      const bool all=type=="structure" || !std::strcmp(key,"all");
+      int size=0;
+      auto base=static_cast<const unsigned char*>(structure(&size));
+      if (scale) base=static_cast<const unsigned char*>(scaled(nullptr,dpi));
+      if (!base) { modeProbeResult="absent"; return true; }
+      if (type=="mixer-anchors") {
+        std::ostringstream out;
+        for (const auto name:{"mcp_io","mcp_folder","mcp_phase","mcp_phase_norm","mcp_fx","mcp_fx_norm",
+                               "mcp_recarm","mcp_recarm_on","mcp_mute","mcp_mute_off","mcp_solo","mcp_solo_on",
+                               "mcp_monitor","mcp_recmode","classic_fader_bitmap_h"}) {
+          const auto entry=named(name);
+          int index=-1;
+          if (entry) for (int i=87;i<110 && (i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)<=static_cast<size_t>(std::max(0,size));++i) {
+            WDL_VirtualIconButton_SkinConfig icon{};
+            const auto field=base+i*sizeof(icon);
+            std::memcpy(&icon,field,sizeof(icon));
+            if (entry==field || entry==icon.image) { index=i; break; }
+          }
+          out << name << '=' << (entry ? index : -2) << ' ';
+        }
+        modeProbeResult=out.str();
+        return true;
+      }
+      if (type=="button-index" || type=="scaled-index" || metadata || thumbnail) {
+        char* end=nullptr;
+        const auto index=std::strtol(key,&end,10);
+        if (!end || *end || index<((metadata || thumbnail) ? 0 : 7) || index>=110 ||
+            static_cast<size_t>(index+1)*sizeof(WDL_VirtualIconButton_SkinConfig)>static_cast<size_t>(std::max(0,size))) return true;
+        WDL_VirtualIconButton_SkinConfig button{};
+        std::memcpy(&button,base+index*sizeof(button),sizeof(button));
+        if (thumbnail) {
+          std::ostringstream out;
+          out << size;
+          for (auto image:{button.image,button.olimage}) {
+            if (!image) {out << " 0 0 0 0 0";continue;}
+            const int w=width(image),h=height(image);
+            if (w<1 || h<1 || w>65536 || h>65536) return true;
+            const int pw=all_pixels ? w : std::min(32,w),ph=all_pixels ? h : std::min(32,h);
+            if (uint64_t(pw)*ph>1024*1024) return true;
+            uint32_t digest=2166136261u;
+            for (int y=0;y<ph;++y) for (int x=0;x<pw;++x)
+              digest=(digest^pixel(image,x*w/pw,y*h/ph))*16777619u;
+            out << ' ' << w << ' ' << h << ' ' << pw << ' ' << ph << ' ' << digest;
+          }
+          modeProbeResult=out.str();
+          return true;
+        }
+        if (metadata) {
+          std::ostringstream out;
+          out << size << ' ' << button.image_issingle << ' ' << static_cast<int>(static_cast<unsigned char>(button.image_ltrb_used.flags));
+          for (const auto value:button.image_ltrb_main) out << ' ' << value;
+          for (const auto value:button.image_ltrb_ol) out << ' ' << value;
+          for (auto image:{button.image,button.olimage})
+            out << ' ' << (image ? width(image) : 0) << ' ' << (image ? height(image) : 0);
+          modeProbeResult=out.str();
+          return true;
+        }
+        if (!button.image) {modeProbeResult="absent"; return true;}
+        const int w=width(button.image),h=height(button.image);
+        if (w<1 || h<1 || w>1024 || h>1024) return true;
+        uint32_t digest=2166136261u;
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) digest=(digest^pixel(button.image,x,y))*16777619u;
+        modeProbeResult=std::to_string(w)+" "+std::to_string(h)+" "+std::to_string(digest);
+        return true;
+      }
+      if (all) {
+        std::ostringstream out;
+        out << size;
+        for (int i=0;i<7 && (i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)<=static_cast<size_t>(std::max(0,size));++i) {
+          WDL_VirtualIconButton_SkinConfig icon{};
+          std::memcpy(&icon,base+i*sizeof(icon),sizeof(icon));
+          out << ' ' << (icon.image ? width(icon.image) : 0) << ' ' << (icon.image ? height(icon.image) : 0);
+        }
+        modeProbeResult=out.str();
+        return true;
+      }
+      const auto entry=scale ? scaled(key,dpi) : named(key);
+      if (!entry) { modeProbeResult="absent"; return true; }
+      const int fields[]={0,1,2,3,4,5,6,37,38,39,46,47,87,109};
+      for (const int i:fields) {
+        if ((i+1)*sizeof(WDL_VirtualIconButton_SkinConfig)>static_cast<size_t>(std::max(0,size))) break;
+        WDL_VirtualIconButton_SkinConfig icon{};
+        const auto field=base+i*sizeof(icon);
+        std::memcpy(&icon,field,sizeof(icon));
+        if (!icon.image || (entry!=field && entry!=icon.image)) continue;
+        const int w=width(icon.image),h=height(icon.image);
+        if (w<1 || h<1 || w>65536 || h>65536) return true;
+        const int pw=full ? w : std::min(32,w),ph=full ? h : std::min(32,h);
+        if (uint64_t(pw)*ph>1024*1024) return true;
+        uint32_t hash=2166136261u;
+        for (int y=0;y<ph;++y) for (int x=0;x<pw;++x) hash=(hash^pixel(icon.image,x*w/pw,y*h/ph))*16777619u;
+        modeProbeResult=std::to_string(w)+" "+std::to_string(h)+" "+std::to_string(pw)+" "+
+                        std::to_string(ph)+" "+std::to_string(hash);
+        return true;
+      }
+      modeProbeResult="present";
+      return true;
+    }
+    if (target.rfind("probe-audit-explorer-window ",0)==0) {
+      const auto open=reinterpret_cast<HWND(*)(const char*,bool)>(sdkFunction("OpenMediaExplorer"));
+      modeProbeResult="unavailable";
+      if (!open || !getDock) return true;
+      const auto media=request.substr(0,request.find_last_of('/'))+"/source.wav";
+      const auto hwnd=open(media.c_str(),false);
+      if (!hwnd || !IsWindow(hwnd)) return true;
+      bool floating=false;
+      modeProbeResult=std::to_string(getDock(hwnd,&floating));
+      return true;
+    }
+    if (target.rfind("probe-signed-window-rect ",0)==0) {
+      auto correct=reinterpret_cast<void(*)(RECT*)>(sdkFunction("EnsureNotCompletelyOffscreen"));
+      auto viewport=reinterpret_cast<void(*)(RECT*,const RECT*,bool)>(sdkFunction("my_getViewport"));
+      if (!correct || !viewport) return true;
+      const std::array<RECT,4> inputs{{
+        {-240000,-180000,-239800,-179850}, {300000,240000,300200,240150},
+        {INT32_MIN+1000,64,INT32_MIN+1200,214}, {64,INT32_MAX-1000,264,INT32_MAX-850}
+      }};
+      const auto emit=[](std::ostringstream& out,const RECT& r) {
+        out << '[' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << ']';
+      };
+      std::ostringstream result;
+      result << '[';
+      for (size_t i=0;i<inputs.size();++i) {
+        if (i) result << ',';
+        auto rect=inputs[i];
+        correct(&rect);
+        RECT work{};
+        viewport(&work,&rect,true);
+        result << '[';
+        emit(result,rect);
+        result << ',';
+        emit(result,work);
+        result << ']';
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-viewport-optional ",0)==0) {
+      auto viewport=reinterpret_cast<void(*)(RECT*,const RECT*,bool)>(sdkFunction("my_getViewport"));
+      if (!viewport) return true;
+      RECT result{}, reference_rect{750000,-700000,750120,-699900};
+      const auto variant=target[sizeof("probe-viewport-optional ")-1];
+      viewport(&result,(variant=='f' || variant=='s') ? &reference_rect : nullptr,variant!='m' && variant!='s');
+      std::ostringstream json;
+      json << '[' << result.left << ',' << result.top << ',' << result.right << ',' << result.bottom << ']';
+      modeProbeResult=json.str();
+      return true;
+    }
+    if (target.rfind("probe-scaled-blit-reserved ",0)==0) {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto blit=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,float,float,float,float,float,int)>(sdkFunction("LICE_ScaledBlit"));
+      if (!make || !destroy || !clear || !blit) return true;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(0,4,2),destroy),dst(make(0,6,236),destroy);
+      if (!src || !dst || !dst->getBits() || dst->isFlipped()) return true;
+      clear(src.get(),0x7f304500u);
+      clear(dst.get(),0xff061234u);
+      for (int mode=6;mode<240;++mode) {
+        blit(dst.get(),src.get(),1,mode-5,2,1,.25f,0,3,1,1,mode);
+        blit(dst.get(),src.get(),3,mode-5,2,1,0,0,2,1,.5f,mode|LICE_BLIT_USE_ALPHA);
+      }
+      uint32_t hash=2166136261u;
+      int changed=0;
+      for (int y=0;y<236;++y) for (int x=0;x<6;++x) {
+        const auto pixel=dst->getBits()[y*dst->getRowSpan()+x];
+        hash=(hash^pixel)*16777619u;
+        changed+=pixel!=0xff061234u;
+      }
+      modeProbeResult=std::to_string(hash)+" "+std::to_string(changed);
+      return true;
+    }
     if (target.rfind("probe-audit-blit-large-step ",0)==0) {
       const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -18294,14 +18379,42 @@ private:
 #endif
 
   void probeMidiEditorAudition(const char* command) {
-    const bool secondary=!std::strcmp(command,"match2") || !std::strcmp(command,"silence2");
+    const bool secondary=!std::strcmp(command,"match2") || !std::strcmp(command,"silence2") || !std::strcmp(command,"watch2");
     const auto take=fixtureTake(secondary ? 2 : 1);
     const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
     const auto create=reinterpret_cast<MIDI_eventlist*(*)()>(sdkFunction("MIDI_eventlist_Create"));
     const auto clear=reinterpret_cast<void(*)(MIDI_eventlist*)>(sdkFunction("MIDI_eventlist_Destroy"));
     auto* source=get && take ? get(take) : nullptr;
     if (!source || !create || !clear) return;
-    if (!std::strcmp(command,"show")) {
+    if (!std::strcmp(command,"watch") || !std::strcmp(command,"watch2") || !std::strcmp(command,"watch-counts")) {
+      int result=-1;
+      if (std::strcmp(command,"watch-counts")) {
+        int kind=0,pitch=0;
+        if (std::sscanf(target.c_str(),"%*s %*s %d %d",&kind,&pitch)!=2 || kind<0 || kind>2 ||
+            pitch<0 || pitch>127 || auditionLists.size()>=12) return;
+        auto probe=std::make_unique<AuditionListProbe>(create(),clear);
+        if (!probe->data) return;
+        MIDI_event_t event{};
+        event.size=3;
+        event.midi_message[1]=static_cast<unsigned char>(pitch);
+        if (kind!=1) {
+          event.midi_message[0]=144;
+          event.midi_message[2]=96;
+          probe->data->AddItem(&event);
+        }
+        if (kind!=0) {
+          event.frame_offset=kind==2 ? 9600 : 0;
+          event.midi_message[0]=128;
+          event.midi_message[2]=0;
+          probe->data->AddItem(&event);
+        }
+        auditionLists.push_back(std::move(probe));
+        result=source->Extended(PCM_SOURCE_EXT_SHOWMIDIPREVIEW,auditionLists.back().get(),nullptr,nullptr);
+      }
+      modeProbeResult=std::to_string(result)+" "+std::to_string(source->Extended(PCM_SOURCE_EXT_ISOPENEDITOR,nullptr,nullptr,nullptr));
+      for (const auto& list:auditionLists) modeProbeResult+=" "+std::to_string(list->items.load())+" "+
+        std::to_string(list->sizes.load())+" "+std::to_string(list->edits.load());
+    } else if (!std::strcmp(command,"show")) {
       if (midiPreviewEvents) return;
       midiPreviewEvents=create();
       if (!midiPreviewEvents) return;
@@ -18371,7 +18484,7 @@ private:
       std::unique_ptr<MIDI_eventlist,decltype(clear)> events(create(),clear);
       if (!fixture || !events) return;
       int blocks=0;
-      if (std::fscanf(fixture.get(),"%d",&blocks)!=1 || blocks<1 || blocks>64) return;
+      if (std::fscanf(fixture.get(),"%d",&blocks)!=1 || blocks<1 || blocks>128) return;
       for (int i=0;i<blocks;++i) {
         midi_realtime_write_struct_t write{};
         int count=0;
@@ -18411,8 +18524,10 @@ private:
       modeProbeResult=std::to_string(blocks);
     } else if (!std::strncmp(command,"decode-",7)) {
       const auto mapBpm=reinterpret_cast<double(*)(ReaProject*,double)>(sdkFunction("TimeMap2_GetDividedBpmAtTime"));
-      const bool borrowed=!std::strcmp(command,"decode-take") || !std::strcmp(command,"decode-take-notified");
-      const bool notified=!std::strcmp(command,"decode-take-notified") || !std::strcmp(command,"decode-copy-notified");
+      const bool duplicate=!std::strcmp(command,"decode-aligned-copy");
+      const bool aligned=duplicate || !std::strcmp(command,"decode-aligned");
+      const bool borrowed=(aligned && !duplicate) || !std::strcmp(command,"decode-take") || !std::strcmp(command,"decode-take-notified");
+      const bool notified=aligned || !std::strcmp(command,"decode-take-notified") || !std::strcmp(command,"decode-copy-notified");
       auto* copy=borrowed ? source : source->Duplicate();
       if (!mapBpm || !copy || (!borrowed && copy==source)) return;
       std::unique_ptr<PCM_source,decltype(destroy)> owned(borrowed ? nullptr : copy,destroy);
@@ -18431,6 +18546,7 @@ private:
         PCM_source_transfer_t block{};
         block.time_s=static_cast<double>(position)/rate;
         block.absolute_time_s=clock ? projectStart+block.time_s : 0;
+        if (aligned) block.time_s=block.absolute_time_s;
         block.force_bpm=manual ? mapBpm(project,block.absolute_time_s) : 0;
         block.samplerate=rate;
         block.length=frames;
@@ -18450,6 +18566,12 @@ private:
         }
       }
       modeProbeResult+="]";
+      if (aligned) {
+        double bpm=0,preview=0;
+        int signature=0;
+        const auto read=copy->Extended(PCM_SOURCE_EXT_GETSOURCETEMPO,&bpm,&signature,&preview);
+        modeProbeResult+=",\"tempoRead\":"+std::to_string(read)+",\"bpm\":"+std::to_string(bpm)+",\"preview\":"+std::to_string(preview);
+      }
       if (notified) {
         const auto stopStatus=copy->Extended(PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,nullptr,nullptr,nullptr);
         modeProbeResult+=",\"acceptedPositions\":"+std::to_string(positions)+",\"stopStatus\":"+std::to_string(stopStatus);
@@ -18460,6 +18582,10 @@ private:
 
 #ifndef _WIN32
   bool probePortableMidiWriteTrace(std::string_view command) {
+    if (command=="trace-counts" && previewTrace) {
+      modeProbeResult=std::to_string(previewTrace->show.load())+" "+std::to_string(previewTrace->count.load());
+      return true;
+    }
     if (command=="trace-attach") {
       if (portableAuditPreview || observedMidiSource) return true;
       previewTrace=std::make_shared<MidiPreviewTrace>();
@@ -18483,8 +18609,163 @@ private:
   }
 #endif
 
+  void probeRecordingControl(const char* command,PCM_source* source) {
+    if (!std::strcmp(command,"trace-record")) {
+      if (!previewTrace) return;
+      const auto count=previewTrace->recorded.load();
+      const auto decimal=[](double value) {
+        char buf[48]{};
+        std::snprintf(buf,sizeof(buf),"%.17g",value);
+        return std::string(buf);
+      };
+      modeProbeResult="{\"calls\":"+std::to_string(count)+",\"sameSource\":"+std::to_string(source==observedMidiSource)+",\"writes\":[";
+      for (unsigned i=0;i<std::min<std::size_t>(count,previewTrace->writes.size());++i) {
+        const auto& row=previewTrace->writes[i];
+        if (i) modeProbeResult+=",";
+        modeProbeResult+="{\"timing\":["+decimal(row.latency)+","+decimal(row.time)+","+
+          decimal(row.itemTime)+","+decimal(row.rate)+","+decimal(row.playRate)+","+
+          std::to_string(row.frames)+","+std::to_string(row.mode)+"],\"events\":[";
+        for (int j=0;j<row.events;++j) {
+          const auto& event=row.midi[j];
+          if (j) modeProbeResult+=",";
+          modeProbeResult+="["+std::to_string(event[0])+","+std::to_string(event[1])+","+
+            std::to_string(event[2])+","+std::to_string(event[3])+"]";
+        }
+        modeProbeResult+="],\"cutoff\":"+decimal(row.cutoff)+",\"active\":";
+        if (!row.hasActive) modeProbeResult+="null";
+        else {
+          modeProbeResult+="[";
+          for (std::size_t j=0;j<row.active.size();++j) if (row.active[j]) {
+            if (modeProbeResult.back()!='[') modeProbeResult+=",";
+            modeProbeResult+="["+std::to_string(j)+","+std::to_string(row.active[j])+"]";
+          }
+          modeProbeResult+="]";
+        }
+        modeProbeResult+="}";
+      }
+      modeProbeResult+="]}";
+    } else if (!std::strcmp(command,"editor-actions") || !std::strcmp(command,"record-actions")) {
+      const bool editing=command[0]=='e';
+      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
+      if (!section || !enumerate) return;
+      auto* group=section(editing ? 32060 : 0);
+      if (!group) return;
+      modeProbeResult="actions";
+      for (int i=0;i<10000;++i) {
+        const char* name=nullptr;
+        const auto id=enumerate(group,i,&name);
+        if (!id || !name) break;
+        std::string label=name;
+        std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+        if ((editing && (label.find("insert note")!=std::string::npos || label.find("preview notes")!=std::string::npos)) ||
+            (!editing && label.find("record")!=std::string::npos && label.find("replace")!=std::string::npos))
+          modeProbeResult+=" | "+std::to_string(id)+" "+label;
+      }
+    } else if (!std::strcmp(command,"record-stop")) {
+      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
+      const auto action=reinterpret_cast<void(*)(int,int)>(sdkFunction("Main_OnCommand"));
+      if (!section || !enumerate || !action) return;
+      int stopCommand=1016;
+      auto* main=section(0);
+      if (main) for (int i=0;i<10000;++i) {
+        const char* label=nullptr;
+        const auto id=enumerate(main,i,&label);
+        if (!id || !label) break;
+        if (!std::strcmp(label,"Transport: Stop (save all recorded media)")) { stopCommand=id; break; }
+      }
+      action(stopCommand,0);
+      modeProbeResult=std::to_string(stopCommand);
+    }
+  }
+
   void runPortableModeProbe() {
     if (probePortableValueAdapters()) return;
+#ifndef _WIN32
+    if (target.rfind("probe-piano ",0)==0) {
+      const auto editor=midiWindow ? midiWindow() : nullptr;
+      HWND keyboard=nullptr;
+      if (editor) EnumChildWindows(editor,[](HWND child,LPARAM param)->BOOL {
+        char name[96]{};
+        GetClassName(child,name,sizeof(name));
+        if (std::strcmp(name,"MIDIPianoWindow") || !IsWindowVisible(child)) return TRUE;
+        *reinterpret_cast<HWND*>(param)=child;
+        return FALSE;
+      },reinterpret_cast<LPARAM>(&keyboard));
+      RECT rc{};
+      if (!keyboard && editor) {
+        // SWELL exposes unnamed sibling views for the keyboard and note grid.
+        std::vector<HWND> views;
+        EnumChildWindows(editor,[](HWND child,LPARAM arg)->BOOL {
+          RECT bounds{};
+          GetClientRect(child,&bounds);
+          if (IsWindowVisible(child) && bounds.bottom>=120)
+            reinterpret_cast<std::vector<HWND>*>(arg)->push_back(child);
+          return TRUE;
+        },reinterpret_cast<LPARAM>(&views));
+        if (views.size()==2 && GetParent(views[0])==GetParent(views[1])) {
+          RECT a{},b{};
+          GetWindowRect(views[0],&a);
+          GetWindowRect(views[1],&b);
+          if (a.left>b.left) { std::swap(a,b); std::swap(views[0],views[1]); }
+          if (std::abs(a.right-b.left)<12 && std::abs(a.top-b.top)<24 && b.right-b.left>300)
+            keyboard=views[0];
+        }
+      }
+      if (keyboard) GetClientRect(keyboard,&rc);
+      if (!keyboard || !IsWindowVisible(keyboard) || rc.right<12 || rc.right>260 || rc.bottom<120) {
+        modeProbeResult="no keyboard";
+        if (editor) EnumChildWindows(editor,[](HWND child,LPARAM arg)->BOOL {
+          if (!IsWindowVisible(child)) return TRUE;
+          RECT r{};
+          GetClientRect(child,&r);
+          auto& result=*reinterpret_cast<std::string*>(arg);
+          char name[96]{};
+          GetClassName(child,name,sizeof(name));
+          result+=" "+std::string(name)+":"+std::to_string(r.right)+"x"+std::to_string(r.bottom);
+          return TRUE;
+        },reinterpret_cast<LPARAM>(&modeProbeResult));
+        return;
+      }
+      const bool down=target.rfind("probe-piano down ",0)==0;
+      const auto point=MAKELPARAM(rc.right*3/4,rc.bottom/2);
+      if (down || target.rfind("probe-piano up ",0)==0)
+        SendMessage(keyboard,down ? WM_LBUTTONDOWN : WM_LBUTTONUP,down ? 1 : 0,point);
+      modeProbeResult=std::to_string(rc.right)+" "+std::to_string(rc.bottom);
+      return;
+    }
+#endif
+    if (target.rfind("probe-midi-args ",0)==0) {
+      if (!observedMidiSource || !previewTrace) return;
+      if (target.rfind("probe-midi-args clock ",0)==0) {
+        modeProbeResult=std::to_string(previewTrace->tempo.load())+" "+
+          std::to_string(previewTrace->requestedBpm.load())+" "+std::to_string(previewTrace->count.load())+
+          " "+std::to_string(previewTrace->midiBlocks.load());
+        return;
+      }
+      double bpm{};
+      if (std::sscanf(target.c_str(),"probe-midi-args tempo %lf",&bpm)==1) {
+        modeProbeResult=std::to_string(observedMidiSource->Extended(
+          PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr));
+        return;
+      }
+      if (target.rfind("probe-midi-args read ",0)==0) {
+        const auto count=previewTrace->recorded.load();
+        if (count>previewTrace->writes.size()) return;
+        modeProbeResult=std::to_string(previewTrace->positions.load())+" "+
+          std::to_string(previewTrace->lastPosition.load())+" "+std::to_string(previewTrace->stopped.load());
+        for (unsigned i=0;i<count;++i)
+          modeProbeResult+=" "+std::to_string(previewTrace->writes[i].latency);
+      } else {
+        double position{};
+        const bool stop=target.rfind("probe-midi-args stop ",0)==0;
+        if (!stop && std::sscanf(target.c_str(),"probe-midi-args notify %lf",&position)!=1) return;
+        modeProbeResult=std::to_string(observedMidiSource->Extended(
+          PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,stop ? nullptr : &position,nullptr,nullptr));
+      }
+      return;
+    }
 #ifndef _WIN32
     if (target.rfind("probe-midi-preview trace-",0)==0) {
       constexpr std::string_view prefix="probe-midi-preview ";
@@ -18496,7 +18777,16 @@ private:
       char command[32]{};
       if (std::sscanf(target.c_str(),"%*s %31s",command)==1) {
         const std::string_view mode(command);
-        if (mode=="show" || mode=="silence" || mode=="silence2" || mode=="match" || mode=="match2" ||
+#ifndef _WIN32
+        if (mode=="trace-record" || mode=="record-actions" || mode=="record-stop" || mode=="editor-actions") {
+          const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+          const auto take=fixtureTake(1);
+          probeRecordingControl(command,take && get ? get(take) : nullptr);
+          return;
+        }
+#endif
+        if (mode=="watch" || mode=="watch2" || mode=="watch-counts" ||
+            mode=="show" || mode=="silence" || mode=="silence2" || mode=="match" || mode=="match2" ||
             mode=="retire" || mode=="retire-match") {
           probeMidiEditorAudition(command);
           return;
@@ -18508,7 +18798,18 @@ private:
       probePortableMidiPreview();
       return;
     }
-    if (target.rfind("probe-midi-preview project-preview ",0)==0) {
+    if (target.rfind("probe-midi-preview trace-summary ",0)==0 && !portableAuditPreview && previewTrace) {
+      const auto& t=*previewTrace;
+      const auto n=std::min<std::size_t>(t.count.load(),t.blocks.size());
+      modeProbeResult=std::to_string(n)+" "+std::to_string(t.midiBlocks.load())+" "+
+        std::to_string(t.requestedBpm.load())+" "+std::to_string(t.positions.load());
+      if (n) for (auto i:{std::size_t(0),n-1})
+        modeProbeResult+=" "+std::to_string(t.blocks[i].sourceTime)+" "+
+          std::to_string(t.blocks[i].absoluteTime)+" "+std::to_string(t.blocks[i].bpm);
+      return;
+    }
+    if (target.rfind("probe-midi-preview project-preview ",0)==0 ||
+        target.rfind("probe-midi-preview traced-project ",0)==0) {
       probePortableMidiProjectPreview();
       return;
     }
@@ -19219,6 +19520,41 @@ private:
       }
       return;
     }
+    if (target.rfind("probe-file-midi-block ",0)==0) {
+      int mode=0,part=0;
+      if (std::sscanf(target.c_str(),"probe-file-midi-block %d %d",&mode,&part)<1 || mode<-2 || mode>1 ||
+          part<0 || part>2 || (part && mode>=0)) return;
+      const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+      const auto create=reinterpret_cast<MIDI_eventlist*(*)()>(sdkFunction("MIDI_eventlist_Create"));
+      const auto destroy=reinterpret_cast<void(*)(MIDI_eventlist*)>(sdkFunction("MIDI_eventlist_Destroy"));
+      auto* take=fixtureTake(1);
+      auto* source=take && get ? get(take) : nullptr;
+      if (!source || !source->GetFileName() || !*source->GetFileName() || !create || !destroy) return;
+      std::unique_ptr<MIDI_eventlist,decltype(destroy)> events(create(),destroy);
+      if (!events) return;
+      MIDI_event_t event{};
+      event.size=3;
+      event.midi_message[1]=73;
+      event.midi_message[2]=96;
+      event.midi_message[0]=0x90;
+      event.frame_offset=2400;
+      if (part!=2) events->AddItem(&event);
+      event.midi_message[0]=0x80;
+      event.midi_message[2]=0;
+      event.frame_offset=9600;
+      if (part!=1) events->AddItem(&event);
+      std::array<unsigned int,48*4> active{};
+      midi_realtime_write_struct_t write{};
+      write.global_time=part==2 ? .5 : 0;
+      write.events=events.get();
+      write.srate=48000;
+      write.length=24000;
+      write.item_playrate=1;
+      write.overwritemode=mode;
+      if (mode==1) write.overwrite_actives=active.data();
+      modeProbeResult=std::to_string(source->Extended(PCM_SOURCE_EXT_ADDMIDIEVENTS,&write,nullptr,nullptr));
+      return;
+    }
     if (target.rfind("probe-midi-take-time ",0)==0) {
       probeMidiTakeTiming();
       return;
@@ -19273,6 +19609,13 @@ private:
         " "+std::to_string(written(bottom))+" "+std::to_string(bottom[0]);
       return;
     }
+#ifdef __APPLE__
+    int staffY=0,clefChoice=0;
+    if (std::sscanf(target.c_str(),"probe-clef-menu %d %d",&staffY,&clefChoice)==2) {
+      modeProbeResult=sdk_clef_menu(midiWindow ? midiWindow() : nullptr,staffY,clefChoice);
+      return;
+    }
+#endif
 #ifdef __linux__
     if (target.rfind("probe-notation-menu ",0)==0) {
       probeLinuxNotationMenu();
@@ -19450,6 +19793,36 @@ private:
         " | "+encoding+" | "+before.second+" | "+raw.second+" | "+formatted.second+" | end";
       return;
     }
+    if (target.rfind("probe-metadata-compare ",0)==0) {
+      char suffix[8]{};
+      int flags=-1,alternate=-1;
+      if (std::sscanf(target.c_str(),"probe-metadata-compare %7s %d %d",suffix,&flags,&alternate)!=3 ||
+          (std::strcmp(suffix,"mp3") && std::strcmp(suffix,"ogg") && std::strcmp(suffix,"wav")) ||
+          flags<0 || flags>1 || alternate<0 || alternate>1) return;
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+      if (!open || !destroy) return;
+      const auto base=std::filesystem::u8path(request).parent_path();
+      const auto tail=std::string(alternate ? "output-" : "")+std::to_string(flags)+"."+suffix;
+      std::vector<ReaSample> reference;
+      for (const char* prefix:{"sdk-in-place-","sdk-bridge-"}) {
+        const auto path=(base/(prefix+tail)).u8string();
+        std::unique_ptr<PCM_source,decltype(destroy)> src(open(path.c_str()),destroy);
+        if (!src || !(src->GetLength()>0 && src->GetLength()<=4)) return;
+        std::vector<ReaSample> samples(static_cast<size_t>(std::ceil(src->GetLength()*48000)));
+        PCM_source_transfer_t block{};
+        block.samplerate=48000;
+        block.nch=1;
+        block.length=static_cast<int>(samples.size());
+        block.samples=samples.data();
+        src->GetSamples(&block);
+        if (block.samples_out<=0 || block.samples_out>block.length) return;
+        samples.resize(block.samples_out);
+        if (reference.empty()) reference=std::move(samples);
+        else modeProbeResult=std::to_string(reference==samples ? samples.size() : 0);
+      }
+      return;
+    }
     if (target.rfind("probe-metadata-in-place ",0)==0) {
       char suffix[8]{}, variant[10]{};
       int flags=-1;
@@ -19481,6 +19854,7 @@ private:
       const bool wavpack=std::strcmp(suffix,"wv")==0;
       char generic_title[]="TITLE",wave_title[]="INFO:INAM",mp3_title[]="ID3:TIT2",ape_title[]="APE:Title",title[]="Replacement title";
       char* fields[]={wave ? wave_title : suffix[0]=='m' ? mp3_title : wavpack ? ape_title : generic_title,title,nullptr};
+      if (target.find(" standard-title")!=target.npos) fields[0]=generic_title;
       auto alternate=(base/("sdk-in-place-output-"+std::to_string(flags)+"."+suffix)).u8string();
       std::string output=std::strcmp(variant,"empty")==0 ? "" : std::strcmp(variant,"new")==0 ? alternate : path;
       const auto status=source->Extended(PCM_SOURCE_EXT_WRITE_METADATA,output.data(),fields,reinterpret_cast<void*>(static_cast<intptr_t>(flags)));
@@ -20469,6 +20843,7 @@ private:
   std::array<std::array<PCM_source*,3>,16> secondaryLists{};
   size_t secondaryListsUsed=0;
 #ifndef _WIN32
+  SecondaryReadProbe listProbe;
   struct PagingInputDeleter {
     void operator()(midi_Input* input) const { input->stop(); input->Destroy(); }
   };
@@ -20478,6 +20853,7 @@ private:
   PCM_source* independentMidiSource=nullptr;
   MIDI_eventlist* midiPreviewEvents=nullptr;
   std::vector<MIDI_eventlist*> midiMatchedEvents;
+  std::vector<std::unique_ptr<AuditionListProbe>> auditionLists;
   std::shared_ptr<MidiPreviewTrace> previewTrace;
 #ifndef _WIN32
   preview_register_t* portableAuditPreview=nullptr;

@@ -415,6 +415,60 @@ void stop_dock_invalidations() {
   dockViews.clear();
 }
 
+std::string sdk_clef_menu(HWND editor,int y,int choice) {
+  if (!editor) return "no editor";
+  HWND score=nullptr;
+  EnumChildWindows(editor,[](HWND child,LPARAM data)->BOOL {
+    RECT r{};
+    GetClientRect(child,&r);
+    if (!IsWindowVisible(child) || r.right<400 || r.bottom<120) return TRUE;
+    *reinterpret_cast<HWND*>(data)=child;
+    return FALSE;
+  },reinterpret_cast<LPARAM>(&score));
+  if (!score) return "no score";
+  RECT r{};
+  GetClientRect(score,&r);
+  if (y<0 || y>=r.bottom) return "outside";
+  __block int checked=0;
+  __block bool found=false;
+  __block std::string labels;
+  NSNotificationCenter* center=[NSNotificationCenter defaultCenter];
+  id token=[center addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil
+    usingBlock:^(NSNotification* notification) {
+      NSMenu* menu=notification.object;
+      if (![menu isKindOfClass:[NSMenu class]]) return;
+      NSMenu* options=nil;
+      NSMenuItem* bass=nil;
+      NSMenuItem* grand=nil;
+      for (NSMenuItem* item in menu.itemArray) {
+        if (labels.size()<210 && item.title.length) labels+=std::string(item.title.UTF8String)+"|";
+        if (item.submenu && [item.title.lowercaseString containsString:@"clef"]) {
+          options=item.submenu;
+          for (NSMenuItem* leaf in options.itemArray) {
+            NSString* name=[leaf.title.lowercaseString stringByReplacingOccurrencesOfString:@" " withString:@""];
+            if ([name isEqualToString:@"bass"]) bass=leaf;
+            if ([name isEqualToString:@"treble+bass"]) grand=leaf;
+          }
+          if (bass && grand) break;
+        }
+      }
+      if (bass && grand) {
+        found=true;
+        checked=bass.state ? 1 : grand.state ? 2 : 0;
+      }
+      [[NSRunLoop currentRunLoop] performInModes:@[NSEventTrackingRunLoopMode,NSDefaultRunLoopMode] block:^{
+        if (bass && grand && choice>0)
+          [options performActionForItemAtIndex:[options indexOfItem:choice==1 ? bass : grand]];
+        [menu cancelTracking];
+      }];
+    }];
+  POINT screen{45,y};
+  ClientToScreen(score,&screen);
+  SendMessage(score,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(score),MAKELPARAM(screen.x,screen.y));
+  [center removeObserver:token];
+  return found ? std::to_string(checked) : "menu "+labels;
+}
+
 bool observe_dock_invalidations(const std::vector<HWND>& views) {
   stop_dock_invalidations();
   if (views.empty()) return false;
