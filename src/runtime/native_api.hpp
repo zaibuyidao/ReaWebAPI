@@ -22,6 +22,7 @@ constexpr int native_bitmap_extent = 1024;
 
 struct NativeTask;
 void check_document_buffer_budget(const NativeTask&, const std::vector<char>* replacement, size_t bytes);
+bool matching_rex_decoder(PCM_source&,PCM_source&);
 std::optional<bool> query_video_audio_only(PCM_source&);
 struct NativeRegistration {
   std::string type, name;

@@ -1832,7 +1832,7 @@ gmem[1800]=frame_index+1;
         "windows-audit-evidence-preview-alignment", "windows-audit-evidence-preview-fade-in",
         "windows-audit-evidence-preview-align-large", "windows-audit-evidence-track-preview-align-large",
         "windows-audit-evidence-preview-fade-long"}.intersection(args.case) or any(
-            name.startswith(("windows-audit-track-preview-short-measures-", "windows-audit-bound-align-")) for name in args.case):
+            name.startswith(("windows-audit-track-preview-short-measures-", "windows-audit-bound-align-", "windows-audit-bound-tabs-align-")) for name in args.case):
         with wave.open(str(app / "sdk-audit-sustained.wav"),"wb") as source:
             source.setparams((1,2,48000,480000,"NONE",""))
             period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
@@ -2682,7 +2682,8 @@ await reaper.window.close();
                                        "\nlocal hideMixerTrack="+str(any("windows-audit-params-CSurf_"+api in args.case for api in ("NumTracks","TrackFromID","TrackToID"))).lower()+
                                        "\nlocal seedParents="+str(any(n.startswith("windows-audit-params-Envelope_GetParent") for n in args.case)).lower()+
                                        "\nlocal validateProjectTabs="+
-                                       ("true" if {"windows-audit-bound-background-xfade-native", "windows-audit-bound-background-xfade",
+                                       ("true" if any(n.startswith(("windows-audit-bound-tabs-align-", "windows-audit-bound-grid-")) for n in args.case) or
+                                        {"windows-audit-bound-background-xfade-native", "windows-audit-bound-background-xfade",
                                                    "windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-preview-inactive-ex", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
                                                    "windows-audit-validate-pointers","windows-audit-native-undo-background",
                                                    "windows-audit-config-master-native","windows-audit-config-master",

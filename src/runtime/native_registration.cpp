@@ -2571,7 +2571,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       const bool local_midi=midi_candidate && (!source_path || !*source_path);
       const int track_flags=api=="PlayTrackPreview2Ex" ? number(args[2],0,3) : 0;
       const double track_sync=api=="PlayTrackPreview2Ex" ?
-        finite_range(args[3],-std::numeric_limits<double>::max(),262144.25) : 0;
+        finite_range(args[3],-std::numeric_limits<double>::max(),524288.5) : 0;
       if (midi_tempo || slice_tempo || local_midi) {
         if ((midi_tempo && slice_tempo) || api!="PlayTrackPreview2Ex" || !source_type || !descriptor.contains("track") ||
             descriptor.value("outputChannel",Json(-1))!=-1)
@@ -2624,7 +2624,8 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         const auto video_mode=track_ex && (task.access&native_host_files) && sections.size()<=native_video_section_limit && format=="VIDEO" &&
           file && *file && !file_source->GetSource() ? query_video_audio_only(*file_source) : std::nullopt;
         const bool video_audio=video_mode.has_value();
-        const bool extended_decoder=track_ex && (format=="OPUS" || format=="WAVPACK" || format=="WV" || video_audio);
+        const bool rex=track_ex && sections.size()<=1 && format=="REX";
+        const bool extended_decoder=track_ex && (format=="OPUS" || format=="WAVPACK" || format=="WV" || rex || video_audio);
         const bool checked_decoder=extended_decoder || !sections.empty();
         if (!(task.access&native_host_files) || !file || !*file || (checked_decoder && file_source->GetSource()) ||
             (!extended_decoder && format!="WAVE" && format!="AIFF" && format!="FLAC" && format!="MP3" &&
@@ -2633,7 +2634,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         const std::string filename=checked_decoder ? file : "";
         const auto destroy=reinterpret_cast<decltype(sdk_PCM_Source_Destroy)>(task.host.native_function("PCM_Source_Destroy"));
         if (!destroy) throw Error("NATIVE_UNAVAILABLE","Host PCM source destruction is unavailable");
-        p->decoder_interaction=sections.size()>12 || video_audio;
+        p->decoder_interaction=sections.size()>12 || rex || video_audio;
         auto* duplicate=p->decoder_interaction ? task.interact([&]{return src->Duplicate();}) : src->Duplicate();
         if (!duplicate || duplicate==file_source || std::find(sections.begin(),sections.end(),duplicate)!=sections.end())
           throw Error("NATIVE_RESOURCE","Host did not create an independent preview source");
@@ -2657,6 +2658,8 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
               copy_file_source->GetSource())
             throw Error("NATIVE_RESOURCE","Independent preview does not match the original decoder");
         }
+        if (rex && !matching_rex_decoder(*file_source,*copy_file_source))
+          throw Error("NATIVE_RESOURCE","Independent REX preview does not match the original decoder");
         if (video_audio && (query_video_audio_only(*copy_file_source)!=video_mode ||
             copy_file_source->GetNumChannels()!=file_source->GetNumChannels() ||
             copy_file_source->GetSampleRate()!=file_source->GetSampleRate()))

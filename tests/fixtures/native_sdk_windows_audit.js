@@ -5596,6 +5596,171 @@ export async function windowsAuditCases({track, target, item, take},
       return result;
     },['call']);
 
+  for(const tab of [0,1]) for(const nativeOnly of [true,false])
+    await probe('windows-audit-bound-grid-combined-'+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
+      'Checks lock modes with existing flags and rejects implicit enabling or multi-bit changes.',async(sdk,mode,record)=>{
+        const action=async id=>native('Main_OnCommandEx',id,0,await projectAt(tab));
+        const ref=async(id,op='read')=>JSON.parse(await reference('probe-audit-project-grid flags-lock'+id+'-'+op));
+        const original=(await ref(40576)).before.projsellock;
+        const write=async value=>sdk('projectconfig_var_addr',await projectAt(tab),{offset:original[0],value});
+        const flags=async()=>(await ref(40576)).before.projsellock;
+        same(original.slice(1),[1,1],'initial unlocked state');
+        const rejected=[];
+        const events=[];
+        try {
+          if(!nativeOnly) {
+            for(const value of [3,16387]) {
+              rejected.push(await write(value).then(()=>null,e=>e.code));
+              same(await flags(),original,'invalid lock request is inert');
+            }
+          }
+          await action(1135);
+          await action(40576);
+          const baseline=await flags();
+          same(baseline[tab+1],16387,'time and full-item locks active');
+          if(!nativeOnly) {
+            rejected.push(await write(16579).then(()=>null,e=>e.code));
+            same(await flags(),baseline,'multi-bit request kept existing locks');
+            same(rejected,Array(3).fill('INVALID_ARGUMENT'),'guarded writes');
+          }
+          for(const id of [40579,40582,40597,40600]) {
+            const {before,after,restored}=await ref(id,tab);
+            events.push([id,before.projsellock,after.projsellock,restored.projsellock]);
+            same(restored,before,'SDK restores all existing locks '+id);
+            const value=after.projsellock[tab+1];
+            check(value!==16387 && (value&16387)===16387,'preserve existing modes '+id+' '+value);
+            if(nativeOnly) continue;
+            same(await write(value),value,'added one lock');
+            same((await ref(id)).before,after,'preserved all other locks');
+            same(await write(16387),16387,'cleared only the added lock');
+            same((await ref(id)).before,before,'restored other flags and tab');
+          }
+          const observed={events,rejected};
+          if(nativeOnly) record('projectconfig_var_addr',[tab],observed);
+          return observed;
+        } finally {
+          for(const [mask,id] of [[512,40600],[256,40597],[128,40582],[64,40579],[2,40576],[16384,1135]])
+            if((await flags())[tab+1]&mask) await action(id);
+          same(await flags(),original,'restore initial locks');
+        }
+      },nativeOnly?['call']:undefined);
+
+  await probe('windows-audit-bound-grid-discover-native',['projectconfig_var_addr'],
+    'Lists project toggle actions for separate SDK offset probes.',async(sdk,mode,record)=>{
+      const actions=JSON.parse(await reference('probe-audit-project-grid discover'));
+      record('projectconfig_var_addr',[],actions);
+      return actions;
+    },['call']);
+
+  for(const kind of ['item','track','lock','frame','measure','swing',...[40573,40576,40579,40582,40585,40588,40591,40594,40597,40600,40629,41851,41854].map(id=>'lock'+id)]) for(const tab of [0,1]) for(const nativeOnly of kind==='track'?[true]:[true,false])
+    await probe('windows-audit-bound-grid-'+kind+'-'+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
+      'Compares a single native project flag with its action state and the saved project.',async(sdk,mode,record)=>{
+        const ref=async op=>JSON.parse(await reference('probe-audit-project-grid flags-'+kind+'-'+op));
+        const lockOption=kind.startsWith('lock') && kind!=='lock';
+        const toggle=async(action,idx)=>native('Main_OnCommandEx',action,0,await projectAt(idx));
+        const original=lockOption?(await ref('read')).before.projsellock:null;
+        try {
+          if(lockOption) for(const idx of [0,1]) {
+            same(original[idx+1],1,'isolated project starts unlocked');
+            await toggle(1135,idx);
+            await toggle(40573,idx);
+          }
+          const sample=await ref(tab);
+          const {before,after,restored,id}=sample;
+          same(restored,before,'project flag and action state restored');
+          const lines=async file=>(await reaper.fs.readText(file)).split(/\r?\n/).filter(s=>/^  [A-Z]/.test(s));
+          const saved=await Promise.all(['after','restored'].map(state=>lines('sdk-flags-'+id+'-'+state+'.rpp')));
+          const changes=saved.map((list,i)=>list.filter(s=>!saved[1-i].includes(s)).filter(s=>!/^  (LAST|RENDER_FILE|PROJBAY)/.test(s)));
+          if(nativeOnly) {
+            record('projectconfig_var_addr',[tab,id],sample);
+            return {sample,changes};
+          }
+          const field=kind==='item'?'projgroupover':kind.startsWith('lock')?'projsellock':'projgridframe';
+          const key=field==='projgroupover'?'GROUPOVERRIDE':field==='projsellock'?'LOCK':'GRID';
+          const offset=before[field][0], column=1+tab;
+          const write=async value=>sdk('projectconfig_var_addr',await projectAt(tab),{offset,value});
+          const invalidValue=kind.startsWith('lock')?before[field][column]^0x40000000:2;
+          const rejected=await write(invalidValue).then(()=>null,e=>e.code);
+          same(rejected,'INVALID_ARGUMENT','refuse unrelated or unknown bits');
+          same((await ref('read')).before,before,'invalid write is inert');
+          const states=[];
+          try {
+            for(const [index,expected] of [after,before].entries()) {
+              const value=expected[field][column];
+              same(await write(value),value,'write project flag');
+              same(await write(value),value,'write is idempotent');
+              same((await ref('read')).before,expected,'target and other project match C++');
+              if(tab) await native('SelectProjectInstance',{projectIndex:1});
+              try {
+                const active=(await ref('read')).before;
+                same(active.state,kind==='item'?1-value:kind.startsWith('lock')?Number(Boolean(value&(after[field][column]^before[field][column]))):Number(Boolean(value)),
+                  'state in target tab');
+                const file='sdk-flags-'+mode+'-'+id+'-'+tab+'-'+index+'.rpp';
+                await native('Main_SaveProjectEx',0,directory+'/'+file,0);
+                const persisted=(await lines(file)).find(line=>line.startsWith('  '+key+' '));
+                check(persisted && changes[index].includes(persisted),'same project setting as SDK save '+persisted);
+                states.push({value,state:active.state,persisted});
+              } finally { if(tab) await native('SelectProjectInstance',{projectIndex:0}); }
+            }
+            return {sample,changes,states,rejected};
+          } finally {
+            if((await ref('read')).before[field][column]!==before[field][column]) await write(before[field][column]);
+          }
+        } finally {
+          if(lockOption) for(const idx of [0,1]) {
+            const value=(await ref('read')).before.projsellock[idx+1];
+            if(value===16384) await toggle(40573,idx);
+            if(value===16384 || value===16385) await toggle(1135,idx);
+            same((await ref('read')).before.projsellock[idx+1],original[idx+1],'restore original lock settings');
+          }
+        }
+      },nativeOnly?['call']:undefined);
+
+  for(const tab of [0,1]) for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-bound-grid-'+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
+    'Checks grid visibility, preserved flags and project isolation against the native grid action.',async(sdk,mode,record)=>{
+      const ref=async action=>JSON.parse(await reference('probe-audit-project-grid '+action));
+      const field=tab?'background':'foreground';
+      const snapshot=await ref(field);
+      const {offset,before,after,restored}=snapshot;
+      same(restored,before,'SDK restores both tabs');
+      const savedGrid=async file=>{
+        const row=(await reaper.fs.readText(file)).match(/^\s*GRID\s+(-?\d+)/m);
+        check(row,'project saved the grid field');
+        return Number(row[1]);
+      };
+      const nativeGrid=await Promise.all(['after','restored'].map(key=>savedGrid('sdk-grid-native-'+key+'.rpp')));
+      same(nativeGrid[0]^nativeGrid[1],1,'native save toggles only grid visibility');
+      if(nativeOnly) {
+        record('projectconfig_var_addr',[tab,offset],snapshot);
+        return snapshot;
+      }
+      same(after[field],before[field]^1,'toggle grid visibility alone');
+      const write=async flags=>sdk('projectconfig_var_addr',await projectAt(tab),{offset,value:flags&1});
+      const states=[];
+      try {
+        for(const [index,expected] of [after,before].entries()) {
+          same(await write(expected[field]),expected[field],'full project flags');
+          same(await write(expected[field]),expected[field],'idempotent visibility write');
+          same((await ref('read')).before,expected,'matching project flags and active toggle');
+          if(tab) await native('SelectProjectInstance',{projectIndex:tab});
+          try {
+            const active=(await ref('read')).before;
+            same(active.state,expected[field]&1,'grid action in target tab');
+            const file='sdk-grid-'+mode+'-'+tab+'-'+active.state+'.rpp';
+            await native('Main_SaveProjectEx',0,directory+'/'+file,0);
+            const saved=await savedGrid(file);
+            same(saved,nativeGrid[index],'same persisted grid flags as the native save');
+            same(saved&1,expected[field]&1,'persisted grid visibility');
+            states.push([active.state,saved]);
+          } finally { if(tab) await native('SelectProjectInstance',{projectIndex:0}); }
+        }
+        return {snapshot,nativeGrid,states};
+      } finally {
+        if((await ref('read')).before[field]!==before[field]) await write(before[field]);
+      }
+    },nativeOnly?['call']:undefined);
+
   for(const nativeOnly of [true,false]) await probe(
     'windows-audit-bound-background-xfade'+(nativeOnly?'-native':''),['projectconfig_var_addr'],
     'Checks the inactive tab, the active action state and the saved auto-crossfade field.',async(sdk,mode,record)=>{
@@ -7865,26 +8030,28 @@ export async function windowsAuditCases({track, target, item, take},
       return results;
     },nativeOnly?['call']:undefined);
 
-  for(const variant of ['','-shrink','-system','-dpi384','-dpi512','-dpi384-512','-dpi512-384','-dpi128-384','-dpi384-128','-dpi192-512','-dpi512-192']) for(const background of [false,true]) for(const nativeOnly of [true,false]) {
-    const [scale,destScale=scale]=variant.startsWith('-dpi')?variant.slice(4).split('-').map(Number):[0];
-    const shrink=variant==='-shrink', system=variant==='-system'||scale?1:0;
+  for(const variant of ['','-shrink','-system','-dpi384','-dpi512','-dpi384-512','-dpi512-384','-dpi128-384','-dpi384-128','-dpi192-512','-dpi512-192','-dpi0-384','-dpi384-0','-dpi0-128','-dpi128-0','-dpi64-128','-dpi128-64','-dpi64-384','-dpi384-64','-eight-dpi64-128','-eight-dpi64-384','-eight-dpi32-128','-eight-dpi128-32','-eight-dpi32-384','-eight-dpi384-32']) for(const background of [false,true]) for(const nativeOnly of [true,false]) {
+    const extent=variant.startsWith('-eight-')?8:4;
+    if(background && variant.startsWith('-eight-dpi64-')) continue;
+    const [scale,destScale=scale]=variant.includes('-dpi')?variant.split('-dpi')[1].split('-').map(Number):[0];
+    const shrink=variant==='-shrink', system=variant==='-system'||scale||destScale?1:0;
     const api=background?'WDL_VirtualWnd_ScaledBlitBG':'LICE_ScaledBlit', label=(background?'background':'scaled')+variant;
     await probe('windows-audit-bound-'+label+(nativeOnly?'-native':''),[api],
       'Checks bilinear source-alpha blends against the SDK, including clipped backgrounds.',async(sdk,mode,record)=>{
         const expected=JSON.parse(await reference('probe-audit-filter-gain '+label));
-        check(expected.length===(shrink?18:6) && expected.every(row=>row[3]>0),'direct SDK writes pixels in each mode');
+        check(expected.length===(shrink?18:6) && expected.every(row=>row[3]>0 || (scale*extent===256 || destScale===32)),'SDK pixel coverage');
         if(nativeOnly) { record(api,[],expected); return expected; }
-        const src=await native('LICE_CreateBitmap',system,4,4), dst=await native('LICE_CreateBitmap',system,12,10);
+        const src=await native('LICE_CreateBitmap',system,extent,extent), dst=await native('LICE_CreateBitmap',system,12,10);
         const draw=(op,gain,index=0)=>{
           const edge=3-Math.floor(index/6);
           if(background) return sdk(api,dst,{bitmap:src,alphaFlags:0},...(shrink?[2,2,edge,edge]:[0,0,12,10]),1,1,9,8,gain,0x10100|op);
-          const geometry=!shrink?[1,1,9,8,0,0,4,4]:[2,2,edge,edge,...(edge===3?[4,0,-4,4]:[0,0,4,4])];
+          const geometry=!shrink?[1,1,9,8,0,0,extent,extent]:[2,2,edge,edge,...(edge===3?[4,0,-4,4]:[0,0,4,4])];
           return sdk(api,dst,src,...geometry,gain,0x10100|op);
         };
-        const factor=(destScale||256)/256, side=4*(scale||256)/256;
-        const read=()=>native('method',dst,'ReadPixels',0,0,12*factor,Math.floor(10*factor));
+        const factor=(destScale||256)/256, side=extent*(scale||256)/256;
+        const read=()=>native('method',dst,'ReadPixels',0,0,Math.floor(12*factor),Math.floor(10*factor));
         try {
-          if(scale) for(const [bitmap,value] of [[src,scale],[dst,destScale]])
+          for(const [bitmap,value] of [[src,scale],[dst,destScale]]) if(value)
             same(await native('method',bitmap,'SetDrawingScale',value),value,'drawing scale');
           await native('method',src,'WritePixels',0,0,side,side,Array.from({length:side*side},(_,i)=>0x40203040+(i%16)*0x02050301));
           for(const [index,[op,gain,hash,count]] of expected.entries()) {
@@ -7906,11 +8073,13 @@ export async function windowsAuditCases({track, target, item, take},
   }
 
   let partialWideReference;
-  for(const steep of [false,true,'quarter','fractional','endpoints','shallow-mid','shallow-ends','axis-horizontal-mid','axis-horizontal-ends','axis-vertical-mid','axis-vertical-ends','axis-horizontal-add','axis-vertical-add','axis-horizontal-mul','axis-vertical-mul']) for(const nativeOnly of [true,false]) await probe(
+  const extraBlends=['dodge','overlay','hsv'].flatMap(op=>['axis-horizontal','axis-vertical','shallow','steep-mix'].map(shape=>shape+'-'+op));
+  const systemBlends=["axis-horizontal-sys-mid","axis-horizontal-sys-add","axis-horizontal-sys-hsv","axis-vertical-sys-mid","axis-vertical-sys-add","axis-vertical-sys-hsv","shallow-sys-mid","shallow-sys-add","shallow-sys-hsv","steep-mix-sys-mid","steep-mix-sys-add","steep-mix-sys-hsv"];
+  for(const steep of [false,true,'quarter','fractional','endpoints','shallow-mid','shallow-ends','axis-horizontal-mid','axis-horizontal-ends','axis-vertical-mid','axis-vertical-ends','axis-horizontal-add','axis-vertical-add','axis-horizontal-mul','axis-vertical-mul','shallow-add','shallow-mul','steep-mix-add','steep-mix-mul',...extraBlends,...systemBlends]) for(const nativeOnly of [true,false]) await probe(
     (typeof steep==='string'?'windows-audit-bound-'+steep:steep?'windows-audit-bound-steep':'windows-audit-thick-line-partial-wide')+(nativeOnly?'-native':''),['LICE_ThickFLine'],
     'Compares wide partial antialiasing, corner clipping and reversed diagonals against the C++ SDK.',async(sdk,mode,record)=>{
       const expected=steep?JSON.parse(await reference(typeof steep==='string'?'probe-audit-thick-line-'+steep:'probe-audit-thick-line-steep-wide')):partialWideReference??=JSON.parse(await reference('probe-audit-thick-line-partial-wide'));
-      const blend=String(steep).endsWith('-add')?1:String(steep).endsWith('-mul')?3:0;
+      const blend=({add:1,dodge:2,mul:3,overlay:4,hsv:5})[String(steep).split('-').at(-1)]??0;
       same(expected.results.length,steep?2:4,'native stroke count');
       check(expected.results.every(row=>row.visiblePixels>16777216),'each stroke exceeds the prior drawing budget');
       if(nativeOnly) {
@@ -7918,7 +8087,7 @@ export async function windowsAuditCases({track, target, item, take},
         return expected;
       }
       const bg=0xff102030,color=0xffdc9118;
-      const bitmap=await native('LICE_CreateBitmap',0,expected.width,expected.height);
+      const bitmap=await native('LICE_CreateBitmap',systemBlends.includes(steep)?1:0,expected.width,expected.height);
       try {
         const reset=async()=>{
           for (let y=0;y<expected.height;y+=128)
@@ -17116,8 +17285,8 @@ export async function windowsAuditCases({track, target, item, take},
     audio.take=await native('GetActiveTake',audio.item);
     return audio;
   };
-  for(const section of [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]) for(const nativeOnly of [true,false]) await probe(
-    (section>2?'windows-audit-bound-video-peaks-'+section:section===2?'windows-audit-bound-video-double':section?'windows-audit-bound-video-peaks':'windows-audit-borrowed-video-peaks')+(nativeOnly?'-native':''),['PCM_Source_BuildPeaks'],
+  for(const [section,timing] of [...Array.from({length:18},(_,i)=>[i,false]),[17,true]]) for(const nativeOnly of timing?[true]:[true,false]) await probe(
+    (timing?'windows-audit-bound-video-timing-17':section>2?'windows-audit-bound-video-peaks-'+section:section===2?'windows-audit-bound-video-double':section?'windows-audit-bound-video-peaks':'windows-audit-borrowed-video-peaks')+(nativeOnly?'-native':''),['PCM_Source_BuildPeaks'],
     'Builds audio peaks for an independent H.264/AAC VIDEO decoder and verifies the original take.',
     async(sdk,mode,record)=>{
       if(await reference('probe-video-decoder-open')!=='opened') blocked('Could not open isolated video decoder preferences');
@@ -17135,8 +17304,11 @@ export async function windowsAuditCases({track, target, item, take},
       let media;
       try {
         await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',0);
+        const start=performance.now();
         media=await make('sdk');
+        const prepareMs=performance.now()-start;
         const expected=JSON.parse(await reference(section>2?'probe-audit-build-borrowed-av-depth '+section:section===2?'probe-audit-build-borrowed-double-av':section?'probe-audit-build-borrowed-section-av':'probe-audit-build-borrowed-av'));
+        expected.prepareMs=prepareMs;
         const original=expected.original;
         if (!(original?.type==='VIDEO' && original.available && original.audioOnly===false && original.noAudio===0 &&
               original.channels>=1 && original.rate===48000 && expected.samePath && expected.begin>0 && expected.complete &&
@@ -17302,6 +17474,104 @@ export async function windowsAuditCases({track, target, item, take},
         await native('SetMediaTrackInfo_Value',target,'B_SHOWINTCP',shown);
       }
     },['call']);
+
+  for(const section of [false,true]) for(const previewing of [false,true]) for(const nativeOnly of [true,false]) {
+    const api=previewing?'PlayTrackPreview2Ex':'PCM_Source_BuildPeaks';
+    await probe('windows-audit-bound-rex-'+(section?'section-':'')+(previewing?'preview':'peaks')+(nativeOnly?'-native':''),[api],
+      'Checks a borrowed REX decoder and the lifetime of the independent SDK copy.',async(sdk,mode,record)=>{
+        const track=await native('GetTrack',0,1);
+        const ref=action=>reference('probe-audit-preview '+action);
+        const shown=await native('GetMediaTrackInfo_Value',track,'B_SHOWINTCP');
+        let media,preview,setup,active=false;
+        const drop=async()=>{
+          if(!media) return;
+          check(await native('DeleteTrackMediaItem',track,media.item),'remove original REX take');
+          media=null;
+        };
+        const attach=async name=>{
+          const file=name==='direct'?'sdk-slice-direct.rx2':'sdk-slice-bridge-'+mode+'.rx2';
+          await reaper.fs.writeBinary(file,await reaper.fs.readBinary('sdk-clock.rx2'),{overwrite:true});
+          if(name==='direct') {
+            media={item:await native('AddMediaItemToTrack',track)};
+            media.take=await native('AddTakeToMediaItem',media.item);
+            setup=JSON.parse(await reference('probe-audit-attach-rex'));
+            if(!setup.attached || !setup.available) blocked('REX setup '+JSON.stringify(setup));
+            await native('SetMediaItemLength',media.item,2,false);
+          } else media=await audioTake(track,false,file,2);
+          const source=await native('GetMediaItemTake_Source',media.take);
+          const format=(await native('GetMediaSourceType',source,null,64)).out.typebufOut;
+          if(format!=='REX') blocked('Expected a stock REX decoder, found '+format);
+          if(!section) return source;
+          const chunk=(await native('GetItemStateChunk',media.item,null,65536,false)).out.strNeedBig;
+          const wrapped=chunk.replace(/(<SOURCE REX[\s\S]*?\n[ \t]*>)/,source=>
+            '<SOURCE SECTION\nLENGTH 0.18\nSTARTPOS 0\nMODE 0\nOVERLAP 0\n'+source+'\n>');
+          check(wrapped!==chunk && await native('SetItemStateChunk',media.item,wrapped,false),'installed REX SECTION');
+          media.take=await native('GetActiveTake',media.item);
+          const result=await native('GetMediaItemTake_Source',media.take);
+          const leaf=await native('GetMediaSourceParent',result);
+          same((await native('GetMediaSourceType',leaf,null,64)).out.typebufOut,'REX','SECTION decoder');
+          return result;
+        };
+        try {
+          await native('SetMediaTrackInfo_Value',track,'B_SHOWINTCP',0);
+          await attach('direct');
+          if(!previewing) {
+            const raw=await reference('probe-audit-build-borrowed slice');
+            const [begin,finish,format,independent,wrapped,,,,highs,lows]=JSON.parse(raw);
+            check(format===(section?'SECTION':'REX') && independent && Boolean(wrapped)===section,'independent REX file decoder');
+            const result={setup,begin,finish,format,independent,highs,lows};
+            if(section) check(highs.some(x=>x>0) && lows.some(x=>x<0),'section peak data '+raw);
+            if(nativeOnly) { record(api,[],result); return result; }
+            await drop();
+            const source=await attach('bridge');
+            const start=await sdk(api,source,0);
+            active=Boolean(start);
+            try {
+              same(start,begin,'same SDK peak request status');
+              if(start) {
+                await until(()=>sdk(api,source,1),v=>v===0,'REX peak build finished');
+                const end=await sdk(api,source,2);
+                active=false;
+                same(end,finish,'same finalization status');
+              }
+            } finally { if(active) await native(api,source,2); }
+            const peaks=await resourceMethod(mode,source,'GetPeakInfo',{channels:1,rate:40,points:8,includeMin:true});
+            same(peaks.points,highs.length,'waveform extent after copy release');
+            for(const [i,p] of highs.entries()) near(peaks.max[i],p,'REX peak',2e-6);
+            for(const [i,p] of lows.entries()) near(peaks.min[i],p,'REX minimum',2e-6);
+            return {...result,points:peaks.points};
+          }
+          const meter=()=>native('Track_GetPeakInfo',track,0);
+          const status=Number(await ref(section?'track-ex-borrowed-deep':'track-ex-borrowed-audio'));
+          check(status>0,'native REX preview accepted');
+          const monitor=async read=>{
+            const before=await read();
+            await drop();
+            const after=await until(read,value=>Math.abs(value-before)>.02,'copy advances without take');
+            const peak=await until(meter,value=>value>.0001,'REX signal after deletion');
+            return {before,after,peak};
+          };
+          const direct=await monitor(async()=>Number((await ref('read')).split(' ')[0]));
+          same(await ref('stop'),'1','SDK stops and frees copy');
+          await until(meter,v=>v<.0001,'SDK preview stopped');
+          if(nativeOnly) { record(api,[],{setup,direct,status}); return {setup,direct,status}; }
+          const source=await attach('bridge');
+          const started=await sdk(api,0,{source,track,position:.125,volume:.01,loop:true},0,-1);
+          preview=started.out.preview;
+          same(started.returnValue,status,'matched REX preview status');
+          const bridge=await monitor(async()=>(await reaper.native.read(preview)).position);
+          await reaper.native.release(preview);
+          preview=null;
+          await until(meter,v=>v<.0001,'bridge preview stopped');
+          return {setup,direct,status,bridge};
+        } finally {
+          if(previewing) await ref('stop');
+          if(preview) await reaper.native.release(preview);
+          await drop();
+          await native('SetMediaTrackInfo_Value',track,'B_SHOWINTCP',shown);
+        }
+      },nativeOnly?['call']:undefined);
+  }
 
   for (const variant of ['section','section-reverse','section-nested','section-deep','section-nine','section-twelve','section-thirteen','section-sixteen',
     'section-seventeen','section-seventeen-release','section-eighteen','section-eighteen-release',
@@ -18491,6 +18761,53 @@ export async function windowsAuditCases({track, target, item, take},
       return {readings};
     });
 
+  for(const key of ["mp3-800-3","mp3-800-6","mp3-999-8","mp3-1600000-3","mp3-1600000-6","flac-1536001-1","flac-1600000-2","flac-4000000-8"]) for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-bound-'+key+(nativeOnly?'-native':''),['PCM_Sink_CreateEx'],
+    'Compares extended encoder inputs, factory rejection and decoded output with the SDK.',async(sdk,mode,record)=>{
+      const [codec,hz,count]=key.split('-'),rate=Number(hz),channels=Number(count);
+      const read=async file=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback ${key} ${file}`))[0];
+      const direct=await read('direct');
+      const [,sampleRate,n,writer,decoded,peakBytes,tag]=direct;
+      same([sampleRate,n,tag.length],[rate,channels,4],'SDK input profile');
+      if(nativeOnly) { record('PCM_Sink_CreateEx',[],direct); return direct; }
+      const filename='sdk-bound-'+key+'-'+mode+'.'+codec;
+      const sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,tag,4,channels,rate,true);
+      if(!writer) {
+        if(sink) await reaper.native.release(sink);
+        same(sink,null,'same native factory rejection');
+        return direct;
+      }
+      check(sink?.handle,'encoder accepted');
+      try {
+        same(await resourceMethod(mode,sink,'GetNumChannels'),writer,'actual encoder input channels');
+        if(writer!==channels) {
+          const rejected=await resourceMethod(mode,sink,'WriteDoubles',Array.from({length:channels},()=>[0]),1,channels,0,1)
+            .then(()=>null,e=>e.code);
+          same(rejected,'INVALID_ARGUMENT','write with requested rather than actual channel count is rejected');
+        }
+        check(decoded?.[3]===256 && decoded[4]===1 && peakBytes>0,'readable native audio and peaks');
+        const high=rate>1536000,frames=high?4096:256,step=high?Math.floor(rate/4400):16;
+        const planes=Array.from({length:writer},(_,c)=>Array.from({length:frames},(_,i)=>
+          (i%(step*2)<step?.25:-.125)/(channels>2?c+1:1)));
+        let buffer;
+        try {
+          let input=planes;
+          if(high) {
+            const bytes=new Uint8Array(writer*frames*8),view=new DataView(bytes.buffer);
+            for(const [i,v] of planes.flat().entries()) view.setFloat64(i*8,v,true);
+            buffer=await native('realloc_cmd_register_buf',null,bytes.length);
+            for(let i=0;i<bytes.length;i+=4096)
+              await native('method',buffer,'WriteBytes',i,Array.from(bytes.subarray(i,i+4096)));
+            input={buffer,samples:writer*frames};
+          }
+          for(let i=0;i<(high?64:16);++i) await resourceMethod(mode,sink,'WriteDoubles',input,frames,writer,0,1);
+        } finally { if(buffer) await reaper.native.release(buffer); }
+      } finally { await reaper.native.release(sink); }
+      const actual=await read(filename);
+      same(actual.slice(4),direct.slice(4),'decoded samples and peak sidecar');
+      return direct;
+    },nativeOnly?['call']:undefined);
+
   for(const [codec,expectedRate] of [['mp3',8000],['opus',48000]]) for (const [band,rates] of [
     ['low-lossy',[['low',800,2],['edge',999,1]]],
     ['sub800',[['400',400,2],['799',799,1]]],
@@ -18587,7 +18904,9 @@ export async function windowsAuditCases({track, target, item, take},
   const extendedVorbis=[[399,33],[400,48],[1,64],[999,64],[800,96],[1,128],[999,128],
     [399,129],[400,160],[800,192],[999,224],[1,255],[999,255],
     [1000,129],[44100,160],[48000,192],[96000,224],[192000,255],[48000,255],[1536000,255],
-    [192001,129],[256000,160],[384000,192],[512000,224],[768000,255],[1000000,255],[1048576,255],[1536000,129]].map(([rate,n])=>[rate+'-'+n,rate,n]);
+    [192001,129],[256000,160],[384000,192],[512000,224],[768000,255],[1000000,255],[1048576,255],[1536000,129],
+    [400,2,true],[999,8,true],[48000,160,true],[1,255,true],[192000,255,true],[1536000,129,true],
+    [1536001,8,true],[2000000,32,true],[4000000,1,true],[2000000,96],[4000000,2]].map(([rate,n,tag])=>[(tag?'tag-':'')+rate+'-'+n,rate,n]);
   const channelCases=extendedVorbis.flatMap(row=>[
     [row[0]+'-native',[row],true],[row[0],[row],false],
     ...(row[1]>=100 && row[1]<1000 && row[2]>=64?[[row[0]+'-chunks',[row],false]]:[])
@@ -18601,10 +18920,15 @@ export async function windowsAuditCases({track, target, item, take},
     'Checks additional low-rate and multichannel Vorbis combinations with the installed encoder.',async(sdk,mode,record)=>{
       const encoder=JSON.parse(await reference('probe-audit-vorbis-encoder'));
       check(encoder?.[1]==='ogg','SDK enumerated the installed Vorbis encoder');
-      const config=JSON.parse(await reference('probe-audit-encoder-dialog '+encoder[0]));
-      check(config?.length>4,'host returned the complete Vorbis configuration');
-      await reaper.fs.writeBinary('sdk-ogg-dialog.bin',Uint8Array.from(config),{overwrite:true});
-      if(!nativeOnly) {
+      const tagOnly=suffix.startsWith('tag-');
+      const config=tagOnly?Array.from(encoder[0],c=>c.charCodeAt(0)):
+        JSON.parse(await reference('probe-audit-encoder-dialog '+encoder[0]));
+      if(tagOnly) same(config.length,4,'use the four-byte tag alone');
+      else {
+        check(config?.length>4,'host returned the complete Vorbis configuration');
+        await reaper.fs.writeBinary('sdk-ogg-dialog.bin',Uint8Array.from(config),{overwrite:true});
+      }
+      if(!nativeOnly && !tagOnly) {
         const dialog=await native('PCM_Sink_ShowConfig',config.slice(0,4),4,await native('GetMainHwnd'));
         check(dialog?.handle,'bridge opened the Vorbis encoder dialog');
         try { same(await reaper.native.read(dialog),config,'same authorized configuration as C++'); }
@@ -18612,7 +18936,7 @@ export async function windowsAuditCases({track, target, item, take},
       }
       const observed=[];
       for(const [variant,rate,channels] of cases) {
-        const readback=async file=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback vorbis-config-${variant} ${file}`))[0];
+        const readback=async file=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback vorbis-${tagOnly?'':'config-'}${variant} ${file}`))[0];
         const chunks=suffix.endsWith('-chunks');
         const result=await readback(chunks?'direct64':'direct');
         same(result.slice(1,3),[rate,channels],'C++ requested exact input dimensions');
@@ -18723,9 +19047,9 @@ export async function windowsAuditCases({track, target, item, take},
         verified.push({variant,rate,channels,decoded:actual[4],peakBytes:actual[5]});
       }
       const tag=config.slice(0,4);
-      const error=await sdk('PCM_Sink_CreateEx',0,directory+'/sdk-vorbis-tag-only.ogg',tag,tag.length,2,800,true)
-        .then(()=>null,error=>error);
-      same(error?.code,'INVALID_ARGUMENT','extended Vorbis rate requires a complete configuration');
+      const tagged=await sdk('PCM_Sink_CreateEx',0,directory+'/sdk-vorbis-tag-only.ogg',tag,tag.length,2,800,true);
+      try { check(tagged?.handle,'four-byte Vorbis tag selects the host defaults'); }
+      finally { if(tagged?.handle) await reaper.native.release(tagged); }
       return {encoder,configLength:config.length,direct,verified};
     },nativeOnly?['call']:undefined);
 
@@ -19025,19 +19349,42 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
-  for (const [alignment,flags,extended] of [[128,0],[256.5,0],[512,3],[1024.25,0],[2048,3],
+  for (const [alignment,flags,extended,tabs] of [[128,0],[256.5,0],[512,3],[1024.25,0],[2048,3],
     [2048.25,0],[2304,3],[3072,3],[4096.25,0],[8192,3],[8192.25,0],[16384,3],[32768,3],
     [32768.25,0,true],[65536,3,true],[65536.25,0,true],[131072.5,3,true],
-    [131072.75,0,true],[262144,3,true],[262144.25,0,true]]) for(const nativeOnly of extended?[true,false]:[false]) await probe(
-    (alignment>131072.5?'windows-audit-bound-align-':'windows-audit-track-preview-short-measures-')+alignment+(nativeOnly?'-native':''),['PlayTrackPreview2Ex'],
+    [131072.75,0,true],[262144,3,true],[262144.25,0,true],
+    [131072.75,0,true,true],[262144,3,true,true],[262144.25,0,true,true],
+    [262144.5,0,true,true],[524288,3,true,true],[524288.5,0,true,true]]) for(const nativeOnly of extended?[true,false]:[false]) await probe(
+    (tabs?'windows-audit-bound-tabs-align-':alignment>131072.5?'windows-audit-bound-align-':'windows-audit-track-preview-short-measures-')+alignment+(nativeOnly?'-native':''),['PlayTrackPreview2Ex'],
     'Uses short measures to compare audible positively aligned previews with the C++ SDK.',async(sdk,_mode,record)=>{
       const ref=op=>reference('probe-audit-preview '+op);
       const fixture=await reaper.fs.stat('sdk-audit-sustained.wav');
       check(fixture.exists && fixture.size>44,'the sustained WAV exists before either preview is started');
+      const route=async()=>JSON.parse(await ref('route'));
+      const measureRoute=async()=>({
+        route:await until(route,row=>row.primary && row.sameTarget && row.peak>.028,'same C++ target and level'),
+        master:await native('Track_GetPeakInfo',await native('GetMasterTrack',0),0),
+        output:JSON.parse(await ref('meter-maximum'))
+      });
+      if(tabs) {
+        await native('SelectProjectInstance',{projectIndex:1});
+        try {
+          await native('Main_SaveProjectEx',0,directory+'/sdk-preview-other-'+alignment+'-'+_mode+'.rpp',0);
+        } finally { await native('SelectProjectInstance',{projectIndex:0}); }
+      }
       const project=(await native('EnumProjects',-1,null,256)).returnValue;
+      const destination=await native('GetTrack',project,1);
+      const identity=tabs?await route():null;
+      if(tabs) {
+        check(identity.primary,'preview returns to original project');
+        same(await native('GetTrackGUID',destination),identity.track,'same target GUID');
+        identity.cached=await native('GetTrackGUID',target).catch(e=>e.code);
+        identity.masterOutputs=await native('GetTrackNumSends',await native('GetMasterTrack',project),1);
+        identity.mainSend=await native('GetMediaTrackInfo_Value',destination,'B_MAINSEND');
+      }
       const clockTrack=await native('GetTrack',project,0);
       const clock=await audioTake(clockTrack,false,'sdk-audit-sustained.wav',alignment/10+20);
-      const meter=()=>native('Track_GetPeakInfo',target,0);
+      const meter=()=>native('Track_GetPeakInfo',destination,0);
       const position=()=>native('GetPlayPosition2Ex',project);
       const setup=async time=>{
         await native('OnStopButton');
@@ -19056,30 +19403,37 @@ export async function windowsAuditCases({track, target, item, take},
         if(Math.abs(boundary-alignment/10)>.1) blocked('REAPER uses a different short-measure timeline: '+boundary);
         await native('UpdateTimeline');
         const lead=alignment>65536 ? 1.75 : 1;
+        if(tabs) same(await ref('meter-start'),'registered','hardware output observer');
         await setup(boundary-lead);
         const nativeRequest=await position();
         const status=Number(await ref(`track-aligned ${alignment} ${flags}`));
         if(status<=0) blocked(`C++ did not accept flags ${flags} and alignment ${alignment}`);
         try {await until(meter,value=>value>.001,'C++ aligned output',220);}
-        catch {blocked(JSON.stringify({status,boundary,position:await position(),preview:await ref('read')}));}
+        catch {blocked(JSON.stringify({status,boundary,identity,route:tabs?await route():null,output:tabs?await ref('meter-read'):null,position:await position(),preview:await ref('read')}));}
         const nativeTime=await position();
         const nativePeak=await until(meter,value=>value>.028,'C++ preview reaches its steady level');
+        const direct=tabs?{identity,...await measureRoute()}:null;
+        if(tabs) same(direct.route.track,identity.track,'same track during C++ preview');
         if(nativeOnly) {
-          const measured={alignment,flags,boundary,nativeRequest,nativeTime,nativePeak};
+          const measured={alignment,flags,boundary,nativeRequest,nativeTime,nativePeak,direct};
           record('PlayTrackPreview2Ex',[],measured);
           return measured;
         }
         await ref('stop');
         await until(meter,value=>value<.0001,'C++ preview stopped');
+        if(tabs) {
+          await ref('meter-stop');
+          same(await ref('meter-start'),'registered','fresh bridge output observer');
+        }
         source=await native('PCM_Source_CreateFromFile',directory+'/sdk-audit-sustained.wav');
-        if(alignment===262144.25) {
-          const error=await sdk('PlayTrackPreview2Ex',project,{source,track:target},flags,262144.5)
+        if(tabs && alignment===524288.5) {
+          const error=await sdk('PlayTrackPreview2Ex',project,{source,track:destination},flags,524289)
             .then(()=>null,error=>error);
           same(error?.code,'INVALID_ARGUMENT','alignment above the validated range is rejected');
         }
         await setup(boundary-lead);
         const request=await position();
-        const result=await sdk('PlayTrackPreview2Ex',project,{source,track:target,loop:true,volume:.125},flags,alignment);
+        const result=await sdk('PlayTrackPreview2Ex',project,{source,track:destination,loop:true,volume:.125},flags,alignment);
         preview=result.out.preview;
         same(result.returnValue,status,'same start status');
         await until(meter,value=>value>.001,'bridge aligned output',220);
@@ -19088,8 +19442,16 @@ export async function windowsAuditCases({track, target, item, take},
         near(time,nativeTime,'same observed onset',.3);
         if(alignment>65536) near(time-request,nativeTime-nativeRequest,'same delay from the preview request',.3);
         near(peak,nativePeak,'same level',.005);
-        return {alignment,flags,boundary,nativeRequest,request,nativeTime,time,nativePeak,peak};
+        const bridged=tabs?await measureRoute():null;
+        if(tabs) {
+          same(bridged.route.track,identity.track,'same track after bridge start');
+          for(const sample of [direct,bridged])
+            check(sample.output.buffered>0 && sample.output.peak>.001,'device output '+JSON.stringify({direct,bridged}));
+          near(bridged.output.peak,direct.output.peak,'same maximum post-output level',.005);
+        }
+        return {alignment,flags,boundary,nativeRequest,request,nativeTime,time,nativePeak,peak,direct,bridged};
       } finally {
+        if(tabs) await ref('meter-stop');
         await ref('stop');
         if(preview) await reaper.native.release(preview);
         if(source) await native('PCM_Source_Destroy',source);

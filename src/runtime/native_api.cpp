@@ -38,6 +38,13 @@
 #include <type_traits>
 
 namespace reaweb {
+bool matching_rex_decoder(PCM_source& original,PCM_source& copy) {
+  const auto rate=original.GetSampleRate();
+  const auto channels=original.GetNumChannels();
+  return original.IsAvailable() && copy.IsAvailable() && channels>0 && channels==copy.GetNumChannels() &&
+         std::isfinite(rate) && rate>0 && copy.GetSampleRate()==rate;
+}
+
 std::optional<bool> query_video_audio_only(PCM_source& source) {
   if (!source.IsAvailable() || source.GetNumChannels()<1) return std::nullopt;
   const auto rate=source.GetSampleRate();
@@ -701,6 +708,14 @@ bool safe_lice_blend_gain(int blend,float alpha,bool source_alpha) {
   }
 }
 
+bool owned_system_bitmap(const NativeTask& task,LICE_IBitmap* bitmap) {
+#ifdef _WIN32
+  for (const auto& [token,obj]:task.handles.objects)
+    if (obj.address==bitmap && obj.system_bitmap && task.handles.resources.count(token)) return true;
+#endif
+  return false;
+}
+
 bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBitmap* source,int mode,float alpha) {
   const int blend=mode&LICE_BLIT_MODE_MASK;
   const int filter=mode&LICE_BLIT_FILTER_MASK;
@@ -710,15 +725,11 @@ bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBit
   const auto dest_scale=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
   const bool scaled=scale>0 || dest_scale>0;
   if (scaled && (mode&LICE_BLIT_IGNORE_SCALING)) return false;
-  if (scale!=dest_scale && (scale<128 || dest_scale<128)) return false;
+  // WDL reports zero for a bitmap drawn at its native size.
+  if (scale!=dest_scale && ((scale && scale<32) || (dest_scale && dest_scale<32))) return false;
   const auto readable=[&](LICE_IBitmap* bitmap) {
     if (!scaled && !bitmap->getDC()) return true;
-#ifdef _WIN32
-    // Only owned system bitmaps have a known pixel layout behind their device context.
-    for (const auto& [token,obj]:task.handles.objects)
-      if (obj.address==bitmap && obj.system_bitmap && task.handles.resources.count(token)) return true;
-#endif
-    return false;
+    return owned_system_bitmap(task,bitmap);
   };
   if (!readable(source) || !readable(dest)) return false;
   const double gain=std::trunc(double(alpha)*256);
@@ -1986,6 +1997,7 @@ struct OwnedResource {
   int sink_track_hint=0;
   int sink_low_input_rate=0;
   bool sink_extended_vorbis=false;
+  bool sink_mp3_downmix=false;
   bool source_item_context=false;
   bool source_owned_slices=false;
   bool source_slice_decoder=false;
@@ -2181,6 +2193,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   }
   int sink_low_input_rate=0;
   bool sink_extended_vorbis=false;
+  bool sink_mp3_downmix=false;
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_PCM_Sink_CreateEx)>) {
     if (task.api=="PCM_Sink_CreateEx") {
       const auto& [project,file,config,config_size,channels,rate,peaks]=native;
@@ -2191,18 +2204,18 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       if (extended_rate || channels>128) {
         const auto has_format=[&](const char* tag) { return config && config_size>=4 && !std::memcmp(config,tag,4); };
         const bool lossless=has_format("evaw") || has_format("ffia") || has_format("ffac") || has_format("kpvw");
-        const bool low_flac=rate<1000 && channels<=8 && has_format("calf");
-        const bool configured_vorbis=config_size>4 && rate<=1536000 && has_format("vggo") &&
-          channels<=vorbis_channel_limit;
+        const bool flac=channels<=8 && has_format("calf") && (rate<1000 || config_size==4);
+        const bool vorbis=has_format("vggo") && channels<=vorbis_channel_limit;
         const auto extension=reinterpret_cast<decltype(sdk_PCM_Sink_GetExtension)>(task.host.native_function("PCM_Sink_GetExtension"));
         bool resampling_encoder=false;
         const bool dialog_config=config_size>4 && !slots[2].managed_buffer;
         if (config && (config_size==4 || dialog_config) && channels<=8 && rate>0 && extended_rate) {
           const char* selected=extension ? extension(config,config_size) : nullptr;
-          resampling_encoder=(channels<=2 && has_format("l3pm")) || (selected && std::string_view(selected)=="opus");
+          sink_mp3_downmix=channels>2 && config_size==4 && has_format("l3pm");
+          resampling_encoder=sink_mp3_downmix || (channels<=2 && has_format("l3pm")) || (selected && std::string_view(selected)=="opus");
           if (resampling_encoder && rate<1000) sink_low_input_rate=rate;
         }
-        if (configured_vorbis) {
+        if (vorbis) {
           if (rate<1000) sink_low_input_rate=rate;
           sink_extended_vorbis=true;
         }
@@ -2211,7 +2224,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const char* host_default=extension(nullptr,0);
           default_wave=host_default && std::string_view(host_default)=="wav";
         }
-        if ((!lossless && !low_flac && !configured_vorbis && !resampling_encoder && !profile && !default_wave) ||
+        if ((!lossless && !flac && !vorbis && !resampling_encoder && !profile && !default_wave) ||
             int64_t(channels)*rate*8>INT32_MAX)
           invalid("Extended encoder settings require a supported configuration and a bounded byte rate");
       }
@@ -2637,10 +2650,10 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       const bool slow_blend=blend==LICE_BLIT_MODE_DODGE || blend==LICE_BLIT_MODE_OVERLAY || blend==LICE_BLIT_MODE_HSVADJ;
       const auto clipped_limit=[&] {
         const bool copy=blend==LICE_BLIT_MODE_COPY;
-        const bool axial_mix=straight && (blend==LICE_BLIT_MODE_ADD || blend==LICE_BLIT_MODE_MUL);
-        if ((!copy && !axial_mix) || quantized_gain<1 || quantized_gain>256 ||
-            scaling>0 || bitmap->getDC()) return work_budget;
-        const auto limit=straight && copy && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
+        if (!known_blend || quantized_gain<1 || quantized_gain>256 || scaling>0) return work_budget;
+        const bool system=bitmap->getDC()!=nullptr;
+        if (system && (bitmap->isFlipped() || !owned_system_bitmap(task,bitmap))) return work_budget;
+        const auto limit=!system && straight && copy && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
         return std::min(bitmap_pixel_budget(task),limit);
       };
       const auto checked_pixels=[&] {
@@ -2884,7 +2897,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             if (work>limit) invalid("Thick line exceeds WDL drawing arithmetic or work budget");
           });
           std::optional<BitmapPixels> pixels;
-          if (blend==LICE_BLIT_MODE_COPY) pixels=checked_pixels();
+          if (blend==LICE_BLIT_MODE_COPY || work>work_budget) pixels=checked_pixels();
           paint(work,limit,[&] {
             ++task.calls;
             if (work>work_budget && !steep) {
@@ -2898,8 +2911,10 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
                   const int column=direction>0 ? at-first : last-at;
                   interiors[column]={from,to};
                 } else if (to>from) {
-                  auto& pixel=pixels->bits[from*pixels->stride+at];
-                  pixel=copy_pixel(pixel,weight);
+                  if (blend==LICE_BLIT_MODE_COPY) {
+                    auto& pixel=pixels->bits[from*pixels->stride+at];
+                    pixel=copy_pixel(pixel,weight);
+                  } else fill_span(fill,pixels,at,from,1,1,weight);
                 }
               });
               int begin=0,end=0;
@@ -2908,8 +2923,12 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
                 while (end<columns && interiors[end].first<=y) ++end;
                 if (end<=begin) continue;
                 const int x=direction>0 ? first+begin : last-end+1;
-                auto* row=pixels->bits+y*pixels->stride+x;
                 const int count=end-begin;
+                if (blend!=LICE_BLIT_MODE_COPY) {
+                  fill_span(fill,pixels,x,y,count,1,gain);
+                  continue;
+                }
+                auto* row=pixels->bits+y*pixels->stride+x;
                 if (gain==256) std::fill_n(row,count,color);
                 else for (int i=0;i<count;++i) row[i]=copy_pixel(row[i],gain);
               }
@@ -3355,10 +3374,11 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const std::string format(source_type(leaf));
           const bool midi=sections.empty() && format=="MIDI";
           const bool opus=format=="OPUS";
+          const bool rex=sections.size()<=1 && format=="REX";
           const auto video_audio_mode=sections.size()<=native_video_section_limit && format=="VIDEO" ? query_video_audio_only(*leaf) : std::nullopt;
           const bool video_audio=video_audio_mode.has_value();
           const bool file_audio=path && *path && (format=="WAVE" || format=="AIFF" || format=="FLAC" ||
-            format=="MP3" || format=="OGG" || format=="VORBIS" || format=="WAVPACK" || format=="WV" || opus || video_audio);
+            format=="MP3" || format=="OGG" || format=="VORBIS" || format=="WAVPACK" || format=="WV" || opus || rex || video_audio);
           if (midi) {
             const auto entry=task.handles.objects.find(token);
             const auto parent=entry==task.handles.objects.end() ? task.handles.objects.end() :
@@ -3383,7 +3403,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           if (builds.size()>=16) throw Error("HANDLE_LIMIT","Too many active borrowed peak builds");
           const std::string filename(path ? path : "");
-          const bool decoder_interaction=sections.size()>8 || video_audio;
+          const bool decoder_interaction=sections.size()>8 || rex || video_audio;
           const auto clone=[&]{return borrowed->Duplicate();};
           auto* duplicate=decoder_interaction ? task.interact(clone) : clone();
           if (!duplicate || duplicate==leaf || std::find(sections.begin(),sections.end(),duplicate)!=sections.end())
@@ -3408,8 +3428,10 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           const auto copy_path=copy_leaf ? copy_leaf->GetFileName() : nullptr;
           if (!copy_leaf || filename!=(copy_path ? copy_path : "") || copy_leaf==leaf || copy_leaf->GetSource() ||
-              ((midi || opus || video_audio || !sections.empty()) && source_type(copy_leaf)!=format))
+              ((midi || opus || rex || video_audio || !sections.empty()) && source_type(copy_leaf)!=format))
             invalid("Independent source does not match the original decoder");
+          if (rex && !matching_rex_decoder(*leaf,*copy_leaf))
+            invalid("Independent REX source does not match the original decoder");
           if (video_audio && (query_video_audio_only(*copy_leaf)!=video_audio_mode || copy_leaf->GetNumChannels()!=leaf->GetNumChannels() ||
               copy_leaf->GetSampleRate()!=leaf->GetSampleRate()))
             invalid("Independent VIDEO source does not match the original decoder's audio configuration");
@@ -3710,6 +3732,13 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             ~Scope() { active_source_factory=previous; }
           } scope;
           active_source_factory=&declarations;
+          if (task.api!="PCM_Source_CreateFromType" && args[0].is_string()) {
+            const auto& path=args[0].get_ref<const std::string&>();
+            const auto n=path.size();
+            if (n>=4 && path[n-4]=='.' && (path[n-3]=='r' || path[n-3]=='R') &&
+                (path[n-2]=='x' || path[n-2]=='X') && path[n-1]=='2')
+              return task.interact(call_host);
+          }
           return call_host();
         }
         return call_host();
@@ -3721,6 +3750,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         if (hint.sink==raw) deleter.sink_track_hint=hint.contract;
         deleter.sink_low_input_rate=sink_low_input_rate;
         deleter.sink_extended_vorbis=sink_extended_vorbis;
+        deleter.sink_mp3_downmix=sink_mp3_downmix;
       }
       if constexpr (std::is_same_v<R, PCM_source*>) {
         deleter.file_source=task.api=="PCM_Source_CreateFromFile" || task.api=="PCM_Source_CreateFromFileEx";
@@ -9341,6 +9371,8 @@ Json resource_method(NativeTask& task,const Json& args) {
       arity(5);
       const int max_channels=std::clamp(sink->GetNumChannels(),128,512);
       const int channels=integer(args[4],1,max_channels);
+      if (owner->sink_mp3_downmix && channels!=sink->GetNumChannels())
+        invalid("Use the channel count reported by the MP3 encoder");
       if (owner->sink_low_input_rate>0 && owner->sink_low_input_rate<200) {
         const int resampled=65536*owner->sink_low_input_rate/(200*channels);
         // Vorbis preserves the input rate and accepts a 16-frame block even at 1 Hz.
@@ -9966,13 +9998,25 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         int bytes=0;
         return offset(key,&bytes)==requested && bytes==size;
       };
-      if (matches("autoxfade",sizeof(int))) {
-        constexpr int toggle_crossfade=40041;
-        if (!(access&256)) throw Error("PERMISSION_DENIED","Changing auto-crossfade requires Native action access");
-        const int setting=integer(edit.at("value"),0,1);
+      const bool grid_visibility=matches("projshowgrid",sizeof(int));
+      const bool grid_mode=matches("projgridframe",sizeof(int));
+      const bool grouping=matches("projgroupover",sizeof(int));
+      const bool locking=matches("projsellock",sizeof(int));
+      if (grid_visibility || grid_mode || grouping || locking || matches("autoxfade",sizeof(int))) {
+        if (!(access&256)) throw Error("PERMISSION_DENIED","Changing project toggles requires Native action access");
+        const int setting=integer(edit.at("value"),0,locking?INT32_MAX:grid_mode?64:1);
+        const auto grid_action=[](int value) {
+          switch (value) {
+            case 1: return 41885;
+            case 8: return 42304;
+            case 64: return 40725;
+            default: return 0;
+          }
+        };
+        if (grid_mode && setting && !grid_action(setting)) invalid("Expected grid mode 0, 1, 8 or 64");
         const auto address=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
         const auto state=reinterpret_cast<decltype(sdk_GetToggleCommandStateEx)>(host.native_function("GetToggleCommandStateEx"));
-        if (!state || !host.current_project) throw Error("NATIVE_UNAVAILABLE","Host auto-crossfade state is unavailable");
+        if (!state || !host.current_project) throw Error("NATIVE_UNAVAILABLE","Host project toggle state is unavailable");
         Slot scope;
         const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
         check();
@@ -9987,22 +10031,44 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
           if (!storage) return std::nullopt;
           int flags=0;
           std::memcpy(&flags,storage,sizeof(flags));
-          // Toggle state is only defined for the foreground tab.
-          if (tab==active && (flags&1)!=state(0,toggle_crossfade))
-            throw Error("NATIVE_RESULT","Host auto-crossfade action and project setting disagree");
           return flags;
         };
         const auto foreground=read(active);
         if (!foreground) return nullptr;
         const auto before=target==active ? foreground : read(target);
         if (!before) return nullptr;
-        if ((*before&1)==setting) return *before;
-        call("Main_OnCommandEx",Json::array({toggle_crossfade,0,args[0]}),run);
+        const int mask=locking ? (*before^setting) : 1;
+        int lock_action=1135;
+        if (locking && mask && mask!=0x4000) {
+          // A lock-mode action also enables global locking when it is off.
+          if (!(*before&0x4000) || (mask&~0x1fff) || (mask&(mask-1)))
+            invalid("Enable locking before changing one lock mode at a time");
+          constexpr int actions[]={40573,40576,40585,40591,40588,40594,40579,40582,40597,40600,40629,41851,41854};
+          int bit=0;
+          while ((1<<bit)!=mask) ++bit;
+          lock_action=actions[bit];
+        }
+        const auto expected=grid_mode || locking ? setting : ((*before&~mask)|setting);
+        if (grid_mode && *before && (!grid_action(*before) || (setting && setting!=*before)))
+          invalid("Clear a supported grid mode before switching to another");
+        const int toggle=grid_mode ? grid_action(setting ? setting : *before) :
+                         grouping ? 1156 : locking ? lock_action : grid_visibility ? 40145 : 40041;
+        const auto confirm=[&](int flags) {
+          if (!toggle || !mask || (locking && mask!=0x4000 && target!=active)) return;
+          // Grid actions describe individual modes. The grouping action is on when override is off.
+          const bool enabled=grid_mode ? flags==(*before?*before:setting) : bool(flags&mask)!=grouping;
+          if (state(0,toggle)!=int(enabled))
+            throw Error("NATIVE_RESULT","Host toggle action and project setting disagree");
+        };
+        confirm(*foreground);
+        if (*before==expected) return *before;
+        call("Main_OnCommandEx",Json::array({toggle,0,args[0]}),run);
         if (target!=active && (read(active)!=foreground || resolve(args[0],"ReaProject*")!=target))
-          throw Error("NATIVE_RESULT","Auto-crossfade changed the wrong project");
+          throw Error("NATIVE_RESULT","Toggle action changed the wrong project");
         const auto after=read(target);
-        if (!after || *after!=((*before&~1)|setting))
-          throw Error("NATIVE_RESULT","Host did not apply the auto-crossfade change");
+        if (!after || *after!=expected)
+          throw Error("NATIVE_RESULT","Host did not apply the project toggle change");
+        confirm(target==active ? *after : *foreground);
         return *after;
       }
       if (matches("projmetroen",sizeof(int))) {
