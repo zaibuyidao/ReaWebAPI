@@ -1,4 +1,7 @@
 #include <reaper_plugin.h>
+#define REAPERAPI_FUNCNAME(x) validation_##x
+#include <reaper_plugin_functions.h>
+#undef REAPERAPI_FUNCNAME
 #include <lice/lice.h>
 #include <wingui/virtwnd-skin.h>
 #include "reaweb_pcm_sink.h"
@@ -43,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <filesystem>
 #include <cstring>
@@ -5598,7 +5602,7 @@ private:
       } else if ((action=="output" || action=="track" || action=="track-ex" || action=="track-ex-immediate" ||
                   action=="track-positive" || action=="track-negative" ||
                   action=="track-ex-section" || action=="track-ex-borrowed-audio" || action=="track-ex-borrowed-aac" ||
-                  action=="track-ex-borrowed-section" ||
+                  action=="track-ex-borrowed-section" || action=="track-ex-borrowed-video" || action=="track-ex-section-video" ||
                   action=="track-ex-borrowed-deep" ||
                   action=="track-ex-nonloop") && !auditPreview) {
         const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
@@ -5613,8 +5617,10 @@ private:
           (action=="track-ex-nonloop" ? "/sdk-audit-sustained.wav" : "/source.wav");
         PCM_source* source=nullptr;
         const bool deep=action=="track-ex-borrowed-deep";
-        const bool borrowed_aac=action=="track-ex-borrowed-aac";
-        const bool borrowed_section=action=="track-ex-borrowed-section" || deep;
+        const bool video_section=action=="track-ex-section-video";
+        const bool video=video_section || action=="track-ex-borrowed-video";
+        const bool borrowed_aac=action=="track-ex-borrowed-aac" || video;
+        const bool borrowed_section=video_section || action=="track-ex-borrowed-section" || deep;
         const bool borrowed_audio=action=="track-ex-borrowed-audio" || borrowed_aac || borrowed_section;
         if (action=="track-ex-section" || borrowed_audio) {
           const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
@@ -5640,13 +5646,13 @@ private:
           }
           const auto tag=original_file ? original_file->GetType() : nullptr;
           const std::string type(tag ? tag : "");
-          const auto is_audio_only=[](PCM_source* decoder) {
+          const auto matches_video=[video](PCM_source* decoder) {
             int only=0;
             return decoder->IsAvailable() && decoder->GetNumChannels()>0 &&
-              decoder->Extended(PCM_SOURCE_EXT_NOAUDIO,&only,nullptr,nullptr)==0 && only==1;
+              decoder->Extended(PCM_SOURCE_EXT_NOAUDIO,&only,nullptr,nullptr)==0 && only==(video?0:1);
           };
           if (borrowed_aac) {
-            if (type!="VIDEO" || original_file->GetSource() || !is_audio_only(original_file)) {
+            if (type!="VIDEO" || original_file->GetSource() || !matches_video(original_file)) {
               modeProbeResult="source-not-audio-only:"+type;
               return true;
             }
@@ -5660,7 +5666,7 @@ private:
           const auto sectionInfo=reinterpret_cast<bool(*)(PCM_source*,double*,double*,bool*)>(sdkFunction("PCM_Source_GetSectionInfo"));
           for (auto* original:layers) {
             if (!copy_file) break;
-            if (deep) {
+            if (deep || video_section) {
               double start=0,length=0,copy_start=0,copy_length=0;
               bool reverse=false,copy_reverse=false;
               if (std::find(layers.begin(),layers.end(),copy_file)!=layers.end() ||
@@ -5683,7 +5689,7 @@ private:
           }
           if (borrowed_aac) {
             const auto original_path=original_file->GetFileName(), copied_path=copy_file->GetFileName();
-            if (!original_path || !copied_path || std::strcmp(original_path,copied_path) || !is_audio_only(copy_file) ||
+            if (!original_path || !copied_path || std::strcmp(original_path,copied_path) || !matches_video(copy_file) ||
                 original_file->GetSampleRate()!=copy_file->GetSampleRate() ||
                 original_file->GetNumChannels()!=copy_file->GetNumChannels()) {
               release(source);
@@ -6027,8 +6033,17 @@ private:
       const auto* stored=index>0 && size==sizeof(double) ? address(nullptr,index) : nullptr;
       if (!stored) return true;
       double setting=0;
-      if (std::sscanf(std::string(command).c_str(),"probe-audit-project-base-tempo set %lf",&setting)==1) {
-        if (!std::isfinite(setting) || setting<1 || setting>960 || count(nullptr)!=0) return true;
+      if (std::sscanf(std::string(command).c_str(),"probe-audit-project-base-tempo first %lf",&setting)==1) {
+        const auto get=reinterpret_cast<decltype(validation_GetTempoTimeSigMarker)>(sdkFunction("GetTempoTimeSigMarker"));
+        const auto set=reinterpret_cast<decltype(validation_SetTempoTimeSigMarker)>(sdkFunction("SetTempoTimeSigMarker"));
+        double time=0,beat=0,tempo=0;
+        int bar=0,num=0,den=0;
+        bool ramp=false;
+        if (!get || !set || !std::isfinite(setting) || setting<1 || setting>960 ||
+            !get(nullptr,0,&time,&bar,&beat,&tempo,&num,&den,&ramp) || time!=0 ||
+            !set(nullptr,0,0,-1,-1,setting,num,den,ramp)) return true;
+      } else if (std::sscanf(std::string(command).c_str(),"probe-audit-project-base-tempo set %lf",&setting)==1) {
+        if (!std::isfinite(setting) || setting<1 || setting>960) return true;
         change(nullptr,setting,false);
       }
       double bpm=0,bpi=0,value=0;
@@ -6836,7 +6851,30 @@ private:
       if (!value || !title) return true;
       const auto read=[&] { return reaweb::Json{{"flags",*value},{"state",state(0,action)}}; };
       reaweb::Json result{{"offset",index},{"action",title},{"initial",read()}};
-      if (operation=="direct") {
+      if (operation=="background" || operation=="background-toggle") {
+        const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+        if (!project) return true;
+        const auto active=project(-1,nullptr,0);
+        const auto other=project(1,nullptr,0);
+        if (!active || !other || active==other) return true;
+        auto* second=static_cast<int*>(address(other,index));
+        if (!second || second==value) return true;
+        result["inactive"]=*second;
+        if (operation=="background-toggle") {
+          toggle(action,0,other);
+          if (project(-1,nullptr,0)!=active || project(1,nullptr,0)!=other) return true;
+          result["activeAfter"]=read();
+          const auto* changed=static_cast<const int*>(address(other,index));
+          if (!changed) return true;
+          result["inactiveAfter"]=*changed;
+          toggle(action,0,other);
+          if (project(-1,nullptr,0)!=active || project(1,nullptr,0)!=other) return true;
+          result["restored"]=read();
+          const auto* restored=static_cast<const int*>(address(other,index));
+          if (!restored) return true;
+          result["inactiveRestored"]=*restored;
+        }
+      } else if (operation=="direct") {
         toggle(action,0,nullptr);
         result["toggled"]=read();
         toggle(action,0,nullptr);
@@ -13621,8 +13659,849 @@ private:
   }
 #endif
 
+  bool probeSdkReads(std::string_view command) try {
+    if (command.rfind("probe-sdk-read ",0)!=0) return false;
+    using J=reaweb::Json;
+    const auto split=command.find(' ',15);
+    if (split==std::string_view::npos) return true;
+    const auto api=command.substr(15,split-15);
+    const auto rows=J::parse(command.substr(split+1),nullptr,false);
+    modeProbeResult="unavailable";
+    if (!rows.is_array()) return true;
+#define READ_FN(name) const auto name=reinterpret_cast<decltype(validation_##name)>(sdkFunction(#name)); if (!name) return true
+    READ_FN(EnumProjects);
+    READ_FN(GetTrack);
+    READ_FN(GetMasterTrack);
+    READ_FN(GetTrackMediaItem);
+    READ_FN(GetActiveTake);
+    READ_FN(GetMediaItemTake_Source);
+    READ_FN(GetMediaTrackInfo_Value);
+    READ_FN(GetFXEnvelope);
+    READ_FN(GetTrackEnvelopeByChunkName);
+    READ_FN(TakeFX_GetEnvelope);
+    READ_FN(GetSetTrackSendInfo);
+    READ_FN(ValidatePtr2);
+    const auto str=[](const char* s)->J { return s?J(s):J(nullptr); };
+    J result=J::array();
+    for (auto& row:rows) {
+      if (!row.is_array() || row.size()<2) return true;
+      const int tab=row.at(0), owner=row.at(1);
+      auto* proj=EnumProjects(tab,nullptr,0);
+      if (!proj) return true;
+      auto* tr=owner==-1 ? GetMasterTrack(proj) : GetTrack(proj,owner);
+      auto* item=tr && owner>=0 ? GetTrackMediaItem(tr,0) : nullptr;
+      auto* take=item?GetActiveTake(item):nullptr;
+      auto* src=take?GetMediaItemTake_Source(take):nullptr;
+      double a=0,b=0,c=0;
+      int i=0,j=0,k=0,l=0;
+      bool flag=false;
+      J v=nullptr;
+      const int mask=row.size()>2 && row.back().is_number_integer()?row.back().get<int>():-1;
+      auto field=[&](int bit,auto x)->J {return mask&bit?J(x):J(nullptr);};
+      if (api.substr(0,7)=="TakeFX_" || api.substr(0,8)=="TrackFX_") {
+        const bool tk=api[1]=='a';
+        if (!tr || (tk && !take)) return true;
+        const auto op=api.substr(tk?7:8);
+        const int fx=row.size()>2 ? row.at(2).get<int>() : 0;
+        const int param=row.size()>3 && row.at(3).is_number_integer()?row.at(3).get<int>():0;
+        const auto read=[&](auto trackFn,auto takeFn,auto... args) {
+          return tk?takeFn(take,fx,args...):trackFn(tr,fx,args...);
+        };
+#define PAIR(name) READ_FN(TrackFX_##name); READ_FN(TakeFX_##name)
+#define BOTH(name) TrackFX_##name,TakeFX_##name
+        if (op=="GetFXGUID") {
+          PAIR(GetFXGUID);
+          READ_FN(guidToString);
+          if (auto* g=read(BOTH(GetFXGUID))) { char buf[64]{}; guidToString(g,buf); v=buf; }
+        } else if (op=="GetIOSize") {
+          PAIR(GetIOSize);
+          const int r=read(BOTH(GetIOSize),mask&1?&i:nullptr,mask&2?&j:nullptr);
+          v={r,field(1,i),field(2,j)};
+        } else if (op=="GetNumParams") { PAIR(GetNumParams); v=read(BOTH(GetNumParams)); }
+        else if (op=="GetOffline") { PAIR(GetOffline); v=read(BOTH(GetOffline)); }
+        else if (op=="GetEnabled") { PAIR(GetEnabled); v=read(BOTH(GetEnabled)); }
+        else if (op=="GetOpen") { PAIR(GetOpen); v=read(BOTH(GetOpen)); }
+        else if (op=="GetParam") {
+          PAIR(GetParam);
+          const double r=read(BOTH(GetParam),param,mask&1?&a:nullptr,mask&2?&b:nullptr);
+          v={r,field(1,a),field(2,b)};
+        } else if (op=="GetParamEx") {
+          PAIR(GetParamEx);
+          const double r=read(BOTH(GetParamEx),param,mask&1?&a:nullptr,mask&2?&b:nullptr,mask&4?&c:nullptr);
+          v={r,field(1,a),field(2,b),field(4,c)};
+        } else if (op=="GetParameterStepSizes") {
+          PAIR(GetParameterStepSizes);
+          const bool r=read(BOTH(GetParameterStepSizes),param,mask&1?&a:nullptr,mask&2?&b:nullptr,mask&4?&c:nullptr,mask&8?&flag:nullptr);
+          v={r,field(1,a),field(2,b),field(4,c),field(8,flag)};
+        } else if (op=="GetParamFromIdent") {
+          PAIR(GetParamFromIdent);
+          const auto id=row.at(3).get<std::string>();
+          v=read(BOTH(GetParamFromIdent),id.c_str());
+        } else if (op=="GetParamNormalized") {
+          PAIR(GetParamNormalized);
+          v=read(BOTH(GetParamNormalized),param);
+        } else if (op=="GetPinMappings") {
+          PAIR(GetPinMappings);
+          const int r=read(BOTH(GetPinMappings),param,row.at(4).get<int>(),mask&1?&i:nullptr);
+          v={r,field(1,i)};
+        } else if (op=="GetPresetIndex") {
+          PAIR(GetPresetIndex);
+          const int r=read(BOTH(GetPresetIndex),mask&1?&i:nullptr);
+          v={r,field(1,i)};
+        } else if (op=="GetEQBandEnabled") {
+          READ_FN(TrackFX_GetEQBandEnabled);
+          v=TrackFX_GetEQBandEnabled(tr,fx,param,row.at(4));
+        } else if (op=="GetEQParam") {
+          READ_FN(TrackFX_GetEQParam);
+          const bool r=TrackFX_GetEQParam(tr,fx,param,mask&1?&i:nullptr,mask&2?&j:nullptr,mask&4?&k:nullptr,mask&8?&a:nullptr);
+          v={r,field(1,i),field(2,j),field(4,k),field(8,a)};
+        } else if (op=="GetChainVisible") { READ_FN(TrackFX_GetChainVisible); v=TrackFX_GetChainVisible(tr); }
+        else if (op=="GetRecChainVisible") { READ_FN(TrackFX_GetRecChainVisible); v=TrackFX_GetRecChainVisible(tr); }
+        else if (op=="GetCount") { READ_FN(TrackFX_GetCount); v=TrackFX_GetCount(tr); }
+        else if (op=="GetRecCount") { READ_FN(TrackFX_GetRecCount); v=TrackFX_GetRecCount(tr); }
+        else if (op=="GetInstrument") { READ_FN(TrackFX_GetInstrument); v=TrackFX_GetInstrument(tr); }
+        else return true;
+#undef BOTH
+#undef PAIR
+      } else if (api=="TakeIsMIDI" && take) {
+        READ_FN(TakeIsMIDI); v=TakeIsMIDI(take);
+      } else if (api=="ThemeLayout_SetParameter" || api=="ReadThemeParam") {
+        READ_FN(ThemeLayout_SetParameter);
+        READ_FN(ThemeLayout_GetParameter);
+        if (api=="ThemeLayout_SetParameter") flag=ThemeLayout_SetParameter(row.at(2),row.at(3),row.at(4));
+        const auto* key=ThemeLayout_GetParameter(row.at(2),nullptr,&i,&j,&k,&l);
+        v={flag,str(key),i,j,k,l};
+      } else if (api=="TimeMap_curFrameRate") {
+        READ_FN(TimeMap_curFrameRate);
+        a=TimeMap_curFrameRate(proj,mask&1?&flag:nullptr);
+        v={a,field(1,flag)};
+      } else if (api=="TimeMap_GetMeasureInfo") {
+        READ_FN(TimeMap_GetMeasureInfo);
+        const double r=TimeMap_GetMeasureInfo(proj,row.at(2),mask&1?&a:nullptr,mask&2?&b:nullptr,mask&4?&i:nullptr,mask&8?&j:nullptr,mask&16?&c:nullptr);
+        v={r,field(1,a),field(2,b),field(4,i),field(8,j),field(16,c)};
+      } else if (api=="TimeMap_GetTimeSigAtTime") {
+        READ_FN(TimeMap_GetTimeSigAtTime);
+        TimeMap_GetTimeSigAtTime(proj,row.at(2),mask&1?&i:nullptr,mask&2?&j:nullptr,mask&4?&a:nullptr);
+        v={nullptr,field(1,i),field(2,j),field(4,a)};
+      } else if (api=="TimeMap2_GetDividedBpmAtTime") {
+        READ_FN(TimeMap2_GetDividedBpmAtTime); v=TimeMap2_GetDividedBpmAtTime(proj,row.at(2));
+      } else if (api=="TimeMap2_GetNextChangeTime") {
+        READ_FN(TimeMap2_GetNextChangeTime); v=TimeMap2_GetNextChangeTime(proj,row.at(2));
+      } else if (api=="TimeMap2_QNToTime") {
+        READ_FN(TimeMap2_QNToTime); v=TimeMap2_QNToTime(proj,row.at(2));
+      } else if (api=="TimeMap2_timeToQN") {
+        READ_FN(TimeMap2_timeToQN); v=TimeMap2_timeToQN(proj,row.at(2));
+      } else if (api=="TimeMap_GetDividedBpmAtTime") {
+        READ_FN(TimeMap_GetDividedBpmAtTime); v=TimeMap_GetDividedBpmAtTime(row.at(2));
+      } else if (api=="TimeMap_QNToTime") {
+        READ_FN(TimeMap_QNToTime); v=TimeMap_QNToTime(row.at(2));
+      } else if (api=="TimeMap_QNToTime_abs") {
+        READ_FN(TimeMap_QNToTime_abs); v=TimeMap_QNToTime_abs(proj,row.at(2));
+      } else if (api=="TimeMap_timeToQN") {
+        READ_FN(TimeMap_timeToQN); v=TimeMap_timeToQN(row.at(2));
+      } else if (api=="TimeMap_timeToQN_abs") {
+        READ_FN(TimeMap_timeToQN_abs); v=TimeMap_timeToQN_abs(proj,row.at(2));
+      } else if (api=="TrackList_AdjustWindows" || api=="ReadTCPHeight") {
+        if (!tr) return true;
+        READ_FN(TrackList_AdjustWindows);
+        if (api=="TrackList_AdjustWindows") TrackList_AdjustWindows(row.at(2));
+        v={GetMediaTrackInfo_Value(tr,"I_TCPH"),GetMediaTrackInfo_Value(tr,"I_WNDH")};
+#ifdef _WIN32
+      } else if (api=="TrackCtl_SetToolTip" || api=="ReadTooltip") {
+        READ_FN(TrackCtl_SetToolTip);
+        READ_FN(GetTooltipWindow);
+        if (api=="TrackCtl_SetToolTip") {
+          const auto msg=row.at(2).get<std::string>();
+          TrackCtl_SetToolTip(msg.c_str(),row.at(3),row.at(4),row.at(5));
+        }
+        HWND tip=GetTooltipWindow();
+        char txt[256]{};
+        RECT rect{};
+        if (tip) { GetWindowRect(tip,&rect); GetWindowTextA(tip,txt,sizeof(txt)); }
+        v={tip && IsWindowVisible(tip),txt,rect.left,rect.top,tip && (GetWindowLongPtr(tip,GWL_EXSTYLE)&WS_EX_TOPMOST)};
+#endif
+      } else if (api=="Undo_CanRedo2") { READ_FN(Undo_CanRedo2); v=str(Undo_CanRedo2(proj)); }
+      else if (api=="Undo_CanUndo2") { READ_FN(Undo_CanUndo2); v=str(Undo_CanUndo2(proj)); }
+      else if (api=="Undo_GetCurEntry") { READ_FN(Undo_GetCurEntry); v=Undo_GetCurEntry(proj); }
+      else if (api=="Undo_GetNumEntries") { READ_FN(Undo_GetNumEntries); v=Undo_GetNumEntries(proj); }
+      else if (api=="Undo_GetEntryDesc") { READ_FN(Undo_GetEntryDesc); v=str(Undo_GetEntryDesc(proj,row.at(2))); }
+      else if (api=="Undo_IsEntryAltTree") { READ_FN(Undo_IsEntryAltTree); v=Undo_IsEntryAltTree(proj,row.at(2)); }
+      else if (api=="Undo_GetEntryTime") {
+        READ_FN(GetAppVersion);
+        if (std::string_view(GetAppVersion()).substr(0,5)!="7.86/") return true;
+        // The 7.86 native export returns time_t in the integer register.
+        const auto stamp=reinterpret_cast<std::time_t(*)(ReaProject*,int)>(sdkFunction("Undo_GetEntryTime"));
+        if (!stamp) return true;
+        v=static_cast<double>(stamp(proj,row.at(2)));
+      } else if (api=="GoToMarker" || api=="GoToRegion") {
+        READ_FN(GoToMarker);
+        READ_FN(GoToRegion);
+        READ_FN(GetCursorPositionEx);
+        if (api=="GoToMarker") GoToMarker(proj,row.at(2),row.at(3));
+        else GoToRegion(proj,row.at(2),row.at(3));
+        v=GetCursorPositionEx(proj);
+      } else if (api=="HasTrackMIDIPrograms") {
+        READ_FN(HasTrackMIDIPrograms);
+        v=str(HasTrackMIDIPrograms(owner));
+      } else if (api=="HasTrackMIDIProgramsEx" && tr) {
+        READ_FN(HasTrackMIDIProgramsEx);
+        v=str(HasTrackMIDIProgramsEx(proj,tr));
+      } else if (api=="Help_Set" || api=="ReadHelp") {
+#ifdef _WIN32
+        READ_FN(Help_Set);
+        READ_FN(GetMainHwnd);
+        if (api=="Help_Set") Help_Set(row.at(2).get_ref<const std::string&>().c_str(),row.at(3));
+        std::string text;
+        EnumChildWindows(GetMainHwnd(),[](HWND hwnd,LPARAM out)->BOOL {
+          char cls[80]{},label[128]{};
+          GetClassNameA(hwnd,cls,sizeof(cls));
+          if ((!strcmp(cls,"Static") || !strcmp(cls,"msctls_statusbar32")) &&
+              GetWindowTextA(hwnd,label,sizeof(label)) && !strncmp(label,"SDK native help",15))
+            *reinterpret_cast<std::string*>(out)=label;
+          return TRUE;
+        },reinterpret_cast<LPARAM>(&text));
+        v=text;
+#else
+        return true;
+#endif
+      } else if (api=="InsertTrackAtIndex") {
+        READ_FN(InsertTrackAtIndex);
+        // Identify the inserted track by its new handle in the shared readback.
+        InsertTrackAtIndex(row.at(2),row.at(3));
+      } else if (api=="IsMediaExtension") {
+        READ_FN(IsMediaExtension);
+        v=IsMediaExtension(row.at(2).get_ref<const std::string&>().c_str(),row.at(3));
+      } else if (api=="IsMediaItemSelected" && item) {
+        READ_FN(IsMediaItemSelected);
+        v=IsMediaItemSelected(item);
+      } else if (api=="IsProjectDirty") {
+        READ_FN(IsProjectDirty);
+        v=IsProjectDirty(proj);
+      } else if (api=="IsTrackSelected" && tr) {
+        READ_FN(IsTrackSelected);
+        v=IsTrackSelected(tr);
+      } else if (api=="IsTrackVisible" && tr) {
+        READ_FN(IsTrackVisible);
+        v=IsTrackVisible(tr,row.at(2));
+      } else if (api=="Master_GetPlayRate") {
+        READ_FN(Master_GetPlayRate);
+        v=Master_GetPlayRate(proj);
+      } else if (api=="Master_GetPlayRateAtTime") {
+        READ_FN(Master_GetPlayRateAtTime);
+        v=Master_GetPlayRateAtTime(row.at(2),proj);
+      } else if (api=="Master_NormalizePlayRate") {
+        READ_FN(Master_NormalizePlayRate);
+        v=Master_NormalizePlayRate(row.at(2),row.at(3));
+      } else if (api=="Master_NormalizeTempo") {
+        READ_FN(Master_NormalizeTempo);
+        v=Master_NormalizeTempo(row.at(2),row.at(3));
+      } else if (api=="MediaItemDescendsFromTrack" && item) {
+        READ_FN(MediaItemDescendsFromTrack);
+        auto* ancestor=GetTrack(proj,row.at(2));
+        if (!ancestor) return true;
+        v=MediaItemDescendsFromTrack(item,ancestor);
+      } else if (api.substr(0,5)=="MIDI_" && take) {
+        if (api=="MIDI_CountEvts") {
+          READ_FN(MIDI_CountEvts);
+          const int count=MIDI_CountEvts(take,mask&1?&i:nullptr,mask&2?&j:nullptr,mask&4?&k:nullptr);
+          v={count,field(1,i),field(2,j),field(4,k)};
+        } else if (api=="MIDI_EnumSelCC" || api=="MIDI_EnumSelEvts" || api=="MIDI_EnumSelNotes" || api=="MIDI_EnumSelTextSysexEvts") {
+          READ_FN(MIDI_EnumSelCC);
+          READ_FN(MIDI_EnumSelEvts);
+          READ_FN(MIDI_EnumSelNotes);
+          READ_FN(MIDI_EnumSelTextSysexEvts);
+          const auto fn=api=="MIDI_EnumSelCC"?MIDI_EnumSelCC:api=="MIDI_EnumSelEvts"?MIDI_EnumSelEvts:
+                        api=="MIDI_EnumSelNotes"?MIDI_EnumSelNotes:MIDI_EnumSelTextSysexEvts;
+          v=fn(take,row.at(2));
+        } else if (api=="MIDI_GetCC") {
+          READ_FN(MIDI_GetCC);
+          bool mute=false;
+          const bool ok=MIDI_GetCC(take,row.at(2),mask&1?&flag:nullptr,mask&2?&mute:nullptr,mask&4?&a:nullptr,
+            mask&8?&i:nullptr,mask&16?&j:nullptr,mask&32?&k:nullptr,mask&64?&l:nullptr);
+          v={ok,field(1,flag),field(2,mute),field(4,a),field(8,i),field(16,j),field(32,k),field(64,l)};
+        } else if (api=="MIDI_GetCCShape") {
+          READ_FN(MIDI_GetCCShape);
+          const bool ok=MIDI_GetCCShape(take,row.at(2),mask&1?&i:nullptr,mask&2?&a:nullptr);
+          v={ok,field(1,i),field(2,a)};
+        } else if (api=="MIDI_GetNote") {
+          READ_FN(MIDI_GetNote);
+          bool mute=false;
+          const bool ok=MIDI_GetNote(take,row.at(2),mask&1?&flag:nullptr,mask&2?&mute:nullptr,mask&4?&a:nullptr,
+            mask&8?&b:nullptr,mask&16?&i:nullptr,mask&32?&j:nullptr,mask&64?&k:nullptr);
+          v={ok,field(1,flag),field(2,mute),field(4,a),field(8,b),field(16,i),field(32,j),field(64,k)};
+        } else {
+          const auto fn=reinterpret_cast<decltype(validation_MIDI_GetProjTimeFromPPQPos)>(sdkFunction(std::string(api).c_str()));
+          if (!fn || (api!="MIDI_GetPPQPos_EndOfMeasure" && api!="MIDI_GetPPQPos_StartOfMeasure" &&
+              api!="MIDI_GetPPQPosFromProjQN" && api!="MIDI_GetPPQPosFromProjTime" &&
+              api!="MIDI_GetProjQNFromPPQPos" && api!="MIDI_GetProjTimeFromPPQPos")) return true;
+          v=fn(take,row.at(2));
+        }
+      } else if (api=="MIDIEditor_LastFocused_OnCommand") {
+        READ_FN(MIDIEditor_LastFocused_OnCommand);
+        v=MIDIEditor_LastFocused_OnCommand(row.at(2),row.at(3));
+      } else if (api=="MoveEditCursor" || api=="ReadSelection") {
+        READ_FN(MoveEditCursor);
+        READ_FN(GetCursorPositionEx);
+        READ_FN(GetSet_LoopTimeRange2);
+        if (api=="MoveEditCursor") MoveEditCursor(row.at(2),row.at(3));
+        GetSet_LoopTimeRange2(proj,false,false,&a,&b,false);
+        v={GetCursorPositionEx(proj),a,b};
+      } else if (api=="parse_timestr" || api=="parse_timestr_len" || api=="parse_timestr_pos" || api=="parsepanstr") {
+        READ_FN(parse_timestr);
+        READ_FN(parse_timestr_len);
+        READ_FN(parse_timestr_pos);
+        READ_FN(parsepanstr);
+        const auto* text=row.at(2).get_ref<const std::string&>().c_str();
+        if (api=="parse_timestr") v=parse_timestr(text);
+        else if (api=="parsepanstr") v=parsepanstr(text);
+        else if (api=="parse_timestr_pos") v=parse_timestr_pos(text,row.at(3));
+        else v=parse_timestr_len(text,row.at(3),row.at(4));
+      } else if (api=="ScaleFromEnvelopeMode" || api=="ScaleToEnvelopeMode") {
+        READ_FN(ScaleFromEnvelopeMode);
+        READ_FN(ScaleToEnvelopeMode);
+        v=(api=="ScaleFromEnvelopeMode"?ScaleFromEnvelopeMode:ScaleToEnvelopeMode)(row.at(2),row.at(3));
+      } else if (api=="SetAutomationMode" || api=="ReadAutomation") {
+        READ_FN(SetAutomationMode);
+        READ_FN(GetTrackAutomationMode);
+        if (api=="SetAutomationMode") SetAutomationMode(row.at(2),row.at(3));
+        v=J::array();
+        for (int n=0;n<3;++n) {
+          auto* track=GetTrack(proj,n);
+          if (!track) return true;
+          v.push_back(GetTrackAutomationMode(track));
+        }
+      } else if (api=="SetCurrentBPM" || api=="ReadBPM") {
+        READ_FN(SetCurrentBPM);
+        READ_FN(Master_GetTempo);
+        READ_FN(Undo_CanUndo2);
+        if (api=="SetCurrentBPM") SetCurrentBPM(proj,row.at(2),row.at(3));
+        v={Master_GetTempo(),str(Undo_CanUndo2(proj))};
+      } else if (api=="SetEditCurPos" || api=="SetEditCurPos2" || api=="ReadMotion") {
+        READ_FN(SetEditCurPos);
+        READ_FN(SetEditCurPos2);
+        READ_FN(GetSet_ArrangeView2);
+        READ_FN(GetCursorPositionEx);
+        READ_FN(GetPlayPosition2Ex);
+        READ_FN(GetPlayStateEx);
+        if (api=="SetEditCurPos") SetEditCurPos(row.at(2),row.at(3),row.at(4));
+        if (api=="SetEditCurPos2") SetEditCurPos2(proj,row.at(2),row.at(3),row.at(4));
+        GetSet_ArrangeView2(proj,false,0,0,&a,&b);
+        v={GetCursorPositionEx(proj),a,b,GetPlayPosition2Ex(proj),GetPlayStateEx(proj)};
+      } else if (api=="SetTrackUIPan" || api=="SetTrackUIVolume" || api=="SetTrackUIWidth") {
+        READ_FN(SetTrackUIPan);
+        READ_FN(SetTrackUIVolume);
+        READ_FN(SetTrackUIWidth);
+        if (!tr) return true;
+        const auto fn=api=="SetTrackUIPan"?SetTrackUIPan:api=="SetTrackUIVolume"?SetTrackUIVolume:SetTrackUIWidth;
+        v=fn(tr,row.at(2),row.at(3),row.at(4),row.at(5));
+      } else if (api=="SLIDER2DB") {
+        READ_FN(SLIDER2DB);
+        v=SLIDER2DB(row.at(2));
+      } else if (api=="SnapToGrid") {
+        READ_FN(SnapToGrid);
+        v=SnapToGrid(proj,row.at(2));
+      } else if (api=="TakeFX_GetChainVisible" && take) {
+        READ_FN(TakeFX_GetChainVisible);
+        v=TakeFX_GetChainVisible(take);
+      } else if (api=="TakeFX_GetCount" && take) {
+        READ_FN(TakeFX_GetCount);
+        v=TakeFX_GetCount(take);
+      } else if (api=="TakeFX_GetEnabled" && take) {
+        READ_FN(TakeFX_GetEnabled);
+        v=TakeFX_GetEnabled(take,row.at(2));
+      } else if (api=="FindTempoTimeSigMarker") {
+        READ_FN(FindTempoTimeSigMarker);
+        v=FindTempoTimeSigMarker(proj,row.at(2));
+      } else if (api=="GetCursorContext2") {
+        READ_FN(GetCursorContext2);
+        v=GetCursorContext2(row.at(2));
+      } else if (api=="GetCursorPositionEx") {
+        READ_FN(GetCursorPositionEx);
+        v=GetCursorPositionEx(proj);
+      } else if (api=="GetLastMarkerAndCurRegion") {
+        READ_FN(GetLastMarkerAndCurRegion);
+        GetLastMarkerAndCurRegion(proj,row.at(2),mask&1?&i:nullptr,mask&2?&j:nullptr);
+        v={nullptr,field(1,i),field(2,j)};
+      } else if (api=="GetNumRegionsOrMarkers") {
+        READ_FN(GetNumRegionsOrMarkers);
+        v=GetNumRegionsOrMarkers(proj);
+      } else if (api=="GetPreferredDiskReadMode" || api=="GetPreferredDiskReadModePeak") {
+        READ_FN(GetPreferredDiskReadMode);
+        READ_FN(GetPreferredDiskReadModePeak);
+        auto fn=api=="GetPreferredDiskReadMode"?GetPreferredDiskReadMode:GetPreferredDiskReadModePeak;
+        fn(&i,&j,&k);
+        v={nullptr,i,j,k};
+      } else if (api=="GetProjectLength") {
+        READ_FN(GetProjectLength);
+        v=GetProjectLength(proj);
+      } else if (api=="GetProjectTimeOffset") {
+        READ_FN(GetProjectTimeOffset);
+        v=GetProjectTimeOffset(proj,row.at(2));
+      } else if (api=="GetProjectTimeSignature" || api=="GetProjectTimeSignature2") {
+        READ_FN(GetProjectTimeSignature);
+        READ_FN(GetProjectTimeSignature2);
+        if(api=="GetProjectTimeSignature") GetProjectTimeSignature(&a,&b);
+        else GetProjectTimeSignature2(proj,&a,&b);
+        v={nullptr,a,b};
+      } else if (api=="GetSelectedTrack2") {
+        READ_FN(GetSelectedTrack2);
+        auto* selected=GetSelectedTrack2(proj,row.at(2),row.at(3));
+        if(selected) v=GetMediaTrackInfo_Value(selected,"IP_TRACKNUMBER");
+      } else if (api=="GetSet_LoopTimeRange" || api=="GetSet_LoopTimeRange2") {
+        READ_FN(GetSet_LoopTimeRange);
+        READ_FN(GetSet_LoopTimeRange2);
+        const bool set=row.at(2),loop=row.at(3),seek=row.at(6);
+        a=row.at(4); b=row.at(5);
+        if(api=="GetSet_LoopTimeRange") GetSet_LoopTimeRange(set,loop,&a,&b,seek);
+        else GetSet_LoopTimeRange2(proj,set,loop,&a,&b,seek);
+        v={nullptr,a,b};
+      } else if (api=="GetTempoTimeSigMarker") {
+        READ_FN(GetTempoTimeSigMarker);
+        const bool ok=GetTempoTimeSigMarker(proj,row.at(2),mask&1?&a:nullptr,mask&2?&i:nullptr,mask&4?&b:nullptr,
+          mask&8?&c:nullptr,mask&16?&j:nullptr,mask&32?&k:nullptr,mask&64?&flag:nullptr);
+        v={ok,field(1,a),field(2,i),field(4,b),field(8,c),field(16,j),field(32,k),field(64,flag)};
+      } else if (api=="GetToggleCommandState") {
+        READ_FN(GetToggleCommandState);
+        v=GetToggleCommandState(row.at(2));
+      } else if (api=="GetToggleCommandStateEx") {
+        READ_FN(GetToggleCommandStateEx);
+        v=GetToggleCommandStateEx(row.at(2),row.at(3));
+      } else if (api=="OwnerCheck") {
+        static std::array<void*,6> ptrs{};
+        const int step=row.at(2);
+        if(!step) {
+          if(!src) return true;
+          ptrs={tr,item,take,GetFXEnvelope(tr,0,0,false),src,EnumProjects(1,nullptr,0)};
+        }
+        const char* types[]={"MediaTrack*","MediaItem*","MediaItem_Take*","TrackEnvelope*","PCM_source*","ReaProject*"};
+        v=J::array();
+        for(int n=0;n<6;++n) v.push_back(ValidatePtr2(n==5?nullptr:proj,ptrs[n],types[n]));
+        if(step==2) ptrs={};
+      } else if (api.substr(0,11)=="GetEnvelope") {
+        auto* first=GetTrack(proj,0);
+        if (!first) return true;
+        auto* media=GetTrackMediaItem(first,0);
+        auto* active=media?GetActiveTake(media):nullptr;
+        if(!active) return true;
+        auto* env=owner==0 ? GetFXEnvelope(first,0,0,false) :
+          owner==1 ? GetTrackEnvelopeByChunkName(first,"<VOLENV2") :
+          owner==2 ? TakeFX_GetEnvelope(active,0,0,false) :
+          static_cast<TrackEnvelope*>(GetSetTrackSendInfo(first,0,0,"P_ENV:<VOLENV",nullptr));
+        if (!env) return true;
+        if(api=="GetEnvelopeInfo_Value") {
+          READ_FN(GetEnvelopeInfo_Value);
+          const auto key=row.at(2).get<std::string>();
+          const double value=GetEnvelopeInfo_Value(env,key.c_str());
+          if (key.substr(0,2)!="P_") v=value;
+          else {
+            const void* expected=key=="P_TRACK" ? static_cast<void*>(first) :
+              key=="P_DESTTRACK"?static_cast<void*>(GetTrack(proj,1)):
+              key=="P_ITEM"?static_cast<void*>(media):static_cast<void*>(active);
+            const auto address=reinterpret_cast<uintptr_t>(expected);
+            uint64_t bits{};
+            std::memcpy(&bits,&value,sizeof(value));
+            v=value==0?"null":value==static_cast<double>(address)?"numeric":bits==address?"bits":"other";
+          }
+        } else if(api=="GetEnvelopePoint" || api=="GetEnvelopePointEx") {
+          READ_FN(GetEnvelopePoint);
+          READ_FN(GetEnvelopePointEx);
+          auto read=[&](auto... p) {
+            if(api=="GetEnvelopePoint") return GetEnvelopePoint(env,row.at(3),p...);
+            return GetEnvelopePointEx(env,row.at(2),row.at(3),p...);
+          };
+          const bool ok=read(mask&1?&a:nullptr,mask&2?&b:nullptr,mask&4?&i:nullptr,mask&8?&c:nullptr,mask&16?&flag:nullptr);
+          v={ok,field(1,a),field(2,b),field(4,i),field(8,c),field(16,flag)};
+        } else if(api=="GetEnvelopePointByTime") {
+          READ_FN(GetEnvelopePointByTime);
+          v=GetEnvelopePointByTime(env,row.at(3));
+        } else if(api=="GetEnvelopePointByTimeEx") {
+          READ_FN(GetEnvelopePointByTimeEx);
+          v=GetEnvelopePointByTimeEx(env,row.at(2),row.at(3));
+        } else if(api=="GetEnvelopeScalingMode") {
+          READ_FN(GetEnvelopeScalingMode);
+          v=GetEnvelopeScalingMode(env);
+        } else if(api=="GetEnvelopeUIState") {
+          READ_FN(GetEnvelopeUIState);
+          v=GetEnvelopeUIState(env);
+        } else return true;
+      } else if (!tr) return true;
+      else if (api=="GetDisplayedMediaItemColor" || api=="GetDisplayedMediaItemColor2") {
+        READ_FN(GetDisplayedMediaItemColor);
+        READ_FN(GetDisplayedMediaItemColor2);
+        READ_FN(GetTake);
+        if(!item) return true;
+        if(api=="GetDisplayedMediaItemColor") v=GetDisplayedMediaItemColor(item);
+        else v=GetDisplayedMediaItemColor2(item,row.at(2)<0?nullptr:GetTake(item,row.at(2)));
+      } else if(api=="GetMediaItemNumTakes") {
+        READ_FN(GetMediaItemNumTakes);
+        if(!item) return true;
+        v=GetMediaItemNumTakes(item);
+      } else if(api=="GetMediaSourceLength") {
+        READ_FN(GetMediaSourceLength);
+        if(!src) return true;
+        const auto length=GetMediaSourceLength(src,mask&1?&flag:nullptr);
+        v={length,field(1,flag)};
+      } else if(api=="GetMediaSourceNumChannels") {
+        READ_FN(GetMediaSourceNumChannels);
+        if(!src) return true;
+        v=GetMediaSourceNumChannels(src);
+      } else if(api=="GetMediaSourceSampleRate") {
+        READ_FN(GetMediaSourceSampleRate);
+        if(!src) return true;
+        v=GetMediaSourceSampleRate(src);
+      } else if(api=="GetNumTakeMarkers") {
+        READ_FN(GetNumTakeMarkers);
+        if(!take) return true;
+        v=GetNumTakeMarkers(take);
+      } else if(api=="GetTakeName") {
+        READ_FN(GetTakeName);
+        if(!take) return true;
+        v=str(GetTakeName(take));
+      } else if(api=="GetTakeNumStretchMarkers") {
+        READ_FN(GetTakeNumStretchMarkers);
+        if(!take) return true;
+        v=GetTakeNumStretchMarkers(take);
+      } else if(api=="GetTCPFXParm") {
+        READ_FN(GetTCPFXParm);
+        const bool ok=GetTCPFXParm(proj,tr,row.at(2),mask&1?&i:nullptr,mask&2?&j:nullptr);
+        v={ok,field(1,i),field(2,j)};
+      } else if(api=="GetTrackAutomationMode") {
+        READ_FN(GetTrackAutomationMode);
+        v=GetTrackAutomationMode(tr);
+      } else if(api=="GetTrackColor") {
+        READ_FN(GetTrackColor);
+        v=GetTrackColor(tr);
+      } else if(api=="GetTrackDepth") {
+        READ_FN(GetTrackDepth);
+        v=GetTrackDepth(tr);
+      } else if(api=="GetTrackMIDINoteName") {
+        READ_FN(GetTrackMIDINoteName);
+        v=str(GetTrackMIDINoteName(owner,row.at(2),row.at(3)));
+      } else if(api=="GetTrackMIDINoteNameEx") {
+        READ_FN(GetTrackMIDINoteNameEx);
+        v=str(GetTrackMIDINoteNameEx(proj,tr,row.at(2),row.at(3)));
+      } else if(api=="GetTrackMIDINoteRange") {
+        READ_FN(GetTrackMIDINoteRange);
+        GetTrackMIDINoteRange(proj,tr,&i,&j);
+        v={nullptr,i,j};
+      } else if(api=="GetTrackNumMediaItems") {
+        READ_FN(GetTrackNumMediaItems);
+        v=GetTrackNumMediaItems(tr);
+      } else if(api=="GetTrackNumSends") {
+        READ_FN(GetTrackNumSends);
+        v=GetTrackNumSends(tr,row.at(2));
+      } else if(api=="GetTrackSendUIMute" || api=="GetTrackReceiveUIMute") {
+        READ_FN(GetTrackSendUIMute);
+        READ_FN(GetTrackReceiveUIMute);
+        auto fn=api=="GetTrackSendUIMute"?GetTrackSendUIMute:GetTrackReceiveUIMute;
+        const bool ok=fn(tr,row.at(2),&flag);
+        v={ok,flag};
+      } else if(api=="GetTrackSendUIVolPan" || api=="GetTrackReceiveUIVolPan") {
+        READ_FN(GetTrackSendUIVolPan);
+        READ_FN(GetTrackReceiveUIVolPan);
+        auto fn=api=="GetTrackSendUIVolPan"?GetTrackSendUIVolPan:GetTrackReceiveUIVolPan;
+        const bool ok=fn(tr,row.at(2),mask&1?&a:nullptr,mask&2?&b:nullptr);
+        v={ok,field(1,a),field(2,b)};
+      } else if(api=="GetTrackState") {
+        READ_FN(GetTrackState);
+        const auto* label=GetTrackState(tr,mask&1?&i:nullptr);
+        v={str(label),field(1,i)};
+      } else if(api=="GetTrackUIMute") {
+        READ_FN(GetTrackUIMute);
+        const bool ok=GetTrackUIMute(tr,&flag);
+        v={ok,flag};
+      } else if(api=="GetTrackUIPan") {
+        READ_FN(GetTrackUIPan);
+        const bool ok=GetTrackUIPan(tr,mask&1?&a:nullptr,mask&2?&b:nullptr,mask&4?&i:nullptr);
+        v={ok,field(1,a),field(2,b),field(4,i)};
+      } else if(api=="GetTrackUIVolPan") {
+        READ_FN(GetTrackUIVolPan);
+        const bool ok=GetTrackUIVolPan(tr,mask&1?&a:nullptr,mask&2?&b:nullptr);
+        v={ok,field(1,a),field(2,b)};
+      } else return true;
+      result.push_back(v);
+    }
+#undef READ_FN
+    modeProbeResult=result.dump();
+    return true;
+  } catch (const reaweb::Json::exception&) {
+    modeProbeResult="unavailable";
+    return true;
+  }
+
+  bool probeSdkParameters(std::string_view command) {
+    if (command.rfind("probe-sdk-params ",0)!=0) return false;
+    std::istringstream args{std::string(command.substr(sizeof("probe-sdk-params ")-1))};
+    std::string api;
+    int tab=-1,slot=0,index=0;
+    if (!(args>>api>>tab>>slot>>index)) return true;
+    std::ostringstream out;
+    out<<std::setprecision(17)<<std::boolalpha;
+#define VALIDATION_FN(name) const auto name=reinterpret_cast<decltype(validation_##name)>(sdkFunction(#name)); if (!name) return true
+    VALIDATION_FN(EnumProjects);
+    VALIDATION_FN(GetTrack);
+    auto* project=EnumProjects(tab,nullptr,0);
+    if (!project) return true;
+    if (api=="adjustZoom") {
+      VALIDATION_FN(adjustZoom);
+      VALIDATION_FN(GetHZoomLevel);
+      double amount;
+      if (!(args>>amount)) return true;
+      adjustZoom(amount,slot,false,index);
+      out<<GetHZoomLevel();
+    } else if (api=="OwnerState") {
+      VALIDATION_FN(ValidatePtr2);
+      VALIDATION_FN(GetFXEnvelope);
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(TakeFX_GetEnvelope);
+      // These addresses are only passed to ValidatePtr2 after the fixture removes their owners.
+      static std::array<void*,4> objects{};
+      if (!slot) {
+        auto* track=GetTrack(project,0);
+        auto* item=track ? GetTrackMediaItem(track,0) : nullptr;
+        auto* take=item ? GetActiveTake(item) : nullptr;
+        if (!take) return true;
+        objects={track,GetFXEnvelope(track,0,0,false),TakeFX_GetEnvelope(take,0,0,false),EnumProjects(1,nullptr,0)};
+      }
+      out<<'['<<ValidatePtr2(project,objects[0],"MediaTrack*")<<','
+         <<ValidatePtr2(project,objects[1],"TrackEnvelope*")<<','
+         <<ValidatePtr2(project,objects[2],"TrackEnvelope*")<<','
+         <<ValidatePtr2(nullptr,objects[3],"ReaProject*")<<']';
+      if (slot==2) objects={};
+    } else if (api=="CSurf_OnArrow") {
+      VALIDATION_FN(CSurf_OnArrow);
+      VALIDATION_FN(GetHZoomLevel);
+      VALIDATION_FN(GetMediaTrackInfo_Value);
+      if (slot>=0 && slot<=3) CSurf_OnArrow(slot,true);
+      out<<'['<<GetHZoomLevel()<<','<<GetMediaTrackInfo_Value(GetTrack(project,0),"I_TCPH")<<']';
+    } else if (api=="CSurf_OnInputMonitorChangeEx" || api=="CSurf_OnRecArmChangeEx") {
+      VALIDATION_FN(CSurf_OnInputMonitorChangeEx);
+      VALIDATION_FN(CSurf_OnRecArmChangeEx);
+      auto* track=GetTrack(project,0);
+      if (!track) return true;
+      if (api=="CSurf_OnInputMonitorChangeEx") out<<CSurf_OnInputMonitorChangeEx(track,slot,true);
+      else out<<CSurf_OnRecArmChangeEx(track,slot,true);
+    } else if (api=="CSurf_OnRecvPanChange" || api=="CSurf_OnRecvVolumeChange" ||
+               api=="CSurf_OnSendPanChange" || api=="CSurf_OnSendVolumeChange") {
+      const auto fn=reinterpret_cast<decltype(validation_CSurf_OnSendPanChange)>(sdkFunction(api.c_str()));
+      auto* track=GetTrack(project,slot);
+      double delta;
+      if (!fn || !track || !(args>>delta)) return true;
+      out<<fn(track,index,delta,true);
+    } else if (api=="CSurf_OnWidthChange" || api=="CSurf_OnWidthChangeEx") {
+      VALIDATION_FN(CSurf_OnWidthChange);
+      VALIDATION_FN(CSurf_OnWidthChangeEx);
+      auto* track=GetTrack(project,0);
+      double width;
+      if (!track || !(args>>width)) return true;
+      out<<(api=="CSurf_OnWidthChange" ? CSurf_OnWidthChange(track,width,true) :
+            CSurf_OnWidthChangeEx(track,width,slot!=0,index!=0));
+    } else if (api=="CSurf_TrackFromID" || api=="CSurf_TrackToID") {
+      VALIDATION_FN(GetMasterTrack);
+      VALIDATION_FN(CSurf_TrackFromID);
+      VALIDATION_FN(CSurf_TrackToID);
+      VALIDATION_FN(GetMediaTrackInfo_Value);
+      if (api=="CSurf_TrackFromID") {
+        auto* track=CSurf_TrackFromID(index,slot!=0);
+        if (track) out<<GetMediaTrackInfo_Value(track,"IP_TRACKNUMBER");
+        else out<<"null";
+      } else {
+        auto* track=index<0 ? GetMasterTrack(project) : GetTrack(project,index);
+        if (!track) return true;
+        out<<CSurf_TrackToID(track,slot!=0);
+      }
+    } else if (api=="DB2SLIDER") {
+      VALIDATION_FN(DB2SLIDER);
+      double db;
+      if (!(args>>db)) return true;
+      out<<DB2SLIDER(db);
+    } else if (api=="EnumPitchShiftModes") {
+      VALIDATION_FN(EnumPitchShiftModes);
+      const char* label=nullptr;
+      const bool ok=EnumPitchShiftModes(slot,&label);
+      out<<'['<<ok<<',';
+      if (label) out<<std::quoted(label); else out<<"null";
+      out<<']';
+    } else if (api=="PitchRanges") {
+      VALIDATION_FN(EnumPitchShiftSubModes);
+      if (index<0 || index>65536) return true;
+      // I_PITCHMODE uses the low 16 bits. A null name can be followed by more valid slots.
+      int begin=-1;
+      bool first=true;
+      out<<'[';
+      for (int sub=index;sub<=65536;++sub) {
+        if (sub<65536 && EnumPitchShiftSubModes(slot,sub)) {
+          if (begin<0) begin=sub;
+        } else if (begin>=0) {
+          if (!first) out<<',';
+          out<<'['<<begin<<','<<sub<<']';
+          first=false;
+          begin=-1;
+        }
+      }
+      out<<']';
+    } else if (api=="EnumPitchShiftSubModes") {
+      VALIDATION_FN(EnumPitchShiftSubModes);
+      if (index<0 || index>65535) return true;
+      out<<'[';
+      for (int n=0;n<64;++n) {
+        if (n) out<<',';
+        const auto* label=EnumPitchShiftSubModes(slot,index+n);
+        if (!label) { out<<"null"; break; }
+        out<<std::quoted(label);
+      }
+      out<<']';
+    } else if (api=="EnumProjectMarkers" || api=="EnumProjectMarkers2" || api=="EnumProjectMarkers3") {
+      VALIDATION_FN(EnumProjectMarkers);
+      VALIDATION_FN(EnumProjectMarkers2);
+      VALIDATION_FN(EnumProjectMarkers3);
+      bool region=false;
+      double start=0,end=0;
+      const char* label=nullptr;
+      int number=0,color=0;
+      auto enumerate=[&](auto... fields) {
+        if (api=="EnumProjectMarkers") return EnumProjectMarkers(index,fields...);
+        if (api=="EnumProjectMarkers2") return EnumProjectMarkers2(project,index,fields...);
+        return EnumProjectMarkers3(project,index,fields...,(slot&32)?&color:nullptr);
+      };
+      out<<'['<<enumerate((slot&1)?&region:nullptr,(slot&2)?&start:nullptr,(slot&4)?&end:nullptr,
+                          (slot&8)?&label:nullptr,(slot&16)?&number:nullptr);
+      auto field=[&](int bit,auto value) { out<<','; if (slot&bit) out<<value; else out<<"null"; };
+      field(1,region);
+      field(2,start);
+      field(4,end);
+      if (label) out<<','<<std::quoted(label); else out<<",null";
+      field(16,number);
+      if (api=="EnumProjectMarkers3") field(32,color);
+      out<<']';
+    } else if (api=="Envelope_Evaluate" || api=="Envelope_GetParentTrack" || api=="Envelope_GetParentTake") {
+      VALIDATION_FN(GetFXEnvelope);
+      VALIDATION_FN(GetTrackEnvelopeByChunkName);
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(GetTakeEnvelopeByName);
+      VALIDATION_FN(TakeFX_GetEnvelope);
+      auto* track=GetTrack(project,0);
+      if (!track) return true;
+      auto* item=GetTrackMediaItem(track,0);
+      auto* take=item ? GetActiveTake(item) : nullptr;
+      if (!take) return true;
+      auto* env=slot==0 ? GetFXEnvelope(track,0,0,false) :
+                slot==1 ? GetTrackEnvelopeByChunkName(track,"<VOLENV2") :
+                slot==2 ? GetTakeEnvelopeByName(take,"Volume") :
+                slot==3 ? TakeFX_GetEnvelope(take,0,0,false) :
+                slot==4 ? GetFXEnvelope(track,1,1,false) : TakeFX_GetEnvelope(take,1,1,false);
+      if (!env) return true;
+      if (api=="Envelope_Evaluate") {
+        VALIDATION_FN(Envelope_Evaluate);
+        double time,sr,fields[4]{};
+        int requested;
+        if (!(args>>time>>sr>>requested)) return true;
+        out<<'['<<Envelope_Evaluate(env,time,sr,requested,(index&1)?fields:nullptr,(index&2)?fields+1:nullptr,
+                                  (index&4)?fields+2:nullptr,(index&8)?fields+3:nullptr);
+        for (int i=0;i<4;++i) { out<<','; if (index&(1<<i)) out<<fields[i]; else out<<"null"; }
+      } else {
+        VALIDATION_FN(Envelope_GetParentTake);
+        VALIDATION_FN(Envelope_GetParentTrack);
+        int fx=0,param=0;
+        int* a=(index&1)?&fx:nullptr;
+        int* b=(index&2)?&param:nullptr;
+        auto parent=[&](auto* ptr,auto* expected) {
+          if (!ptr) out<<"null"; else out<<(ptr==expected);
+        };
+        out<<'[';
+        if (api=="Envelope_GetParentTake") parent(Envelope_GetParentTake(env,a,b),take);
+        else parent(Envelope_GetParentTrack(env,a,b),track);
+        out<<','<<((index&1)?std::to_string(fx):"null")<<','<<((index&2)?std::to_string(param):"null");
+      }
+      out<<']';
+    } else if (api=="APIExists") {
+      VALIDATION_FN(APIExists);
+      std::string name;
+      args>>name;
+      out<<APIExists(name.c_str());
+    } else if (api=="ApplyNudge") {
+      VALIDATION_FN(ApplyNudge);
+      int units,copies;
+      double value;
+      if (!(args>>units>>value>>copies)) return true;
+      out<<ApplyNudge(project,slot,index,units,value,true,copies);
+    } else if (api=="CountProjectMarkers") {
+      VALIDATION_FN(CountProjectMarkers);
+      int markers=-1,regions=-1;
+      const int total=CountProjectMarkers(project,(slot&1)?&markers:nullptr,(slot&2)?&regions:nullptr);
+      out<<'['<<total<<','<<((slot&1)?std::to_string(markers):"null")<<','
+         <<((slot&2)?std::to_string(regions):"null")<<']';
+    } else if (api=="CountSelectedTracks2") {
+      VALIDATION_FN(CountSelectedTracks2);
+      out<<CountSelectedTracks2(project,slot!=0);
+    } else if (api=="CSurf_NumTracks") {
+      VALIDATION_FN(CSurf_NumTracks);
+      out<<CSurf_NumTracks(slot!=0);
+    } else if (api=="CSurf_FlushUndo") {
+      VALIDATION_FN(CSurf_FlushUndo);
+      VALIDATION_FN(Undo_GetCurEntry);
+      CSurf_FlushUndo(false);
+      out<<Undo_GetCurEntry(project);
+    } else if (api=="AnyTrackSolo") {
+      VALIDATION_FN(AnyTrackSolo);
+      out<<AnyTrackSolo(project);
+    } else if (api=="CountMediaItems" || api=="CountSelectedMediaItems" ||
+               api=="CountSelectedTracks" || api=="CountTempoTimeSigMarkers") {
+      const auto count=reinterpret_cast<decltype(validation_CountMediaItems)>(sdkFunction(api.c_str()));
+      if (!count) return true;
+      out<<count(project);
+    } else {
+      auto* owner=GetTrack(project,slot);
+      if (!owner) return true;
+      if (api=="CountTrackEnvelopes") {
+        VALIDATION_FN(CountTrackEnvelopes);
+        out<<CountTrackEnvelopes(owner);
+      } else if (api=="CountTrackMediaItems") {
+        VALIDATION_FN(CountTrackMediaItems);
+        out<<CountTrackMediaItems(owner);
+      } else if (api=="CountTCPFXParms") {
+        VALIDATION_FN(CountTCPFXParms);
+        out<<CountTCPFXParms(project,owner);
+      } else if (api=="CountTakes" || api=="CountTakeEnvelopes") {
+        VALIDATION_FN(GetTrackMediaItem);
+        auto* media=GetTrackMediaItem(owner,index);
+        if (!media) return true;
+        if (api=="CountTakes") {
+          VALIDATION_FN(CountTakes);
+          out<<CountTakes(media);
+        } else {
+          VALIDATION_FN(GetActiveTake);
+          VALIDATION_FN(CountTakeEnvelopes);
+          auto* active=GetActiveTake(media);
+          if (!active) return true;
+          out<<CountTakeEnvelopes(active);
+        }
+      } else {
+        VALIDATION_FN(GetFXEnvelope);
+        auto* env=GetFXEnvelope(owner,0,0,false);
+        if (!env) return true;
+        if (api=="CountAutomationItems") {
+          VALIDATION_FN(CountAutomationItems);
+          out<<CountAutomationItems(env);
+        } else if (api=="CountEnvelopePoints") {
+          VALIDATION_FN(CountEnvelopePoints);
+          out<<CountEnvelopePoints(env);
+        } else if (api=="CountEnvelopePointsEx") {
+          VALIDATION_FN(CountEnvelopePointsEx);
+          out<<CountEnvelopePointsEx(env,index);
+        } else return true;
+      }
+    }
+#undef VALIDATION_FN
+    modeProbeResult=out.str();
+    return true;
+  }
+
   bool probePortableValueAdapters() {
     const auto command=std::string_view(target).substr(0,target.rfind(' '));
+    if (probeSdkParameters(command) || probeSdkReads(command)) return true;
     if (command=="probe-audit-vorbis-encoder") {
       const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
       const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
@@ -13869,29 +14748,50 @@ private:
                                   {"drawings",std::move(result)}}.dump();
       return true;
     }
-    if (target.rfind("probe-audit-thick-line-partial-wide ",0)==0) {
+    const bool shallow=target.rfind("probe-audit-thick-line-shallow-",0)==0;
+    const bool axial=target.rfind("probe-audit-thick-line-axis-",0)==0;
+    const bool vertical=axial && target.find("-vertical-")!=std::string::npos;
+    const int axial_mode=axial && target.find("-add ")!=std::string::npos ? LICE_BLIT_MODE_ADD :
+        axial && target.find("-mul ")!=std::string::npos ? LICE_BLIT_MODE_MUL : LICE_BLIT_MODE_COPY;
+    const bool extremes=(axial && target.find("-ends ")!=std::string::npos) ||
+        target.rfind("probe-audit-thick-line-shallow-ends ",0)==0 || target.rfind("probe-audit-thick-line-endpoints ",0)==0;
+    const bool fractional=shallow || extremes || target.rfind("probe-audit-thick-line-fractional ",0)==0;
+    const bool quarter=target.rfind("probe-audit-thick-line-quarter ",0)==0;
+    const bool steep_wide=vertical || (!axial && !shallow && fractional) || quarter || target.rfind("probe-audit-thick-line-steep-wide ",0)==0;
+    if (axial || shallow || steep_wide || target.rfind("probe-audit-thick-line-partial-wide ",0)==0) {
       const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
       const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
       const auto line=reinterpret_cast<void(*)(LICE_IBitmap*,double,double,double,double,uint32_t,float,int,int)>(sdkFunction("LICE_ThickFLine"));
       if (!make || !destroy || !clear || !line) return true;
-      constexpr int width=8192,height=2560;
+      const int width=steep_wide?2560:8192,height=steep_wide?8192:2560;
       constexpr uint32_t background=0xff102030u,color=0xffdc9118u;
       std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(0,width,height),destroy);
       if (!bitmap || !bitmap->getBits() || bitmap->isFlipped()) return true;
       struct Stroke { const char* name; std::array<double,4> points; int width; float gain; };
       const Stroke strokes[]={
-        {"axial-opaque-edge",{4,32.5,width-5,32.5},5048,1.f},
-        {"axial-half-edge",{4,32.5,width-5,32.5},5048,.5f},
+        {"axial-opaque-edge",{4,32.5,8187,32.5},5048,1.f},
+        {"axial-half-edge",{4,32.5,8187,32.5},5048,.5f},
         {"cross-corner",{-2048,-128,10240,832},4200,1.f},
         {"reverse-diagonal",{10240,-128,-2048,832},4200,.5f}
       };
       auto results=reaweb::Json::array();
-      for (const auto& stroke:strokes) {
+      for (auto stroke:strokes) {
+        if (axial || steep_wide || shallow) {
+          if ((stroke.points[1]==stroke.points[3])!=axial) continue;
+          if (axial) stroke.name=stroke.gain==1.f?"axial-lower-gain":"axial-upper-gain";
+          if (steep_wide) {
+            std::swap(stroke.points[0],stroke.points[1]);
+            std::swap(stroke.points[2],stroke.points[3]);
+          }
+          if (quarter) stroke.gain=stroke.gain==1.f?.25f:.75f;
+          if (extremes) stroke.gain=stroke.gain==1.f?1.f/256:255.f/256;
+          else if (axial || fractional) stroke.gain=stroke.gain==1.f?85.f/256:171.f/256;
+        }
         clear(bitmap.get(),background);
         const auto [x1,y1,x2,y2]=stroke.points;
         const auto begin=std::chrono::steady_clock::now();
-        line(bitmap.get(),x1,y1,x2,y2,color,stroke.gain,0,stroke.width);
+        line(bitmap.get(),x1,y1,x2,y2,color,stroke.gain,axial_mode,stroke.width);
         const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         uint64_t visible=0;
         auto stripes=reaweb::Json::array();
@@ -13900,7 +14800,7 @@ private:
           int painted=0;
           for (int x=0;x<width;++x) painted+=pixels[x]!=background;
           visible+=painted;
-          if (y==0 || y==1280 || y==2199 || y==2396 || y==2510 || y==2555 || y==2556 || y==2557 || y==height-1) {
+          if ((steep_wide && y%257==0) || (shallow && y%89==0) || y==0 || y==1280 || y==2199 || y==2396 || y==2510 || y==2555 || y==2556 || y==2557 || y==height-1) {
             uint32_t digest=2166136261u;
             for (int x=0;x<width;++x) digest=(digest^pixels[x])*16777619u;
             stripes.push_back({y,digest,painted});
@@ -15055,6 +15955,44 @@ private:
         {"vorbis-config-399-8","ogg",vorbis_format,399,8,true},
         {"vorbis-config-400-9","ogg",vorbis_format,400,9,true},
         {"vorbis-config-999-16","ogg",vorbis_format,999,16,true},
+        {"vorbis-config-399-9","ogg",vorbis_format,399,9,true},
+        {"vorbis-config-100-12","ogg",vorbis_format,100,12,true},
+        {"vorbis-config-1-16","ogg",vorbis_format,1,16,true},
+        {"vorbis-config-999-17","ogg",vorbis_format,999,17,true},
+        {"vorbis-config-399-17","ogg",vorbis_format,399,17,true},
+        {"vorbis-config-400-18","ogg",vorbis_format,400,18,true},
+        {"vorbis-config-1-32","ogg",vorbis_format,1,32,true},
+        {"vorbis-config-999-32","ogg",vorbis_format,999,32,true},
+        {"vorbis-config-120-24","ogg",vorbis_format,120,24,true},
+        {"vorbis-config-400-32","ogg",vorbis_format,400,32,true},
+        {"vorbis-config-399-33","ogg",vorbis_format,399,33,true},
+        {"vorbis-config-400-48","ogg",vorbis_format,400,48,true},
+        {"vorbis-config-1-64","ogg",vorbis_format,1,64,true},
+        {"vorbis-config-1-128","ogg",vorbis_format,1,128,true},
+        {"vorbis-config-999-64","ogg",vorbis_format,999,64,true},
+        {"vorbis-config-800-96","ogg",vorbis_format,800,96,true},
+        {"vorbis-config-999-128","ogg",vorbis_format,999,128,true},
+        {"vorbis-config-399-129","ogg",vorbis_format,399,129,true},
+        {"vorbis-config-400-160","ogg",vorbis_format,400,160,true},
+        {"vorbis-config-800-192","ogg",vorbis_format,800,192,true},
+        {"vorbis-config-999-224","ogg",vorbis_format,999,224,true},
+        {"vorbis-config-1-255","ogg",vorbis_format,1,255,true},
+        {"vorbis-config-999-255","ogg",vorbis_format,999,255,true},
+        {"vorbis-config-1000-129","ogg",vorbis_format,1000,129,true},
+        {"vorbis-config-44100-160","ogg",vorbis_format,44100,160,true},
+        {"vorbis-config-48000-192","ogg",vorbis_format,48000,192,true},
+        {"vorbis-config-96000-224","ogg",vorbis_format,96000,224,true},
+        {"vorbis-config-192000-255","ogg",vorbis_format,192000,255,true},
+        {"vorbis-config-48000-255","ogg",vorbis_format,48000,255,true},
+        {"vorbis-config-1536000-255","ogg",vorbis_format,1536000,255,true},
+        {"vorbis-config-192001-129","ogg",vorbis_format,192001,129,true},
+        {"vorbis-config-256000-160","ogg",vorbis_format,256000,160,true},
+        {"vorbis-config-384000-192","ogg",vorbis_format,384000,192,true},
+        {"vorbis-config-512000-224","ogg",vorbis_format,512000,224,true},
+        {"vorbis-config-768000-255","ogg",vorbis_format,768000,255,true},
+        {"vorbis-config-1000000-255","ogg",vorbis_format,1000000,255,true},
+        {"vorbis-config-1048576-255","ogg",vorbis_format,1048576,255,true},
+        {"vorbis-config-1536000-129","ogg",vorbis_format,1536000,129,true},
         {"vorbis-config-high","ogg",vorbis_format,1600000,2,true},
         {"opus-take","opus",opus?opus_tag:nullptr,8000,1},{"wavpack-take","wv","kpvw",8000,1},
         {"caf-take","caf","ffac",8000,1}};
@@ -15068,8 +16006,9 @@ private:
         if (!suite && selected!=format.name) continue;
         if (!first) out << ',';
         first=false;
-        const bool write=suite || filename=="direct";
-        const auto name=write ? std::string("sdk-lossy-")+format.name+"."+format.suffix : std::string(filename);
+        const bool chunks=filename=="direct64" && selected.substr(0,14)=="vorbis-config-" && format.rate>=100;
+        const bool write=suite || filename=="direct" || chunks;
+        const auto name=write ? std::string("sdk-lossy-")+format.name+(chunks?"-chunks.":".")+format.suffix : std::string(filename);
         const auto file=request.substr(0,request.rfind('/'))+"/"+name;
         int writer_channels=0;
         if (write && format.tag) {
@@ -15089,7 +16028,7 @@ private:
           if (sink) {
             writer_channels=sink->GetNumChannels();
             if (writer_channels==format.channels) {
-              const int frames=high_rate ? 4096 : format.rate<100 ? 16 : 256;
+              const int frames=chunks ? 64 : high_rate ? 4096 : format.rate<100 ? 16 : 256;
               const int step=high_rate ? format.rate/4400 : format.rate<100 ? 4 : 16;
               std::vector<std::vector<ReaSample>> samples(format.channels,std::vector<ReaSample>(frames));
               std::vector<ReaSample*> planes;
@@ -15099,7 +16038,7 @@ private:
                 for (int i=0;i<frames;++i) data[i]=(i%(step*2)<step?.25:-.125)/divisor;
                 planes.push_back(data.data());
               }
-              const int writes=high_rate ? (format.rate>3000000?128:64) : format.rate<25 ? 4 : 16;
+              const int writes=chunks ? 64 : high_rate ? (format.rate>3000000?128:64) : format.rate<25 ? 4 : 16;
               for (int i=0;i<writes;++i) sink->WriteDoubles(planes.data(),frames,format.channels,0,1);
             }
           }
@@ -16096,6 +17035,56 @@ private:
       std::ostringstream json;
       json << '[' << result.left << ',' << result.top << ',' << result.right << ',' << result.bottom << ']';
       modeProbeResult=json.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-filter-gain ",0)==0) {
+      const auto make=reinterpret_cast<decltype(validation_LICE_CreateBitmap)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<decltype(validation_LICE__Destroy)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<decltype(validation_LICE_Clear)>(sdkFunction("LICE_Clear"));
+      const auto draw=reinterpret_cast<decltype(validation_LICE_ScaledBlit)>(sdkFunction("LICE_ScaledBlit"));
+      const auto bg=reinterpret_cast<void(*)(LICE_IBitmap*,WDL_VirtualWnd_BGCfg*,int,int,int,int,int,int,int,int,float,int)>(
+        sdkFunction("WDL_VirtualWnd_ScaledBlitBG"));
+      if (!make || !destroy || !draw || !bg || !clear) return true;
+      const bool background=target.rfind("probe-audit-filter-gain background",0)==0;
+      const bool shrink=target.find("-shrink ")!=std::string::npos;
+      int scale=target.find("-dpi384 ")!=std::string::npos?384:target.find("-dpi512 ")!=std::string::npos?512:0;
+      int dest_scale=scale;
+      if (target.find("-dpi384-512 ")!=std::string::npos) { scale=384; dest_scale=512; }
+      if (target.find("-dpi512-384 ")!=std::string::npos) { scale=512; dest_scale=384; }
+      if (target.find("-dpi128-384 ")!=std::string::npos) { scale=128; dest_scale=384; }
+      if (target.find("-dpi384-128 ")!=std::string::npos) { scale=384; dest_scale=128; }
+      if (target.find("-dpi192-512 ")!=std::string::npos) { scale=192; dest_scale=512; }
+      if (target.find("-dpi512-192 ")!=std::string::npos) { scale=512; dest_scale=192; }
+      const bool system=scale || target.find("-system ")!=std::string::npos;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(system,4,4),destroy),dst(make(system,12,10),destroy);
+      if (!src || !dst) return true;
+      if (scale && (!src->Extended(LICE_EXT_SET_SCALING,&scale) || !dst->Extended(LICE_EXT_SET_SCALING,&dest_scale))) return true;
+      const int unit=dest_scale?dest_scale:256,side=4*(scale?scale:256)/256,w=12*unit/256,h=10*unit/256;
+      if (!src->getBits() || !dst->getBits() || src->getRowSpan()<side || dst->getRowSpan()<w) return true;
+      for (int y=0;y<side;++y) for (int x=0;x<side;++x)
+        src->getBits()[(src->isFlipped()?side-1-y:y)*src->getRowSpan()+x]=0x40203040u+((side*y+x)%16)*0x02050301u;
+      WDL_VirtualWnd_BGCfg cfg{};
+      cfg.bgimage=src.get();
+      auto results=reaweb::Json::array();
+      for (int shape=0;shape<(shrink?3:1);++shape) for (int mode:{0,1,2}) for (float alpha:{-45000.f,45000.f}) {
+        clear(dst.get(),0xff857643u);
+        if (shrink) {
+          const int edge=shape==0?3:shape==1?2:1;
+          if (background) bg(dst.get(),&cfg,2,2,edge,edge,1,1,9,8,alpha,0x10100|mode);
+          else if (shape==0) draw(dst.get(),src.get(),2,2,edge,edge,4,0,-4,4,alpha,0x10100|mode);
+          else draw(dst.get(),src.get(),2,2,edge,edge,0,0,4,4,alpha,0x10100|mode);
+        } else if (background) bg(dst.get(),&cfg,0,0,12,10,1,1,9,8,alpha,0x10100|mode);
+        else draw(dst.get(),src.get(),1,1,9,8,0,0,4,4,alpha,0x10100|mode);
+        uint32_t digest=2166136261u;
+        int count=0;
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+          const auto p=dst->getBits()[(dst->isFlipped()?h-1-y:y)*dst->getRowSpan()+x];
+          digest=(digest^p)*16777619u;
+          if (p!=0xff857643u) ++count;
+        }
+        results.push_back({mode,alpha,digest,count});
+      }
+      modeProbeResult=results.dump();
       return true;
     }
     if (target.rfind("probe-scaled-blit-reserved ",0)==0) {
@@ -17257,7 +18246,13 @@ private:
       return true;
     }
 
-    const bool av_peaks=target.rfind("probe-audit-build-borrowed-av ",0)==0;
+    unsigned video_depth=0;
+    if (std::sscanf(target.c_str(),"probe-audit-build-borrowed-av-depth %u",&video_depth)!=1)
+      video_depth=target.rfind("probe-audit-build-borrowed-double-av ",0)==0?2u:
+        target.rfind("probe-audit-build-borrowed-section-av ",0)==0?1u:0u;
+    if (video_depth>20) return true;
+    const bool section_video=video_depth!=0;
+    const bool av_peaks=section_video || target.rfind("probe-audit-build-borrowed-av ",0)==0;
     if (av_peaks || target.rfind("probe-audit-build-borrowed-aac ",0)==0) {
       const auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
       const auto build=reinterpret_cast<int(*)(PCM_source*,int)>(sdkFunction("PCM_Source_BuildPeaks"));
@@ -17272,15 +18267,36 @@ private:
           {"rate",item->GetSampleRate()},{"channels",item->GetNumChannels()},{"available",item->IsAvailable()},
           {"hasChild",item->GetSource()!=nullptr}};
       };
-      auto result=reaweb::Json{{"original",inspect(original)}};
-      const auto path=original->GetFileName();
-      if (!path || !*path || original->GetSource()) {modeProbeResult=result.dump();return true;}
+      auto* leaf=original;
+      for (unsigned i=0;leaf && i<video_depth;++i) leaf=leaf->GetSource();
+      if (!leaf) return true;
+      auto result=reaweb::Json{{"original",inspect(leaf)}};
+      const auto path=leaf->GetFileName();
+      if (!path || !*path || leaf->GetSource()) {modeProbeResult=result.dump();return true;}
       const std::string filename(path);
       auto* duplicate=original->Duplicate();
       if (!duplicate || duplicate==original) {modeProbeResult=result.dump();return true;}
       std::unique_ptr<PCM_source> copy(duplicate);
-      const auto copy_path=copy->GetFileName();
-      result["copy"]=inspect(copy.get());
+      auto* copy_leaf=copy.get();
+      if (section_video) {
+        const auto info=reinterpret_cast<decltype(validation_PCM_Source_GetSectionInfo)>(sdkFunction("PCM_Source_GetSectionInfo"));
+        auto* parent=original;
+        auto layers=reaweb::Json::array();
+        for (unsigned i=0;i<video_depth;++i) {
+          double a=0,b=0,c=0,d=0;
+          bool r=false,s=false;
+          if (!info || !copy_leaf || parent==copy_leaf || !info(parent,&a,&b,&r) ||
+              !info(copy_leaf,&c,&d,&s) || a!=c || b!=d || r!=s) return true;
+          layers.push_back({a,b,r});
+          parent=parent->GetSource();
+          copy_leaf=copy_leaf->GetSource();
+        }
+        result["section"]=layers.front();
+        result["layers"]=layers;
+      }
+      if (!copy_leaf || copy_leaf==leaf) return true;
+      const auto copy_path=copy_leaf->GetFileName();
+      result["copy"]=inspect(copy_leaf);
       result["samePath"]=copy_path && filename==copy_path;
       if (!result["samePath"] || result["original"]!=result["copy"] ||
           !result["original"]["available"] || result["original"]["audioOnly"]==av_peaks ||
@@ -20227,6 +21243,29 @@ private:
       const auto appendWord=[](auto& bytes,uint32_t word) {
         for (int shift:{24,16,8,0}) bytes.push_back(static_cast<unsigned char>(word>>shift));
       };
+      if (action.rfind("extent ",0)==0) {
+        int depth=0, tag=0;
+        if (!handler || std::sscanf(action.c_str(),"extent %d %d",&depth,&tag)!=2 ||
+            depth<129 || depth>838861 || depth==838860 || (tag!=1 && tag!=2)) return;
+        const bool empty=depth==838861;
+        const size_t length=empty?16777216u:20u*depth+sizeof(message);
+        packet.clear();
+        packet.reserve(length);
+        constexpr unsigned char header[]={'#','b','u','n','d','l','e',0};
+        for (int i=0;i<depth;++i) {
+          packet.insert(packet.end(),std::begin(header),std::end(header));
+          appendWord(packet,0);
+          appendWord(packet,tag);
+          if (!empty || i+1<depth) appendWord(packet,static_cast<uint32_t>(length-packet.size()-4));
+        }
+        if (!empty) packet.insert(packet.end(),std::begin(message),std::end(message));
+        if (packet.size()!=length) return;
+        uint32_t digest=2166136261u;
+        for (const auto octet:packet) digest=(digest^octet)*16777619u;
+        send(handler,reinterpret_cast<const char*>(packet.data()),static_cast<int>(packet.size()));
+        modeProbeResult=reaweb::Json::array({packet.size(),digest}).dump();
+        return;
+      }
       if (action.rfind("nested ",0)==0) {
         int depth=0;
         if (!handler || std::sscanf(action.c_str(),"nested %d",&depth)!=1 || depth<65 || depth>128) return;

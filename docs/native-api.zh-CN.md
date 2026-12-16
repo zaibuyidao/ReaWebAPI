@@ -80,7 +80,7 @@
 
 `SendLocalOscMessage(handler, packet, length)` 可传字节数组、包含 NUL 分隔符的 UTF-8 字符串，或 `{buffer, offset}` 指定的范围。`length` 按字节计。没有参数的 OSC 消息可省略类型标签。字符串的 NUL 终止字节之后至下一个四字节边界为填充。完整消息的参数之后可带按四字节对齐的尾部数据。调用受通用消息大小和 16 MiB 文档缓冲区预算约束。报文是否生效由 REAPER 决定。
 
-发送嵌套的即时 bundle 时，可把第二个参数设为 `{mode: 'immediateBundle', data: packet}`。各层 bundle 的 OSC 时间标签必须为 1。桥接先校验完整报文，再按报文顺序发送其中的消息。每条消息占用一次任务 SDK 调用额度。默认模式接受最多 64 层嵌套，保留报文和时间标签，并一次交给 REAPER。
+发送嵌套的即时 bundle 时，可把第二个参数设为 `{mode: 'immediateBundle', data: packet}`。各层 bundle 的 OSC 时间标签必须为 1。桥接先校验完整报文，再按报文顺序发送其中的消息。每条消息占用一次任务 SDK 调用额度。默认模式无独立嵌套层数限制，报文最多 16 MiB，保留报文和时间标签，并一次交给 REAPER。
 
 使用 `CreateMIDIInput(device)` 或 `CreateMIDIOutput(device, streamMode, delay)` 打开设备。输入设备编号越界时返回 `null`。REAPER 建议使用未在 MIDI 首选项中打开的设备。流式输出打开时传入非空延迟后，可用 `method(output, 'SetStreamDelay', delay)` 更新延迟并取得原值，单位为 0.01 毫秒。使用 `BeginBlock` 和 `EndBlock` 执行定时发送。用完后释放设备句柄。
 
@@ -98,7 +98,17 @@
 
 SDK 注册表从官方头文件生成，按宿主导出和语义约束决定能否调用。`exclusionCode` 和 `exclusionDetail` 给出静态排除依据。`writeWhen` 表示切换到写模式的布尔参数索引，从 0 起算。
 
-`describe()` 中标记 `omitOutput` 的参数可传 `{omit: true}`，向 SDK 转发空指针，该字段返回 `null`。单独传 `null` 仍会分配输出位置。传 `null` 和容量 `0` 可省略 `EnumProjExtState` 的任一文本输出，或省略 `EnumProjects` 的文件名。`EnumProjExtState` 的键和值也可写入与指定容量一致的文档缓冲区。`CountTracks(null)` 也可读取当前工程的轨道数。
+`describe()` 中标记 `omitOutput` 的参数可传 `{omit: true}`，向 SDK 转发空指针，该字段返回 `null`。单独传 `null` 仍会分配输出位置。`CountProjectMarkers` 可分别省略标记数和区域数，返回值仍为两者总数。传 `null` 和容量 `0` 可省略 `EnumProjExtState` 的任一文本输出，或省略 `EnumProjects` 的文件名。`EnumProjExtState` 的键和值也可写入与指定容量一致的文档缓冲区。`CountTracks(null)` 也可读取当前工程的轨道数。
+
+`EnumProjectMarkers`、`EnumProjectMarkers2`、`EnumProjectMarkers3`、`GetLastMarkerAndCurRegion`、`GetTempoTimeSigMarker`、`Envelope_Evaluate`、`Envelope_GetParentTake`、`Envelope_GetParentTrack`、`GetEnvelopePoint`、`GetEnvelopePointEx`、`GetMediaSourceLength`、`GetTCPFXParm`、`GetTrackState`、`GetTrackUIPan`、`GetTrackUIVolPan`、`GetTrackSendUIVolPan` 和 `GetTrackReceiveUIVolPan` 的输出均可独立省略。
+
+`MIDI_CountEvts`、`MIDI_GetCC`、`MIDI_GetCCShape` 和 `MIDI_GetNote` 的输出可用 `{omit: true}` 独立省略。即使省略全部输出，仍保留 SDK 返回值。
+
+`TakeFX_` 和 `TrackFX_` 的 `GetIOSize`、`GetParam`、`GetParamEx`、`GetParameterStepSizes`、`GetPinMappings`、`GetPresetIndex` 也适用此规则。另支持 `TrackFX_GetEQParam`、`TimeMap_curFrameRate`、`TimeMap_GetMeasureInfo` 和 `TimeMap_GetTimeSigAtTime`。
+
+`GetEnvelopeInfo_Value` 查询 `P_TRACK`、`P_DESTTRACK`、`P_ITEM` 和 `P_TAKE` 时返回对应类型的句柄或 `null`，数值属性仍返回数字。`GetDisplayedMediaItemColor2(item, null)` 使用当前活动 take。
+
+`EnumPitchShiftModes(mode, null)` 必须提供输出位置。返回 `true` 且 `out.strOut` 为 `null` 表示该模式不可用，返回 `false` 表示枚举结束。`EnumPitchShiftSubModes` 返回 `null` 只表示该索引没有名称，后续索引仍可能有效。
 
 `GetTakeMarker(take, index, null, 0, null)` 可读取源位置和颜色，省略名称缓冲区。末参传 `{omit: true}` 时只读取位置。
 
@@ -161,6 +171,10 @@ const result = await reaper.native.run(`
 
 拥有宿主文件权限时，`GetProjectName`、`GetProjectPathEx`、`GetProjExtState`、`SetProjExtState` 和 `GetSetProjectAuthor` 接受有效的非活动工程句柄。调用后仍保留当前工程。
 
+`AnyTrackSolo`、`CountMediaItems`、`CountProjectMarkers`、`CountSelectedMediaItems`、`CountSelectedTracks`、`CountSelectedTracks2`、`CountTempoTimeSigMarkers`、`EnumProjectMarkers2` 和 `EnumProjectMarkers3` 也可在同一权限下查询后台工程。`0` 始终指向当前工程。
+
+在相同权限下，速度图和撤销历史查询中由 `describe()` 标记为 `inactiveProject: true` 的 `proj` 参数也接受显式后台工程句柄。
+
 `GetSubProjectFromSource` 返回子工程媒体源所关联的已打开工程句柄。先把该句柄传给 `SelectProjectInstance`，再访问子工程内的对象。移除原媒体源会使句柄失效。
 
 `RecursiveCreateDirectory` 的 SDK 保留参数类型为 `size_t`，可传非负安全整数或 `{uint64: "十进制字符串"}`。
@@ -215,7 +229,7 @@ Windows 已验证字段还包括播放控制栏、VU 指示、路由窗口和列
 
 `projectconfig_var_addr` 按经校验的 SDK 偏移和字段宽度读取工程时间、网格、采样率、选择锁定、交叉淡化、录音、节拍器和速度包络设置。用 `projectconfig_var_getoffs` 查询偏移。网格与采样率字段包括 `projgriddiv`、`projgridframe`、`projgridmin` 和 `projsrate`，选择锁定使用 `projsellock`。有写权限时，可用 `{offset, value}` 更新已校验的 `projmetroen` 偏移处的低五位标志，其他位保持原值。写入 `projtimeoffs` 时，`value` 为以秒计的有符号偏移，桥接用 `GetProjectTimeOffset` 核对。
 
-有 Native 写入和动作权限时，可向 `autoxfade` 偏移传入 `0` 或 `1`，关闭或开启当前活动工程的自动交叉淡化。返回完整标志值，其他位保持原值。
+有 Native 写入和动作权限时，可向 `autoxfade` 偏移传入 `0` 或 `1`，关闭或开启目标工程的自动交叉淡化。显式指定后台工程还需宿主文件权限。返回完整标志值，其他位保持原值。
 
 写入 `projrenderstems` 时，`{offset, value}` 接收 SDK 定义的 `RENDER_SETTINGS` 位掩码，并返回工程中的实际值。
 
@@ -225,9 +239,9 @@ Windows 已验证字段还包括播放控制栏、VU 指示、路由窗口和列
 
 通过 `{offset, value}` 写入 `projmeasoffs` 可设置工程小节编号的整数偏移，范围为 −1,000,000 至 1,000,000 小节。写入后刷新活动工程的标尺。
 
-无速度标记的工程可通过 `{offset, value}` 写入 `projbpm`，基础速度范围为 1 至 960 BPM。桥接调用 `SetCurrentBPM`，并通过 `GetProjectTimeSignature2` 核对结果。
+无速度标记的工程可通过 `{offset, value}` 写入 `projbpm`，基础速度范围为 1 至 960 BPM。有速度标记时须停止播放，首个标记须位于零秒且与基础速度一致。此时若编辑光标不在零秒，桥接通过 `SetTempoTimeSigMarker` 修改首个标记，保留拍号和渐变。其他情况调用 `SetCurrentBPM`。两种路径均通过 `GetProjectTimeSignature2` 核对结果。
 
-工程时码字段 `projfrbase` 和 `projfrdrop` 支持用 `{offset, value}` 写入。基准帧率接受 1 至 1000 的整数。模式 `0` 使用该整数帧率，`1` 使用基准帧率 × 1000/1001 和丢帧时码，`2` 使用相同的分数帧率和非丢帧时码。桥接通过 `TimeMap_curFrameRate` 核对应用后的帧率和丢帧标志。
+工程时码字段 `projfrbase` 和 `projfrdrop` 支持用 `{offset, value}` 写入。基准帧率接受 1 至 10000 的整数。REAPER 7.86 能保存更大的基数，但实际帧率按最高 10000 计算。模式 `0` 使用该整数帧率，`1` 使用基准帧率 × 1000/1001 和丢帧时码，`2` 使用相同的分数帧率和非丢帧时码。桥接通过 `TimeMap_curFrameRate` 核对应用后的帧率和丢帧标志。
 
 工程编辑字段包括 `projripedit`、`projtakelane`、`projgroupsel` 和 `projgroupover`。有写入和 Native 动作权限时，可用 `{offset, value}` 写入已校验的 `projripedit` 偏移。0 为关闭，1 为逐轨，2 为全部轨道。
 
@@ -341,7 +355,7 @@ const sorted = await reaper.native.run(`
 
 `LICE_ScaledBlit` 支持宽幅源坐标，以及源或目标跨度反向时的裁剪。可见区域的采样跨度须符合 WDL 定点范围。裁剪后轴上只剩一个采样点时可使用接近定点上限的源步幅。反向采样在各采样点均位于有效区域且最后一次定点游标递进可表示时，也支持多个采样点。未启用位图缩放时，单像素源可以通过 WDL 的纯色填充分支支持更宽的目标。通道模式 `0xf0`–`0xff` 使用 WDL 整数复制分支。有限的非零增益执行复制，增益为零时目标像素保持原值。传物理坐标时使用 `LICE_BLIT_IGNORE_SCALING`。按逻辑坐标复制时，两张位图可使用相同或不同倍率。矩形须具有相同的正物理尺寸。裁剪并换算后的整数矩形须在像素存储范围内，已缩放的翻转源按逻辑高度计算行偏移。双线性模式下，物理源原点与整数坐标的距离须小于 0.03 像素。`WDL_VirtualWnd_ScaledBlitBG` 支持带内外边距的宽幅源位图。持有系统位图时，可用 `method(bitmap, 'SetAdvisoryScaling', scale)` 设置边距缩放，`256` 表示默认值。该设置不改变像素存储。
 
-`LICE_ScaledBlit` 将已支持混合和通道复制操作的标志位传给 SDK。使用两个存储互不重叠的未缩放软件位图时，最近邻复制、加法和减淡可按源像素透明度放宽增益，仍须符合混合运算范围。
+`LICE_ScaledBlit` 将已支持混合和通道复制操作的标志位传给 SDK。使用两个存储互不重叠的位图（未缩放的软件位图或托管 Windows 系统位图，后者要求绘图比例相同或两端均不低于 0.5 倍）时，复制、加法和减淡可在最近邻采样或双线性采样时按源像素最大透明通道值放宽增益，仍须符合混合运算范围。
 
 缩放复制的透明度为零，或粗线透明度量化后为零时，位图像素保持原值。分区背景启用源透明度时，只要 `alphaFlags` 设置了该分区的透明标志，WDL 就跳过该分区，即使同时设置了不透明标志。
 
@@ -355,7 +369,7 @@ const sorted = await reaper.native.run(`
 
 `LICE_ThickFLine` 按 1/256 量化 `alpha`。复制支持 −32895.5 至 32896.5。宽度大于 1 的水平或垂直线在实际边缘权重未越界时，复制增益可达 32897.5。加法可按实际边缘权重和颜色通道乘积放宽增益。加法和减淡支持 ±32896.5，乘法支持 −127.5 至 129.5，叠加支持 ±257.00390625，HSV 调整支持 −174.01171875 至 174.0078125。设置 `LICE_BLIT_USE_ALPHA` 时仍使用恒定透明度。增益量化为零时，像素保持原值。
 
-`WDL_VirtualWnd_ScaledBlitBG` 的各混合模式沿用 `LICE_ScaledBlit` 的增益边界。设置 `LICE_BLIT_USE_ALPHA` 且 `alphaFlags` 的低 16 位未全部置位时，复制、加法和减淡支持 −32768 至 32767.99609375。低 16 位均为 1 时，整图和分块背景均按恒定透明度校验。
+`WDL_VirtualWnd_ScaledBlitBG` 的各混合模式沿用 `LICE_ScaledBlit` 的增益边界。设置 `LICE_BLIT_USE_ALPHA` 且 `alphaFlags` 的低 16 位未全部置位时，复制、加法和减淡支持 −32768 至 32767.99609375。存储互不重叠的位图（未缩放的软件位图或托管 Windows 系统位图，后者要求绘图比例相同或两端均不低于 0.5 倍）在整图双线性采样时还可按源透明度放宽增益。低 16 位均为 1 时，整图和分块背景均按恒定透明度校验。
 
 `LICE_ThickFLine` 的有限坐标超出 JSON 安全整数范围时，可用 `'2e19'` 等十进制字符串传值。宽度大于 1 的水平线和垂直线支持更远的端点，仍须满足 SDK 双精度缩放和减法范围。单像素线先将坐标转为 `float`，再截断为 SDK 整数，最后按位图缩放并裁剪。未缩放软件位图在 SDK 裁剪步骤满足整数范围时，可传入接近有符号整数边界的端点。完全位于目标外的图形不改变像素。
 
@@ -377,7 +391,7 @@ const sorted = await reaper.native.run(`
 
 `LICE_ThickFLine` 的六种 WDL 混合模式均可按可见内部和抗锯齿边缘裁剪粗线，支持部分覆盖的宽斜线及半透明复制。斜线裁剪后沿用 SDK 原选步进轴，绘制前校验固定点权重、可见像素和区段数量。该路径与超宽减淡、叠加和 HSV 粗线共享一次 `run()` 的绘制限额。
 
-水平或垂直的复制、加法和乘法粗线可裁到可见区域，并保留可见边缘的 WDL 抗锯齿权重。复制保留粗线模式在分数增益下的舍入规则，也适用于两侧抗锯齿边缘均在位图外的满覆盖粗线。未缩放软件位图上的不透明和半透明复制可绘制带可见抗锯齿边缘的超宽笔画。满覆盖轴向笔画可用一次裁剪填充。在位图预算内，不透明轴向复制每次原生任务最多累计处理 33,554,432 个可见像素。半透明轴向或浅斜线复制的上限为 20,971,520，浅斜线还计入可见区段。
+水平或垂直的复制、加法和乘法粗线可裁到可见区域，并保留可见边缘的 WDL 抗锯齿权重。复制保留粗线模式在分数增益下的舍入规则，也适用于两侧抗锯齿边缘均在位图外的满覆盖粗线。在扩展预算内，未缩放软件位图上的超宽轴向笔画和斜线支持 1/256 至 1 的量化复制增益，轴向加法和乘法混合支持相同范围。满覆盖轴向笔画可用一次裁剪填充。在位图预算内，不透明轴向复制每次原生任务最多累计处理 33,554,432 个可见像素。上述其余笔画的上限为 20,971,520，斜线还计入可见区段。
 
 全不透明复制和加法混合的满覆盖粗斜线支持裁剪任一端点，含跨角点的情况。最多核对四次边界交点，允许向内取整造成的副轴距离比主轴距离多出最多 2 像素。
 
@@ -397,7 +411,7 @@ try {
 }
 ```
 
-单次脚本任务的源码上限为 32 KiB，输入和结果各限 256 KiB，引擎内存 8 MiB，JS 栈 192 KiB，最多调用 SDK 2048 次。脚本的主线程执行预算为 25 ms，每窗口最多排队 256 个请求。已进入的宿主函数可能超过预算。对于焦点切换、MIDI 媒体项创建及标记为宿主交互的 FX 操作，宿主同步时间单独计入。异常、超时和取消均保留已执行的写入。执行错误包含错误码、阶段、最近 API、已调用次数和执行状态。任务不会隐式开启 Undo 或重试写入。长任务可拆分或使用 ReaScript，高频订阅和控制沿用 Realtime Service。
+单次脚本任务的源码上限为 32 KiB，输入和结果各限 256 KiB，引擎内存 8 MiB，JS 栈 192 KiB，最多调用 SDK 2048 次。脚本的主线程执行预算为 25 ms，每窗口最多排队 256 个请求。已进入的宿主函数可能超过预算。对于焦点切换、`ApplyNudge`、轨道文件夹层级变更（`I_FOLDERDEPTH`）、MIDI 媒体项创建及标记为宿主交互的 FX 操作，宿主同步时间单独计入。异常、超时和取消均保留已执行的写入。执行错误包含错误码、阶段、最近 API、已调用次数和执行状态。任务不会隐式开启 Undo 或重试写入。长任务可拆分或使用 ReaScript，高频订阅和控制沿用 Realtime Service。
 
 本地 Web 示例通过 `ReaWeb_Open` 启动，按音量筛选选中的轨道。将 SDK 的 `jsfx/examples/native-api` 复制到 `Effects` 后，直接打开效果器界面。切换按钮操作第一条选中轨道的第一个 FX。
 
@@ -441,7 +455,7 @@ LICE 位图传输支持 WDL 混合模式，以及双线性、源 alpha 和忽略
 
 MP3 和 Opus 可接受 1–999 Hz 以及高于 1.536 MHz 至 4 MHz 的扩展输入范围。MP3 最多双声道，Opus 最多八声道。可传四字节格式标记，或当前文档从宿主编码器对话框读取的完整配置。低于 200 Hz 时，单次写入最多接受 `floor(65536 * sampleRate / (200 * channels))` 帧。编码器写入低采样率数据的耗时单独计量。输出采样率由已安装编码器决定。
 
-Vorbis 在 1–399 Hz 支持最多八声道，在 400–999 Hz 支持最多 16 声道。使用当前文档从宿主对话框读取的完整配置，或由原生扩展发布的配置。
+完整 Vorbis 配置在 1 Hz 至 1.536 MHz 可请求最多 255 声道，仍须符合字节率限制。宿主无法创建编码器时返回 `null`。使用当前文档从宿主对话框读取的完整配置，或由原生扩展发布的配置。低于 200 Hz 时，`WriteDoubles` 单次写入上限为 `max(16, floor(65536 * sampleRate / (200 * channels)))` 帧。输入序列化后超过 256 KiB 时，可用托管缓冲区传入分声道采样数据以保持块长。低采样率或超过 128 声道的 Vorbis 使用 `WriteDoubles` 时，脚本时限会补偿宿主同步编码耗时。
 
 `method(pitch, 'Extended', 1)` 查询 `REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS`，返回 `{returnValue, out: {minimum, maximum}}`。两个输出参数可省略或传 `null` 以读取对应值。传 `{omit: true}` 可跳过对应输出，跳过或不可用的值返回 `null`。第三个原生指针可省略或显式传 `null`。
 
@@ -597,7 +611,7 @@ if (result.retry) {
 
 `PCM_Source_BuildPeaks` 可为文档自有 WAV 快照以及用宿主文件权限打开的文档自有源创建缓存。获得宿主文件权限后，借用的 WAVE、AIFF、FLAC、MP3、Ogg Vorbis、Opus、WavPack 和已校验的 MIDI take 源使用独立副本。音频副本保留最多 20 层 `SECTION` 各自的裁切边界和反向状态。模式 `0` 返回 0 时无需继续构建。启动后，用模式 `1` 持续构建，再用模式 `2` 结束。对活动的借用源构建调用 `release(handle)` 可结束构建并释放副本，媒体项删除后也可调用。启动新的借用源构建时，会回收此前失效的副本。
 
-无 `SECTION` 包裹的文件型 `VIDEO` 源可为带音轨的媒体构建音频峰值，包括带画面的媒体。原解码器和独立副本须均能提供可用音频，且流类型、声道数和正采样率一致。
+最多包裹十六层 `SECTION` 的文件型 `VIDEO` 源可为带音轨的媒体构建音频峰值，包括带画面的媒体。原解码器和独立副本须均能提供可用音频，且流类型、声道数和正采样率一致。
 
 `GETLAPPING` 支持最多 8,192 个内联采样或 131,072 个缓冲区采样。用 `ReadDoubles` 读取托管采样，返回数量之后的缓冲区内容保留原值。实际数据由媒体源提供。
 
@@ -718,7 +732,7 @@ await reaper.native.run(
 
 具备宿主文件访问权限时，预览可接收从工程 take 借用的文件型 WAVE、AIFF、FLAC、MP3 或 Ogg Vorbis 源。`PlayTrackPreview2Ex` 还支持借用 Opus 和 WavPack 源，受支持的解码器可带最多 22 层 `SECTION`。预览持有独立副本，保留各层的裁切边界和反向状态，直至播放停止。
 
-`PlayTrackPreview2Ex` 也可预览直接由文件打开的 `VIDEO` 源，例如仅含 AAC 音轨的 MP4。宿主必须确认原源和独立副本均为纯音频，且文件、采样率及声道数一致。
+`PlayTrackPreview2Ex` 可预览最多包裹十六层 `SECTION` 的文件型 `VIDEO` 源中的音频，包括带画面的媒体。原源与独立副本的文件、音频流分类、正采样率及声道数须一致。
 
 `PlayPreview` 可输出到音频设备，`PlayTrackPreview2` 可输出到工程轨道。读取预览句柄可获取当前位置，用 `Track_GetPeakInfo` 读取目标轨道的电平。分别调用 `StopPreview` 和 `StopTrackPreview2`，或释放句柄，即可停止预览。
 
@@ -728,7 +742,7 @@ await reaper.native.run(
 
 `midiTempo: 0` 和 `sliceTempo: 0` 将跟随工程速度的请求交给预览副本。源接受请求后，实际输出取决于解码器。REAPER 7.86 的内置 MIDI 源在此模式下可能不输出音符。
 
-`PlayPreviewEx` 将有限的 `measure_align` 值交给 REAPER。`PlayTrackPreview2Ex` 接受不超过 `131072.5` 的非负值，含小数。起音由 REAPER 调度。两者都可传负值立即预览。
+`PlayPreviewEx` 将有限的 `measure_align` 值交给 REAPER。`PlayTrackPreview2Ex` 接受不超过 `262144.25` 的非负值，含小数。起音由 REAPER 调度。两者都可传负值立即预览。
 
 具有宿主文件权限时，工程 take 中的文件型 `SECTION` 可用保留原区段设置的独立副本预览。
 

@@ -338,7 +338,7 @@ def has_sample(sample):
 
 def evidence_summary(data, name, item, cases, params):
     if "history" in item:
-        if "original" in item:
+        if "original" in item and item["summary"] == item["original"]["summary"]:
             return "原表记录\n" + item["summary"]
         return item["summary"]
     evidence = [BASELINE[data["api_baseline"][name]]]
@@ -531,7 +531,8 @@ def windows_cases(reviews):
             if kind not in ("专项调用", "原生对照"):
                 continue
             ref = f"{name}#{i}"
-            key = tuple(r.get(k) for k in ("case", "path", "result", "version", "sha256_prefix", "method", "detail", "references"))
+            key = tuple(r.get(k) for k in ("case", "path", "result", "version", "sha256_prefix",
+                                            "method", "detail", "references", "host_effect"))
             key += (json.dumps(r.get("cpp_match"), sort_keys=True),)
             if key not in groups or name in groups[key]["apis"]:
                 if key in groups:
@@ -545,7 +546,7 @@ def windows_cases(reviews):
                         status = "passed"
                 elif raw == "通过":
                     status = "aligned" if host and not match.get("partial") else "passed"
-                effect = match["scope"] if host else ""
+                effect = r.get("host_effect") or (match["scope"] if host else "")
                 if not effect and raw.startswith(("宿主", "SDK 启动成功", "C++ 和桥接均")):
                     effect = raw
                 c = dict(name=r["case"], path=r["path"], apis=[], raw=raw, status=status,
@@ -979,7 +980,11 @@ def markdown(data, report):
                   "| API | 参数或模式 | 限制来源 | 观察 | 后续验收 |", "| --- | --- | --- | --- | --- |"]
         for name, _, label, _, effect, todo, _, sources, _ in conditional:
             lines.append(md_row([f"`{name}`", label, sources, effect, todo]))
-    lines += ["", "## 待证索引", "", "按未结范围分组，具体参数见验收数据和 Excel 的「未结模式」。", ""]
+    lines += ["", "## 待证索引", ""]
+    if pending:
+        lines += ["按未结范围分组，具体参数见验收数据和 Excel 的「未结模式」。", ""]
+    else:
+        lines.append("无待证 API。未对齐的参数和模式见「未结模式」。")
     groups = defaultdict(list)
     for row in report["index"]:
         if row[1] == "待证":

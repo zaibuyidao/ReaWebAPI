@@ -886,7 +886,26 @@ local function launch()
   reaper.SetMediaItemSelected(midi,true)
   reaper.SetOnlyTrackSelected(first)
   assert(reaper.TrackFX_AddByName(first,"SDKFocus/tone.jsfx",false,-1)>=0)
+  if seedTCP then
+    local ok,chunk=reaper.GetTrackStateChunk(first,"",false)
+    local shown,n=chunk:gsub("\nWAK ","\nPARM_TCP 0\nWAK ",1)
+    assert(ok and n==1 and reaper.SetTrackStateChunk(first,shown,false))
+  end
+  if hideMixerTrack then
+    assert(reaper.SetMediaTrackInfo_Value(second,"B_SHOWINMIXER",0))
+    reaper.TrackList_AdjustWindows(false)
+  end
   assert(reaper.TakeFX_AddByName(take,"SDKFocus/tone.jsfx",-1)>=0)
+  if seedParents then
+    assert(reaper.TrackFX_AddByName(first,"SDKFocus/params.jsfx",false,-1)==1)
+    assert(reaper.TakeFX_AddByName(take,"SDKFocus/params.jsfx",-1)==1)
+    reaper.Main_OnCommand(40406,0)
+    reaper.Main_OnCommand(40693,0)
+    for fx=0,1 do
+      assert(reaper.GetFXEnvelope(first,fx,fx,true))
+      assert(reaper.TakeFX_GetEnvelope(take,fx,fx,true))
+    end
+  end
   assert(reaper.CreateTrackSend(first,second)==0)
   if fileStopFixture then
     reaper.SetMediaItemSelected(midi,false)
@@ -970,6 +989,79 @@ local function launch()
   end
   reaper.AddProjectMarker2(0,false,3,0,"SDK fixture marker",37,0)
   reaper.AddProjectMarker2(0,true,5,7,"SDK fixture region",38,0)
+  if seedModes then
+    reaper.AddProjectMarker2(0,false,9,0,"Second marker",13,0)
+    reaper.AddProjectMarker2(0,true,10,12,"Second region",14,0)
+    assert(reaper.SetTempoTimeSigMarker(0,-1,0,-1,-1,120,4,4,false))
+    if seedTimeMap then
+      assert(reaper.SetTempoTimeSigMarker(0,-1,2,-1,-1,90,7,8,true))
+    else
+      assert(reaper.SetTempoTimeSigMarker(0,-1,2,-1,-1,90,3,4,true))
+    end
+    assert(reaper.SetTempoTimeSigMarker(0,-1,6,-1,-1,150,0,0,false))
+    for i=0,3 do
+      assert(reaper.MIDI_InsertNote(take,i%2==0,i==2,240*i,240*i+90,i*5,i==0 and 0 or 124+i,i==0 and 1 or 127,false))
+    end
+    for i=0,6 do
+      assert(reaper.MIDI_InsertCC(take,i%2==1,i==3,120*i+20,176,15,11,i==0 and 0 or 127-i))
+      if i<6 then assert(reaper.MIDI_SetCCShape(take,i,i,i==5 and -.375 or 0,false)) end
+    end
+    for i,msg in ipairs({160,192,208,224}) do
+      assert(reaper.MIDI_InsertCC(take,true,false,800+10*i,msg,0,64,94))
+    end
+    for i,kind in ipairs({1,5,-1}) do
+      assert(reaper.MIDI_InsertTextSysexEvt(take,i~=2,i==2,100*i,kind,i==3 and string.char(125,1,2) or "Text"))
+    end
+    reaper.MIDI_Sort(take)
+    local wave=reaper.AddMediaItemToTrack(second)
+    local audio=reaper.AddTakeToMediaItem(wave)
+    local source=assert(reaper.PCM_Source_CreateFromFile(root.."/App/source.wav"))
+    assert(reaper.SetMediaItemTake_Source(audio,source))
+    reaper.SetMediaItemLength(wave,.5,false)
+    reaper.AddMediaItemToTrack(reaper.GetTrack(0,2))
+    reaper.SetOnlyTrackSelected(first)
+  end
+  if seedReads then
+    assert(reaper.SetTempoTimeSigMarker(0,-1,0,-1,-1,120,4,4,false))
+    assert(reaper.SetTempoTimeSigMarker(0,-1,4,-1,-1,90,3,4,true))
+    assert(reaper.SetTempoTimeSigMarker(0,-1,8,-1,-1,150,0,0,false))
+    reaper.SetEditCurPos(2.125,false,false)
+    reaper.Main_OnCommand(40406,0)
+    local env=assert(reaper.GetFXEnvelope(first,0,0,true))
+    assert(reaper.TakeFX_GetEnvelope(take,0,0,true))
+    for shape=0,5 do
+      assert(reaper.InsertEnvelopePoint(env,shape+1,(shape+1)/8,shape,shape==5 and -.375 or 0,shape%2==1,false))
+    end
+    assert(reaper.InsertEnvelopePoint(env,7,.25,0,0,false,false))
+    assert(reaper.SetEnvelopePoint(env,6,6,.75,5,-.375,true,false))
+    local ai=reaper.InsertAutomationItem(env,-1,8,2)
+    assert(ai==0)
+    reaper.GetSetAutomationItemInfo(env,ai,"D_LOOPSRC",1,true)
+    for _,time in ipairs({8.25,9.5}) do
+      assert(reaper.InsertEnvelopePointEx(env,ai,time,.42,0,0,true,false))
+    end
+    reaper.GetSetAutomationItemInfo(env,ai,"D_LENGTH",4,true)
+    local wave=reaper.AddMediaItemToTrack(second)
+    local audio=reaper.AddTakeToMediaItem(wave)
+    local source=assert(reaper.PCM_Source_CreateFromFile(root.."/App/source.wav"))
+    assert(reaper.SetMediaItemTake_Source(audio,source))
+    reaper.SetMediaItemLength(wave,.5,false)
+    reaper.GetSetMediaItemTakeInfo_String(audio,"P_NAME","Audio Ω",true)
+    reaper.AddMediaItemToTrack(reaper.GetTrack(0,2))
+    if seedRouting then
+      local ok,chunk=reaper.GetTrackStateChunk(second,"",false)
+      local edited,n=chunk:gsub("(\nAUXRECV [^\r\n]+\n)","%1<AUXVOLENV\nACT 1 -1\nVIS 1 1 1\nARM 0\nPT 0 1 0\n>\n",1)
+      assert(ok and n==1 and reaper.SetTrackStateChunk(second,edited,false))
+      assert(reaper.CreateTrackSend(first,nil)>=0)
+      reaper.SetTrackSendInfo_Value(first,0,0,"D_VOL",.375)
+      reaper.SetTrackSendInfo_Value(first,0,0,"D_PAN",-.25)
+      reaper.SetTrackSendInfo_Value(first,1,0,"D_VOL",.625)
+      reaper.SetTrackSendInfo_Value(first,1,0,"D_PAN",.125)
+      reaper.SetTrackSendInfo_Value(first,1,0,"B_MUTE",1)
+    end
+    reaper.SetOnlyTrackSelected(first)
+    reaper.TrackList_AdjustWindows(false)
+  end
   local toggleScript=root.."/App/sdk-toggle.lua"
   save("App/sdk-toggle.lua", "return true\n")
   save("App/sdk-toggle-id.txt", tostring(assert(reaper.AddRemoveReaScript(true,0,toggleScript,true))))
@@ -1067,11 +1159,27 @@ local function launch()
     end)
     return
   end
-  if midiEditorLifetime then
+  if seedMasterRate then
+    local path=root.."/App/master-rate.rpp"
+    reaper.Main_SaveProjectEx(0,path,8)
+    local file=assert(io.open(path,"rb"))
+    local text=file:read("*a"):gsub("\r\n","\n")
+    file:close()
+    local edited,count=text:gsub("(\n  <MASTERPLAYSPEEDENV\n.-)\n  >",function(block)
+      return block:gsub("ACT 0 ","ACT 1 "):gsub("VIS 0 ","VIS 1 ")..
+        "\n    PT 0 1 1\n    PT 1 0.625 1\n    PT 3 1.75 1\n  >"
+    end,1)
+    assert(count==1,"master rate envelope")
+    save("App/sdk-rate.rpp",edited)
+    reaper.Main_openProject("noprompt:"..root.."/App/sdk-rate.rpp")
+    reaper.SetTrackAutomationMode(reaper.GetMasterTrack(0),1)
+    reaper.Main_SaveProjectEx(0,root.."/App/actual-rate.rpp",8)
+  end
+  if midiEditorLifetime or countTabs then
     reaper.defer(function()
       local original=reaper.EnumProjects(-1,"")
       reaper.Main_OnCommand(40859,0)
-      assert(reaper.EnumProjects(-1,"")~=original,"new project tab for MIDI editor lifetime")
+      assert(reaper.EnumProjects(-1,"")~=original,"new project tab for SDK comparison")
       reaper.SelectProjectInstance(original)
       reaper.defer(open)
     end)
@@ -1241,6 +1349,9 @@ def prepare(args):
     if {"windows-audit-config-master-native", "windows-audit-config-master"}.intersection(args.case):
         ini += ("projmasternch=8\nprojmasterpanlaw=0.75\nprojmasterpanlawflags=2\n"
                 "projmasterpanmode=5\nprojmastervuflags=34\n")
+    if "windows-audit-params-InsertTrackAtIndex" in args.case:
+        ini += "defenvs=1\n"
+        (profile / "default.RfxChain").write_text('BYPASS 0 0 0\n<JS "SDKFocus/tone.jsfx" ""\n>\nWAK 0 0\n')
     if args.vst_fixture:
         vst = profile / 'VstFixture'
         vst.mkdir()
@@ -1410,6 +1521,8 @@ def prepare(args):
     effect = profile / "Effects" / "SDKFocus"
     effect.mkdir(parents=True)
     (effect/"tone.jsfx").write_text("desc:SDK case tone\nslider1:0.5<0,1,0.01>Gain\n@sample\nspl0*=slider1; spl1*=slider1;\n")
+    if any(n.startswith("windows-audit-params-Envelope_GetParent") for n in args.case):
+        (effect/"params.jsfx").write_text("desc:SDK indices\nslider1:0<0,1>One\nslider2:0<0,1>Two\n@sample\nspl0*=slider2;\n")
     if "source-midi-controlled-chase" in args.case:
         (effect/"cycle_chase.jsfx").write_text("""desc:SDK isolated cycle chase
 @init
@@ -1719,7 +1832,7 @@ gmem[1800]=frame_index+1;
         "windows-audit-evidence-preview-alignment", "windows-audit-evidence-preview-fade-in",
         "windows-audit-evidence-preview-align-large", "windows-audit-evidence-track-preview-align-large",
         "windows-audit-evidence-preview-fade-long"}.intersection(args.case) or any(
-            name.startswith("windows-audit-track-preview-short-measures-") for name in args.case):
+            name.startswith(("windows-audit-track-preview-short-measures-", "windows-audit-bound-align-")) for name in args.case):
         with wave.open(str(app / "sdk-audit-sustained.wav"),"wb") as source:
             source.setparams((1,2,48000,480000,"NONE",""))
             period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
@@ -2047,7 +2160,7 @@ gmem[1800]=frame_index+1;
             raise ValueError("--video-fixtures is required for the H.264/AAC peak comparison")
         filename = "sdk-video-audio-tone.mp4"
         shutil.copyfile(args.video_fixtures/filename, app/filename)
-    if {"windows-audit-borrowed-video-peaks", "windows-audit-borrowed-video-peaks-native"}.intersection(args.case):
+    if any(n.startswith(("windows-audit-borrowed-video-peaks", "windows-audit-bound-video-")) for n in args.case):
         if not args.video_fixtures:
             raise ValueError("--video-fixtures is required for the borrowed video peak comparison")
         for filename in ("sdk-video-audio-tone.mp4", "sdk-video-no-audio.mp4"):
@@ -2248,8 +2361,14 @@ gmem[1800]=frame_index+1;
     seed_theme = args.seed / "ColorThemes/Default_7.0.ReaperThemeZip"
     icon_overlay = any(name.startswith("windows-audit-icon-positive-overlay-") for name in args.case)
     icon_background = any(name.startswith("windows-audit-icon-background-") for name in args.case)
-    if seed_theme.is_file() and (icon_overlay or icon_background or any(name.startswith("ThemeLayout_") or name in ("SetThemeColor","OpenColorThemeFile") for name in args.case)):
+    if seed_theme.is_file() and (icon_overlay or icon_background or any(name.startswith(("ThemeLayout_", "windows-audit-params-ThemeLayout_")) or name in ("SetThemeColor","OpenColorThemeFile") for name in args.case)):
         shutil.copy2(seed_theme,app / "sdk-default.ReaperThemeZip")
+        if "windows-audit-params-ThemeLayout_SetParameter" in args.case:
+            from zipfile import ZipFile
+            layouts=profile / "ColorThemes"
+            with ZipFile(seed_theme) as theme:
+                for entry in ("Default_7.0_unpacked.ReaperTheme", "Default_7.0_unpacked/rtconfig.txt"):
+                    theme.extract(entry,layouts)
         other_theme = args.seed / "ColorThemes/Default_6.0.ReaperThemeZip"
         if other_theme.is_file() and (icon_overlay or icon_background or "OpenColorThemeFile" in args.case):
             shutil.copy2(other_theme,app / "sdk-other.ReaperThemeZip")
@@ -2540,6 +2659,7 @@ await reaper.window.close();
     probe_hash = "true" if "accessor-hash" in args.case else "false"
     theme_flag = "true" if (app/"sdk-default.ReaperThemeZip").is_file() else "false"
     project_flag = "true" if "SelectProjectInstance" in args.case else "false"
+    count_tabs = "true" if any(n.startswith("windows-audit-params-") for n in args.case) else "false"
     point_case = ("GetItemFromPoint","UpdateArrange","UpdateItemInProject","track-item-dirty-hit-test")
     point_flag = "true" if any(name in point_case for name in args.case) else "false"
     dirty_point = "true" if "track-item-dirty-hit-test" in args.case else "false"
@@ -2552,8 +2672,18 @@ await reaper.window.close();
         native_access &= ~(2 | 1024)
     (profile / "launch.lua").write_text("local root=[=[" + profile.as_posix() + "]=]\nlocal nativeAccess="+str(native_access)+"\nlocal probeHash="+probe_hash+
                                        "\nlocal seedTheme="+theme_flag+"\nlocal projectTabs="+project_flag+
+                                       "\nlocal countTabs="+count_tabs+
+                                       "\nlocal seedMasterRate="+str("windows-audit-params-Master_GetPlayRateAtTime-envelope" in args.case).lower()+
+                                       "\nlocal seedTimeMap="+str(any(n.startswith("windows-audit-params-TimeMap") for n in args.case)).lower()+
+                                       "\nlocal seedModes=seedTimeMap or "+str(any(n.startswith(("windows-audit-params-GoTo","windows-audit-params-MIDI","windows-audit-params-MediaItemDescends","windows-audit-params-parse_timestr","windows-audit-params-SnapToGrid","windows-audit-params-TakeFX","windows-audit-params-TakeIsMIDI")) for n in args.case)).lower()+
+                                       "\nlocal seedReads="+str(any(n.startswith(("windows-audit-params-Get","windows-audit-params-FindTempo","windows-audit-params-Read")) for n in args.case)).lower()+
+                                       "\nlocal seedRouting="+str(any(n.startswith(("windows-audit-params-GetTrackSend","windows-audit-params-GetTrackReceive","windows-audit-params-GetTrackNumSends","windows-audit-params-GetEnvelopeInfo","windows-audit-params-ReadControl")) for n in args.case)).lower()+
+                                       "\nlocal seedTCP="+str(any("windows-audit-params-"+n in args.case for n in ("CountTCPFXParms","GetTCPFXParm","ReadControl"))).lower()+
+                                       "\nlocal hideMixerTrack="+str(any("windows-audit-params-CSurf_"+api in args.case for api in ("NumTracks","TrackFromID","TrackToID"))).lower()+
+                                       "\nlocal seedParents="+str(any(n.startswith("windows-audit-params-Envelope_GetParent") for n in args.case)).lower()+
                                        "\nlocal validateProjectTabs="+
-                                       ("true" if {"windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-preview-inactive-ex", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
+                                       ("true" if {"windows-audit-bound-background-xfade-native", "windows-audit-bound-background-xfade",
+                                                   "windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-preview-inactive-ex", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
                                                    "windows-audit-validate-pointers","windows-audit-native-undo-background",
                                                    "windows-audit-config-master-native","windows-audit-config-master",
                                                    "windows-audit-undo-interleaved","windows-audit-undo-two-documents",

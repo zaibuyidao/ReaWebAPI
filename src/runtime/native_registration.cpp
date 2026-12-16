@@ -178,7 +178,6 @@ std::vector<std::string_view> validate_osc_packet(
     if (!osc_message(data,packet.size())) invalid("Invalid OSC packet");
     return {};
   }
-  constexpr size_t raw_bundle_depth_limit=64;
   const size_t remaining_calls=task.calls<=native_task_call_limit ? native_task_call_limit-task.calls+1 : 0;
   size_t cursor=0;
   std::vector<size_t> ends;
@@ -186,15 +185,15 @@ std::vector<std::string_view> validate_osc_packet(
     if (end-cursor<16) invalid("Invalid OSC bundle header");
     if (immediate && (osc_word(data+cursor+8)!=0 || osc_word(data+cursor+12)!=1))
       invalid("Every OSC bundle must use the immediate timetag");
-    if (!immediate && ends.size()==raw_bundle_depth_limit)
-      invalid("Raw OSC bundles support up to 64 nesting levels");
-    ends.push_back(end);
+    // A last child ends with its parent. Only siblings need a separate continuation.
+    if (ends.empty() || ends.back()!=end) ends.push_back(end);
     cursor+=16;
   };
   enter(packet.size());
   std::vector<std::string_view> messages;
+  size_t iterations=0;
   while (!ends.empty()) {
-    task.check();
+    if ((iterations++ & 255)==0) task.check();
     if (cursor==ends.back()) { ends.pop_back(); continue; }
     const size_t length=osc_word(data+cursor);
     cursor+=4;
@@ -2572,7 +2571,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       const bool local_midi=midi_candidate && (!source_path || !*source_path);
       const int track_flags=api=="PlayTrackPreview2Ex" ? number(args[2],0,3) : 0;
       const double track_sync=api=="PlayTrackPreview2Ex" ?
-        finite_range(args[3],-std::numeric_limits<double>::max(),131072.5) : 0;
+        finite_range(args[3],-std::numeric_limits<double>::max(),262144.25) : 0;
       if (midi_tempo || slice_tempo || local_midi) {
         if ((midi_tempo && slice_tempo) || api!="PlayTrackPreview2Ex" || !source_type || !descriptor.contains("track") ||
             descriptor.value("outputChannel",Json(-1))!=-1)
@@ -2622,8 +2621,9 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
         }
         const std::string format(type(file_source));
         const auto file=file_source ? file_source->GetFileName() : nullptr;
-        const bool video_audio=track_ex && (task.access&native_host_files) && sections.empty() && format=="VIDEO" &&
-          file && *file && !file_source->GetSource() && is_audio_only_video_source(*file_source);
+        const auto video_mode=track_ex && (task.access&native_host_files) && sections.size()<=native_video_section_limit && format=="VIDEO" &&
+          file && *file && !file_source->GetSource() ? query_video_audio_only(*file_source) : std::nullopt;
+        const bool video_audio=video_mode.has_value();
         const bool extended_decoder=track_ex && (format=="OPUS" || format=="WAVPACK" || format=="WV" || video_audio);
         const bool checked_decoder=extended_decoder || !sections.empty();
         if (!(task.access&native_host_files) || !file || !*file || (checked_decoder && file_source->GetSource()) ||
@@ -2657,10 +2657,10 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
               copy_file_source->GetSource())
             throw Error("NATIVE_RESOURCE","Independent preview does not match the original decoder");
         }
-        if (video_audio && (!is_audio_only_video_source(*copy_file_source) ||
+        if (video_audio && (query_video_audio_only(*copy_file_source)!=video_mode ||
             copy_file_source->GetNumChannels()!=file_source->GetNumChannels() ||
             copy_file_source->GetSampleRate()!=file_source->GetSampleRate()))
-          throw Error("NATIVE_RESOURCE","Independent audio-only preview does not match the original decoder");
+          throw Error("NATIVE_RESOURCE","Independent video preview does not match the original decoder");
         src=duplicate;
       }
       p->project=project;
@@ -3084,6 +3084,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     }
     const auto send=reinterpret_cast<decltype(sdk_SendLocalOscMessage)>(address);
     const auto messages=validate_osc_packet(task,packet,immediate);
+    task.check();
     if (immediate) {
       if (messages.size()>1) task.calls+=static_cast<unsigned>(messages.size()-1);
       for (const auto message:messages) {

@@ -28,7 +28,17 @@ Use the official SDK function names and argument order inside `run()`. Use `()` 
 
 The SDK registry is generated from the official headers. Static exclusions have an `exclusionCode` and `exclusionDetail`. Where present, `writeWhen` identifies the zero-based boolean argument that selects write mode.
 
-For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` passes a C++ null pointer and returns `null` for that field. Passing `null` alone still allocates an output slot. Use `null` with capacity `0` to omit either text output of `EnumProjExtState` or the filename from `EnumProjects`. For `EnumProjExtState`, either text output can write into a document buffer of the supplied capacity. `CountTracks(null)` also selects the current project.
+For an output parameter marked `omitOutput` in `describe()`, `{omit: true}` passes a C++ null pointer and returns `null` for that field. Passing `null` alone still allocates an output slot. `CountProjectMarkers` accepts either or both outputs omitted and still returns the combined count. Use `null` with capacity `0` to omit either text output of `EnumProjExtState` or the filename from `EnumProjects`. For `EnumProjExtState`, either text output can write into a document buffer of the supplied capacity. `CountTracks(null)` also selects the current project.
+
+Independent output omission also applies to `EnumProjectMarkers`, `EnumProjectMarkers2`, `EnumProjectMarkers3`, `GetLastMarkerAndCurRegion`, `GetTempoTimeSigMarker`, `Envelope_Evaluate`, `Envelope_GetParentTake`, `Envelope_GetParentTrack`, `GetEnvelopePoint`, `GetEnvelopePointEx`, `GetMediaSourceLength`, `GetTCPFXParm`, `GetTrackState`, `GetTrackUIPan`, `GetTrackUIVolPan`, `GetTrackSendUIVolPan` and `GetTrackReceiveUIVolPan`.
+
+`MIDI_CountEvts`, `MIDI_GetCC`, `MIDI_GetCCShape` and `MIDI_GetNote` accept `{omit: true}` independently for each output, including all outputs at once. The SDK return value is preserved.
+
+The same omission rules apply to `GetIOSize`, `GetParam`, `GetParamEx`, `GetParameterStepSizes`, `GetPinMappings` and `GetPresetIndex` under both `TakeFX_` and `TrackFX_`, as well as `TrackFX_GetEQParam`, `TimeMap_curFrameRate`, `TimeMap_GetMeasureInfo` and `TimeMap_GetTimeSigAtTime`.
+
+`GetEnvelopeInfo_Value` returns a typed handle or `null` for `P_TRACK`, `P_DESTTRACK`, `P_ITEM` and `P_TAKE`. Numeric properties return numbers. `GetDisplayedMediaItemColor2(item, null)` uses the active take.
+
+`EnumPitchShiftModes(mode, null)` requires an output slot. A `true` result with `out.strOut` set to `null` means the mode is unavailable. `false` ends enumeration. A `null` result from `EnumPitchShiftSubModes` applies only to that index. Later indices may still have names.
 
 `GetTakeMarker(take, index, null, 0, null)` reads the source position and color with the name buffer omitted. Pass `{omit: true}` as the last argument to read only the position.
 
@@ -108,7 +118,7 @@ With Native registration and host file access, `plugin_register('file_in_project
 
 `SendLocalOscMessage(handler, packet, length)` validates the requested byte prefix of a byte array, a UTF-8 string with NUL delimiters, or a `{buffer, offset}` range. A message with no arguments may omit its type tag. Bytes after the NUL terminator and before the next four-byte boundary are treated as padding. A complete message may include aligned trailing bytes after its declared arguments. The normal message payload and 16 MiB document buffer budgets apply. REAPER determines whether the packet takes effect.
 
-For nested immediate bundles, pass `{mode: 'immediateBundle', data: packet}` as the second argument. Every bundle must use OSC timetag 1. The bridge validates the complete packet before sending the contained messages in packet order. Each message counts toward the task SDK call budget. The raw mode accepts up to 64 nesting levels and passes the packet and its timetags to REAPER unchanged in one call.
+For nested immediate bundles, pass `{mode: 'immediateBundle', data: packet}` as the second argument. Every bundle must use OSC timetag 1. The bridge validates the complete packet before sending the contained messages in packet order. Each message counts toward the task SDK call budget. Raw mode forwards the packet and its timetags unchanged in one call. Nesting is limited by the packet size (up to 16 MiB). REAPER determines whether to dispatch the contents.
 
 Open a device with `CreateMIDIInput(device)` or `CreateMIDIOutput(device, streamMode, delay)`. An out-of-range input index returns `null`. REAPER recommends devices that are closed in MIDI preferences. On a streaming output opened with a non-null delay, `method(output, 'SetStreamDelay', delay)` changes the value in hundredths of a millisecond and returns the previous value. Use `BeginBlock` and `EndBlock` around timed sends. Release device handles when finished.
 
@@ -157,6 +167,10 @@ With bit 4096, file arguments are forwarded to REAPER, including absolute paths 
 
 `GetProjectName`, `GetProjectPathEx`, `GetProjExtState`, `SetProjExtState`, and `GetSetProjectAuthor` accept a live inactive-project handle with host file access. They leave the active project selected.
 
+With the same access, `AnyTrackSolo`, `CountMediaItems`, `CountProjectMarkers`, `CountSelectedMediaItems`, `CountSelectedTracks`, `CountSelectedTracks2`, `CountTempoTimeSigMarkers`, `EnumProjectMarkers2` and `EnumProjectMarkers3` can also query an inactive project. `0` always selects the current project for the query.
+
+Explicit inactive project handles are also supported by time map and undo history queries whose `proj` parameter has `inactiveProject: true` in `describe()`. The same host file access requirement applies.
+
 Native Undo blocks can nest and interleave across live project tabs. Separate documents can own blocks in separate projects. During that overlap, Undo and supported project-scoped track operations can continue. End each block from its owning document in the project where it began. `Undo_BeginBlock` and `Undo_EndBlock` use the active project. The `2` forms accept an explicit project handle. Closing a document ends its outstanding levels. `PreventUIRefresh` accepts signed SDK deltas. Balance increments in the document that opened them. Outstanding counts are released during teardown.
 
 `Undo_SetCurPos(project, index, direction)` loads an undo entry. When REAPER retains alternate redo paths, positive and negative `direction` values select the next and previous path respectively.
@@ -175,7 +189,7 @@ When no MIDI editor is available, pass `null` to `MIDIEditor_GetMode`, `MIDIEdit
 
 `MIDI_InsertEvt`, `MIDI_SetEvt`, `MIDI_InsertTextSysexEvt`, and `MIDI_SetTextSysexEvt` also accept a document buffer and a byte count within its allocation. Inline MIDI buffers are limited to 64 KiB.
 
-Each script task allows 32 KiB of source, 256 KiB each of input and result, 8 MiB of engine allocations, 192 KiB of JS stack, 2048 SDK calls and a 25 ms cooperative deadline. The bridge queues at most 256 requests per window. An executing host call can overrun the deadline. Host synchronization for focus changes, MIDI item creation and FX changes marked as host interactions is accounted for separately. An exception, cancellation or timeout leaves completed writes in place. Errors include a code and, for execution failures, phase, last API, call count and execution status. A task never opens an Undo block or retries a write. Split long jobs or use ReaScript. Use the Realtime Service for subscriptions and high-frequency controls.
+Each script task allows 32 KiB of source, 256 KiB each of input and result, 8 MiB of engine allocations, 192 KiB of JS stack, 2048 SDK calls and a 25 ms cooperative deadline. The bridge queues at most 256 requests per window. An executing host call can overrun the deadline. Host synchronization for focus changes, `ApplyNudge`, track folder depth changes (`I_FOLDERDEPTH`), MIDI item creation and FX changes marked as host interactions is accounted for separately. An exception, cancellation or timeout leaves completed writes in place. Errors include a code and, for execution failures, phase, last API, call count and execution status. A task never opens an Undo block or retries a write. Split long jobs or use ReaScript. Use the Realtime Service for subscriptions and high-frequency controls.
 
 The local Web example uses `ReaWeb_Open` and filters selected tracks by volume. For the JSFX demo, copy the SDK’s `jsfx/examples/native-api` directory under `Effects` and open the effect editor. Its toggle changes the first FX on the first selected track.
 
@@ -219,7 +233,7 @@ Verified Windows fields also cover transport colors, VU indicators, routing-wind
 
 `projectconfig_var_addr` copies project time, grid, sample-rate, selection-lock, crossfade, recording, metronome and tempo-envelope settings by verified SDK offset and field width. Use `projectconfig_var_getoffs` to look up the offset. Grid and sample-rate fields include `projgriddiv`, `projgridframe`, `projgridmin` and `projsrate`. Selection lock uses `projsellock`. With write access, `{offset, value}` updates the low five flags at the verified `projmetroen` offset and preserves the other bits. For `projtimeoffs`, `value` is a signed offset in seconds, verified against `GetProjectTimeOffset`.
 
-With Native write and action access, use `0` or `1` at the `autoxfade` offset to disable or enable automatic crossfades in the active project. The result is the full flag value with all other bits preserved.
+With Native write and action access, use `0` or `1` at the `autoxfade` offset to disable or enable automatic crossfades in the target project. An explicit inactive tab also requires host file access. The result is the full flag value with all other bits preserved.
 
 For `projrenderstems`, `{offset, value}` sets the documented `RENDER_SETTINGS` bitmask and returns the stored value. REAPER applies the render source and other flags to the project settings.
 
@@ -229,9 +243,9 @@ Use `{offset, value}` with `projmaxlen` to set the project length limit in secon
 
 Use `{offset, value}` with `projmeasoffs` to set the project measure numbering offset, from −1,000,000 through 1,000,000 measures. The active project's ruler refreshes after the write.
 
-Use `{offset, value}` with `projbpm` to set the base tempo from 1 to 960 BPM in a project without tempo markers. The bridge calls `SetCurrentBPM` and verifies the applied tempo with `GetProjectTimeSignature2`.
+Use `{offset, value}` with `projbpm` to set the base tempo from 1 to 960 BPM in a project without tempo markers. With a tempo map, stop playback. The first marker must be at zero and match the base tempo. If the edit cursor is elsewhere, the bridge updates that marker with `SetTempoTimeSigMarker`, preserving its meter and ramp. Otherwise it uses `SetCurrentBPM`. Both paths verify the result with `GetProjectTimeSignature2`.
 
-Use `{offset, value}` to write the timecode settings `projfrbase` and `projfrdrop`. The base accepts integers from 1 to 1000. Mode `0` uses that rate, mode `1` uses the base × 1000/1001 with drop-frame timecode, and mode `2` uses the same fractional rate with non-drop-frame timecode. The bridge verifies the resulting rate and drop-frame flag with `TimeMap_curFrameRate`.
+Use `{offset, value}` to write the timecode settings `projfrbase` and `projfrdrop`. The base accepts integers from 1 to 10000. REAPER 7.86 stores larger values but caps the effective base at 10000. Mode `0` uses that rate, mode `1` uses the base × 1000/1001 with drop-frame timecode, and mode `2` uses the same fractional rate with non-drop-frame timecode. The bridge verifies the resulting rate and drop-frame flag with `TimeMap_curFrameRate`.
 
 Project editing fields include `projripedit`, `projtakelane`, `projgroupsel` and `projgroupover`. With write and Native action access, set the verified `projripedit` offset with `{offset, value}`. Use 0 for off, 1 for per-track and 2 for all tracks.
 
@@ -345,7 +359,7 @@ Owned system bitmaps with drawing scale support `LICE_PutPixel`, `LICE_Line`, `L
 
 `LICE_ScaledBlit` supports wide source coordinates and clipping with reversed source or destination extents. The visible sample span must fit WDL's fixed-point range. Near-limit source advances are supported when clipping leaves one sample on the axis. Reverse sampling can also draw multiple samples when each sample is in bounds and the final fixed-point cursor increment fits. An unscaled one-pixel source can use WDL's wider solid-fill path. Channel modes `0xf0`–`0xff` require WDL's integer copy path. Any finite nonzero gain copies the channel and zero leaves the target intact. Use `LICE_BLIT_IGNORE_SCALING` for physical coordinates. Logical rectangles can use matching or different bitmap scales when their positive physical extents match. The clipped integer rectangle must fit the allocated pixels, including the logical-height row offset for scaled flipped sources. Bilinear mode additionally requires the physical source origin to be within 0.03 pixel of an integer. `WDL_VirtualWnd_ScaledBlitBG` supports wide sources with inside and outside margins. Use `method(bitmap, 'SetAdvisoryScaling', scale)` on an owned system bitmap to set the advisory margin scale in SDK units. `256` represents the default. This setting leaves pixel storage unchanged.
 
-`LICE_ScaledBlit` forwards the flag bits of supported blend and channel-copy operations to the SDK. For nearest-neighbor copy, add, and dodge with source alpha, separate unscaled software bitmaps can use extended gain when the source alpha keeps the blend arithmetic in range.
+`LICE_ScaledBlit` forwards the flag bits of supported blend and channel-copy operations to the SDK. For nearest or bilinear sampling, the maximum source alpha bounds the gain for copy, add and dodge. Extended gain requires separate unscaled software bitmaps or separate owned Windows system bitmaps. For system bitmaps, the scales must match or both be at least 0.5×.
 
 A zero-alpha scaled blit and a thick line whose opacity quantizes to zero leave the bitmap unchanged. With source alpha enabled for a sliced background, WDL skips a region when its transparent flag is set in `alphaFlags`, including when its opaque flag is also set.
 
@@ -359,7 +373,7 @@ Large sliced destinations can clip the center, edges, corners and exterior bands
 
 `LICE_ThickFLine` quantizes `alpha` to 1/256. Copy accepts −32895.5 to 32896.5. Wider axis-aligned strokes can use copy gain up to 32897.5 when their edge weights fit. Additive strokes can use higher gain when their actual edge weights and color channel products fit. Add and dodge accept ±32896.5, multiply accepts −127.5 to 129.5, overlay accepts ±257.00390625, and HSV adjustment accepts −174.01171875 to 174.0078125. It uses constant alpha even when `LICE_BLIT_USE_ALPHA` is set. A gain that quantizes to zero leaves pixels unchanged.
 
-`WDL_VirtualWnd_ScaledBlitBG` uses the `LICE_ScaledBlit` gain bounds for each blend mode. With `LICE_BLIT_USE_ALPHA` and an incomplete opaque mask, copy, add and dodge accept −32768 to 32767.99609375. Setting all low 16 bits of `alphaFlags` selects the constant-alpha bounds for both whole and sliced backgrounds.
+`WDL_VirtualWnd_ScaledBlitBG` uses the `LICE_ScaledBlit` gain bounds for each blend mode. With `LICE_BLIT_USE_ALPHA` and an incomplete opaque mask, copy, add and dodge accept −32768 to 32767.99609375. Whole backgrounds also support the extended source-alpha range for bilinear sampling on separate unscaled software bitmaps or separate owned Windows system bitmaps with matching drawing scales or both scales at least 0.5×. Setting all low 16 bits of `alphaFlags` selects the constant-alpha bounds for both whole and sliced backgrounds.
 
 `LICE_ThickFLine` accepts decimal strings such as `'2e19'` for finite coordinates outside the JSON safe integer range. Horizontal and vertical strokes wider than one pixel support distant endpoints within the SDK's double-precision scaling and subtraction limits. A one-pixel stroke narrows coordinates to `float`, truncates to SDK integers, then applies bitmap scaling before clipping. On an unscaled software bitmap, endpoints near the signed integer boundary are accepted when the SDK clipping arithmetic fits. Geometry wholly outside the target leaves pixels unchanged.
 
@@ -381,7 +395,7 @@ Scaled system bitmaps also support `LICE_Arc`, `LICE_RoundRect`, `LICE_DrawChar`
 
 `LICE_ThickFLine` clips wide strokes to their visible interior and antialiasing spans for all six WDL blend modes, including partially visible diagonals and copy mode at fractional opacity. The clipped diagonal path keeps the SDK's original stepping axis and checks fixed-point weights, visible pixels and span count before drawing. This path shares a per-`run()` work limit with wide dodge, overlay and HSV strokes.
 
-Wide horizontal and vertical copy, additive and multiply strokes can also clip to the visible band while preserving WDL's antialiasing weights at either visible edge. Copy preserves WDL's thick-line rounding at fractional gains, including saturated strokes whose edges fall outside the bitmap. Opaque and half-opacity copies on unscaled software bitmaps can draw wide strokes with visible antialiased edges. A fully covered axis-aligned stroke can use one clipped fill. Within the bitmap budget, expanded work per native task is limited to 33,554,432 visible pixels for opaque axis-aligned copies and 20,971,520 for half-opacity axial or shallow diagonal copies. Shallow diagonal work includes the visible spans as well as the pixels they cover.
+Wide horizontal and vertical copy, additive and multiply strokes can also clip to the visible band while preserving WDL's antialiasing weights at either visible edge. Copy preserves WDL's thick-line rounding at fractional gains, including saturated strokes whose edges fall outside the bitmap. On unscaled software bitmaps, wide axis-aligned and diagonal strokes accept quantized copy gains from 1/256 to 1 within the extended budget. The same range applies to axis-aligned add and multiply strokes. A fully covered axis-aligned stroke can use one clipped fill. Within the bitmap budget, expanded work per native task is limited to 33,554,432 visible pixels for opaque axis-aligned copies and 20,971,520 for the other listed strokes. Diagonal work includes the visible spans as well as the pixels they cover.
 
 Fully covered opaque-copy and additive diagonals can fill the covered rectangle after clipping either endpoint, including at a corner. The bridge checks up to four edge intersections and allows up to two pixels of cross-axis excess from inward rounding.
 
@@ -441,7 +455,7 @@ Use `method(handle, name, ...args)` with owned SDK interfaces. Submit interleave
 
 MP3 and Opus accept extended input rates from 1–999 Hz and above 1.536 MHz through 4 MHz with up to two MP3 channels or eight Opus channels. Pass a four-byte format tag or the complete configuration returned by the host encoder dialog in the same document. Below 200 Hz, one write can contain at most `floor(65536 * sampleRate / (200 * channels))` frames. Time spent writing low-rate samples in the encoder is excluded from the script budget. The installed encoder determines the output rate.
 
-Vorbis accepts up to eight channels at 1–399 Hz and up to 16 at 400–999 Hz with the complete encoder configuration. Read it from the host dialog in the same document or use a published native configuration.
+With a complete Vorbis configuration, the bridge accepts requests for up to 255 channels from 1 Hz to 1.536 MHz within the byte-rate limit. Check for `null` if the host cannot create the encoder. Read it from the host dialog in the same document or use a published native configuration. Below 200 Hz, `WriteDoubles` accepts up to `max(16, floor(65536 * sampleRate / (200 * channels)))` frames per call. Use a managed buffer for large sample planes to preserve block size within the 256 KiB input limit. For low-rate Vorbis and configurations above 128 channels, `WriteDoubles` compensates the script deadline for time spent in the host encoder.
 
 `method(pitch, 'Extended', 1)` queries `REAPER_PITCHSHIFT_EXT_GETMINMAXPRODUCTS` and returns `{returnValue, out: {minimum, maximum}}`. Use `null` or leave out an output argument to request its value. Pass `{omit: true}` to skip that output. Skipped and unavailable values are `null`. The third native pointer may be omitted or explicitly passed as null.
 
@@ -597,7 +611,7 @@ The bridge clears project-owned secondary MIDI take sources with `[], true`, usi
 
 `PCM_Source_BuildPeaks` can build caches for document-owned WAV snapshots and for owned sources opened with host file access. With host file access, borrowed WAVE, AIFF, FLAC, MP3, Ogg Vorbis, Opus and WavPack sources and validated MIDI take sources use independent copies. An audio copy retains the bounds and reverse state of up to 20 `SECTION` layers. If mode `0` returns zero, no further build call is needed. Once a build starts, use mode `1` until it completes and mode `2` to finalize it. Using `release(handle)` on an active borrowed build ends the build and releases its copy, even after the take has been removed. A new borrowed build reclaims stale copies from earlier builds.
 
-An unwrapped, file-backed `VIDEO` source can build audio peaks for media with an audio stream, including clips with picture and audio. The original decoder and its independent copy must report available audio with the same stream classification, channel count and positive sample rate.
+A file-backed `VIDEO` source with up to sixteen `SECTION` layers can build audio peaks for media with an audio stream, including clips with picture and audio. The original decoder and its independent copy must report available audio with the same stream classification, channel count and positive sample rate.
 
 `GETLAPPING` accepts up to 8,192 inline samples or 131,072 samples in a document buffer. Read managed samples with `ReadDoubles`. Entries beyond the returned count retain their previous values. The source selects whether lapping data is available.
 
@@ -718,7 +732,7 @@ Preview descriptors accept `position` in seconds and `outputChannel`. Hardware o
 
 With host file access, a preview can take a file-backed WAVE, AIFF, FLAC, MP3, or Ogg Vorbis source borrowed from a project take. `PlayTrackPreview2Ex` also accepts borrowed Opus and WavPack sources and supports up to 22 `SECTION` layers around supported decoders. The preview holds an independent copy that preserves each layer's bounds and reverse state until playback stops.
 
-`PlayTrackPreview2Ex` can also preview an unwrapped, file-backed `VIDEO` source such as audio-only AAC in MP4. The host must confirm both sources are audio-only, and the independent copy must match the original file, sample rate and channel count.
+`PlayTrackPreview2Ex` can preview audio from a file-backed `VIDEO` source with or without picture and up to sixteen `SECTION` layers. The independent copy must match the file, audio stream classification, positive sample rate and channel count.
 
 `method(preview, 'Update', {position?, volume?, loop?})` updates a running owned preview under the SDK lock and requires Native write access. The result and `native.read(preview)` report its current position, volume, loop setting, peak and output channel. `PlayTrackPreview2Ex` and its preview updates accept `volume` from −64 to 64. A negative value inverts the audio signal.
 
@@ -730,7 +744,7 @@ With host file access, `PlayTrackPreview2` and `PlayTrackPreview2Ex` accept an e
 
 `midiTempo: 0` and `sliceTempo: 0` request native project tempo on the preview copy. Output depends on the decoder. The built-in MIDI source in REAPER 7.86 can accept zero without producing notes.
 
-`PlayPreviewEx` passes finite `measure_align` values to REAPER. `PlayTrackPreview2Ex` accepts nonnegative values through `131072.5`, including fractional values. REAPER schedules the onset. Both APIs accept a negative value for immediate playback.
+`PlayPreviewEx` passes finite `measure_align` values to REAPER. `PlayTrackPreview2Ex` accepts nonnegative values through `262144.25`, including fractional values. REAPER schedules the onset. Both APIs accept a negative value for immediate playback.
 
 With host file access, a project take's file-backed `SECTION` can preview from an independent copy that retains its section settings.
 

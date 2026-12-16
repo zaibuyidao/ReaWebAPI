@@ -4,6 +4,7 @@
 #include "public/reaweb_pcm_source.h"
 #include "public/reaweb_midi_endpoint.h"
 #include <chrono>
+#include <optional>
 #include <tuple>
 
 class PCM_source;
@@ -16,11 +17,12 @@ constexpr int native_buffer_capacity = 65536;
 constexpr int native_bulk_buffer_capacity = 1024*1024;
 constexpr size_t native_document_buffer_budget = 16*1024*1024;
 constexpr unsigned native_task_call_limit = 2048;
+constexpr size_t native_video_section_limit = 16;
 constexpr int native_bitmap_extent = 1024;
 
 struct NativeTask;
 void check_document_buffer_budget(const NativeTask&, const std::vector<char>* replacement, size_t bytes);
-bool is_audio_only_video_source(PCM_source&);
+std::optional<bool> query_video_audio_only(PCM_source&);
 struct NativeRegistration {
   std::string type, name;
   void* address = nullptr;

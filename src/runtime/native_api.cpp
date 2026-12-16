@@ -38,7 +38,6 @@
 #include <type_traits>
 
 namespace reaweb {
-namespace {
 std::optional<bool> query_video_audio_only(PCM_source& source) {
   if (!source.IsAvailable() || source.GetNumChannels()<1) return std::nullopt;
   const auto rate=source.GetSampleRate();
@@ -47,11 +46,6 @@ std::optional<bool> query_video_audio_only(PCM_source& source) {
   if (source.Extended(PCM_SOURCE_EXT_NOAUDIO,&audio_only,nullptr,nullptr)!=0 ||
       (audio_only!=0 && audio_only!=1)) return std::nullopt;
   return audio_only==1;
-}
-}
-
-bool is_audio_only_video_source(PCM_source& source) {
-  return query_video_audio_only(source).value_or(false);
 }
 
 namespace {
@@ -709,10 +703,24 @@ bool safe_lice_blend_gain(int blend,float alpha,bool source_alpha) {
 
 bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBitmap* source,int mode,float alpha) {
   const int blend=mode&LICE_BLIT_MODE_MASK;
-  if (!(mode&LICE_BLIT_USE_ALPHA) || (mode&LICE_BLIT_FILTER_MASK)!=LICE_BLIT_FILTER_NONE ||
-      blend>LICE_BLIT_MODE_DODGE || source==dest || source->getDC() || dest->getDC() ||
-      source->Extended(LICE_EXT_GET_SCALING,nullptr)>0 || dest->Extended(LICE_EXT_GET_SCALING,nullptr)>0)
+  const int filter=mode&LICE_BLIT_FILTER_MASK;
+  if (!(mode&LICE_BLIT_USE_ALPHA) || (filter!=LICE_BLIT_FILTER_NONE && filter!=LICE_BLIT_FILTER_BILINEAR) ||
+      blend>LICE_BLIT_MODE_DODGE || source==dest) return false;
+  const auto scale=source->Extended(LICE_EXT_GET_SCALING,nullptr);
+  const auto dest_scale=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
+  const bool scaled=scale>0 || dest_scale>0;
+  if (scaled && (mode&LICE_BLIT_IGNORE_SCALING)) return false;
+  if (scale!=dest_scale && (scale<128 || dest_scale<128)) return false;
+  const auto readable=[&](LICE_IBitmap* bitmap) {
+    if (!scaled && !bitmap->getDC()) return true;
+#ifdef _WIN32
+    // Only owned system bitmaps have a known pixel layout behind their device context.
+    for (const auto& [token,obj]:task.handles.objects)
+      if (obj.address==bitmap && obj.system_bitmap && task.handles.resources.count(token)) return true;
+#endif
     return false;
+  };
+  if (!readable(source) || !readable(dest)) return false;
   const double gain=std::trunc(double(alpha)*256);
   if (gain<INT32_MIN || gain>INT32_MAX) return false;
   const auto source_bits=source->getBits(), dest_bits=dest->getBits();
@@ -723,7 +731,7 @@ bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBit
   const auto source_bytes=uint64_t(source_view.height)*source_view.stride*sizeof(LICE_pixel);
   const auto dest_bytes=uint64_t(dest_view.height)*dest_view.stride*sizeof(LICE_pixel);
   if (a<=b ? b-a<source_bytes : a-b<dest_bytes) return false;
-  // The nearest software sampler uses an existing source pixel's alpha without interpolation.
+  // Bilinear sampling and the normalized reduction kernel bound alpha by the source maximum.
   int highest_alpha=0;
   for (int y=0;y<source_view.height;++y) {
     task.check();
@@ -1247,6 +1255,8 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
       slot.scoped="P_EXT:"+task.handles.state_namespace+"_"+text.substr(6);
       return slot.scoped.c_str();
     }
+    if (enc=="numeric-property" && p.contains("handleProperties") && p["handleProperties"].contains(text))
+      return text.c_str();
     if (enc=="numeric-property" && !(text.size()>2 && ((text[1]=='_' && std::strchr("IBCDF",text[0])) || text.compare(0,3,"IP_")==0)))
       invalid("Expected a numeric SDK property name");
     if (enc=="search-subdir" && !(task.access & native_host_files))
@@ -1955,6 +1965,8 @@ struct SourceFactoryDeclarations {
 };
 thread_local SourceFactoryDeclarations* active_source_factory=nullptr;
 
+constexpr int vorbis_channel_limit=255;
+
 struct OwnedResource {
   Release destroy;
   std::shared_ptr<MediaSnapshot> snapshot;
@@ -1973,6 +1985,7 @@ struct OwnedResource {
   bool sink_finished=false;
   int sink_track_hint=0;
   int sink_low_input_rate=0;
+  bool sink_extended_vorbis=false;
   bool source_item_context=false;
   bool source_owned_slices=false;
   bool source_slice_decoder=false;
@@ -2167,6 +2180,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
     }
   }
   int sink_low_input_rate=0;
+  bool sink_extended_vorbis=false;
   if constexpr (std::is_same_v<decltype(address),decltype(sdk_PCM_Sink_CreateEx)>) {
     if (task.api=="PCM_Sink_CreateEx") {
       const auto& [project,file,config,config_size,channels,rate,peaks]=native;
@@ -2178,8 +2192,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         const auto has_format=[&](const char* tag) { return config && config_size>=4 && !std::memcmp(config,tag,4); };
         const bool lossless=has_format("evaw") || has_format("ffia") || has_format("ffac") || has_format("kpvw");
         const bool low_flac=rate<1000 && channels<=8 && has_format("calf");
-        const bool configured_low_vorbis=config_size>4 && rate<1000 && has_format("vggo") &&
-          channels<=(rate<400 ? 8 : 16);
+        const bool configured_vorbis=config_size>4 && rate<=1536000 && has_format("vggo") &&
+          channels<=vorbis_channel_limit;
         const auto extension=reinterpret_cast<decltype(sdk_PCM_Sink_GetExtension)>(task.host.native_function("PCM_Sink_GetExtension"));
         bool resampling_encoder=false;
         const bool dialog_config=config_size>4 && !slots[2].managed_buffer;
@@ -2188,13 +2202,16 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           resampling_encoder=(channels<=2 && has_format("l3pm")) || (selected && std::string_view(selected)=="opus");
           if (resampling_encoder && rate<1000) sink_low_input_rate=rate;
         }
-        if (configured_low_vorbis) sink_low_input_rate=rate;
+        if (configured_vorbis) {
+          if (rate<1000) sink_low_input_rate=rate;
+          sink_extended_vorbis=true;
+        }
         bool default_wave=false;
         if (!config && !config_size && file && extension) {
           const char* host_default=extension(nullptr,0);
           default_wave=host_default && std::string_view(host_default)=="wav";
         }
-        if ((!lossless && !low_flac && !configured_low_vorbis && !resampling_encoder && !profile && !default_wave) ||
+        if ((!lossless && !low_flac && !configured_vorbis && !resampling_encoder && !profile && !default_wave) ||
             int64_t(channels)*rate*8>INT32_MAX)
           invalid("Extended encoder settings require a supported configuration and a bounded byte rate");
       }
@@ -2397,8 +2414,9 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       // All 16 opaque flags suppress source alpha, including in sliced backgrounds.
       const bool source_alpha=(mode&LICE_BLIT_USE_ALPHA) && (bg->bgimage_noalphaflags&0xffff)!=0xffff;
       // A sliced background can disable source alpha for individual regions.
-      if (!safe_lice_blend_gain(blend,alpha,false) ||
-          (source_alpha && !safe_lice_blend_gain(blend,alpha,true)))
+      if ((!safe_lice_blend_gain(blend,alpha,false) || (source_alpha && !safe_lice_blend_gain(blend,alpha,true))) &&
+          !(source_alpha && !bg->bgimage_lt[0] && !disjoint &&
+            safe_scaled_source_alpha_gain(task,dest,&bitmap,mode,alpha)))
         invalid("Virtual background gain exceeds WDL blend arithmetic");
       if (!bg->bgimage_lt[0]) {
         const int left=std::max(x,cx), top=std::max(y,cy);
@@ -2617,10 +2635,12 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       const bool straight=steep ? ax==bx : ay==by;
       const bool solid_blend=known_blend;
       const bool slow_blend=blend==LICE_BLIT_MODE_DODGE || blend==LICE_BLIT_MODE_OVERLAY || blend==LICE_BLIT_MODE_HSVADJ;
-      const auto clipped_copy_limit=[&] {
-        if (blend!=LICE_BLIT_MODE_COPY || (quantized_gain!=128 && quantized_gain!=256) ||
-            (!straight && steep) || scaling>0 || bitmap->getDC()) return work_budget;
-        const auto limit=straight && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
+      const auto clipped_limit=[&] {
+        const bool copy=blend==LICE_BLIT_MODE_COPY;
+        const bool axial_mix=straight && (blend==LICE_BLIT_MODE_ADD || blend==LICE_BLIT_MODE_MUL);
+        if ((!copy && !axial_mix) || quantized_gain<1 || quantized_gain>256 ||
+            scaling>0 || bitmap->getDC()) return work_budget;
+        const auto limit=straight && copy && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
         return std::min(bitmap_pixel_budget(task),limit);
       };
       const auto checked_pixels=[&] {
@@ -2747,7 +2767,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const auto visible=std::min<int64_t>(right_edge+1,cross_extent)-std::max<int64_t>(left_edge,0);
             const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
             const auto work=uint64_t(std::max(0,length))*std::max<int64_t>(0,visible);
-            const auto limit=clipped_copy_limit();
+            const auto limit=clipped_limit();
             if (fill && work>0 && work<=limit) {
               // A straight stroke uses the same 8-bit AA weights across its entire span.
               const int fraction=static_cast<int>((center-pixel)*256.0);
@@ -2795,7 +2815,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const int length=last-first+1;
           const auto fill=reinterpret_cast<decltype(sdk_LICE_FillRect)>(task.host.native_function("LICE_FillRect"));
           const auto work=uint64_t(std::max(0,length))*cross_extent;
-          const auto limit=straight ? clipped_copy_limit() : work_budget;
+          const auto limit=straight ? clipped_limit() : work_budget;
           if (fill && low<high && length>0 && work<=limit) {
             const int gain=static_cast<int>(quantized_gain);
             std::optional<BitmapPixels> pixels;
@@ -2851,7 +2871,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             }
           };
           uint64_t work=0;
-          const auto limit=clipped_copy_limit();
+          const auto limit=clipped_limit();
           const auto span_bounds=[&](int64_t start,int64_t end,int weight) {
             if (!weight && blend!=LICE_BLIT_MODE_HSVADJ) return std::pair<int,int>{0,0};
             return std::pair{static_cast<int>(std::clamp<int64_t>(start,0,cross_extent)),
@@ -2867,7 +2887,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           if (blend==LICE_BLIT_MODE_COPY) pixels=checked_pixels();
           paint(work,limit,[&] {
             ++task.calls;
-            if (work>work_budget) {
+            if (work>work_budget && !steep) {
               // The interior endpoints are monotonic along X, so each visible row contains one interval.
               // AA edge pixels are disjoint from the interior and retain their original weights.
               const int columns=last-first+1;
@@ -3335,7 +3355,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           const std::string format(source_type(leaf));
           const bool midi=sections.empty() && format=="MIDI";
           const bool opus=format=="OPUS";
-          const auto video_audio_mode=sections.empty() && format=="VIDEO" ? query_video_audio_only(*leaf) : std::nullopt;
+          const auto video_audio_mode=sections.size()<=native_video_section_limit && format=="VIDEO" ? query_video_audio_only(*leaf) : std::nullopt;
           const bool video_audio=video_audio_mode.has_value();
           const bool file_audio=path && *path && (format=="WAVE" || format=="AIFF" || format=="FLAC" ||
             format=="MP3" || format=="OGG" || format=="VORBIS" || format=="WAVPACK" || format=="WV" || opus || video_audio);
@@ -3485,7 +3505,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
     const bool project_settings_interaction=task.api=="GetSetProjectInfo_String" &&
       (args[3]==true || ((args[1]=="RENDER_STATS" || args[1]=="RENDER_STATS_SUMMARY") &&
         args[2].is_string() && !args[2].get_ref<const std::string&>().empty()));
-    if (project_settings_interaction || meta.value("hostInteraction",false))
+    const bool folder_change=task.api=="SetMediaTrackInfo_Value" && args[1]=="I_FOLDERDEPTH";
+    if (folder_change || project_settings_interaction || meta.value("hostInteraction",false))
       return task.interact([&]{return std::apply(address,native);});
     return std::apply(address,native);
   };
@@ -3590,8 +3611,12 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
   if constexpr (std::is_void_v<R>) {
     if (meta.contains("destroy")) {
       const auto& token = args.at(0).at("handle").get_ref<const std::string&>();
+      const auto object=task.handles.objects.find(token);
+      const bool large_bitmap=task.api=="LICE__Destroy" && object!=task.handles.objects.end() &&
+        object->second.bitmap_reserved_pixels>4*1024*1024;
       task.handles.objects.erase(token);
-      task.handles.resources.erase(token);
+      if (large_bitmap) task.interact([&]{ task.handles.resources.erase(token); });
+      else task.handles.resources.erase(token);
     }
     else call_host();
   } else if constexpr (std::is_same_v<R, AudioAccessor*> || std::is_same_v<R, LICE_IBitmap*> || std::is_same_v<R, LICE_IFont*> ||
@@ -3695,6 +3720,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       if constexpr (std::is_same_v<R, PCM_sink*>) {
         if (hint.sink==raw) deleter.sink_track_hint=hint.contract;
         deleter.sink_low_input_rate=sink_low_input_rate;
+        deleter.sink_extended_vorbis=sink_extended_vorbis;
       }
       if constexpr (std::is_same_v<R, PCM_source*>) {
         deleter.file_source=task.api=="PCM_Source_CreateFromFile" || task.api=="PCM_Source_CreateFromFileEx";
@@ -3809,6 +3835,18 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         task.handles.objects[token]={value,"ReaProject*","source-project",args[0].at("handle").get<std::string>()};
         result={{"handle",token}};
       } else result=task.handle(value,meta.at("returnType"));
+    }
+    else if constexpr (std::is_same_v<decltype(address),decltype(sdk_GetEnvelopeInfo_Value)>) {
+      const auto& param=meta["parameters"][1];
+      const auto& key=args[1].get_ref<const std::string&>();
+      if (param.contains("handleProperties") && param["handleProperties"].contains(key)) {
+        // The SDK returns the numeric address as a double. Validate the exact integer before resolving its identity.
+        if (!std::isfinite(value) || value<0 || value>9007199254740991.0 || std::trunc(value)!=value ||
+            value>static_cast<double>(std::numeric_limits<uintptr_t>::max()))
+          throw Error("NATIVE_RESULT","Invalid envelope property address");
+        task.check();
+        result=task.handle(reinterpret_cast<void*>(static_cast<uintptr_t>(value)),param["handleProperties"][key]);
+      } else result=encode(value);
     }
     else if constexpr (std::is_floating_point_v<R>) result = encode(value);
     else if constexpr (std::is_same_v<R, INT64> || std::is_same_v<R, INT_PTR>) {
@@ -9303,13 +9341,17 @@ Json resource_method(NativeTask& task,const Json& args) {
       arity(5);
       const int max_channels=std::clamp(sink->GetNumChannels(),128,512);
       const int channels=integer(args[4],1,max_channels);
-      if (owner->sink_low_input_rate>0 && owner->sink_low_input_rate<200 &&
-          integer(args[3],1,65536/channels)>65536*owner->sink_low_input_rate/(200*channels))
-        invalid("Low-rate encoder write exceeds the resampling budget");
+      if (owner->sink_low_input_rate>0 && owner->sink_low_input_rate<200) {
+        const int resampled=65536*owner->sink_low_input_rate/(200*channels);
+        // Vorbis preserves the input rate and accepts a 16-frame block even at 1 Hz.
+        const int limit=owner->sink_extended_vorbis && channels<=vorbis_channel_limit ? std::max(16,resampled) : resampled;
+        if (integer(args[3],1,65536/channels)>limit)
+          invalid("Low-rate encoder write exceeds the resampling budget");
+      }
       write_planes(channels,[&](auto... samples) {
         task.check();
         const auto write=[&]{ sink->WriteDoubles(samples...); };
-        if (owner->sink_low_input_rate) task.interact(write);
+        if (owner->sink_low_input_rate || owner->sink_extended_vorbis) task.interact(write);
         else write();
       });
     } else invalid("Unknown PCM sink method");
@@ -9935,22 +9977,30 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         const auto target=decode<ReaProject*>(*this,args,m["parameters"][0],0,scope);
         check();
         ++calls;
-        const auto read=[&]() -> std::optional<int> {
-          if (host.current_project()!=target)
-            throw Error("NATIVE_UNAVAILABLE","Auto-crossfade can only be changed in the active project");
-          const void* storage=address(target,requested);
+        const auto active=static_cast<ReaProject*>(host.current_project());
+        if (!active) throw Error("PROJECT_CHANGED","No active project");
+        if (target!=active && !(access&native_host_files))
+          throw Error("PERMISSION_DENIED","Inactive project settings require host file access");
+        const auto read=[&](ReaProject* tab) -> std::optional<int> {
+          if (host.current_project()!=active) throw Error("PROJECT_CHANGED","The active project changed");
+          const void* storage=address(tab,requested);
           if (!storage) return std::nullopt;
           int flags=0;
           std::memcpy(&flags,storage,sizeof(flags));
-          if ((flags&1)!=state(0,toggle_crossfade))
+          // Toggle state is only defined for the foreground tab.
+          if (tab==active && (flags&1)!=state(0,toggle_crossfade))
             throw Error("NATIVE_RESULT","Host auto-crossfade action and project setting disagree");
           return flags;
         };
-        const auto before=read();
+        const auto foreground=read(active);
+        if (!foreground) return nullptr;
+        const auto before=target==active ? foreground : read(target);
         if (!before) return nullptr;
         if ((*before&1)==setting) return *before;
         call("Main_OnCommandEx",Json::array({toggle_crossfade,0,args[0]}),run);
-        const auto after=read();
+        if (target!=active && (read(active)!=foreground || resolve(args[0],"ReaProject*")!=target))
+          throw Error("NATIVE_RESULT","Auto-crossfade changed the wrong project");
+        const auto after=read(target);
         if (!after || *after!=((*before&~1)|setting))
           throw Error("NATIVE_RESULT","Host did not apply the auto-crossfade change");
         return *after;
@@ -10048,9 +10098,30 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
             throw Error("NATIVE_RESULT","Host tempo does not match the project configuration field");
           return stored;
         };
-        if (!read()) return nullptr;
-        if (count(target)!=0) invalid("Writing the project base tempo requires a project without tempo markers");
-        interact([&]{change(target,setting,false);});
+        const auto base=read();
+        if (!base) return nullptr;
+        bool update_first=false;
+        int num=0,den=0;
+        bool ramp=false;
+        if (count(target)!=0) {
+          const auto cursor=reinterpret_cast<decltype(sdk_GetCursorPositionEx)>(host.native_function("GetCursorPositionEx"));
+          const auto state=reinterpret_cast<decltype(sdk_GetPlayStateEx)>(host.native_function("GetPlayStateEx"));
+          const auto marker=reinterpret_cast<decltype(sdk_GetTempoTimeSigMarker)>(host.native_function("GetTempoTimeSigMarker"));
+          double time=0,beat=0,bpm=0;
+          int bar=0;
+          if (!cursor || !state || !marker || state(target)!=0 ||
+              !marker(target,0,&time,&bar,&beat,&bpm,&num,&den,&ramp) || time!=0 || bpm!=*base)
+            invalid("A tempo map requires stopped playback and a matching first point at zero");
+          update_first=cursor(target)!=0;
+        }
+        if (update_first) {
+          // SetCurrentBPM would edit or insert a point at the cursor.
+          const auto set=reinterpret_cast<decltype(sdk_SetTempoTimeSigMarker)>(host.native_function("SetTempoTimeSigMarker"));
+          if (!set) throw Error("NATIVE_UNAVAILABLE","Host tempo marker editing is unavailable");
+          bool applied=false;
+          interact([&]{applied=set(target,0,0,-1,-1,setting,num,den,ramp);});
+          if (!applied) throw Error("NATIVE_RESULT","Host rejected the first tempo marker update");
+        } else interact([&]{change(target,setting,false);});
         const auto actual=read();
         return actual ? encode(*actual) : Json(nullptr);
       }
@@ -10080,7 +10151,8 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         const auto get=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
         const auto rate=reinterpret_cast<decltype(sdk_TimeMap_curFrameRate)>(host.native_function("TimeMap_curFrameRate"));
         if (!rate) throw Error("NATIVE_UNAVAILABLE","Host project frame-rate query is unavailable");
-        const int setting=integer(edit.at("value"),frame_base ? 1 : 0,frame_base ? 1000 : 2);
+        // REAPER stores larger bases but caps the effective rate before the 1000/1001 adjustment.
+        const int setting=integer(edit.at("value"),frame_base ? 1 : 0,frame_base ? 10000 : 2);
         int other_size=0;
         const int other=offset(frame_base ? "projfrdrop" : "projfrbase",&other_size);
         if (other<=0 || other==requested || other_size!=sizeof(int))

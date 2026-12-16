@@ -146,7 +146,7 @@ def constrained_contract(e):
                 "CSurf_OnSoloChange", "CSurf_OnSoloChangeEx", "TrackFX_CopyToTrack", "TrackFX_CopyToTake",
                 "TakeFX_CopyToTrack", "TakeFX_CopyToTake", "TrackFX_Show", "TrackFX_SetOpen",
                 "TakeFX_Show", "TakeFX_SetOpen", "TrackFX_GetEQ", "CrossfadeEditor_Show", "SetCursorContext",
-                "CreateNewMIDIItemInProj", "TrackFX_AddByName", "TakeFX_AddByName", "TrackFX_Delete", "TakeFX_Delete",
+                "CreateNewMIDIItemInProj", "ApplyNudge", "TrackFX_AddByName", "TakeFX_AddByName", "TrackFX_Delete", "TakeFX_Delete",
                 "TrackFX_SetEnabled", "TrackFX_SetOffline", "TrackFX_SetNamedConfigParm", "TakeFX_SetNamedConfigParm"}:
         e["hostInteraction"] = True
         return limit("Forwards SDK arguments on the main thread. Time spent synchronizing the host is accounted for separately.", read=False)
@@ -166,7 +166,7 @@ def constrained_contract(e):
         return limit("Shared state access allows SDK configuration strings. Other callers can update existing non-internal numeric settings.",grant=512,read=False)
     if name == "projectconfig_var_addr":
         e.update(returnEncoding="metronome-source",adapterRequires=["projectconfig_var_getoffs","GetProjectStateChangeCount"])
-        return limit("Returns a borrowed metronome source or copies typed project configuration at verified SDK offsets. With Native write access, use {offset,value} to update supported grid, metronome, ripple editing, project time and measure offsets, sample-rate and render settings, including RENDER_SETTINGS at projrenderstems and RENDER_ADDTOPROJ at projrenderaddtoproj. With Native action access, autoxfade accepts 0 or 1 in the active project and preserves the other flags. projrecmode accepts 0 for selected-item auto-punch, 1 for normal recording and 2 for time-selection auto-punch. projmeasoffs accepts an integer from -1000000 to 1000000. projbpm accepts 1 to 960 BPM for a project without tempo markers. projmaxlen sets the time limit in seconds and projmaxlenuse enables it with 1 or disables it with 0. For timecode, projfrbase accepts an integer from 1 to 1000 and projfrdrop accepts 0 for integer, 1 for fractional drop-frame or 2 for fractional non-drop-frame.",grant=512)
+        return limit("Returns a borrowed metronome source or copies typed project configuration at verified SDK offsets. With Native write access, use {offset,value} to update supported grid, metronome, ripple editing, project time and measure offsets, sample-rate and render settings, including RENDER_SETTINGS at projrenderstems and RENDER_ADDTOPROJ at projrenderaddtoproj. With Native action access, autoxfade accepts 0 or 1 and preserves the other flags. An explicit inactive project requires host file access and leaves the foreground toggle unchanged. projrecmode accepts 0 for selected-item auto-punch, 1 for normal recording and 2 for time-selection auto-punch. projmeasoffs accepts an integer from -1000000 to 1000000. projbpm accepts 1 to 960 BPM. With a tempo map, stop playback. The first marker must be at zero and match the base tempo. When the edit cursor is elsewhere, the first marker is updated directly, preserving its time signature and ramp. projmaxlen sets the time limit in seconds and projmaxlenuse enables it with 1 or disables it with 0. For timecode, projfrbase accepts an integer from 1 to 10000 and projfrdrop accepts 0 for integer, 1 for fractional drop-frame or 2 for fractional non-drop-frame.",grant=512)
     if name == "WDL_VirtualWnd_ScaledBlitBG":
         ps[1].update(encoding="bitmap-background",nullable=True)
         e["adapterRequires"]=["LICE__GetWidth","LICE__GetHeight"]
@@ -175,10 +175,10 @@ def constrained_contract(e):
                          else [0 if p["name"].startswith("clip") else 1,2147483647])
         ps[11]["values"]=[(skip<<28)|flags|mode for skip in range(8) for mode in range(6)
                           for flags in (0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100)]
-        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags. Gain follows the LICE_ScaledBlit fixed-point bounds. Setting the low 16 bits of alphaFlags selects constant-alpha bounds for whole and sliced backgrounds. Large sliced destinations redistribute inner margins before advisory scaling and clip visible bands, including overlapping inner margins. The blits and coordinates must fit signed arithmetic limits.")
+        return limit("Blits owned bitmaps. Accepts a source handle or {bitmap,margins?,outside?,alphaFlags?} with WDL's blend, filter and region flags. Gain follows the LICE_ScaledBlit fixed-point bounds. For whole backgrounds with bilinear filtering, copy, add and dodge can use the source alpha bound on separate unscaled software bitmaps or owned Windows system bitmaps with equal drawing scales or both scales at least 0.5x. Setting the low 16 bits of alphaFlags selects constant-alpha bounds for whole and sliced backgrounds. Large sliced destinations redistribute inner margins before advisory scaling and clip visible bands, including overlapping inner margins. The blits and coordinates must fit signed arithmetic limits.")
     if name == "PCM_Source_BuildPeaks":
         ps[1]["bounds"] = [0,2]
-        return limit("Builds peaks for an owned source. With host file access, supported borrowed audio sources, file-backed Opus and validated MIDI take sources use independent decoders. An unwrapped file-backed VIDEO source can build audio peaks when the original and its independent duplicate report the same available audio configuration. Up to 20 SECTION layers retain their bounds and reverse state for supported audio decoders. Finalize with mode 2 or release the active build. Stale borrowed builds are reclaimed before a new borrowed build starts.", grant=64)
+        return limit("Builds peaks for an owned source. With host file access, supported borrowed audio sources, file-backed Opus and validated MIDI take sources use independent decoders. A file-backed VIDEO source with up to sixteen SECTION layers can build audio peaks when the original and its independent duplicate report the same available audio configuration. Up to 20 SECTION layers retain their bounds and reverse state for supported audio decoders. Finalize with mode 2 or release the active build. Stale borrowed builds are reclaimed before a new borrowed build starts.", grant=64)
     if name == "PCM_Source_CreateFromSimple":
         ps[0]["encoding"]="pcm-decoder"
         ps[1]["encoding"]="pcm-decoder-filename"
@@ -231,7 +231,7 @@ def constrained_contract(e):
         detail="Accepts an installed encoder tag, a configuration read from its host dialog, or {nativeEncoderConfig:id} published by a native encoder extension."
         if name=="PCM_Sink_CreateEx":
             e["adapterRequires"].append("PCM_Sink_GetExtension")
-            detail+=" Within a signed 32-bit byte rate, extended rates or more than 128 channels accept explicit WAVE, AIFF, CAF or WavPack, a matching {nativeEncoderProfile:id}, or an empty configuration when the host defaults to WAVE. An empty configuration uses the host encoder regardless of the filename suffix. Explicit FLAC supports 1–999 Hz and up to eight channels. MP3 and Opus format tags or configurations read from the host dialog in the same document retain host resampling at 1–999 Hz and above 1.536 MHz through 4 MHz, with up to two MP3 channels or eight Opus channels. A complete Vorbis configuration supports up to eight channels at 1–399 Hz and up to 16 at 400–999 Hz. A published profile matches the exact channel count, rate, and buildpeaks flag."
+            detail+=" Within a signed 32-bit byte rate, extended rates or more than 128 channels accept explicit WAVE, AIFF, CAF or WavPack, a matching {nativeEncoderProfile:id}, or an empty configuration when the host defaults to WAVE. An empty configuration uses the host encoder regardless of the filename suffix. Explicit FLAC supports 1–999 Hz and up to eight channels. MP3 and Opus format tags or configurations read from the host dialog in the same document retain host resampling at 1–999 Hz and above 1.536 MHz through 4 MHz, with up to two MP3 channels or eight Opus channels. A complete Vorbis configuration accepts up to 255 channels through 1.536 MHz within the byte-rate limit. The encoder can return null at unsupported rates. A published profile matches the exact channel count, rate, and buildpeaks flag."
         if name in {"PCM_Sink_CreateMIDIFile","PCM_Sink_CreateMIDIFileEx"}:
             detail+=" Accepts positive PPQ or a sign-extended SMPTE division word."
         if name=="PCM_Sink_GetExtension":
@@ -420,7 +420,7 @@ def classify(e):
     registrations = {
         "Audio_RegHardwareHook": (512,"Install 'stats' or a published realtime C++ hook with {nativeAudioHook:id}. Pass false and the registration handle to remove it. The statistics hook supports read(handle)."),
         "CreateLocalOscHandler": (256,"Pass null and 'queue' to collect packets, or null and {nativeOscReceiver:id} for a published C++ receiver and its userdata."),
-        "SendLocalOscMessage": (256,"Sends a validated OSC packet from inline bytes, a UTF-8 string with NUL delimiters, or a managed {buffer,offset} range. With {mode:'immediateBundle',data}, validates the entire immediate bundle and sends its messages in packet order within the task SDK call budget. The default raw mode passes packets with up to 64 bundle layers to the host in one call. Length is in bytes."),
+        "SendLocalOscMessage": (256,"Sends a validated OSC packet from inline bytes, a UTF-8 string with NUL delimiters, or a managed {buffer,offset} range. With {mode:'immediateBundle',data}, validates the entire immediate bundle and sends its messages in packet order within the task SDK call budget. The default raw mode passes the complete packet and its timetags to the host in one call. Nesting is bounded by packet size (up to 16 MiB). Length is in bytes."),
         "DestroyLocalOscHandler": (256,"Closes a locally owned OSC registration."),
         "screenset_registerNew": (16,"Registers 'state' with initial bytes or {nativeScreenset:id} with null userdata. The published C++ callback supplies its own userdata."),
         "screenset_unregister": (16,"Removes this document's screenset registration by its local name."),
@@ -462,7 +462,7 @@ def classify(e):
                  constraint="Play accepts {source,track?,volume?,loop?,position?,outputChannel?} with an owned PCM source or an authorized copy of a file-backed WAVE, AIFF, FLAC, MP3 or Ogg Vorbis source. Output previews accept the SDK channel and mono flag. Track previews accept a track index or -1 with a validated track handle. Use out.preview for read, synchronized Update, fade or stop.",
                  requires=["StopPreview","StopTrackPreview2","ValidatePtr2"])
         if name == "PlayTrackPreview2Ex":
-            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source and signed volume from -64 to 64. Use midiTempo for a fixed BPM. With host file access, supported borrowed audio decoders include Opus and WavPack and may have up to 22 SECTION wrappers. Also accepts an unwrapped file-backed VIDEO source when the host confirms that it and its duplicate contain only audio. Use negative measure_align for immediate playback or pass a nonnegative value up to 131072.5. Pass null for the hosting project, or an inactive project with a numeric outputChannel under host file access."
+            e["constraint"] += " Accepts an independent copy of an in-project MIDI take source and signed volume from -64 to 64. Use midiTempo for a fixed BPM. With host file access, supported borrowed audio decoders include Opus and WavPack and may have up to 22 SECTION wrappers. Also accepts a file-backed VIDEO source with up to sixteen SECTION layers when both decoders have matching audio stream classifications, channel counts and positive sample rates. Use negative measure_align for immediate playback or pass a nonnegative value up to 262144.25. Pass null for the hosting project, or an inactive project with a numeric outputChannel under host file access."
         if name.startswith("Play"):
             next(p for p in args if p["name"]=="preview")["direction"]="inout"
         return
@@ -737,6 +737,14 @@ def classify(e):
         args[0]["nullable"] = True
     if name in {"GetTrackName", "GetTrackSendName", "GetTrackReceiveName"}:
         args[-2]["nullable"] = True
+    if name == "GetDisplayedMediaItemColor2":
+        args[1]["nullable"] = True
+    if name == "GetEnvelopeInfo_Value":
+        args[1].update(encoding="numeric-property", handleProperties={
+            "P_TRACK": "MediaTrack*", "P_DESTTRACK": "MediaTrack*",
+            "P_ITEM": "MediaItem*", "P_TAKE": "MediaItem_Take*",
+        })
+        e["constraint"] = "Documented object properties return a typed document handle or null. Numeric properties return numbers."
     if name.endswith("Info_Value") and ("Media" in name or "TrackSend" in name):
         # Never expose the SDK's numeric encoding of a native address.
         for p in args:
@@ -760,7 +768,31 @@ def classify(e):
             if name in {"GetProjectName", "GetProjectPathEx", "GetProjExtState", "SetProjExtState", "GetSetProjectAuthor"}:
                 p["inactiveProject"] = True
                 e["constraint"] = "An explicit handle can address an open inactive project with host file access."
-        if name == "MediaExplorerGetLastPlayedFileInfo" and p["direction"] == "out":
+            if name in {"AnyTrackSolo", "CountMediaItems", "CountProjectMarkers", "CountSelectedMediaItems",
+                        "CountSelectedTracks", "CountSelectedTracks2", "CountTempoTimeSigMarkers",
+                        "EnumProjectMarkers2", "EnumProjectMarkers3"}:
+                p["inactiveProject"] = True
+                e["constraint"] = "With host file access, an explicit project handle can query an open inactive tab."
+            if name in {"TimeMap2_GetDividedBpmAtTime", "TimeMap2_GetNextChangeTime", "TimeMap2_QNToTime",
+                        "TimeMap2_timeToQN", "TimeMap_curFrameRate", "TimeMap_GetMeasureInfo",
+                        "TimeMap_GetTimeSigAtTime", "TimeMap_QNToTime_abs", "TimeMap_timeToQN_abs",
+                        "Undo_CanRedo2", "Undo_CanUndo2", "Undo_GetCurEntry", "Undo_GetEntryDesc",
+                        "Undo_GetEntryTime", "Undo_GetNumEntries", "Undo_IsEntryAltTree"}:
+                p["inactiveProject"] = True
+                e["constraint"] = (e.get("constraint", "") +
+                                   " An open inactive tab can be queried with host file access.").strip()
+        if p["direction"] == "out" and name in {
+                "CountProjectMarkers", "EnumProjectMarkers", "EnumProjectMarkers2", "EnumProjectMarkers3",
+                "Envelope_Evaluate", "Envelope_GetParentTrack", "Envelope_GetParentTake",
+                "GetEnvelopePoint", "GetEnvelopePointEx", "GetLastMarkerAndCurRegion", "GetMediaSourceLength",
+                "GetTCPFXParm", "GetTempoTimeSigMarker", "GetTrackState", "GetTrackUIPan", "GetTrackUIVolPan",
+                "GetTrackSendUIVolPan", "GetTrackReceiveUIVolPan",
+                "MIDI_CountEvts", "MIDI_GetCC", "MIDI_GetCCShape", "MIDI_GetNote",
+                "TakeFX_GetIOSize", "TakeFX_GetParam", "TakeFX_GetParamEx", "TakeFX_GetParameterStepSizes",
+                "TakeFX_GetPinMappings", "TakeFX_GetPresetIndex", "TrackFX_GetEQParam", "TrackFX_GetIOSize",
+                "TrackFX_GetParam", "TrackFX_GetParamEx", "TrackFX_GetParameterStepSizes", "TrackFX_GetPinMappings",
+                "TrackFX_GetPresetIndex", "TimeMap_curFrameRate", "TimeMap_GetMeasureInfo", "TimeMap_GetTimeSigAtTime",
+                "MediaExplorerGetLastPlayedFileInfo"}:
             p["omitOutput"] = True
         if p["direction"] == "out" and p["name"].endswith("OutOptional"):
             if p["type"] == "char*" and p.get("capacity"):
@@ -788,10 +820,10 @@ def classify(e):
     if name == "LICE_ScaledBlit":
         args[0]["nullable"] = args[1]["nullable"] = True
         deps.update({"LICE__GetWidth", "LICE__GetHeight", "LICE__GetRowSpan", "LICE__IsFlipped"})
-        e["constraint"] = "Supports signed destination extents and fractional source geometry. Near-limit reverse sampling can use multiple samples if every sample stays in storage and the final 16.16 cursor fits. Null bitmaps, zero destination extents, and rectangles outside the destination leave pixels unchanged. Physical edge contact without pixel overlap also leaves pixels unchanged. Uses WDL's fixed-point blend ranges. For nearest-neighbor copy, add, and dodge with source alpha and separate unscaled software bitmaps, the actual source alpha can permit wider gain. Forwards mode flags and reserved blend operations to the SDK. Channel copies can use different scales within pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler."
+        e["constraint"] = "Supports signed destination extents and fractional source geometry. Near-limit reverse sampling can use multiple samples if every sample stays in storage and the final 16.16 cursor fits. Null bitmaps, zero destination extents, and rectangles outside the destination leave pixels unchanged. Physical edge contact without pixel overlap also leaves pixels unchanged. Uses WDL's fixed-point blend ranges. For copy, add and dodge on separate unscaled software bitmaps or owned Windows system bitmaps with equal drawing scales or both scales at least 0.5x, source alpha can permit wider gain with nearest or bilinear sampling. Forwards mode flags and reserved blend operations to the SDK. Channel copies can use different scales within pixel storage. The integer channel-copy path treats finite alpha as a zero/nonzero switch. Noninteger channel geometry follows the host resampler."
     if name == "LICE_ThickFLine":
         args[0]["nullable"] = True
-        e["constraint"] = "Accepts SDK mode integers. Unknown blends leave the Windows software bitmap unchanged. One-pixel endpoints can use SDK integer clipping. Axis-aligned copy and low-channel additive strokes can use wider gains when actual products fit. Clipped copies on unscaled software bitmaps can retain visible antialiased edges. Expanded work is limited to 33,554,432 for opaque axis-aligned copy and 20,971,520 for half-opacity and shallow diagonal copy, within the bitmap budget. Diagonal work counts visible pixels and spans. Fixed-point and storage checks still apply."
+        e["constraint"] = "Accepts SDK mode integers. Unknown blends leave the Windows software bitmap unchanged. One-pixel endpoints can use SDK integer clipping. Axis-aligned copy and low-channel additive strokes can use wider gains when actual products fit. Clipped copies on unscaled software bitmaps can retain visible antialiased edges. Expanded work is limited to 33,554,432 for opaque axis-aligned copy and 20,971,520 for other expanded strokes. Diagonal and axis-aligned copies and axis-aligned add and multiply strokes accept quantized gains from 1/256 to 1. The bitmap budget still applies. Diagonal work counts visible pixels and spans. Fixed-point and storage checks still apply."
     e.update(reason=None, write=(not READ.match(name) or name in MUTATING_GET) and not (name.startswith("LICE_") or name in windows or name.startswith(("MIDIEditor_Get", "MIDIEditor_Enum")) or name == "DockIsChildOfDock" or e.get("destroy") or "release" in e or any("constant" in p for p in args) or name in {"AdvancePlaybackPosition", "EnsureNotCompletelyOffscreen", "my_getViewport", "SectionFromUniqueID", "kbd_enumerateActions", "kbd_getTextFromCmd", "get_ini_file", "joystick_enum"}), run=True, requires=sorted(deps))
 
     if constrained:
