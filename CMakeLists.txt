@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(ReaWebAPI VERSION 0.3.10.17 LANGUAGES C CXX)
+project(ReaWebAPI VERSION 0.3.10.18 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -132,6 +132,7 @@ add_library(reaweb_core STATIC
   src/runtime/drag_drop.cpp
   src/runtime/icon.cpp
   src/runtime/fs.cpp
+  src/runtime/known_folders.cpp
   src/runtime/file_writer.cpp
   src/runtime/system.cpp
   src/runtime/theme.cpp
@@ -149,7 +150,12 @@ target_include_directories(reaweb_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gene
 target_link_libraries(reaweb_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads PRIVATE httplib::httplib lunasvg::lunasvg)
 target_compile_definitions(reaweb_core PUBLIC REAWEB_VERSION="${PROJECT_VERSION}")
 if(WIN32)
-  target_link_libraries(reaweb_core PRIVATE bcrypt dwmapi)
+  target_link_libraries(reaweb_core PRIVATE bcrypt dwmapi shell32 ole32 uuid)
+elseif(APPLE)
+  enable_language(OBJCXX)
+  set_target_properties(reaweb_core PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+  set_source_files_properties(src/runtime/known_folders.cpp PROPERTIES LANGUAGE OBJCXX COMPILE_FLAGS "-fobjc-arc")
+  target_link_libraries(reaweb_core PRIVATE "-framework Foundation")
 endif()
 
 # Share the same session implementation between the plugin and native tests.
@@ -256,7 +262,6 @@ if(REAWEB_BUILD_EXTENSION)
     target_compile_definitions(reawebapi PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     set_target_properties(reawebapi PROPERTIES OUTPUT_NAME reaper_reawebapi-x64)
   elseif(APPLE)
-    enable_language(OBJCXX)
     set_target_properties(reawebapi PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
     target_compile_definitions(reawebapi PRIVATE SWELL_PROVIDED_BY_APP)
     target_sources(reawebapi PRIVATE src/platform/macos/platform_mac.mm src/platform/macos/mac_video_presenter.mm src/platform/shared/swell_window.cpp "${wdl_SOURCE_DIR}/WDL/swell/swell-modstub.mm")

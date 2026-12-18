@@ -101,6 +101,8 @@ Files run on the worker thread; REAPER APIs remain on the main thread. These API
 | `reaper.fs.readFile(path, { encoding: 'binary' })` | `Uint8Array` |
 | `reaper.fs.writeFile(path, text, { overwrite?: boolean })` | `{ path, bytes }`; defaults to refusing existing files |
 | `reaper.fs.writeFile(path, bytes, { encoding: 'binary', overwrite?: boolean })` | Binary write, `Uint8Array` input |
+| `reaper.fs.getKnownFolder(name)` | Absolute path or `null` for an unavailable [user directory](runtime-api.md#known-folders) |
+| `reaper.fs.getKnownFolders(names?)` | Object mapping the requested keys (all 11 by default) to paths or `null` |
 | `reaper.fs.stat(path)` | `{ path, exists, type, size }`; size is bytes for files, otherwise null |
 | `reaper.fs.readDirectory(path)` | Sorted stat entries with `name`; maximum 4096 entries |
 | `reaper.fs.makeDirectory(path, { recursive?: boolean })` | Whether a directory was created |

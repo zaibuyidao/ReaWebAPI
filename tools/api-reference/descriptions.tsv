@@ -149,3 +149,4 @@ reaper.video.openStream	Shared current-project RGBA8 video	打开当前工程的
 reaper.video.openSurface	Shared D3D11 presentation on Windows and Metal presentation on macOS, without JavaScript pixel delivery	在 Windows 上使用共享 D3D11 表面，在 macOS 上使用 Metal 呈现视频，像素无需传入 JavaScript。
 reaper.video.openWorkerStream	WebView2 video with pixel ownership in a dedicated rendering worker	打开 WebView2 视频流，由专用渲染工作线程持有像素。
 devices-changed	Reports changes to audio or MIDI device information.	音频或 MIDI 设备信息变化时返回设备快照。
+ReaWebKnownFolder	Case-sensitive name of a user directory resolved by reaper.fs.	reaper.fs 支持的系统用户目录名，区分大小写。

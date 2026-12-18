@@ -145,11 +145,14 @@ Json move_file(const fs::path& base, const Json& args) {
 }
 }
 bool is_file_method(const std::string& name) {
+  if (name == "ReaWeb_GetKnownFolder" || name == "ReaWeb_GetKnownFolders") return true;
   return name == "ReaWeb_ReadFile" || name == "ReaWeb_WriteFile" || name == "ReaWeb_Stat" ||
     name == "ReaWeb_ReadDirectory" || name == "ReaWeb_MakeDirectory" || name == "ReaWeb_MoveFile";
 }
 Json file_call(const fs::path& base, const std::string& method, const Json& args) {
   try {
+    if (method == "ReaWeb_GetKnownFolder" || method == "ReaWeb_GetKnownFolders")
+      return known_folders(args, method == "ReaWeb_GetKnownFolder");
     if (method == "ReaWeb_MoveFile") {
       if (!args.is_array() || args.size() < 2 || args.size() > 3) throw Error("INVALID_ARGUMENT", "Expected source, destination and optional move options");
       return move_file(base, args);

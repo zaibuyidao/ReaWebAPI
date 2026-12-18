@@ -101,6 +101,8 @@ FX 事件追踪焦点、最后触碰参数及工程 changeCount，用于使 FX �
 | `reaper.fs.readFile(path, { encoding: 'binary' })` | `Uint8Array` |
 | `reaper.fs.writeFile(path, text, { overwrite?: boolean })` | `{ path, bytes }`；默认拒绝覆盖已有文件 |
 | `reaper.fs.writeFile(path, bytes, { encoding: 'binary', overwrite?: boolean })` | 写二进制，输入为 `Uint8Array` |
+| `reaper.fs.getKnownFolder(name)` | [用户目录](runtime-api.zh-CN.md#系统用户目录)的绝对路径，不可用时返回 `null` |
+| `reaper.fs.getKnownFolders(names?)` | 按目录名返回路径或 `null`，省略参数时查询全部 11 项 |
 | `reaper.fs.stat(path)` | `{ path, exists, type, size }`；文件大小为字节，其他为 null |
 | `reaper.fs.readDirectory(path)` | 排序后的属性数组，额外包含 `name`，最多 4096 项 |
 | `reaper.fs.makeDirectory(path, { recursive?: boolean })` | 布尔值，表示是否创建目录 |

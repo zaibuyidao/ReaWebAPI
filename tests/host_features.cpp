@@ -3,6 +3,7 @@
 #include "core/file_time.hpp"
 #include "core/worker.hpp"
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -47,6 +48,46 @@ int main() { try {
   auto root = fs::current_path() / ("host-test-" + std::to_string(Clock::now().time_since_epoch().count()));
   fs::create_directories(root);
   auto io = [&](const char* method, Json args) { return file_call(root, method, args); };
+  CHECK(is_file_method("ReaWeb_GetKnownFolder") && is_file_method("ReaWeb_GetKnownFolders"));
+  const auto folders = io("ReaWeb_GetKnownFolders", Json::array());
+  CHECK(folders.size() == 11 && folders.at("home").is_string() && folders.at("temp").is_string());
+  for (auto name : {"desktop","documents","downloads","music","pictures","videos","home","temp","appData","localAppData","cache"}) {
+    auto path = io("ReaWeb_GetKnownFolder", {name});
+    CHECK(folders.at(name) == path);
+    if (!path.is_null()) {
+      auto dir = fs::u8path(path.get<std::string>());
+      CHECK(dir.is_absolute() && fs::is_directory(dir));
+    }
+  }
+  const auto pair = io("ReaWeb_GetKnownFolders", {{"desktop","documents","desktop"}});
+  CHECK(pair.size() == 2 && pair.at("desktop") == folders.at("desktop") && pair.at("documents") == folders.at("documents"));
+  CHECK(io("ReaWeb_GetKnownFolders", Json::array({Json::array()})) == Json::object());
+  for (Json args : {Json::array(), Json{42}, Json{"../home"}, Json{"temp","home"}})
+    rejects("INVALID_ARGUMENT", [&]{ io("ReaWeb_GetKnownFolder", args); });
+  for (Json args : {Json{"home"}, Json{{"home",false}}, Json{{"__proto__"}}, Json{{"temp"},{"home"}}})
+    rejects("INVALID_ARGUMENT", [&]{ io("ReaWeb_GetKnownFolders", args); });
+#if defined(__linux__)
+  // A redirected XDG location may have spaces, escaped quotes and non-ASCII names.
+  const auto user = root / "home", config = root / "config", docs = root / u8"我的 文档";
+  for (auto& path : std::vector<fs::path>{config,docs,user/"Desk top",user/"a\"b",user/"data",user/".cache"})
+    fs::create_directories(path);
+  setenv("HOME", user.c_str(), 1);
+  setenv("XDG_CONFIG_HOME", config.c_str(), 1);
+  setenv("XDG_DATA_HOME", (user/"data").c_str(), 1);
+  setenv("XDG_CACHE_HOME", "relative", 1);
+  std::ofstream(config/"user-dirs.dirs")
+    << "XDG_DESKTOP_DIR=\"$HOME/Desk top\"\nXDG_DOCUMENTS_DIR=\"" << docs.string() << "\"\n"
+    << "XDG_DOWNLOAD_DIR=\"$HOME/missing\"\nXDG_MUSIC_DIR=\"$HOME/\"\n"
+    << "XDG_PICTURES_DIR = \"$HOME/a\\\"b\" # comment\nXDG_VIDEOS_DIR=\"relative\"\n";
+  const auto xdg = io("ReaWeb_GetKnownFolders", Json::array());
+  CHECK(xdg.at("desktop") == (user/"Desk top").string() && xdg.at("documents") == docs.string());
+  CHECK(xdg.at("pictures") == (user/"a\"b").string() && xdg.at("videos").is_null());
+  CHECK(xdg.at("music").is_null() && xdg.at("downloads").is_null() && !fs::exists(user/"missing"));
+  CHECK(xdg.at("cache") == (user/".cache").string() && xdg.at("appData") == (user/"data").string());
+  CHECK(xdg.at("localAppData") == xdg.at("appData"));
+  std::ofstream(config/"user-dirs.dirs") << "XDG_DESKTOP_DIR=\"$HOME/data\"\n";
+  CHECK(io("ReaWeb_GetKnownFolder", {"desktop"}) == (user/"data").string());
+#endif
   CHECK(io("ReaWeb_Stat", {"absent"})["exists"] == false);
   CHECK(io("ReaWeb_MakeDirectory", {"sub/inner", {{"recursive", true}}}) == true);
   CHECK(io("ReaWeb_WriteFile", {u8"sub/文本.txt", big})["bytes"] == big.size());

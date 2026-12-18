@@ -14,7 +14,7 @@
 
 SDK 调用、原生 JavaScript 控制流和授权规则见 [Native API Bridge](native-api.zh-CN.md)。
 
-18 个命名空间共 107 个方法和 1 个 Promise 属性，Host Service 代理另提供 `invoke/send/on/off`。`capabilities.runtime.reservedNamespaces` 为空数组。完整方法和类型见 [API 清单](runtime-api-inventory.md)。
+18 个命名空间共 110 个方法和 1 个 Promise 属性，Host Service 代理另提供 `invoke/send/on/off`。`capabilities.runtime.reservedNamespaces` 为空数组。完整方法和类型见 [API 清单](runtime-api-inventory.md)。
 
 使用 `transaction.withUndo` 为相关编辑创建一个撤销步骤。
 
@@ -257,6 +257,20 @@ Native Streams and platform additions: [English](native-streams.md) · [中文](
 `window.open(path, options?)` 还接受初始 `frameless` 和 `resizable` 配置。`getState()` 与 `window-state-changed` 返回这两个配置及 `framelessActive`，原生拖动区、能力检测和 Docker 行为见[无边框窗口](host-api.zh-CN.md#无边框窗口)。
 
 `window.open(path, {transparent:true})` 请求仅在创建时生效的桌面 Alpha。窗口状态包含 `transparent` 与 `transparentActive`。创建前可检查 `capabilities.runtime.window.transparency`，原生要求、失败处理及 Dock 持久化规则见[透明窗口](host-api.zh-CN.md#透明窗口)。
+
+## 系统用户目录
+
+从 v0.3.10.18 起，`reaper.fs` 可在文件工作线程查询用户目录。每项返回绝对路径，未配置、已禁用或不可用的目录返回 `null`。查询不会创建目录，也不保证有写入权限。
+
+```javascript
+const desktop = await reaper.fs.getKnownFolder('desktop');
+const { documents, downloads } = await reaper.fs.getKnownFolders(['documents', 'downloads']);
+const all = await reaper.fs.getKnownFolders();
+```
+
+支持 `desktop`、`documents`、`downloads`、`music`、`pictures`、`videos`、`home`、`temp`、`appData`、`localAppData` 和 `cache`，名称区分大小写。批量查询只发送一次请求，重复项自动合并，空数组返回 `{}`。参数格式错误或目录名未知时返回 `INVALID_ARGUMENT` 错误。
+
+Windows 遵循系统目录重定向，`appData` 为漫游数据目录，`localAppData` 和 `cache` 共用本地数据目录。macOS 的两个数据目录均指向 Application Support，缓存指向 Caches。Linux 从 XDG 的 `user-dirs.dirs` 读取前六个用户目录，两个数据目录均使用 `XDG_DATA_HOME`，缓存使用 `XDG_CACHE_HOME`，未设置时采用 XDG 默认值。
 
 ## 移动文件
 

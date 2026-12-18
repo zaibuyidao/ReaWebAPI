@@ -1,6 +1,8 @@
 #include <swell/swell.h>
 
 // Tests can install their own callbacks when they model a window hierarchy.
+decltype(SWELL_CloneGDIObject) SWELL_CloneGDIObject = nullptr;
+decltype(DeleteObject) DeleteObject = [](HGDIOBJ) {};
 decltype(IsWindow) IsWindow = [](HWND) { return false; };
 decltype(GetProp) GetProp = [](HWND,const char*) -> HANDLE { return nullptr; };
 decltype(SetProp) SetProp = [](HWND,const char*,HANDLE) -> BOOL { return FALSE; };

@@ -1180,7 +1180,8 @@
     readBinary: path => call('ReaWeb_ReadFile', [path, { encoding: 'binary' }]),
     writeBinary: (path, bytes, options = {}) => call('ReaWeb_WriteFile', [path, bytes, { ...options, encoding: 'binary' }]),
     stat: host('ReaWeb_Stat'), readDirectory: host('ReaWeb_ReadDirectory'), makeDirectory: host('ReaWeb_MakeDirectory'),
-    moveFile: host('ReaWeb_MoveFile')
+    moveFile: host('ReaWeb_MoveFile'),
+    getKnownFolder: host('ReaWeb_GetKnownFolder'), getKnownFolders: host('ReaWeb_GetKnownFolders')
   });
   api.clipboard = Object.freeze({
     readText: host('ReaWeb_ClipboardReadText'), writeText: host('ReaWeb_ClipboardWriteText'),

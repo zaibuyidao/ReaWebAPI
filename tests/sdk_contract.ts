@@ -75,7 +75,7 @@ type eventsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['events'], 'on' 
 type lifecycleSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['lifecycle'], 'ready' | 'on'>>;
 type lifecycleEvents = RuntimeAssert<RuntimeEqual<Parameters<ReaWebAPI['lifecycle']['on']>[0], 'before-close' | 'before-reload' | 'cleanup'>>;
 type debugSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['debug'], 'log' | 'warn' | 'error' | 'inspect' | 'getLogs' | 'getDiagnostics' | 'openDevTools'>>;
-type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' | 'openWrite' | 'readText' | 'writeText' | 'readBinary' | 'writeBinary' | 'readFile' | 'writeFile' | 'moveFile' | 'stat' | 'readDirectory' | 'makeDirectory' | 'watch'>>;
+type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' | 'openWrite' | 'readText' | 'writeText' | 'readBinary' | 'writeBinary' | 'readFile' | 'writeFile' | 'moveFile' | 'getKnownFolder' | 'getKnownFolders' | 'stat' | 'readDirectory' | 'makeDirectory' | 'watch'>>;
 type audioSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['audio'], 'getFileInfo' | 'getWaveform' | 'getTrackMeter' | 'getSelectedTrackRef' | 'getTrackMix' | 'applyTrackGain' | 'controlTransport' | 'getFxRef' | 'setFxParameterLatest' | 'setTrackValueLatest' | 'openStream' | 'resetMeter' | 'decodeMeter'>>;
 type clipboardSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['clipboard'], 'readText' | 'writeText' | 'readBinary' | 'writeBinary'>>;
 type dragDropSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['dragDrop'], 'startFiles' | 'startText'>>;
@@ -118,6 +118,14 @@ async function runtimeContract(track: ReaWebTrackRef, take: { type: "MediaItem_T
   const radius: number = rounded.cornerRadius;
   const clipped: boolean = rounded.cornerRadiusActive;
   const moved: {source: string; path: string; bytes: number} = await reaper.fs.moveFile('source.wav', 'target.wav', {overwrite: true});
+  const desktop: string | null = await reaper.fs.getKnownFolder('desktop');
+  const known: Record<ReaWebKnownFolder, string | null> = await reaper.fs.getKnownFolders();
+  const selectedFolders = await reaper.fs.getKnownFolders(['music', 'documents']);
+  const music: string | null = selectedFolders.music;
+  // @ts-expect-error Only the requested keys are present.
+  selectedFolders.cache;
+  // @ts-expect-error Directory names are restricted to the known folder keys.
+  await reaper.fs.getKnownFolder('profile');
   // @ts-expect-error Live frame changes require a boolean.
   await reaper.window.setFrameless(1);
   // @ts-expect-error Corner radii are numeric.

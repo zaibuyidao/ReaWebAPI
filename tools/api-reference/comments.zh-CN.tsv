@@ -1,5 +1,7 @@
 # English declaration and example comments, Simplified Chinese.
 1..8192 peak frames per channel; default 1024.	每声道 1–8192 个峰值帧，默认 1024。
+Existing absolute user directory, or null when unavailable. Never creates a directory.	返回已存在的用户目录的绝对路径，不可用时返回 null。不会创建目录。
+One worker request for all 11 directories, or only the specified keys.	通过一次工作线程请求查询全部 11 个目录或指定的目录。
 A detached surface returns only closed: true.	表面分离后仅返回 closed: true。
 Absolute native paths; incoming directories are allowed. No file contents are read.	使用原生绝对路径，支持拖入目录，不读取文件内容。
 Active takes of selected items, not selected MIDI notes.	选中媒体项的活动 Take，不涉及 MIDI 音符选择。

@@ -1,8 +1,8 @@
 # Runtime API 完整清单 / Complete API inventory
 
-JavaScript Runtime 公开以下 **18 个命名空间、107 个方法和 1 个 Promise 属性**。Host Service 代理另提供 `invoke/send/on/off`。
+JavaScript Runtime 公开以下 **18 个命名空间、110 个方法和 1 个 Promise 属性**。Host Service 代理另提供 `invoke/send/on/off`。
 
-The JavaScript Runtime exposes eighteen namespaces: 107 methods and one Promise property, plus `invoke/send/on/off` on named service proxies. Exact types: [runtime-api.d.ts](../runtime/runtime-api.d.ts). Contracts: [中文](runtime-api.zh-CN.md) · [English](runtime-api.md) · [Native Services](native-services.md).
+The JavaScript Runtime exposes eighteen namespaces: 110 methods and one Promise property, plus `invoke/send/on/off` on named service proxies. Exact types: [runtime-api.d.ts](../runtime/runtime-api.d.ts). Contracts: [中文](runtime-api.zh-CN.md) · [English](runtime-api.md) · [Native Services](native-services.md).
 
 Lua bootstrap is separate: `reaper.ReaWeb_Open(path)` runs before the browser exists. Lua-only native entry points remain documented in [Host API](host-api.md#lua-entry-points). They are not JavaScript aliases. Native transport command names in `capabilities.methods` are diagnostic wire identifiers, not callable JavaScript property paths; use `capabilities.runtime.namespaces` and this inventory for the public SDK surface.
 
@@ -128,6 +128,8 @@ REAPER 工程、对象、播放及窗口状态通知。Host state notifications;
 | `reaper.fs.writeBinary(path, bytes, options?)` | `Promise<{ path, bytes }>` | 写入二进制字节 |
 | `reaper.fs.readFile(path, options?)` | `Promise<string or Uint8Array>` | 按 encoding 读取；默认 utf8 |
 | `reaper.fs.writeFile(path, data, options?)` | `Promise<{ path, bytes }>` | 按 encoding 写入；Uint8Array 必须指定 binary |
+| `reaper.fs.getKnownFolder(name)` | `Promise<string \| null>` | 获取指定系统用户目录的绝对路径 |
+| `reaper.fs.getKnownFolders(names?)` | `Promise<Record<string, string \| null>>` | 批量查询指定目录，默认返回全部 11 项 |
 | `reaper.fs.moveFile(source, destination, options?)` | `Promise<{source,path,bytes}>` | 工作线程移动文件，默认不覆盖，支持跨卷 |
 | `reaper.fs.stat(path)` | `Promise<ReaWebFileInfo>` | 查询文件或目录属性 |
 | `reaper.fs.readDirectory(path)` | `Promise<ReaWebDirectoryEntry[]>` | 列举目录 |

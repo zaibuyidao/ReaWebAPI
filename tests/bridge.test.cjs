@@ -170,7 +170,9 @@ test('The public SDK excludes the former 730 mirror methods and exposes eighteen
     "stat",
     "readDirectory",
     "makeDirectory",
-    "moveFile"
+    "moveFile",
+    "getKnownFolder",
+    "getKnownFolders"
   ],
   "audio": [
     "openStream",
@@ -274,6 +276,10 @@ test('Migrated host services keep their native argument and result contracts', a
     ['window','setShortcutRouting','ReaWeb_SetShortcutRouting',[true],true],
     ['system','getCapabilities','ReaWeb_GetCapabilities',[],{runtime:{contract:2}}],
     ['fs','stat','ReaWeb_Stat',['folder'],{path:'folder',exists:true,type:'directory',size:null}],
+    ['fs','getKnownFolder','ReaWeb_GetKnownFolder',['desktop'],'/user/Desk top'],
+    ['fs','getKnownFolder','ReaWeb_GetKnownFolder',['music'],null],
+    ['fs','getKnownFolders','ReaWeb_GetKnownFolders',[],{home:'/user',cache:null}],
+    ['fs','getKnownFolders','ReaWeb_GetKnownFolders',[['documents','downloads']],{documents:'/user/文档',downloads:null}],
     ['fs','readDirectory','ReaWeb_ReadDirectory',['folder'],[]],
     ['fs','makeDirectory','ReaWeb_MakeDirectory',['nested/folder',{recursive:true}],true],
     ['clipboard','readText','ReaWeb_ClipboardReadText',[],'clipboard'],

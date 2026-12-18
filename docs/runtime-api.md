@@ -215,6 +215,20 @@ Native Streams and platform additions: [English](native-streams.md) · [中文](
 
 `fs.openWrite(path, options?)` provides sequential writes, commit, abort and status, with up to 1 MiB per chunk and 64 GiB per file. Existing whole-value file APIs remain limited to 16 MiB. See the [file export contract](file-export.md).
 
+## Known folders
+
+Since v0.3.10.18, `reaper.fs` resolves user directories on the file worker. Each result is an absolute path or `null` if unconfigured, disabled or unavailable. Lookup never creates a directory or guarantees write access.
+
+```javascript
+const desktop = await reaper.fs.getKnownFolder('desktop');
+const { documents, downloads } = await reaper.fs.getKnownFolders(['documents', 'downloads']);
+const all = await reaper.fs.getKnownFolders();
+```
+
+The case-sensitive keys are `desktop`, `documents`, `downloads`, `music`, `pictures`, `videos`, `home`, `temp`, `appData`, `localAppData` and `cache`. A batch uses one request. Duplicate keys collapse and an empty list returns `{}`. Invalid arguments or unknown keys reject with `INVALID_ARGUMENT`.
+
+Windows follows redirected Known Folders and uses roaming data for `appData` and local data for both `localAppData` and `cache`. macOS uses Application Support for both data keys and Caches for `cache`. Linux reads XDG `user-dirs.dirs` for the six content folders. Both data keys use `XDG_DATA_HOME` and cache uses `XDG_CACHE_HOME`, with their standard defaults.
+
 ## File moves
 
 Since v0.3.9.2, `fs.moveFile(source, destination, {overwrite?:boolean})` runs on the file worker and resolves to `{source, path, bytes}`. Both paths independently accept entry-directory-relative or absolute local filenames. The destination parent must exist. Directories, URLs, NUL and final-entry symbolic links are rejected. An existing destination requires `overwrite:true`. Moving a file onto itself is a no-op.

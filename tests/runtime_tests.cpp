@@ -1260,6 +1260,10 @@ int main() {
       CHECK(result(runtime, *window, window->send("ReaWeb_WriteFile", {"async.txt", "worker data"}))["result"]["bytes"] == 11);
       CHECK(result(runtime, *window, window->send("ReaWeb_ReadFile", {"async.txt"}))["result"] == "worker data");
       CHECK(result(runtime, *window, window->send("ReaWeb_MoveFile", {"async.txt", "moved.txt"}))["result"]["bytes"] == 11);
+      const auto folders = result(runtime, *window, window->send("ReaWeb_GetKnownFolders", Json::array()))["result"];
+      CHECK(folders.size() == 11 && folders.at("home").is_string());
+      CHECK(result(runtime, *window, window->send("ReaWeb_GetKnownFolder", {"home"}))["result"] == folders.at("home"));
+      CHECK(result(runtime, *window, window->send("ReaWeb_GetKnownFolders", Json::array({{"home","temp"}})))["result"].size() == 2);
       CHECK(result(runtime, *window, window->send("ReaWeb_ReadFile", {"moved.txt"}))["result"] == "worker data");
       CHECK(result(runtime, *window, window->send("ReaWeb_Stat", {"async.txt"}))["result"]["exists"] == false);
       CHECK(result(runtime, *window, window->send("ReaWeb_ClipboardWriteText", {u8"文本"}))["result"] == true);

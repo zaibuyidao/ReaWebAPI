@@ -404,6 +404,11 @@ interface ReaWebAPI {
     send(message: ReaWebHostMessage): Promise<boolean>;
   };
   readonly fs: {
+    /** Existing absolute user directory, or null when unavailable. Never creates a directory. */
+    getKnownFolder(name: ReaWebKnownFolder): Promise<string | null>;
+    /** One worker request for all 11 directories, or only the specified keys. */
+    getKnownFolders(): Promise<Record<ReaWebKnownFolder, string | null>>;
+    getKnownFolders<K extends ReaWebKnownFolder>(names: readonly K[]): Promise<Record<K, string | null>>;
     /** Document-bound transactional writer. Parent must exist. Overwrite defaults to false. */
     openWrite(path: string, options?: { overwrite?: boolean; expectedBytes?: number }): Promise<ReaWebFileWriter>;
     /** Document-scoped read-only media URL. Release when unused. Reload/close revokes it. */
