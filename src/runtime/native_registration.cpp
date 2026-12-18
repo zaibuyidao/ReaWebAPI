@@ -2111,34 +2111,98 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     const bool fields=args[0]=="fields";
     const bool indexed=args[0].is_object() && args[0].size()==1 && args[0].contains("indices");
     if (!args[0].is_null() && !fonts && !fields && !indexed) invalid("Expected null, 'fonts', 'fields' or {indices}");
-#ifndef _WIN32
-    if (fonts || fields || indexed) throw Error("API_UNAVAILABLE","Native theme structure fields require Windows");
+#ifdef _WIN32
+    using ThemeFont=LOGFONTA;
+#else
+    using ThemeFont=LOGFONT;
 #endif
     int size=0;
     auto theme=reinterpret_cast<decltype(sdk_GetColorThemeStruct)>(address)(&size);
-#ifdef _WIN32
+    constexpr int first=4*sizeof(ThemeFont);
+    constexpr int after_transport_font=198+sizeof(ThemeFont)/sizeof(int);
+    const auto* base=static_cast<const char*>(theme);
+    const auto legacy=reinterpret_cast<decltype(sdk_GetColorTheme)>(task.host.native_function("GetColorTheme"));
+    const auto verified_layout=[&]() {
+      if (!base || !legacy || size<first+8*static_cast<int>(sizeof(int)) ||
+          legacy(-1,0)!=reinterpret_cast<INT_PTR>(base) ||
+          legacy(-2,0)!=reinterpret_cast<INT_PTR>(base+sizeof(ThemeFont))) return false;
+      for (int index:{0,1,4}) {
+        int slot=0;
+        std::memcpy(&slot,base+first+index*sizeof(int),sizeof(slot));
+        if (legacy(index,slot==INT32_MIN ? INT32_MAX : INT32_MIN)!=slot) return false;
+      }
+      return true;
+    };
     if (fields || indexed) {
       if (!theme) return Json{{"returnValue",nullptr},{"out",{{"szOut",size}}}};
-      auto legacy=reinterpret_cast<decltype(sdk_GetColorTheme)>(task.host.native_function("GetColorTheme"));
-      constexpr int first=4*sizeof(LOGFONTA);
-      constexpr int after_transport_font=198+sizeof(LOGFONTA)/sizeof(int);
+      if (!verified_layout()) throw Error("NATIVE_UNAVAILABLE","Host did not confirm the color theme layout");
       constexpr int list_colors=after_transport_font+24;
       std::array<int,list_colors+7> values{};
-      if (size<first+8*static_cast<int>(sizeof(int)) || !legacy ||
-          legacy(-1,0)!=reinterpret_cast<INT_PTR>(theme) ||
-          legacy(-2,0)!=reinterpret_cast<INT_PTR>(static_cast<const char*>(theme)+sizeof(LOGFONTA)))
-        throw Error("NATIVE_UNAVAILABLE","Host did not confirm the Windows color theme layout");
       const auto available=std::min(static_cast<size_t>(size-first),sizeof(values));
-      std::memcpy(values.data(),static_cast<const char*>(theme)+first,available);
-      if (values[0]!=legacy(0,0) || values[1]!=legacy(1,0) || values[4]!=legacy(4,0))
-        throw Error("NATIVE_UNAVAILABLE","Host color theme fields do not match the SDK indices");
+      std::memcpy(values.data(),base+first,available);
       if (indexed) {
         const auto& indices=args[0].at("indices");
-        if (!indices.is_array() || indices.size()>std::size(values))
+        // Beyond the legacy prefix, only copy a slot confirmed by its named color and SDK index.
+        static constexpr std::pair<int,const char*> named_colors[]={
+          {244,"windowtab_bg"},{365,"col_peaksfade"},{366,"col_peaksfade2"},{367,"col_routinghl1"},
+          {368,"col_routinghl2"},{369,"col_stretchmarker"},{371,"col_stretchmarker_text"},
+          {372,"col_stretchmarker_h0"},{373,"col_stretchmarker_h1"},{374,"col_stretchmarker_h2"},
+          {375,"col_stretchmarker_b"},{376,"midieditorlist_bg2"},{377,"midieditorlist_fg2"},
+          {378,"midieditorlist_selbg2"},{379,"midieditorlist_selfg2"},{380,"midi_selpitch1"},
+          {381,"midi_selpitch2"},{382,"midi_trackbg_outer1"},{383,"midi_trackbg_outer2"},
+          {384,"playrate_edited"},{385,"col_tl_fg2"},{386,"docker_text_sel"},{387,"col_stretchmarker_tm"},
+          {388,"auto_item_unsel"},{389,"score_bg"},{390,"score_fg"},{391,"score_sel"},{392,"score_timesel"},
+          {393,"score_loop"},{394,"timesig_sel_bg"},{395,"group_32"},{396,"group_33"},{397,"group_34"},
+          {398,"group_35"},{399,"group_36"},{400,"group_37"},{401,"group_38"},{402,"group_39"},
+          {403,"group_40"},{404,"group_41"},{405,"group_42"},{406,"group_43"},{407,"group_44"},
+          {408,"group_45"},{409,"group_46"},{410,"group_47"},{411,"group_48"},{412,"group_49"},
+          {413,"group_50"},{414,"group_51"},{415,"group_52"},{416,"group_53"},{417,"group_54"},
+          {418,"group_55"},{419,"group_56"},{420,"group_57"},{421,"group_58"},{422,"group_59"},
+          {423,"group_60"},{424,"group_61"},{425,"group_62"},{426,"group_63"},{427,"arrange_vgrid"},
+          {435,"wiring_grid"},{436,"wiring_grid2"},{437,"wiring_border"},{438,"wiring_tbg"},
+          {439,"wiring_ticon"},{440,"wiring_recbg"},{441,"wiring_recitem"},{442,"wiring_media"},
+          {443,"wiring_recv"},{444,"wiring_send"},{445,"wiring_hwout"},{446,"wiring_recinput"},
+          {447,"wiring_horz_col"},{448,"wiring_pin_normal"},{449,"wiring_pin_connected"},
+          {450,"wiring_pin_disconnected"},{451,"wiring_fader"},{452,"wiring_parent"},
+          {453,"wiring_parentwire_border"},{454,"wiring_parentwire_master"},{455,"wiring_parentwire_folder"},
+          {456,"wiring_sendwire"},{457,"wiring_hwoutwire"},{458,"wiring_recinputwire"},{459,"midi_leftbg"},
+          {466,"midi_gridhc"},{467,"midi_gridh"},{470,"midi_ccbut"},{591,"midifont_col_dark_unsel"},
+          {592,"midifont_col_light_unsel"},{595,"take_marker"},{596,"areasel_fill"},{597,"areasel_outline"},
+          {600,"tcp_list_scrollbar_mouseover"},{601,"mcp_list_scrollbar_mouseover"},{606,"selcol_tr1_bg"},
+          {607,"selcol_tr2_bg"},{612,"track_lane_gutter"},{614,"track_lane_tabcol"},
+          {616,"track_lanesolo_tabcol"},{617,"explorer_grid"},{618,"explorer_pitchtext"},
+          {619,"mute_overlay_col"},{621,"locked_overlay_col"},{623,"inactive_take_overlay_col"},
+          {625,"autogroup"},{626,"linkedlane_fill"},{628,"wiring_activity"},{629,"col_routingact"},
+          {630,"linkedlane_outline"},{633,"selitem_dot"},{636,"vu_gr_bgcol"},{637,"vu_gr_fgcol"},
+          {638,"track_lanesolo_text"},{639,"linkedlane_unsynced"},{641,"marker_edge"},{642,"marker_edge_sel"},
+          {643,"region_edge"},{644,"region_edge_sel"},{645,"take_marker_sel"},{646,"mouseitem_color"},
+          {648,"tcp_pinned_track_gap"},{650,"tcp_pinned_track_gap_unreachable"},{651,"pinned_track_gap"},
+          {655,"env_item_sampleedit"},{656,"lpffadecol"},{658,"col_mi_left"},{660,"col_mi_leftsel"},
+          {663,"col_repos"},{664,"col_explorer_playtext"},{665,"col_explorer_playtext_dark"},
+          {666,"genlist_hilite_dark"},{667,"genlist_hilite_dark_sel"},
+        };
+        constexpr int last=named_colors[std::size(named_colors)-1].first;
+        if (!indices.is_array() || indices.size()>last+1)
           invalid("Expected a bounded array of SDK color indices");
+        const auto color=reinterpret_cast<decltype(sdk_GetThemeColor)>(task.host.native_function("GetThemeColor"));
         auto result=Json::array();
         for (const auto& item:indices) {
           const int index=number(item,0,INT32_MAX);
+          if (index>=static_cast<int>(std::size(values)) && index<=last &&
+              index<(size-first)/static_cast<int>(sizeof(int)) && color) {
+            const auto end=std::end(named_colors);
+            const auto key=std::lower_bound(std::begin(named_colors),end,index,
+                [](const auto& entry,int i){ return entry.first<i; });
+            if (key!=end && key->first==index) {
+              const int named=color(key->second,0);
+              int value=0;
+              std::memcpy(&value,base+first+index*sizeof(int),sizeof(value));
+              if (named!=-1 && named==value && legacy(index,-1)==value) {
+                result.push_back(value);
+                continue;
+              }
+            }
+          }
           if (static_cast<size_t>(index)>=available/sizeof(int) || (index>=198 && index<after_transport_font)) {
             result.push_back(nullptr);
             continue;
@@ -2298,7 +2362,6 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       }
       return Json{{"returnValue",std::move(result)},{"out",{{"szOut",size}}}};
     }
-#endif
     Json colors;
     if (theme) {
       colors=Json::object();
@@ -2315,25 +2378,18 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       const auto timeline=task.call("GetColorTheme",Json::array({-1,0}),false);
       const auto item=task.call("GetColorTheme",Json::array({-2,0}),false);
       Json fields={{"timeline",timeline},{"item",item}};
-#ifdef _WIN32
-      const auto legacy=reinterpret_cast<decltype(sdk_GetColorTheme)>(task.host.native_function("GetColorTheme"));
-      const auto base=static_cast<const char*>(theme);
-      if (legacy && size>=static_cast<int>(4*sizeof(LOGFONTA)) &&
-          legacy(-1,0)==reinterpret_cast<INT_PTR>(base) &&
-          legacy(-2,0)==reinterpret_cast<INT_PTR>(base+sizeof(LOGFONTA))) {
-        fields["label"]=native_theme_font(base+2*sizeof(LOGFONTA));
-        fields["label2"]=native_theme_font(base+3*sizeof(LOGFONTA));
-        constexpr size_t transport_offset=4*sizeof(LOGFONTA)+198*sizeof(int);
-        constexpr int transport_color=198+sizeof(LOGFONTA)/sizeof(int);
-        if (size>=static_cast<int>(transport_offset+sizeof(LOGFONTA)+2*sizeof(int))) {
+      if (verified_layout()) {
+        fields["label"]=native_theme_font(base+2*sizeof(ThemeFont));
+        fields["label2"]=native_theme_font(base+3*sizeof(ThemeFont));
+        constexpr size_t transport_offset=first+198*sizeof(int);
+        if (size>=static_cast<int>(transport_offset+sizeof(ThemeFont)+2*sizeof(int))) {
           int colors[2]{};
-          std::memcpy(colors,base+transport_offset+sizeof(LOGFONTA),sizeof(colors));
-          if (colors[0]==legacy(transport_color,INT32_MIN) && colors[1]==legacy(transport_color+1,INT32_MIN) &&
+          std::memcpy(colors,base+transport_offset+sizeof(ThemeFont),sizeof(colors));
+          if (colors[0]==legacy(after_transport_font,INT32_MIN) && colors[1]==legacy(after_transport_font+1,INT32_MIN) &&
               colors[0]!=INT32_MIN && colors[1]!=INT32_MIN)
             fields["transport"]=native_theme_font(base+transport_offset);
         }
       }
-#endif
       colors={{"colors",std::move(colors)},{"fonts",std::move(fields)}};
     }
     return Json{{"returnValue",std::move(colors)},{"out",{{"szOut",size}}}};
@@ -2458,7 +2514,6 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
     const auto flags=number(args[2],0,2047);
     auto set=reinterpret_cast<decltype(sdk_LICE__SetFromHFont)>(address);
     if (spec.is_object() && spec.contains("takeNativeFont")) {
-#ifdef _WIN32
       if (spec.size()!=1 || !(flags&512)) invalid("An owned font requires the SDK ownership flag");
       if (!(task.access&16)) throw Error("PERMISSION_DENIED","Taking a native font requires host UI access");
       const auto id=local_name(spec.at("takeNativeFont"));
@@ -2468,24 +2523,17 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       set(font,static_cast<HFONT>(owned.get()),flags&~512);
       set_native_font_dependency(task,args[0],std::move(owned));
       return nullptr;
-#else
-      throw Error("API_UNAVAILABLE","Native font ownership transfer requires Windows");
-#endif
     }
     if (spec.is_object() && spec.contains("borrowNativeFont")) {
-#ifdef _WIN32
       if (flags&512) invalid("The native owner keeps a borrowed font");
       auto retained=retain_published_native_object(task,spec,REAWEB_NATIVE_FONT,"borrowNativeFont");
       set(font,static_cast<HFONT>(retained.get()),flags);
       set_native_font_dependency(task,args[0],std::move(retained));
       return nullptr;
-#else
-      throw Error("API_UNAVAILABLE","Borrowed native fonts require Windows");
-#endif
     }
     if (spec.is_object() && spec.contains("nativeFont")) {
-#ifdef _WIN32
       const auto original=static_cast<HFONT>(published_native_object(task,spec,REAWEB_NATIVE_FONT,"nativeFont"));
+#ifdef _WIN32
       LOGFONTW info{};
       if (GetObjectW(original,sizeof(info),&info)!=sizeof(info)) throw Error("INVALID_HANDLE","Native font has expired");
       auto copy=CreateFontIndirectW(&info);
@@ -2494,7 +2542,13 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       set_native_font_dependency(task,args[0],{});
       return nullptr;
 #else
-      throw Error("API_UNAVAILABLE","Published native fonts require Windows");
+      // SWELL clones share the same handle. Balance each retain even on reassignment.
+      auto copy=SWELL_CloneGDIObject ? SWELL_CloneGDIObject(original) : nullptr;
+      if (!copy) throw Error("FONT_UNAVAILABLE","Host could not retain the native font");
+      std::shared_ptr<void> retained(copy,[](void* h){DeleteObject(static_cast<HFONT>(h));});
+      set(font,copy,flags&~512);
+      set_native_font_dependency(task,args[0],std::move(retained));
+      return nullptr;
 #endif
     }
     if (!spec.is_object() || !spec.contains("family") || !spec["family"].is_string() || !spec.contains("height")) invalid("Expected font family and height");
@@ -2571,7 +2625,7 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
       const bool local_midi=midi_candidate && (!source_path || !*source_path);
       const int track_flags=api=="PlayTrackPreview2Ex" ? number(args[2],0,3) : 0;
       const double track_sync=api=="PlayTrackPreview2Ex" ?
-        finite_range(args[3],-std::numeric_limits<double>::max(),524288.5) : 0;
+        finite_range(args[3],-std::numeric_limits<double>::max(),1048576.5) : 0;
       if (midi_tempo || slice_tempo || local_midi) {
         if ((midi_tempo && slice_tempo) || api!="PlayTrackPreview2Ex" || !source_type || !descriptor.contains("track") ||
             descriptor.value("outputChannel",Json(-1))!=-1)
@@ -2610,17 +2664,24 @@ Json native_registration(NativeTask& task,const Json& args,const Json& meta,void
           return std::string_view(value ? value : "");
         };
         const bool track_ex=api=="PlayTrackPreview2Ex";
+#ifdef _WIN32
         constexpr size_t maximum_preview_sections=22;
+#else
+        constexpr size_t maximum_preview_sections=23;
+#endif
         std::vector<PCM_source*> sections;
         auto* file_source=src;
         while (track_ex && type(file_source)=="SECTION") {
           if (sections.size()==maximum_preview_sections || std::find(sections.begin(),sections.end(),file_source)!=sections.end())
-            invalid("Preview supports up to 22 SECTION layers without cycles");
+            invalid(maximum_preview_sections==22 ? "Preview supports up to 22 SECTION layers without cycles" :
+                                                  "Preview supports up to 23 SECTION layers without cycles");
           sections.push_back(file_source);
           file_source=file_source->GetSource();
         }
         const std::string format(type(file_source));
         const auto file=file_source ? file_source->GetFileName() : nullptr;
+        if (sections.size()>22 && format!="WAVE" && format!="OPUS" && format!="WAVPACK")
+          invalid("Preview supports up to 22 SECTION layers for this decoder");
         const auto video_mode=track_ex && (task.access&native_host_files) && sections.size()<=native_video_section_limit && format=="VIDEO" &&
           file && *file && !file_source->GetSource() ? query_video_audio_only(*file_source) : std::nullopt;
         const bool video_audio=video_mode.has_value();

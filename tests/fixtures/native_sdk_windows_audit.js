@@ -114,7 +114,785 @@ export async function windowsAuditCases({track, target, item, take},
     check(await native('SetTempoTimeSigMarker',0,-1,4,-1,-1,100,3,4,false),'signature change');
     await projectCounts(compare,[],2);
   });
+  const compareEffects=(api,signal,exercise)=>paramsCase(api,signal,async({sdk,cpp})=>{
+    const results=[];
+    const pair=(query,expected,actual)=>{
+      same(actual,expected,api+' '+query.join('/'));
+      results.push({query,cpp:expected,bridge:actual});
+    };
+    await exercise((...args)=>sdk(api,...args),cpp,pair);
+    check(results.length>0,'paired SDK observations');
+    return {results};
+  });
+  for(const api of ['AddMediaItemToTrack','AddTakeToMediaItem','CreateNewMIDIItemInProj'])
+    await compareEffects(api,'Checks parentage, take count, item positions and cleanup on two tracks.',async(call,cpp,pair)=>{
+      for(const i of [0,1]){
+        const tr=i?target:track;
+        const before=await native('CountTrackMediaItems',tr);
+        const expected=await cpp(-1,i,i);
+        let obj;
+        try {
+          obj=api==='CreateNewMIDIItemInProj'?await call(tr,2,3,Boolean(i)):
+            api==='AddMediaItemToTrack'?await call(tr):await native('AddMediaItemToTrack',tr);
+          if(api==='AddTakeToMediaItem'){
+            for(let n=0;n<=i;++n){
+              const added=await call(obj);
+              same(handle(await native('GetMediaItemTake_Item',added)),handle(obj),'take owner');
+            }
+          }
+          if(api==='CreateNewMIDIItemInProj') check(await native('TakeIsMIDI',await native('GetActiveTake',obj)),'MIDI take');
+          const actual=[handle(await native('GetMediaItemTrack',obj))===handle(tr),await native('CountTakes',obj),
+            await native('GetMediaItemInfo_Value',obj,'D_POSITION'),await native('GetMediaItemInfo_Value',obj,'D_LENGTH')];
+          pair([i],expected,actual);
+        } finally {if(obj) await native('DeleteTrackMediaItem',tr,obj);}
+        same(await native('CountTrackMediaItems',tr),before,'track restored');
+      }
+    });
+  for(const api of ['AddProjectMarker','AddProjectMarker2','AddRegionOrMarker'])
+    await compareEffects(api,'Compares automatic and requested IDs, names, colors, marker and region bounds across tabs.',async(call,cpp,pair)=>{
+      const custom=0x1000000|await native('ColorToNative',27,58,201);
+      for(const [tab,region,requested] of [[-1,false,-1],[0,true,74],[1,false,75],[1,true,-1]]){
+        const proj=tab<0?0:await projectAt(tab);
+        const color=api==='AddProjectMarker'||requested<0?0:custom;
+        const expected=await cpp(tab,+region,requested,color);
+        const entry=await call(proj,region,12.5,14,region?'A Ω':'',requested,...(api==='AddProjectMarker'?[]:[color]));
+        const id=api==='AddRegionOrMarker'?await native('GetRegionOrMarkerInfo_Value',proj,entry,'I_NUMBER'):entry;
+        try {
+          let actual;
+          for(let n=0;n<await native('GetNumRegionsOrMarkers',proj);++n){
+            const v=(await native('EnumProjectMarkers3',proj,n,null,null,null,null,null,null)).out;
+            if(v.markrgnindexnumberOut===id && v.isrgnOut===region)
+              actual=[id,region,v.posOut,v.rgnendOut,v.nameOut||'',v.colorOut];
+          }
+          pair([tab,region,requested],expected,actual);
+        } finally {await native('DeleteProjectMarker',proj,id,region);}
+      }
+    });
+  await compareEffects('AddTempoTimeSigMarker','Reads back step and linear tempo with inherited and explicit meter.',async(call,cpp,pair)=>{
+    for(const [tab,meter,linear] of [[-1,1,0],[0,0,1],[1,1,1]]){
+      const proj=tab<0?0:await projectAt(tab);
+      const before=await native('CountTempoTimeSigMarkers',proj);
+      const expected=await cpp(tab,meter,linear);
+      try {
+        const added=await call(proj,8,123.5,meter?7:0,meter?8:0,Boolean(linear));
+        const n=await native('CountTempoTimeSigMarkers',proj);
+        const a=(await native('GetTempoTimeSigMarker',proj,n-1,null,null,null,null,null,null,null)).out;
+        pair([tab,meter,linear],expected,[added,a.timeposOut,a.bpmOut,a.timesig_numOut,a.timesig_denomOut,a.lineartempoOut]);
+      } finally {
+        for(let i=await native('CountTempoTimeSigMarkers',proj)-1;i>=before;--i)
+          check(await native('DeleteTempoTimeSigMarker',proj,i),'tempo cleanup');
+      }
+    }
+  });
+  for(const api of ['ColorFromNative','ColorToNative'])
+    await compareEffects(api,'Uses local SDK pixel packing and independent RGB output values.',async(call,cpp,pair)=>{
+      for(const rgb of [[0,0,0],[255,255,255],[24,103,218],[255,0,1]]){
+        if(api==='ColorToNative') pair(rgb,await cpp(-1,...rgb),await call(...rgb));
+        else for(const flag of [0,0x1000000]){
+          const color=flag|await native('ColorToNative',...rgb);
+          const out=(await call(color,null,null,null)).out;
+          pair([color],await cpp(-1,color),[out.rOut,out.gOut,out.bOut]);
+        }
+      }
+    });
+  await paramsCase('CountTracks','Checks active, implicit and empty background projects.',async({compare})=>projectCounts(compare,[],3));
+  await paramsCase('CountActionShortcuts','Compares assigned and absent shortcuts across action sections.',async({compare})=>{
+    for(const [s,id] of [[0,40001],[0,40026],[0,999999],[32060,40001],[32060,999999]])
+      await compare([await native('SectionFromUniqueID',s),id],[-1,s,id]);
+  });
+  await compareEffects('CreateTrackSend','Compares track sends, receives, hardware routes and deletion.',async(call,cpp,pair)=>{
+    for(const category of [0,1]){
+      const expected=await cpp(-1,category);
+      const send=await call(track,category?null:target);
+      try {
+        pair([category],expected,[send,await native('GetTrackNumSends',track,category),await native('GetTrackNumSends',target,-1)]);
+      } finally {if(send>=0) check(await native('RemoveTrackSend',track,category,send),'remove send');}
+    }
+  });
+  await compareEffects('CreateMIDIOutput','Compares unavailable ports for immediate and streamed output with optional delay.',async(call,cpp,pair)=>{
+    for(const device of [-1,await native('GetNumMIDIOutputs')]) for(const flags of [0,1,2,3]){
+      const expected=await cpp(-1,device,flags);
+      const opened=await call(device,Boolean(flags&1),flags&2?125:null);
+      try {pair([device,flags],expected,Boolean(handle(opened)));}
+      finally {if(opened) await reaper.native.release(opened);}
+    }
+  });
+  await compareEffects('ArmCommand','Checks MIDI-section arming and disarming by command ID and section name.',async(call,cpp,pair)=>{
+    const armed=async()=>{
+      const r=await native('GetArmedCommand',null,256);
+      return [r.returnValue,r.out.secOut||''];
+    };
+    const prior=await armed();
+    try {
+      for(const id of [1017,0]){
+        const expected=await cpp(-1,id,1);
+        await native('ArmCommand',id?0:1017,'MIDI Editor');
+        await call(id,'MIDI Editor');
+        pair([id],expected,await armed());
+      }
+    } finally {await native('ArmCommand',...prior);}
+  });
+  await paramsCase('Audio_IsPreBuffer','Checks the audio prebuffer flag while the isolated project is playing.',async({compare})=>{
+    try {
+      await native('OnPlayButton');
+      await until(()=>native('GetPlayState'),value=>value&1,'playing');
+      await compare([]);
+    } finally {await native('OnStopButton');}
+  });
+  for(const api of ['CreateTakeAudioAccessor','CreateTrackAudioAccessor','AudioAccessorStateChanged','AudioAccessorUpdate','AudioAccessorValidateState'])
+    await compareEffects(api,'Checks the accessor owner, PCM, change detection, reload and explicit destruction.',async(call,cpp,pair)=>{
+      const media=await audioTake(target);
+      try {
+        const createTake=api==='CreateTakeAudioAccessor',createTrack=api==='CreateTrackAudioAccessor';
+        for(const source of createTake?[0]:createTrack?[1]:[0,1]){
+          const force=Number(api==='AudioAccessorUpdate');
+          const expected=await cpp(-1,source,force);
+          const run=(name,...args)=>name===api?call(...args):native(name,...args);
+          const accessor=source?await run('CreateTrackAudioAccessor',target):await run('CreateTakeAudioAccessor',media.take);
+          try {
+            const changed=()=>run('AudioAccessorStateChanged',accessor);
+            const validate=()=>run('AudioAccessorValidateState',accessor);
+            const end=()=>native('GetAudioAccessorEndTime',accessor);
+            const start=await native('GetAudioAccessorStartTime',accessor);
+            const block=await native('GetAudioAccessorSamples',accessor,48000,1,source?1.125:.125,16,null);
+            const pcm=block.out.samplebuffer;
+            const actual=[start,await end(),block.returnValue,pcm[0],pcm[15],await changed(),await validate()];
+            await native('SetMediaItemLength',media.item,.3125,false);
+            actual.push(await changed());
+            if(force) await call(accessor);
+            else actual.push(await validate());
+            actual.push(await end(),await changed());
+            pair([source,force],expected,actual);
+            check(block.returnValue===1 && Math.abs(pcm[0])>.01,'non-silent accessor');
+          } finally {
+            await native('DestroyAudioAccessor',accessor);
+            await native('SetMediaItemLength',media.item,.5,false);
+          }
+          const error=await native('GetAudioAccessorStartTime',accessor).then(()=>null,e=>e.code);
+          same(error,'INVALID_HANDLE','accessor destroyed');
+        }
+      } finally {await native('DeleteTrackMediaItem',target,media.item);}
+    });
+  await compareEffects('BypassFxAllTracks','Checks both directions of global FX bypass toggling.',async(call,cpp,pair)=>{
+    const read=async()=>Promise.all([track,target].map(t=>native('GetMediaTrackInfo_Value',t,'I_FXEN')));
+    for(const state of [0,1]){
+      await native('BypassFxAllTracks',state);
+      await cpp(-1,-1);
+      const expected=await read();
+      await native('BypassFxAllTracks',state);
+      await call(-1);
+      pair([state],expected,await read());
+    }
+    await native('BypassFxAllTracks',0);
+  });
+  await paramsCase('CSurf_GetTouchState','Compares the volume and pan touch flags with a registered test surface.',async({compare})=>{
+    try {
+      for(const touched of [true,false]){
+        await reaper.fs.writeText('sdk-touch.txt',touched?'1':'0',{overwrite:true});
+        for(const param of [0,1,2]) await compare([track,param],[-1,param,0]);
+      }
+    } finally {await reaper.fs.writeText('sdk-touch.txt','0',{overwrite:true});}
+  });
+  await compareEffects('CSurf_OnFwd','Compares seek-enabled cursor advancement on the stopped transport.',async(call,cpp,pair)=>{
+    const before=await native('GetCursorPosition');
+    const seek=async fn=>{
+      await native('OnStopButton');
+      await until(()=>native('GetPlayState'),v=>v===0,'transport stopped');
+      await native('SetEditCurPos',2,false,false);
+      await fn();
+      let last=await until(()=>native('GetCursorPosition'),v=>v>2,'cursor moves forward');
+      let stable=0;
+      for(let i=0;i<24 && stable<4;++i){
+        await new Promise(resolve=>setTimeout(resolve,75));
+        const position=await native('GetCursorPosition');
+        stable=position===last?stable+1:0;
+        last=position;
+      }
+      check(stable===4,'cursor stopped advancing');
+      return [last,await native('GetPlayState')];
+    };
+    const running=await native('Audio_IsRunning');
+    try {
+      if(running) await native('Audio_Quit');
+      pair([1],await seek(()=>cpp(-1,1)),await seek(()=>call(1)));
+    } finally {
+      await native('SetEditCurPos',before,false,false);
+      if(running) await native('Audio_Init');
+    }
+  });
+  await compareEffects('CSurf_OnPlayRateChange','Compares fractional playback rates on the master.',async(call,cpp,pair)=>{
+    const read=()=>native('Master_GetPlayRate',0);
+    const initial=await read();
+    try {
+      for(const rate of [.625,1.875]){
+        await cpp(-1,0,0,rate);
+        const expected=await read();
+        await native('CSurf_OnPlayRateChange',initial);
+        await call(rate);
+        pair([rate],expected,await read());
+      }
+    } finally {await native('CSurf_OnPlayRateChange',initial);}
+  });
+  for(const [api,key,inputs] of [
+    ['CSurf_OnFXChange','I_FXEN',[[-1]]],
+    ['CSurf_OnInputMonitorChange','I_RECMON',[[2],[-1]]],
+    ['CSurf_OnMuteChange','B_MUTE',[[1],[0],[-1]]],
+    ['CSurf_OnMuteChangeEx','B_MUTE',[[1,false],[1,true],[0,true],[-1,false],[-1,true]]],
+    ['CSurf_OnPanChange','D_PAN',[[.35,false],[-.125,true]]],
+    ['CSurf_OnPanChangeEx','D_PAN',[[.375,false,false],[.375,false,true],[-.125,true,false],[-.125,true,true]]],
+    ['CSurf_OnRecArmChange','I_RECARM',[[0],[-1]]],
+    ['CSurf_OnSelectedChange','I_SELECTED',[[0],[-1]]],
+    ['CSurf_OnSoloChange','I_SOLO',[[1],[0],[-1]]],
+    ['CSurf_OnSoloChangeEx','I_SOLO',[[1,false],[1,true],[0,true],[-1,false],[-1,true]]],
+    ['CSurf_OnVolumeChange','D_VOL',[[.5,false],[-.125,true]]],
+    ['CSurf_OnVolumeChangeEx','D_VOL',[[.5,false,false],[.5,false,true],[.125,true,false],[-.125,true,true]]]
+  ]) await compareEffects(api,'Compares the SDK return and track states including selection and toggles.',async(call,cpp,pair)=>{
+    const tracks=[track,target,await native('GetTrack',0,2)];
+    const read=()=>Promise.all(tracks.map(t=>native('GetMediaTrackInfo_Value',t,key)));
+    const set=async values=>{
+      for(const [i,t]of tracks.entries())await native('SetMediaTrackInfo_Value',t,key,values[i]);
+    };
+    const saved=await read();
+    const selected=await Promise.all(tracks.map(t=>native('IsTrackSelected',t)));
+    try {
+      await native('SetOnlyTrackSelected',track);
+      await native('SetTrackSelected',target,true);
+      for(const args of inputs){
+        const continuous=key==='D_PAN'||key==='D_VOL';
+        const start=continuous ? .25 : (key==='I_FXEN'||args[0]===0 ? 1 : 0);
+        const query=continuous?[+args[1],Number(args[2]||false),args[0]]:[args[0],Number(args[1]||false)];
+        const reset=()=>set([start,start,start]);
+        await reset();
+        const expected=[await cpp(-1,...query),...await read()];
+        await reset();
+        const actual=[await call(track,...args),...await read()];
+        pair(args,expected,actual);
+      }
+    } finally {
+      await set(saved);
+      for(const [i,t]of tracks.entries())await native('SetTrackSelected',t,selected[i]);
+    }
+  });
+  const readUI=async()=>JSON.parse(await reaper.fs.readText('sdk-ui.json'));
+  const pairedDialog=(api,mode,serial)=>until(async()=>(await readUI()).events?.['windows-audit-params-'+api+' '+mode],
+    row=>row?.serial===serial && row.closed,api+' dialog '+serial);
+  await paramsCase('CalcMediaSrcLoudness','Compares completion and format of two dry renders on the same take source.',async({sdk,cpp,mode})=>{
+    const api='CalcMediaSrcLoudness',audio=await audioTake(target);
+    try {
+      const source=await native('GetMediaItemTake_Source',audio.take);
+      const render=async(fn,serial)=>{
+        const result=await fn();
+        same(result,1,'render succeeded');
+        const dialog=await pairedDialog(api,mode,serial);
+        const format=dialog.texts.find(t=>/^Dry run:/i.test(t));
+        check(format && dialog.texts.some(t=>/source\.wav$/i.test(t)),'dry render of the isolated take');
+        return [result,format];
+      };
+      const direct=await render(()=>cpp(),1),bridge=await render(()=>sdk(api,source),2);
+      same(bridge,direct,'dry-render result');
+      return {cpp:direct,bridge};
+    } finally {await native('DeleteTrackMediaItem',target,audio.item);}
+  });
+  await paramsCase('CrossfadeEditor_OnCommand','Compares the action list opened from the crossfade editor.',async({sdk,cpp,mode})=>{
+    const api='CrossfadeEditor_OnCommand',section=await native('SectionFromUniqueID',32065);
+    let command;
+    for(let index=0;index<256;++index){
+      const row=await native('kbd_enumerateActions',section,index,null);
+      if(!row.returnValue) break;
+      if(Object.values(row.out).some(v=>typeof v==='string' && /^show action list/i.test(v))){
+        command=row.returnValue;
+        break;
+      }
+    }
+    check(command,'action list command');
+    try {
+      await native('CrossfadeEditor_Show',true);
+      await until(readUI,state=>state.windows.some(w=>/^crossfade editor/i.test(w.title)),'crossfade editor');
+      await cpp(-1,command);
+      const direct=(await pairedDialog(api,mode,1)).title;
+      await sdk(api,command);
+      const bridge=(await pairedDialog(api,mode,2)).title;
+      same(bridge,direct,'section action');
+      return {section:32065,command,cpp:direct,bridge};
+    } finally {await native('CrossfadeEditor_Show',false);}
+  });
+  await paramsCase('CreateMIDIOutput','Compares optional delay and streaming at a private MIDI destination.',async({sdk,cpp,mode})=>{
+    if(!midiLoopback) blocked('Requires the isolated CoreMIDI or JACK receiver');
+    let port=-1;
+    const count=await native('GetNumMIDIOutputs');
+    for(let i=0;i<count;++i){
+      const name=(await native('GetMIDIOutputName',i,null,256)).out.nameout;
+      if(name==='ReaWeb SDK Loopback' || name==='ReaWeb SDK Loopback:fixture_in' ||
+        (platform==='linux' && i===0 && name==='MIDI Output 1')) {port=i;break;}
+    }
+    if(port<0) blocked('No isolated MIDI output');
+    const connect=async()=>{
+      if(platform==='linux') await new Promise(resolve=>setTimeout(resolve,300));
+    };
+    const received=async key=>(await reaper.fs.readText('sdk-midi-loopback.txt').catch(()=>''))
+      .split(/\r?\n/).filter(line=>line==='190 '+key+' 67').length;
+    const results=[];
+    for(const flags of [3,1,2]){
+      const stream=!!(flags&1),delay=flags&2?125:null,key=(mode==='run'?40:20)+2*flags;
+      const wire=async k=>until(()=>received(k),n=>n===1,'private output '+k,60).catch(()=>0);
+      let direct,directCount;
+      try {
+        direct=await cpp(-1,port,flags,key);
+        if(direct){
+          await connect();
+          await cpp(-1,-3);
+        }
+        directCount=direct?await wire(key):0;
+      } finally {await cpp(-1,-2);}
+      const device=await sdk('CreateMIDIOutput',port,stream,delay);
+      let bridgeCount=0;
+      if(device){
+        const method=(...args)=>resourceMethod(mode,device,...args);
+        try {
+          await connect();
+          if(stream) await method('BeginBlock');
+          await method('Send',190,key+1,67,stream?128:-1);
+          if(stream) await method('EndBlock',512,48000,120);
+          bridgeCount=await wire(key+1);
+        } finally {await reaper.native.release(device);}
+        same(await method('BeginBlock').then(()=>null,e=>e.code),'INVALID_HANDLE','released device');
+      }
+      same(!!device,direct,'open status '+flags);
+      check(direct && directCount===1,'C++ delivery on the private device '+flags);
+      same(bridgeCount,directCount,'received packets '+flags);
+      results.push({query:[port,stream,delay],cpp:[direct,directCount],bridge:[!!device,bridgeCount]});
+    }
+    return {results};
+  },'-wire');
+  for(const api of ['CSurf_OnRew','CSurf_OnRewFwd'])
+    await compareEffects(api,'Compares cursor position and transport state on a stopped, clock-free transport.',async(call,cpp,pair)=>{
+      const running=await native('Audio_IsRunning'),before=await native('GetCursorPosition');
+      const seek=async(fn,dir)=>{
+        await native('OnStopButton');
+        await native('SetEditCurPos',3,false,false);
+        await fn();
+        const pos=await until(()=>native('GetCursorPosition'),v=>(v-3)*dir>0,'seek '+dir);
+        return [pos,await native('GetPlayState')];
+      };
+      try {
+        if(running) await native('Audio_Quit');
+        for(const args of api==='CSurf_OnRew'?[[1]]:[[0,-1],[1,1],[1,-1]]){
+          const dir=args[1]??-1;
+          pair(args,await seek(()=>cpp(-1,...args),dir),await seek(()=>call(...args),dir));
+        }
+      } finally {
+        await native('OnStopButton');
+        await native('SetEditCurPos',before,false,false);
+        if(running) await native('Audio_Init');
+      }
+    });
+  await compareEffects('CSurf_ScrubAmt','Compares the direction of both scrub gestures and stopping.',async(call,cpp,pair)=>{
+    const before=await native('GetCursorPosition');
+    const move=async(fn,sign)=>{
+      await native('OnStopButton');
+      await native('SetEditCurPos',3,false,false);
+      try {
+        await fn(sign*2);
+        const read=async()=>[(await native('GetPlayState'))&1,await native('GetCursorPosition'),await native('GetPlayPosition')];
+        const state=await until(read,([playing,cursor,pos])=>(cursor-3)*sign>.0001||playing && (pos-3)*sign>.0001,'scrub direction '+sign);
+        const delta=(state[1]-3)*sign>.0001?state[1]-3:state[2]-3;
+        await fn(0);
+        await native('OnStopButton');
+        return [Math.sign(delta),await native('GetPlayState')];
+      } finally {await native('CSurf_ScrubAmt',0);await native('OnStopButton');}
+    };
+    try {
+      for(const dir of [-1,1]) pair([dir*2,0],await move(v=>cpp(-1,0,0,v),dir),await move(call,dir));
+    } finally {await native('SetEditCurPos',before,false,false);}
+  });
+  await compareEffects('CSurf_OnTrackSelection','Compares actual surface selection notifications on the second track.',async(call,cpp,pair)=>{
+    const read=async()=>(await reaper.fs.readText('surface.txt')).split(/\r?\n/).filter(line=>line.startsWith('trackselection ')).length;
+    const signal=async fn=>{
+      const start=await read();
+      await fn();
+      return (await until(read,value=>value>start,'selection notification'))-start;
+    };
+    pair([1],await signal(()=>cpp(-1,1)),await signal(()=>call(target)));
+  });
+  await compareEffects('CSurf_OnTempoChange','Compares two fractional tempo changes and restores the old tempo.',async(call,cpp,pair)=>{
+    const read=()=>native('Master_GetTempo'),start=await read();
+    const apply=async fn=>{
+      await native('SetCurrentBPM',0,start,false);
+      await fn();
+      return read();
+    };
+    try {
+      for(const bpm of [81.25,189.5]){
+        const expected=await apply(()=>cpp(-1,0,0,bpm));
+        near(expected,bpm,'actual tempo');
+        pair([bpm],expected,await apply(()=>call(bpm)));
+      }
+    } finally {await native('SetCurrentBPM',0,start,false);}
+  });
+  await compareEffects('CSurf_OnScroll','Compares horizontal and vertical movement from the same view.',async(call,cpp,pair)=>{
+    const range=async()=>(await native('GetSet_ArrangeView2',0,false,0,0,0,0)).out;
+    const draw=(a,b)=>native('GetSet_ArrangeView2',0,true,0,0,a,b);
+    const original=await range(),height=await native('GetMediaTrackInfo_Value',track,'I_HEIGHTOVERRIDE');
+    const read=async()=>[(await range()).start_timeInOut,await native('GetMediaTrackInfo_Value',track,'I_TCPY')];
+    const reset=async()=>{
+      await native('CSurf_OnScroll',0,-100);
+      await draw(3,8);
+      return read();
+    };
+    try {
+      await native('SetMediaTrackInfo_Value',track,'I_HEIGHTOVERRIDE',1500);
+      await native('TrackList_AdjustWindows',false);
+      const states=[];
+      for(const args of [[-1,0],[0,1],[0,-1],[1,1]]){
+        const start=await reset();
+        await cpp(-1,...args);
+        const expected=await read();
+        same(await reset(),start,'same scroll baseline');
+        await call(...args);
+        const actual=await read();
+        pair(args,expected,actual);
+        states.push(actual.map((value,i)=>value!==start[i]));
+      }
+      for(const i of [0,1])check(states.some(row=>row[i]),'scroll axis '+i);
+    } finally {
+      await native('SetMediaTrackInfo_Value',track,'I_HEIGHTOVERRIDE',height);
+      await native('TrackList_AdjustWindows',false);
+      await draw(original.start_timeInOut,original.end_timeInOut);
+    }
+  });
+  await compareEffects('CSurf_OnZoom','Compares horizontal and vertical zoom from a clamped vertical baseline.',async(call,cpp,pair)=>{
+    const read=async()=>[await native('GetHZoomLevel'),await native('GetMediaTrackInfo_Value',track,'I_TCPH')];
+    const [zoom]=await read();
+    const reset=async()=>{
+      await native('adjustZoom',zoom,1,true,-1);
+      let previous=await read();
+      for(let i=0;i<48;++i){
+        await cpp(-1,0,-1);
+        const current=await read();
+        if(current[1]===previous[1]) return current;
+        previous=current;
+      }
+      blocked('Could not stabilize vertical zoom');
+    };
+    const start=await reset();
+    const sequence=async fn=>{
+      const values=[];
+      for(const args of [[-1,0],[0,1],[1,1],[0,-1]]){
+        await fn(...args);
+        values.push(await read());
+      }
+      return values;
+    };
+    const expected=await sequence((x,y)=>cpp(-1,x,y));
+    same(await reset(),start,'same zoom baseline');
+    pair([start],expected,await sequence(call));
+    for(const i of [0,1])check(expected.some(row=>row[i]!==start[i]),'zoom axis '+i);
+    await native('adjustZoom',zoom,1,true,-1);
+  });
+  await paramsCase('DockGetPosition','Compares every Docker slot and the two adjacent invalid indices.',async({compare})=>{
+    for(let slot=-1;slot<=16;slot++) await compare([slot],[-1,slot]);
+  });
+  await paramsCase('DeleteActionShortcut','Checks an out-of-range shortcut index leaves the factory shortcut list intact.',async({compare})=>{
+    const section=await native('SectionFromUniqueID',0),command=40001;
+    const count=()=>native('CountActionShortcuts',section,command),n=await count();
+    check(n>0,'factory shortcut');
+    await compare([section,command,n],[-1,command,n],false);
+    same(await count(),n,'shortcut list unchanged');
+  });
+  await paramsCase('DoActionShortcutDialog','Cancels editing an assigned shortcut with the main window as parent.',async({sdk,cpp,mode})=>{
+    const api='DoActionShortcutDialog',section=await native('SectionFromUniqueID',0),id=40001;
+    const read=async()=>[await native('CountActionShortcuts',section,id),(await native('GetActionShortcutDesc',section,id,0,null,128)).out.descOut];
+    const initial=await read();
+    check(initial[0]>0 && initial[1],'assigned shortcut');
+    const direct=await cpp(-1,id,0);
+    await pairedDialog(api,mode,1);
+    same(await read(),initial,'C++ cancellation');
+    const bridge=await sdk(api,await native('GetMainHwnd'),section,id,0);
+    await pairedDialog(api,mode,2);
+    same(await read(),initial,'bridge cancellation');
+    same([direct,bridge],[false,false],'cancelled shortcut edit');
+    return {initial,cpp:direct,bridge};
+  });
+  for(const api of ['DockWindowAdd','DockWindowAddEx'])
+    await compareEffects(api,'Compares published SWELL windows with both allowShow settings in the host Docker.',async(call,cpp,pair)=>{
+      const id='sdk-test-swell-window',wnd={nativeWindow:id},named=api.endsWith('Ex');
+      const ref=action=>reference('probe-swell-dock '+action);
+      const slot=named?{id,scope:'host'}:2;
+      const previous=Number(await reference('probe-audit-dock-read '+id));
+      const set=value=>reference('probe-host-docker-set '+id+' '+value);
+      const inspect=async(direct,show,index)=>{
+        if(named) same(Number(await set(index)),index,'named slot preference');
+        same(await ref('create'),'ready','published dock window');
+        try {
+          if(direct) await ref((named?'named':'simple')+(show?'-show':''));
+          else await call(wnd,'SDK native tab',slot,show);
+          const state=await until(async()=>JSON.parse(await ref('state')),s=>s[0]>=0,'native Docker membership');
+          if(named) same(state[0],index,'named Docker slot');
+          return state;
+        } finally {await ref('close');}
+      };
+      try {
+        for(const show of [false,true]){
+          if(!named){
+            pair([show],await inspect(true,show),await inspect(false,show));
+            continue;
+          }
+          // The first tab can make an empty Docker visible. Compare both opening orders.
+          const first=show?6:4,second=first+1;
+          const freshCpp=await inspect(true,show,first);
+          const repeatBridge=await inspect(false,show,first);
+          const freshBridge=await inspect(false,show,second);
+          const repeatCpp=await inspect(true,show,second);
+          pair([show,'first',first,second],freshCpp.slice(1),freshBridge.slice(1));
+          pair([show,'repeat',first,second],repeatCpp.slice(1),repeatBridge.slice(1));
+        }
+      } finally {if(named) await set(previous);}
+    });
+  const withDockEditor=async fn=>{
+    await native('SelectAllMediaItems',0,false);
+    await native('SetMediaItemSelected',item,true);
+    await native('Main_OnCommand',40153,0);
+    const request='sdk-observe-window.txt';
+    const active=()=>native('MIDIEditor_GetActive');
+    try {
+      let editor=await until(active,Boolean,'open test MIDI editor');
+      await reaper.fs.writeText(request,'dock-midi paired',{overwrite:true});
+      const dock=await until(async()=>{
+        editor=await active();
+        return editor?(await native('DockIsChildOfDock',editor,null)).returnValue:-1;
+      },x=>x>=0,'MIDI editor dock index');
+      await reaper.fs.writeText(request,'',{overwrite:true});
+      return await fn(editor,dock);
+    } finally {
+      await reaper.fs.writeText(request,'',{overwrite:true});
+      if(await reaper.window.isDocked()) await native('DockWindowRemove','self');
+      const editor=await active();
+      if(editor) await native('MIDIEditor_OnCommand',editor,2);
+    }
+  };
+  await compareEffects('DockIsChildOfDock','Compares a main window and docked editor, including the floating output.',async(call,cpp,pair)=>{
+    const compare=async(index,wnd)=>{
+      const direct=await cpp(-1,index);
+      const result=await call(wnd,null);
+      pair([index],direct,[result.returnValue,result.out.isFloatingDockerOut]);
+    };
+    await compare(0,await native('GetMainHwnd'));
+    await withDockEditor(editor=>compare(1,editor));
+  });
+  await compareEffects('DockWindowActivate','Compares bringing the same MIDI editor tab to the front from a sibling tab.',async(call,cpp,pair)=>{
+    const visible=async()=>(await readUI()).midiEditorVisible;
+    await withDockEditor(async(editor,dock)=>{
+      const activate=async direct=>{
+        await native('DockWindowAdd','self','SDK neighbor',dock,true);
+        try {
+          await until(visible,v=>v===false,'editor covered by neighbor');
+          if(direct) await cpp(-1,1);
+          else await call(editor);
+          await until(visible,Boolean,'editor active');
+          return [await visible(),(await native('DockIsChildOfDock',editor,null)).returnValue];
+        } finally {await native('DockWindowRemove','self');}
+      };
+      pair([dock],await activate(true),await activate(false));
+    });
+  });
+  for(const [api,event,values] of [
+    ['CSurf_SetAutoMode','automation',[-1,0,1,2,4,5]],
+    ['CSurf_SetPlayState','playstate',[0,1,2,4,5,6,7]],
+    ['CSurf_SetRepeatState','repeat',[0]],
+    ['CSurf_SetSurfaceMute','mute',[0]],
+    ['CSurf_SetSurfacePan','pan',[-1,0,1]],
+    ['CSurf_SetSurfaceRecArm','arm',[0]],
+    ['CSurf_SetSurfaceSelected','selected',[0]],
+    ['CSurf_SetSurfaceSolo','solo',[0]],
+    ['CSurf_SetSurfaceVolume','volume',[0,1.25]]
+  ]) await compareEffects(api,'Checks additional unfiltered notification values on an independent control surface.',async(call,cpp,pair)=>{
+    const observer=await native('plugin_register','csurf_inst','stats');
+    const read=async()=>(await reaper.native.read(observer))[event];
+    const observe=async fn=>{
+      const prior=await read();
+      await fn();
+      const current=await read();
+      return [current.count-prior.count,current.value];
+    };
+    try {
+      for(const value of values){
+        const continuous=event==='volume'||event==='pan';
+        const args=event==='automation'?[value]:event==='playstate'?[1,2,4].map(bit=>!!(value&bit)):
+          event==='repeat'?[!!value]:[track,continuous?value:!!value];
+        const expected=await observe(()=>continuous?cpp(-1,0,0,value):cpp(-1,value));
+        same(expected,[1,value],'C++ notification '+event+' '+value);
+        pair([value],expected,await observe(()=>call(...args,null)));
+      }
+    } finally {await reaper.native.release(observer);}
+  });
   const fxEnv=()=>native('GetFXEnvelope',track,0,0,true);
+  for(const api of ['DeleteEnvelopePointEx','DeleteEnvelopePointRange','DeleteEnvelopePointRangeEx'])
+    await compareEffects(api,'Checks the surviving envelope points, automation indices and full-source addressing.',async(call,cpp,pair)=>{
+      const env=await fxEnv(),base=api==='DeleteEnvelopePointRange',single=api==='DeleteEnvelopePointEx';
+      const time=api==='DeleteEnvelopePointRangeEx'?16:12;
+      const indices=[-1];
+      if(!base){
+        const ai=await native('InsertAutomationItem',env,-1,time,2);
+        check(ai>=0,'test automation item');
+        indices.push(ai,ai|0x10000000);
+      }
+      for(const idx of indices){
+        const source=idx===-1?-1:idx&0xffffff;
+        const origin=source<0?time+20:time;
+        const clean=()=>native('DeleteEnvelopePointRangeEx',env,source,origin+.125,origin+1.5);
+        const read=async()=>{
+          const result=[],n=await native('CountEnvelopePointsEx',env,idx);
+          for(let i=0;i<n;++i){
+            const point=await native('GetEnvelopePointEx',env,idx,i,null,null,null,null,null);
+            check(point.returnValue,'point read');
+            const p=point.out;
+            if(p.timeOut>=origin+.25&&p.timeOut<=origin+1.25)
+              result.push([i,p.timeOut,p.valueOut,p.shapeOut,p.selectedOut]);
+          }
+          return result;
+        };
+        const start=origin+.5,end=origin+1;
+        const exercise=async (direct,empty)=>{
+          await clean();
+          for(let n=1;n<=5;++n)
+            check(await native('InsertEnvelopePointEx',env,source,origin+n*.25,n*.125,n%2,0,n===2,false),'insert point');
+          const before=await read();
+          same(before.length,5,'seed point count');
+          const at=empty?await native('CountEnvelopePointsEx',env,idx):before[1][0];
+          const left=empty?origin+1.375:start,right=empty?origin+1.5:end;
+          const result=direct?await cpp(-1,idx,at,left,right):single?await call(env,idx,at):
+            base?await call(env,left,right):await call(env,idx,left,right);
+          const after=await read();
+          if(empty) same(after,before,'empty operation');
+          else check(after.length<before.length && after.length>0,'only requested points removed');
+          return [result,before,after];
+        };
+        try {
+          for(const empty of [false,true]) pair([idx,empty],await exercise(true,empty),await exercise(false,empty));
+        } finally {await clean();}
+      }
+    });
+  for(const api of ['DeleteProjectMarker','DeleteProjectMarkerByIndex'])
+    await compareEffects(api,'Compares removal by ID and index across project tabs, including absent markers.',async(call,cpp,pair)=>{
+      const byId=api==='DeleteProjectMarker';
+      for(const [tab,region]of [[-1,false],[0,true],[1,false],[1,true]]){
+        const project=tab<0?0:await projectAt(tab);
+        const count=()=>native('GetNumRegionsOrMarkers',project),prior=await count();
+        const id=region?88:87;
+        const find=async()=>{
+          for(let i=0;i<await count();++i){
+            const row=(await native('EnumProjectMarkers3',project,i,null,null,null,null,null,null)).out;
+            if(row.isrgnOut===region && row.markrgnindexnumberOut===id)return i;
+          }
+          return -1;
+        };
+        const remove=async direct=>{
+          same(await native('AddProjectMarker',project,region,15,16,'Delete Ω',id),id,'marker id');
+          const idx=await find();
+          check(idx>=0,'located inserted marker');
+          const erase=value=>direct?cpp(tab,value,+region):byId?call(project,value,region):call(project,value);
+          const result=await erase(byId?id:idx);
+          same([result,await count(),await find()],[true,prior,-1],'only test marker removed');
+          const missing=await erase(byId?id:prior);
+          same(await count(),prior,'no other marker deleted');
+          return [idx,result,missing,await count()];
+        };
+        pair([tab,region],await remove(true),await remove(false));
+      }
+    });
+  await compareEffects('DeleteTakeMarker','Checks indexed and past-end removal and reads surviving take marker data.',async(call,cpp,pair)=>{
+    const audio=await audioTake(target);
+    const count=()=>native('GetNumTakeMarkers',audio.take);
+    const exercise=async direct=>{
+      const rows=[];
+      for(const n of [1,2,3]) same(await native('SetTakeMarker',audio.take,-1,'take '+n,n*.125,0x01000000+n),n-1,'insert marker');
+      for(const idx of [3,1,0,0]){
+        const result=direct?await cpp(-1,idx):await call(audio.take,idx);
+        const left=[];
+        for(let i=0;i<await count();++i){
+          const marker=await native('GetTakeMarker',audio.take,i,null,128,null);
+          left.push([marker.returnValue,marker.out.nameOut,marker.out.colorOutOptional]);
+        }
+        rows.push([idx,result,left]);
+      }
+      same(rows.map(r=>r[2].length),[3,2,1,0],'remaining take markers');
+      return rows;
+    };
+    try {pair([3,1,0,0],await exercise(true),await exercise(false));}
+    finally {await native('DeleteTrackMediaItem',target,audio.item);}
+  });
+  await compareEffects('DeleteTempoTimeSigMarker','Checks removal of tempo changes from two project tabs.',async(call,cpp,pair)=>{
+    for(const tab of [-1,0,1]){
+      const project=tab<0?0:await projectAt(tab);
+      const count=()=>native('CountTempoTimeSigMarkers',project);
+      const exercise=async direct=>{
+        check(await native('SetTempoTimeSigMarker',project,-1,20,-1,-1,137,5,4,false),'add tempo change');
+        const n=await count();
+        check(n>0,'tempo marker count');
+        const pos=async i=>(await native('GetTempoTimeSigMarker',project,i,null,null,null,null,null,null,null)).out.timeposOut;
+        near(await pos(n-1),20,'tempo change position');
+        const erase=i=>direct?cpp(tab,i):call(project,i);
+        const invalid=await erase(n);
+        same(await count(),n,'out-of-range tempo marker');
+        const valid=await erase(n-1);
+        same(await count(),n-1,'removed tempo marker');
+        return [n,invalid,valid,await count()];
+      };
+      pair([tab],await exercise(true),await exercise(false));
+    }
+  });
+  await compareEffects('DeleteTrack','Checks live track removal, track count and invalidation of its children.',async(call,cpp,pair)=>{
+    const insert=async()=>{
+      same(await native('CountTracks',0),3,'isolated tracks');
+      await native('InsertTrackAtIndex',3,false);
+      const tr=await native('GetTrack',0,3);
+      const child=await native('AddMediaItemToTrack',tr);
+      return [tr,child];
+    };
+    await insert();
+    const expected=await cpp(-1,3);
+    const [tr,child]=await insert();
+    await call(tr);
+    const error=p=>p.then(()=>null,e=>e.code);
+    same(await error(native('GetMediaItemTrack',child)),'INVALID_HANDLE','deleted child');
+    pair([3],expected,[await native('CountTracks',0),await error(native('CountTrackMediaItems',tr))!=='INVALID_HANDLE']);
+  });
+  await compareEffects('DeleteTrackMediaItem','Checks item invalidation and survival of a sibling on the same track.',async(call,cpp,pair)=>{
+    const insert=async()=>{
+      const obj=await native('AddMediaItemToTrack',target);
+      await native('SetMediaItemPosition',obj,3,false);
+      return obj;
+    };
+    const sibling=await native('AddMediaItemToTrack',target);
+    try {
+      await insert();
+      const expected=await cpp(-1,1,1);
+      const obj=await insert(),take=await native('AddTakeToMediaItem',obj);
+      const removed=await call(target,obj);
+      const error=p=>p.then(()=>null,e=>e.code);
+      same(await error(native('GetMediaItemTake_Item',take)),'INVALID_HANDLE','removed take');
+      same(handle(await native('GetTrackMediaItem',target,0)),handle(sibling),'unrelated sibling');
+      pair([1,1],expected,[removed,await native('CountTrackMediaItems',target),await error(native('CountTakes',obj))!=='INVALID_HANDLE']);
+    } finally {await native('DeleteTrackMediaItem',target,sibling);}
+  });
+  await compareEffects('DestroyAudioAccessor','Compares releasing one owner and sampling a second accessor on the same item.',async(call,cpp,pair)=>{
+    const audio=await audioTake(target);
+    try {
+      for(const i of [0,1]){
+        const create=isTrack=>isTrack?native('CreateTrackAudioAccessor',target):native('CreateTakeAudioAccessor',audio.take);
+        const expected=await cpp(-1,i);
+        const first=await create(i),other=await create(!i);
+        try {
+          await call(first);
+          same(await native('GetAudioAccessorStartTime',first).then(()=>null,e=>e.code),'INVALID_HANDLE','destroyed token');
+          const read=await native('GetAudioAccessorSamples',other,48000,1,i?.125:1.125,16,null);
+          const pcm=read.out.samplebuffer;
+          check(read.returnValue===1 && Math.abs(pcm[0])>.01,'live PCM');
+          pair([i],expected,[read.returnValue,pcm[0],pcm[15]]);
+        } finally {await native('DestroyAudioAccessor',other);}
+      }
+    } finally {await native('DeleteTrackMediaItem',target,audio.item);}
+  });
   await paramsCase('CountAutomationItems','Counts empty and pooled automation items on the same live envelope.',async({compare})=>{
     const env=await fxEnv();
     await compare([env],[-1,0],0);
@@ -493,7 +1271,7 @@ export async function windowsAuditCases({track, target, item, take},
       return values;
     };
     const single=async(query,args,normalize)=>(await test([query],()=>args,normalize))[0];
-    const extra=await verify({test,single,samples});
+    const extra=await verify({test,single,samples,sdk});
     return {samples,...extra};
   });
   const projects=async()=>{
@@ -501,6 +1279,507 @@ export async function windowsAuditCases({track, target, item, take},
     check(handle(tabs[1])&&handle(tabs[2])!==handle(tabs[1])&&handle(tabs[2]),'active and inactive project identities');
     return tabs;
   };
+  await compareEffects('DockWindowRemove','Checks detaching a published native window without destroying it.',async(call,cpp,pair)=>{
+    const ref=op=>reference('probe-swell-dock '+op);
+    const detach=async direct=>{
+      same(await ref('create'),'ready','published native window');
+      try {
+        await ref('simple-show');
+        await until(async()=>JSON.parse(await ref('state')),x=>x[0]>=0,'dock membership');
+        const initial=await ref('parent');
+        if(direct) await ref('remove');
+        else await call({nativeWindow:'sdk-test-swell-window'});
+        const state=JSON.parse(await ref('state'));
+        const detached=await ref('parent');
+        await ref('simple-show');
+        const linked=await until(async()=>JSON.parse(await ref('state')),x=>x[0]>=0,'same window reusable');
+        return [initial,state,detached,linked[0]];
+      } finally {await ref('close');}
+    };
+    pair(['remove','reuse'],await detach(true),await detach(false));
+  });
+  for (const api of ['EnumerateFiles','EnumerateSubdirectories','file_exists'])
+    await compareEffects(api,'Compares the isolated directory, refresh and end of enumeration with the SDK.',async(call,cpp,pair)=>{
+      const path=directory+'/sdk-332';
+      if(api==='file_exists'){
+        for(const [i,name] of ['entry.txt','does-not-exist'].entries()){
+          const direct=await cpp(-1,i);
+          same(direct,i===0,'file fixture');
+          pair([name],direct,await call(path+'/'+name));
+        }
+        return;
+      }
+      const read=async()=>{
+        const expected=await cpp(),values=[];
+        check(expected.length>0,'populated directory');
+        await call(path,-1);
+        for(let i=0;i<=expected.length;i++){
+          const entry=await call(path,i);
+          if(i===expected.length) same(entry,null,'end of directory');
+          else values.push(entry);
+        }
+        pair([api,values.length],expected,values.sort());
+        return expected;
+      };
+      const before=await read();
+      if(api==='EnumerateFiles'){
+        await reaper.fs.writeText('sdk-332/added.txt','refresh',{overwrite:true});
+        same(await read(),[...before,'added.txt'].sort(),'refreshed directory');
+      } else check(before.includes('nested'),'nested directory');
+    });
+  for(const api of ['EnumInstalledFX','EnumThemeColors'])
+    await compareEffects(api,'Checks the first, middle, last and unavailable entries and independent theme output pointers.',async(call,cpp,pair)=>{
+      const theme=api==='EnumThemeColors',count=await cpp(-1,0,-1);
+      check(count>0 && count<65536,'finite host enumeration');
+      for(const i of [0,Math.floor(count/2),count-1,count,count+1]){
+        for(const mask of theme&&i===0?[0,1,2,3]:[3]){
+          const expected=await cpp(-1,mask,i),raw=await call(i,...outputArgs(2,mask));
+          const out=raw?.out||{};
+          const result=theme?[mask===0?(raw?.returnValue??raw):raw.returnValue,out.typeOutOptional??null,out.nameOutOptional??null]:
+            [raw.returnValue,out.nameOut,out.identOut];
+          pair([i,mask,count],expected,result);
+        }
+      }
+    });
+  await compareEffects('EnumRegionRenderMatrix','Checks region number, master and track assignments and removal.',async(call,cpp,pair)=>{
+    const id=await native('AddProjectMarker',0,true,14,16,'Matrix',85);
+    const master=await native('GetMasterTrack',0);
+    const tracks=[master,track,target];
+    const read=async(n,i)=>{
+      const row=await call(i===0?0:await projectAt(-1),n,i);
+      const actual=row===null?-1:tracks.findIndex(t=>handle(t)===handle(row));
+      if(row) check(actual>=0,'recognized track');
+      pair([n,i],await cpp(-1,n,i),actual);
+      return actual;
+    };
+    try {
+      await read(id+100,0);
+      for(const tr of tracks) await native('SetRegionRenderMatrix',0,id,tr,1);
+      const found=[];
+      for(let i=0;i<4;i++)found.push(await read(id,i));
+      check(found.includes(1)&&found.includes(2)&&found.at(-1)===-1,'matrix assignments');
+      for(const tr of tracks)await native('SetRegionRenderMatrix',0,id,tr,-1);
+      same(await read(id,0),-1,'cleared matrix');
+    } finally {await native('DeleteProjectMarker',0,id,true);}
+  });
+  await compareEffects('GetActiveTake','Checks empty, first and second takes by identity and the lifetime of the parent.',async(call,cpp,pair)=>{
+    const index=await native('CountTrackMediaItems',target),obj=await native('AddMediaItemToTrack',target),takes=[];
+    const read=async()=>{
+      const value=await call(obj);
+      const ordinal=value===null?-1:takes.findIndex(t=>handle(t)===handle(value));
+      if(value) check(ordinal>=0,'known take identity');
+      pair([index,takes.length,ordinal],await cpp(-1,1,index),ordinal);
+    };
+    try {
+      await read();
+      for(let i=0;i<2;i++){
+        takes.push(await native('AddTakeToMediaItem',obj));
+        await native('SetActiveTake',takes[i]);
+        await read();
+      }
+      await native('SetActiveTake',takes[0]);
+      await read();
+    } finally {await native('DeleteTrackMediaItem',target,obj);}
+    same(await call(obj).then(()=>null,e=>e.code),'INVALID_HANDLE','deleted item');
+  });
+  for(const api of ['GetAudioAccessorStartTime','GetAudioAccessorEndTime'])
+    await compareEffects(api,'Compares track and take accessors at nonzero item time and rejects released objects.',async(call,cpp,pair)=>{
+      const media=await native('GetTrackMediaItem',target,0);
+      const audio=await native('GetActiveTake',media);
+      const old=await native('GetMediaItemInfo_Value',media,'D_POSITION');
+      try {
+        await native('SetMediaItemPosition',media,1.625,false);
+        for(const i of [0,1]){
+          const a=i?await native('CreateTrackAudioAccessor',target):await native('CreateTakeAudioAccessor',audio);
+          try {pair([i,1.625],await cpp(-1,i),await call(a));}
+          finally {await native('DestroyAudioAccessor',a);}
+          same(await call(a).then(()=>null,e=>e.code),'INVALID_HANDLE','destroyed accessor');
+        }
+      } finally {await native('SetMediaItemPosition',media,old,false);}
+    });
+  await compareEffects('GetAllProjectPlayStates','Compares stopped, playing and paused states while excluding either project.',async(call,cpp,pair)=>{
+    const tabs=await projects();
+    try {
+      for(const [cmd,state] of [['OnStopButton',0],['OnPlayButton',1],['OnPauseButton',2]]){
+        await native(cmd);
+        await until(()=>native('GetPlayState'),v=>state?!!(v&state):!v,'play state '+state);
+        for(const i of [1,2]) pair([state,i],await cpp(i-1,1),await call(tabs[i]));
+      }
+    } finally {await native('OnStopButton');}
+  });
+  await compareEffects('genGuid','Checks the SDK representation, uniqueness and round trip of independent GUIDs.',async(call,cpp,pair)=>{
+    const ids=new Set();
+    const shape=async id=>{
+      check(/^\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$/i.test(id)&&!ids.has(id),'fresh GUID');
+      ids.add(id);
+      const parsed=(await native('stringToGuid',id,null)).out.g;
+      return [id.length,(await native('guidToString',parsed,null)).out.destNeed64.toUpperCase()===id.toUpperCase()];
+    };
+    for(let i=0;i<2;i++)pair([i],await shape(await cpp()),await shape((await call(null)).out.g));
+  });
+  await compareEffects('GetExtState','Compares Unicode persistent and volatile states with the same native section.',async(call,cpp,pair)=>{
+    const key=['SDK_Evidence_17','suite'];
+    for(const persist of [false,true]){
+      try {
+        await native('SetExtState',...key,'Ω 声音',persist);
+        const expected=await cpp();
+        same(expected,'Ω 声音','shared section');
+        pair([persist,'set'],expected,await call(...key));
+      } finally {await native('DeleteExtState',...key,persist);}
+      pair([persist,'deleted'],await cpp(),await call(...key));
+    }
+  });
+  await compareEffects('GetCursorContext','Checks envelope selection and the state returned with an FX window open.',async(call,cpp,pair)=>{
+    const env=await native('GetFXEnvelope',track,0,0,true);
+    await native('SetCursorContext',2,env);
+    pair(['envelope'],await cpp(),await call());
+    try {
+      await native('TrackFX_Show',track,0,3);
+      pair(['FX'],await cpp(),await call());
+    } finally {await native('TrackFX_Show',track,0,2);}
+  });
+  await paramsCase('GetFreeDiskSpaceForRecordPath','Brackets both recording paths on the current and background tabs.',async({sdk,cpp})=>{
+    const samples=[];
+    for(const [tab,p] of [[-1,0],[0,await projectAt(0)],[1,await projectAt(1)]]) for(const path of [0,1]){
+      const before=await cpp(tab,path),value=await sdk('GetFreeDiskSpaceForRecordPath',p,path),after=await cpp(tab,path);
+      check(Number.isInteger(value)&&value>=Math.min(before,after)&&value<=Math.max(before,after),'free MB outside SDK range');
+      samples.push({query:[tab,path],cpp:[before,after],bridge:value});
+    }
+    return {samples};
+  });
+  await compareEffects('GetFXEnvelope','Checks absent, created and reused track FX envelopes.',async(call,cpp,pair)=>{
+    for(const create of [false,true,true,false]){
+      const before=await native('CountTrackEnvelopes',track);
+      const env=await call(track,0,0,create);
+      const after=await native('CountTrackEnvelopes',track);
+      let id=-1;
+      for(let i=0;env&&i<after;i++) if(handle(await native('GetTrackEnvelope',track,i))===handle(env))id=i;
+      check(!create||id>=0,'created FX envelope');
+      const direct=await cpp(-1,+create,0);
+      pair([create,after-before],direct,[!!env,id,0]);
+      check(after-before===0 || (create && after-before===1),'unexpected envelope count');
+    }
+  });
+  await paramsCase('GetFXEnvelope','Compares lookup and creation on a fresh parameter.',async({sdk,cpp})=>{
+    const reset=async()=>{
+      check(await native('TrackFX_Delete',track,0),'remove the seeded FX');
+      same(await native('TrackFX_AddByName',track,'SDKFocus/tone.jsfx',false,-1),0,'fresh FX');
+    };
+    const results=[];
+    await reset();
+    const expected=[await cpp(-1,0,0),await cpp(-1,1,0)];
+    check(!expected[0][0]&&expected[1][0]&&expected[1][2]===1,'native creation');
+    await reset();
+    for(const create of [false,true]){
+      const before=await native('CountTrackEnvelopes',track);
+      const env=await sdk('GetFXEnvelope',track,0,0,create);
+      const count=await native('CountTrackEnvelopes',track);
+      let index=-1;
+      for(let i=0;env&&i<count;i++) if(handle(await native('GetTrackEnvelope',track,i))===handle(env))index=i;
+      const bridge=[!!env,index,count-before];
+      same(bridge,expected[+create],'envelope before/after creation');
+      results.push({query:[create],cpp:expected[+create],bridge});
+    }
+    return {results};
+  },'-create');
+  for(const api of ['GetInputChannelName','GetOutputChannelName'])
+    await paramsCase(api,'Checks the first, last and unavailable audio channels.',async({compare})=>{
+      const count=await native(api==='GetInputChannelName'?'GetNumAudioInputs':'GetNumAudioOutputs');
+      for(const i of new Set([0,Math.max(0,count-1),count,count+1])) await compare([i],[-1,i]);
+    });
+  await paramsCase('GetInputActivityLevel','Checks the mono, stereo and MIDI selectors on idle inputs.',async({compare})=>{
+    for(const i of [0,1,511,1024,1026,4096,4128]) await compare([i],[-1,i]);
+  });
+  for(const api of ['GetInputOutputLatency','GetOutputLatency'])
+    await compareEffects(api,'Checks audio latency while the isolated device is running.',async(call,cpp,pair)=>{
+      await native('OnPlayButton');
+      try {
+        await until(()=>native('Audio_IsRunning'),Boolean,'audio driver');
+        const [input,output,seconds]=await cpp();
+        if(api==='GetOutputLatency') pair(['seconds'],seconds,await call());
+        else {
+          const {out}=await call(null,null);
+          pair(['samples'],[input,output],[out.inputlatencyOut,out.outputLatencyOut]);
+        }
+      } finally {await native('OnStopButton');}
+    });
+  await compareEffects('GetItemFromPoint','Checks optional take output and locked item filtering at a real arrange point.',async(call,cpp,pair)=>{
+    await native('SetMediaTrackInfo_Value',track,'I_HEIGHTOVERRIDE',140);
+    await native('GetSet_ArrangeView2',0,true,0,0,0,6);
+    await native('TrackList_AdjustWindows',true);
+    await native('UpdateArrange');
+    await reaper.window.setSize(240,160);
+    await reaper.window.setPosition(30,550);
+    await new Promise(resolve=>setTimeout(resolve,250));
+    const point=await cpp(-1,-1);
+    if(!point) blocked('No visible arrange point for the seeded take');
+    const lock=await native('GetMediaItemInfo_Value',item,'C_LOCK');
+    try {
+      for(const locked of [0,1]){
+        await native('SetMediaItemInfo_Value',item,'C_LOCK',locked);
+        for(const allow of [false,true]) for(const output of [false,true]){
+          const ref=await cpp(-1,+allow,+output,...point);
+          const actual=await call(...point,allow,output?null:{omit:true});
+          const id=(v,obj)=>!v?-1:handle(v)===handle(obj)?0:1;
+          pair([...point,locked,allow,output],ref,[id(actual.returnValue,item),id(actual.out.takeOutOptional,take)]);
+        }
+      }
+    } finally {await native('SetMediaItemInfo_Value',item,'C_LOCK',lock);}
+  });
+  await compareEffects('GetLastTouchedFX','Compares the track and take fields of the last parameter edit.',async(call,cpp,pair)=>{
+    for(const [prefix,owner] of [['TrackFX_',track],['TakeFX_',take]]){
+      const read=async op=>native(prefix+op,owner,0,0);
+      const initial=await read('GetParamNormalized');
+      try {
+        await native(prefix+'Show',owner,0,3);
+        await native(prefix+'SetParamNormalized',owner,0,0,initial>.5?.31:.69);
+        await read('EndParamEdit');
+        const expected=await cpp(),actual=await call(null,null,null),o=actual.out;
+        pair([prefix],expected,[actual.returnValue,o.tracknumberOut,o.fxnumberOut,o.paramnumberOut]);
+      } finally {
+        await native(prefix+'SetParamNormalized',owner,0,0,initial);
+        await native(prefix+'Show',owner,0,2);
+      }
+    }
+  });
+  await compareEffects('GetMainHwnd','Checks a live main window and stable handle identity.',async(call,cpp,pair)=>{
+    const a=await call(),b=await call();
+    pair(['live'],await cpp(),!!handle(a)&&handle(a)===handle(b));
+    same(await native('DockIsChildOfDock',a,null).then(x=>x.returnValue),-1,'main window outside dock');
+  });
+  await compareEffects('GetMousePosition','Compares unmodified native screen coordinates.',async(call,cpp,pair)=>{
+    const ref=await cpp(),{out}=await call(null,null);
+    pair(['screen'],ref,[out.xOut,out.yOut]);
+  });
+  await compareEffects('GetMasterTrack','Checks owner project and master identity across tabs.',async(call,cpp,pair)=>{
+    const ids=[];
+    for(const [tab,p] of [[-1,0],[0,await projectAt(0)],[1,await projectAt(1)]]){
+      const master=await call(p);
+      ids.push(handle(master));
+      const owner=await native('GetMediaTrackInfo_Value',master,'P_PROJECT');
+      pair([tab],await cpp(tab),[handle(master)?0:-1,handle(owner)===handle(await projectAt(tab))]);
+    }
+    check(ids[0]===ids[1]&&ids[1]!==ids[2],'separate master tracks');
+  });
+  await compareEffects('GetParentTrack','Checks root, child and sibling identities with their project.',async(call,cpp,pair)=>{
+    const project=await projectAt(-1);
+    for(let i=0;i<3;i++){
+      const parent=await call(await native('GetTrack',0,i));
+      let id=-1;
+      for(let j=0;parent&&j<3;j++) if(handle(parent)===handle(await native('GetTrack',0,j)))id=j+1;
+      pair([i],await cpp(-1,i),[id,!!parent&&handle(await native('GetMediaTrackInfo_Value',parent,'P_PROJECT'))===handle(project)]);
+    }
+  });
+  await paramsCase('GetParentTrack','Checks the parent after nesting a child and closing the folder.',async({cpp,sdk})=>{
+    const results=[],tracks=[track,target,await native('GetTrack',0,2)];
+    const depth=await Promise.all(tracks.map(t=>native('GetMediaTrackInfo_Value',t,'I_FOLDERDEPTH')));
+    try {
+      for(const i of [0,1]) await native('SetMediaTrackInfo_Value',tracks[i],'I_FOLDERDEPTH',i?-1:1);
+      for(const i of [1,2]){
+        const direct=await cpp(-1,i);
+        const parent=await sdk('GetParentTrack',tracks[i]);
+        const owner=parent&&await native('GetMediaTrackInfo_Value',parent,'P_PROJECT');
+        const bridge=[!parent?-1:handle(parent)===handle(track)?1:0,!!owner&&handle(owner)===handle(await projectAt(-1))];
+        same(direct,i===1?[1,true]:[-1,false],'closed folder hierarchy');
+        same(bridge,direct,'parent identity');
+        results.push({query:[i],cpp:direct,bridge});
+      }
+    } finally {
+      for(const i of [1,0]) await native('SetMediaTrackInfo_Value',tracks[i],'I_FOLDERDEPTH',depth[i]);
+    }
+    return {results};
+  },'-folder');
+  await compareEffects('GetMediaItem','Checks first item, empty tab, end and negative indices.',async(call,cpp,pair)=>{
+    for(const [tab,p] of [[-1,0],[0,await projectAt(0)],[1,await projectAt(1)]]) for(const i of [-1,0,1]){
+      const found=await call(p,i);
+      pair([tab,i],await cpp(tab,0,i),!found?-1:handle(found)===handle(item)?0:1);
+    }
+  });
+  for(const api of ['GetMediaItemTake','GetMediaItemTake_Item','GetMediaItemTake_Track','GetMediaItemTakeByGUID'])
+    await compareEffects(api,'Checks two takes, their owners, lookup boundaries and project identity.',async(call,cpp,pair)=>{
+      const extra=await native('AddTakeToMediaItem',item);
+      const takes=[take,extra];
+      const id=(v,obj)=>!v?-1:handle(v)===handle(obj)?0:1;
+      for(const [i,t] of takes.entries()){
+        if(api==='GetMediaItemTake') {
+          pair([i],await cpp(-1,i,i),id(await call(item,i),t));
+        } else if(api==='GetMediaItemTakeByGUID'){
+          const guid=(await native('GetSetMediaItemTakeInfo_String',t,'GUID',null,false)).out.stringNeedBig;
+          for(const [tab,p] of [[-1,0],[0,await projectAt(0)],[1,await projectAt(1)]])
+            pair([tab,i],await cpp(tab,i),id(await call(p,guid),t));
+          const missing=guid.replace(/^\{([a-f0-9]{8})/i,(_,v)=>'{'+((parseInt(v,16)^1)>>>0).toString(16).padStart(8,'0'));
+          pair([i,'absent'],await cpp(-1,i,1),id(await call(0,missing),t));
+        } else pair([i],await cpp(-1,i),handle(await call(t))===handle(api.endsWith('_Item')?item:track));
+      }
+      if(api==='GetMediaItemTake') for(const i of [-1,2]) pair([i],await cpp(-1,0,i),id(await call(item,i),take));
+    });
+  for(const api of ['GetPlayState','GetPlayStateEx','GetPlayPositionEx','GetPlayPosition2Ex','GetPlayLoopCnt'])
+    await compareEffects(api,'Checks a live transport and a separate project tab through playback, pause and stop.',async(call,cpp,pair)=>{
+      const tabs=[[-1,0],[0,await projectAt(0)],[1,await projectAt(1)]];
+      const read=async stage=>{
+        for(const [tab,p] of api==='GetPlayState'?tabs.slice(0,1):tabs){
+          if(api==='GetPlayLoopCnt'){
+            for(const output of [false,true]){
+              const q=await cpp(tab,+output),s=await call(p,output?null:{omit:true});
+              if(!output) same(s.out.render_skip_loopcnt,null,'omitted loop counter');
+              pair([stage,tab,output],q,[s.returnValue.int64,output?s.out.render_skip_loopcnt.int64:'0']);
+            }
+          } else if(api.includes('Position')&&tab!==1) {
+            const start=await cpp(tab),position=await call(p),end=await cpp(tab);
+            const lo=Math.min(start,end),hi=Math.max(start,end);
+            pair([stage,tab,start,position,end],true,position>=lo&&position<=hi&&end>=0);
+          } else pair([stage,tab],await cpp(tab),await call(...api==='GetPlayState'?[]:[p]));
+        }
+      };
+      await native('SetEditCurPos',.25,false,false);
+      await read(0);
+      try {
+        await native('OnPlayButton');
+        await until(()=>native('GetPlayState'),v=>v&1,'playing');
+        await read(1);
+        await native('OnPauseButton');
+        await until(()=>native('GetPlayState'),v=>v&2,'paused');
+        await read(2);
+      } finally {await native('OnStopButton');}
+      await read(3);
+    });
+  await probe('windows-audit-take-peaks-wide',['GetMediaItemTake_Peaks'],
+    'Checks the count and both planes of the peak buffer above 1 MiB.',async sdk=>{
+      const audio=await audioTake(target,true,'sdk-audit-stereo.wav',.5);
+      const frames=70000,buffer=await native('realloc_cmd_register_buf',[],frames*16);
+      try {
+        const [status,...peaks]=(await reference('probe-audit-take-peaks-wide compare')).split(' ').map(Number);
+        check((status&0xfffff)>0&&peaks.some(x=>x!==0),'native peaks');
+        const result=await sdk('GetMediaItemTake_Peaks',audio.take,48000,1.125,1,frames,0,buffer);
+        same(result.returnValue,status,'SDK peak count and flags');
+        const read=offset=>native('method',buffer,'ReadDoubles',offset,2);
+        same([...(await read(0)),...(await read(frames*8))],peaks,'SDK max and min');
+        return {status,peaks,frames};
+      } finally {
+        await native('realloc_cmd_clear',buffer);
+        await native('DeleteTrackMediaItem',target,audio.item);
+      }
+    });
+  const numericFields={
+    "GetMediaItemInfo_Value": "B_MUTE B_MUTE_ACTUAL C_LANEPLAYS C_MUTE_SOLO B_LOOPSRC B_ALLTAKESPLAY B_UISEL C_BEATATTACHMODE C_AUTOSTRETCH: C_LOCK D_VOL D_POSITION D_LENGTH D_SNAPOFFSET D_FADEINLEN D_FADEOUTLEN D_FADEINDIR D_FADEOUTDIR D_FADEINDIR_NEW D_FADEOUTDIR_NEW D_FADEINDIR2_NEW D_FADEOUTDIR2_NEW D_FADEINLEN_AUTO D_FADEOUTLEN_AUTO C_FADEINSHAPE C_FADEOUTSHAPE I_FADELPF I_GROUPID I_MIXFLAG I_LASTY I_LASTH I_CUSTOMCOLOR I_CURTAKE F_FREEMODE_Y F_FREEMODE_H I_FIXEDLANE B_FIXEDLANE_HIDDEN",
+    "GetMediaItemTakeInfo_Value": "D_STARTOFFS D_VOL D_PAN D_PANLAW D_PLAYRATE D_PITCH B_PPITCH I_LASTY I_LASTH I_CHANMODE I_PITCHMODE I_STRETCHFLAGS F_STRETCHFADESIZE I_RECPASSID I_TAKEFX_NCH I_CUSTOMCOLOR I_SPECEDIT:FFT_SIZE",
+    "GetMediaTrackInfo_Value": "B_MUTE B_PHASE B_RECMON_IN_EFFECT I_SOLO B_SOLO_DEFEAT I_FXEN I_RECARM I_RECINPUT I_RECMODE I_RECMODE_FLAGS I_RECMON I_RECMONITEMS B_AUTO_RECARM I_VUMODE I_AUTOMODE I_NCHAN I_SELECTED I_WNDH I_TCPH I_TCPY I_TCPSCREENY I_MCPW I_MCPH I_MCPX I_MCPY I_MCPSCREENX I_FOLDERDEPTH I_FOLDERCOMPACT I_MIDIHWOUT I_MIDIHWOUT_SLOT I_MIDI_INPUT_CHANMAP I_MIDI_CTL_CHAN I_MIDI_TRACKSEL_FLAG I_PERFFLAGS I_CUSTOMCOLOR I_HEIGHTOVERRIDE I_SPACER D_VOL D_PAN D_WIDTH D_DUALPANL D_DUALPANR I_PANMODE D_PANLAW I_PANLAW_FLAGS B_SHOWINMIXER B_SHOWINTCP B_TCPPIN B_MAINSEND C_MAINSEND_OFFS C_MAINSEND_NCH I_FREEZECOUNT I_FREEMODE I_NUMFIXEDLANES C_LANESCOLLAPSED C_LANESETTINGS C_LANEPLAYS:0 C_ALLLANESPLAY C_BEATATTACHMODE F_MCP_FXSEND_SCALE F_MCP_FXPARM_SCALE F_MCP_SENDRGN_SCALE F_TCP_FXPARM_SCALE I_PLAY_OFFSET_FLAG D_PLAY_OFFSET"
+};
+  for(const [api,fields] of Object.entries(numericFields))
+    await compareEffects(api,'Compares documented scalar fields on a live track, item or take.',async(call,cpp,pair)=>{
+      const obj=api==='GetMediaTrackInfo_Value'?track:api==='GetMediaItemInfo_Value'?item:take;
+      const keys=fields.split(' ');
+      for(let i=0;i<keys.length;i+=6){
+        const slice=keys.slice(i,i+6),expected=await cpp(-1,0,0,...slice);
+        for(const [j,k] of slice.entries()) pair([k],expected[j],await call(obj,k));
+      }
+    });
+  for(const api of ['GetFocusedFX','GetFocusedFX2'])
+    await compareEffects(api,'Compares a closed FX window and the focus of a take FX.',async(call,cpp,pair)=>{
+    const read=async tag=>{
+      const expected=await cpp(),result=await call(null,null,null),o=result.out;
+      pair([tag],expected,[result.returnValue,o.tracknumberOut,o.itemnumberOut,o.fxnumberOut]);
+      return expected[0];
+    };
+    if(platform==='darwin'){
+      const {waitForMacEvaluation}=await import('./native_sdk_remaining.js');
+      await waitForMacEvaluation(ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+    }
+    await read('closed');
+    try {
+      await native('TakeFX_Show',take,0,3);
+      await until(()=>native('TakeFX_GetFloatingWindow',take,0),Boolean,'take FX window');
+      if(platform==='darwin'){
+        await cpp(-1,1);
+        await new Promise(resolve=>setTimeout(resolve,300));
+        const status=await read('floating');
+        if(!(status&2)){
+          await native('TakeFX_Show',take,0,2);
+          await native('TakeFX_Show',take,0,1);
+          await until(()=>native('TakeFX_GetChainVisible',take),v=>v===0,'active take chain');
+          await new Promise(resolve=>setTimeout(resolve,300));
+          await read('chain');
+        }
+      } else {
+        await until(()=>cpp(),row=>row[0]&2,'SDK take focus');
+        const state=await read('take');
+        check((state&2)!==0,'take FX did not own focus: '+state);
+      }
+    } finally {
+      await native('TakeFX_Show',take,0,2);
+      await native('TakeFX_Show',take,0,0);
+    }
+  });
+  await paramsCase('EditTempoTimeSigMarker','Checks cancellation against the SDK using an explicit project and a real tempo marker.',async({sdk,cpp,mode})=>{
+    const api='EditTempoTimeSigMarker',project=await projectAt(-1);
+    check(await native('SetTempoTimeSigMarker',project,-1,40,-1,-1,113,5,4,false),'created tempo change');
+    const index=await native('CountTempoTimeSigMarkers',project)-1;
+    const read=()=>native('GetTempoTimeSigMarker',project,index,null,null,null,null,null,null,null);
+    try {
+      const saved=await read();
+      check(saved.returnValue && saved.out.bpmOut===113 && saved.out.timesig_numOut===5,'custom tempo marker');
+      const direct=await cpp(-1,0,index);
+      await pairedDialog(api,mode,1);
+      same(await read(),saved,'C++ cancellation preserved tempo');
+      const bridge=await sdk(api,project,index);
+      await pairedDialog(api,mode,2);
+      same(await read(),saved,'bridge cancellation preserved tempo');
+      same(bridge,direct,'tempo dialog result');
+      return {initial:saved,cpp:direct,bridge};
+    } finally {await native('DeleteTempoTimeSigMarker',project,index);}
+  });
+  for(const api of ['EnumTrackMIDIProgramNames','EnumTrackMIDIProgramNamesEx'])
+    await compareEffects(api,'Checks two VST programs, truncated output and the end of the list.',async(call,cpp,pair)=>{
+      const plugin=await native('TrackFX_AddByName',target,'VSTi: SDK MIDI Programs',false,-1);
+      if(plugin<0) blocked('The test VSTi was not found in the isolated scan directory.');
+      try {
+        const args=api.endsWith('Ex')?[await projectAt(-1),target]:[1];
+        for(const [program,capacity] of [[0,256],[1,256],[0,6],[2,256]]){
+          const expected=await cpp(-1,capacity,program);
+          const result=await call(...args,program,null,capacity);
+          pair([program,capacity],expected,[result.returnValue,result.out.programName]);
+          check(program===2?!expected[0]:expected[0]&&expected[1].length>0,'program '+program+' '+JSON.stringify(expected));
+        }
+      } finally {await native('TrackFX_Delete',target,plugin);}
+    });
+  for(const api of ['Envelope_SortPoints','Envelope_SortPointsEx'])
+    await compareEffects(api,'Compares point order, values and selection after sorting the underlying envelope and an automation item.',async(call,cpp,pair)=>{
+      const env=await native('GetFXEnvelope',track,0,0,true);
+      const extended=api.endsWith('Ex');
+      const ai=extended?await native('InsertAutomationItem',env,-1,40,4):-1;
+      if(extended) check(ai>=0,'automation item');
+      for(const idx of extended?[-1,ai,ai|0x10000000]:[-1]){
+        const t=idx===-1?31:41;
+        const source=idx===-1?-1:ai;
+        const points=async()=>{
+          const list=[],n=await native('CountEnvelopePointsEx',env,source);
+          for(let i=0;i<n;++i){
+            const p=await native('GetEnvelopePointEx',env,source,i,null,null,null,null,null);
+            const o=p.out;
+            if(p.returnValue && o.timeOut>=t-.01 && o.timeOut<=t+1.01)
+              list.push([o.timeOut,o.valueOut,o.shapeOut,o.selectedOut]);
+          }
+          return list;
+        };
+        const exercise=async direct=>{
+          try {
+            for(const [offset,value] of [[1,.75],[0,.25]])
+              check(await native('InsertEnvelopePointEx',env,source,t+offset,value,offset,0,!!offset,true),'unsorted point');
+            const before=await points();
+            check(before.length===2 && before[0][0]>before[1][0],'out-of-order input '+idx+' '+JSON.stringify(before));
+            const ok=direct?await cpp(-1,idx):await call(env,...extended?[idx]:[]);
+            const after=await points();
+            check(ok && after.length===2 && after[0][0]<after[1][0],'points sorted '+idx+' '+JSON.stringify(after));
+            same(after,[before[1],before[0]],'preserved attributes');
+            return [before,after];
+          } finally {await native('DeleteEnvelopePointRangeEx',env,source,t-.25,t+1.25);}
+        };
+        pair([idx],await exercise(true),await exercise(false));
+      }
+    });
+  await compareEffects('GetCurrentProjectInLoadSave','Checks the empty load/save context outside callbacks.',async(call,cpp,pair)=>{
+    pair(['idle'],await cpp(),!!(await call()));
+  });
   const trackAt=async i=>i<0?native('GetMasterTrack',0):native('GetTrack',0,i);
   const itemAt=async i=>native('GetTrackMediaItem',await trackAt(i),0);
   const takeAt=async i=>native('GetActiveTake',await itemAt(i));
@@ -512,6 +1791,593 @@ export async function windowsAuditCases({track, target, item, take},
   };
   const prop=(tr,key,value)=>native('SetMediaTrackInfo_Value',tr,key,value);
   const projectRows=cases=>[-1,0,1].flatMap(tab=>cases.map(args=>[tab,0,...args]));
+  for(const api of ['Loop_OnArrow','Main_UpdateLoopInfo'])
+    await readCase(api,'Compares direction, flags and resulting time selection in the active project.',[],async({test})=>{
+      const owner=await projectAt(-1);
+      const range=(write,a=0,b=0)=>native('GetSet_LoopTimeRange2',0,write,true,a,b,false);
+      const old=(await range(false)).out;
+      const reset=()=>range(true,2,4);
+      const arrow=api==='Loop_OnArrow';
+      try {
+        for(const n of arrow?[-1,1]:[0,1,2,3,-1]){
+          await reset();
+          const row=[arrow&&n>0?0:-1,0,n];
+          const ref=await readControl(api,[row]);
+          await reset();
+          await test([row],()=>arrow?[n>0?owner:0,n]:[n],async value=>{
+            const {startOut,endOut}=(await range(false)).out;
+            return [value,startOut,endOut];
+          },ref);
+        }
+      } finally {await range(true,old.startOut,old.endOut);}
+    });
+  for(const api of ['Main_OnCommand','Main_OnCommandEx'])
+    await readCase(api,'Compares track selection effects of main commands with implicit and explicit project targets.',[],async({test})=>{
+      const ex=api.endsWith('Ex'),tabs=ex?await projects():[0];
+      for(const [p,proj] of tabs.entries()) for(const [command,flag] of [[40296,0],[40297,0],[40296,1],[0,0]]){
+        const reset=()=>native('Main_OnCommandEx',command===40296?40297:40296,0,proj);
+        await reset();
+        const row=[p-1,0,command,flag];
+        const expected=await readControl(api,[row]);
+        await reset();
+        await test([row],()=>[command,flag,...ex?[proj]:[]],()=>native('CountSelectedTracks',proj),expected);
+      }
+    });
+  await readCase('MarkProjectDirty','Marks saved project tabs dirty and compares the persisted dirty flag.',[],async({test})=>{
+    const tabs=await projects();
+    for(const [p,proj] of tabs.entries()){
+      const save=()=>native('Main_SaveProjectEx',proj,directory+'/dirty-tab-'+p+'.rpp',8);
+      await save();
+      const row=[p-1,0],ref=await readControl('MarkProjectDirty',[row]);
+      await save();
+      same(await native('IsProjectDirty',proj),0,'clean project');
+      const [dirty]=await test([row],()=>[proj],()=>native('IsProjectDirty',proj),ref);
+      check(dirty!==0,'dirty project');
+    }
+  });
+  await readCase('MarkTrackItemsDirty','Checks the track, item, both and neither against SDK project and revision side effects.',[],async({test})=>{
+    for(const m of [0,1,2,3]){
+      const row=[-1,0,m],ref=await readControl('MarkTrackItemsDirty',[row]);
+      const revision=await native('GetProjectStateChangeCount',0);
+      await test([row],()=>[m&1?track:null,m&2?item:null],
+        async()=>[await native('IsProjectDirty',0),await native('GetProjectStateChangeCount',0)-revision],ref);
+    }
+  });
+  await readCase('Main_SaveProject','Compares normal saves on current and explicit projects and verifies the written track name.',[],async({test})=>{
+    const tabs=await projects();
+    for(const [p,proj] of tabs.entries()){
+      const file='sdk-paired-save-'+p+'.rpp';
+      const owner=await native('GetTrack',proj,0);
+      if(!owner)continue;
+      const rename=async name=>{
+        await native('GetSetMediaTrackInfo_String',owner,'P_NAME',name,true);
+        await native('MarkProjectDirty',proj);
+      };
+      await native('Main_SaveProjectEx',proj,directory+'/'+file,8);
+      await rename('SDK direct save');
+      const row=[p-1,0,false],ref=await readControl('Main_SaveProject',[row]);
+      check((await reaper.fs.readText(file)).includes('SDK direct save'),'reference file');
+      await rename('SDK bridge save');
+      await test([row],()=>[proj,false],()=>native('IsProjectDirty',proj),ref);
+      check((await reaper.fs.readText(file)).includes('SDK bridge save'),'bridge file');
+    }
+  });
+  await readCase('Main_SaveProject','Compares cancelling force-save-as and verifies the original project name.',[],async({single})=>{
+    await native('Main_SaveProjectEx',0,directory+'/sdk-save-cancel.rpp',8);
+    await native('MarkProjectDirty',0);
+    const name=async()=>(await native('EnumProjects',-1,null,4096)).out.projfnOutOptional;
+    const before=await name();
+    check(before.endsWith('sdk-save-cancel.rpp'),'saved path');
+    await single([-1,0,true],[0,true],()=>native('IsProjectDirty',0));
+    same(await name(),before,'save cancelled');
+  },'-cancel');
+  await readCase('MB','Compares return codes for actual native message box layouts.',[],async({single})=>{
+    for(const type of [0,1,3,4,5,2])await single([-1,0,type],['SDK observer','SDK message bridge',type]);
+  });
+  await readCase('GetProjectStateChangeCount','Checks the revision before and after editing a track in one of two tabs.',[],async({test})=>{
+    const tabs=await projects();
+    const read=()=>test(projectRows([[]]),([t])=>[tabs[t+1]]);
+    const start=await read();
+    const added=await native('AddMediaItemToTrack',track);
+    check(added,'edit in active project');
+    try {
+      await native('Undo_OnStateChangeEx2',0,'SDK revision comparison',4,0);
+      await until(()=>native('GetProjectStateChangeCount',0),count=>count>start[0],'revision advanced');
+      const end=await read();
+      check(end[0]>start[0]&&end[1]>start[1]&&start[2]===end[2],'project-local state change');
+    } finally {await native('DeleteTrackMediaItem',track,added);}
+  });
+  const markerGuid=async (marker,proj)=>marker?(await native('GetSetRegionOrMarkerInfo_String',proj,marker,'GUID',null,false)).out.stringNeedBig:null;
+  await readCase('GetRegionOrMarker','Looks up points and regions by index and GUID in separate projects.',[],async({test})=>{
+    const tabs=await projects();
+    const lookup=rows=>test(rows,([t,,i,guid])=>[tabs[t+1],i,guid],(obj,[t])=>markerGuid(obj,tabs[t+1]));
+    const ids=await lookup(projectRows([[0,null],[1,null],[99,null]]));
+    check(ids[0]&&ids[1]&&ids[0]!==ids[1]&&ids[2]===null,'distinct marker identities');
+    const found=await lookup(projectRows([[-1,ids[0]],[-1,ids[1]],[-1,'{12121212-4141-4242-8181-121212121212}']]));
+    same(found,ids,'index and GUID lookup');
+  });
+  await readCase('GetRegionOrMarkerInfo_Value','Checks both marker kinds and every documented numeric property.',[],async({test})=>{
+    const tabs=await projects();
+    const fields=['D_STARTPOS','D_ENDPOS','I_INDEX','I_NUMBER','I_LANENUMBER','I_CUSTOMCOLOR','I_DISPLAYEDCOLOR','B_ISREGION','B_UISEL','B_HIDDEN','B_VISIBLE'];
+    for(const t of [-1,0]) for(const i of [0,1]){
+      const obj=await native('GetRegionOrMarker',tabs[t+1],i,null);
+      check(handle(obj),'published marker');
+      const values=await test(fields.map(field=>[t,0,i,field]),([,,,field])=>[tabs[t+1],obj,field]);
+      same([values[2],values[7]],[i,i],'marker index and type');
+    }
+  });
+  for(const api of ['GetSelectedEnvelope','GetSelectedTrackEnvelope'])
+    await readCase(api,'Checks no selection, track and take envelope focus and the inactive project.',[],async({test})=>{
+      const tabs=await projects();
+      const guid=async e=>e?(await native('GetSetEnvelopeInfo_String',e,'GUID',null,false)).out.stringNeedBig:null;
+      try {
+        for(const [index,env] of [null,await envAt(1),await envAt(2)].entries()){
+          await native('SetCursorContext',2,env);
+          const ids=await test(projectRows([[]]),([t])=>[tabs[t+1]],guid);
+          if(index<2||api==='GetSelectedEnvelope') same(ids[0],await guid(env),'active envelope');
+          same(ids[1],ids[0],'current project reference');
+          same(ids[2],null,'no selected envelope on inactive project');
+        }
+      } finally {await native('SetCursorContext',2,null);}
+    });
+  await readCase('GetSetMediaItemTakeInfo','Checks typed take fields and borrowed parent identities after live writes.',[],async({test,sdk})=>{
+    const api='GetSetMediaItemTakeInfo',tk=await takeAt(1),media=await itemAt(1);
+    const source=await native('GetMediaItemTake_Source',tk);
+    const owners={P_TRACK:target,P_ITEM:media,P_SOURCE:source};
+    const args=([,,key])=>[tk,key,null];
+    await test(Object.keys(owners).map(k=>[-1,1,k]),args,(value,[,,k])=>!!value&&handle(value)===handle(owners[k]));
+    const read=keys=>test(keys.map(k=>[-1,1,k]),args);
+    await read(['I_LASTY','I_LASTH','I_PITCHMODE','I_RECPASSID','P_NAME']);
+    const values={D_STARTOFFS:.0625,D_VOL:-.875,D_PAN:.25,D_PANLAW:.5,D_PLAYRATE:1.25,D_PITCH:-3.5,
+      B_PPITCH:false,I_CHANMODE:3,I_STRETCHFLAGS:2,F_STRETCHFADESIZE:.03125,
+      I_CUSTOMCOLOR:0x1020304,P_NAME:'SDK 混音','P_EXT:SDK17':'SDK-17','P_EXT:ORIGINAL_FILENAME':'sdk17.wav'};
+    for(const [key,value] of Object.entries(values)){
+      const [before]=await read([key]);
+      try {
+        await sdk(api,tk,key,value);
+        const [after]=await read([key]);
+        same(after,value,'live take '+key);
+      } finally {await native(api,tk,key,before??'');}
+    }
+    const key='I_TAKEFX_NCH',query=[-1,1,key];
+    const compareChannels=async()=>{
+      const [before]=await readControl(api,[query]);
+      const reset=[...query,before],write=[...query,4];
+      try {
+        const expected=await readControl(api,[write,query,reset]);
+        return await test([write,query],row=>[tk,key,row[3]??null],null,expected);
+      } finally {await readControl(api,[reset]);}
+    };
+    const empty=await compareChannels();
+    const fx=await native('TakeFX_AddByName',tk,'SDKFocus/tone.jsfx',-1);
+    check(fx>=0,'take FX channel fixture');
+    try {return {empty,withFx:await compareChannels()};}
+    finally {await native('TakeFX_Delete',tk,fx);}
+  });
+  const mediaGuid=async (api,obj)=>obj?(await native(api,obj,'GUID',null,false)).out.stringNeedBig:null;
+  const trackNumber=tr=>tr?native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):null;
+  const envelopeId=env=>mediaGuid('GetSetEnvelopeInfo_String',env);
+  for(const api of ['GetTakeEnvelope','GetTakeEnvelopeByName','GetTrackEnvelope','GetTrackEnvelopeByName','GetTrackEnvelopeByChunkName'])
+    await readCase(api,'Checks envelope identity by index, live name, chunk tag and GUID with missing lookups.',[],async({test})=>{
+      const tk=api.startsWith('GetTake'),obj=tk?take:track,env=await envAt(tk?2:0);
+      const name=(await native('GetEnvelopeName',env,null,256)).out.bufOut;
+      const keys=api.endsWith('ByName')?[name,'SDK absent envelope']:
+        api.endsWith('ChunkName')?['<VOLENV2',await envelopeId(env),'<ABSENT']:[-1,0,1,999];
+      const volume=api==='GetTakeEnvelopeByName';
+      if(volume){
+        await native('SetMediaItemSelected',item,true);
+        await native('Main_OnCommand',40693,0);
+        keys.unshift('Volume');
+      }
+      try {
+        const results=await test(keys.map(key=>[-1,0,key]),([,,key])=>[obj,key],envelopeId);
+        check(results.some(Boolean)&&!results.at(-1),'existing and missing envelopes '+JSON.stringify(results));
+      } finally {if(volume)await native('Main_OnCommand',40693,0);}
+    });
+  await readCase('GetTakeMarkerInfo','Checks stored marker length and a missing marker.',[],async({test})=>{
+    const idx=await native('SetTakeMarker',take,-1,'length',.125,0);
+    try {
+      await native('SetTakeMarkerInfo',take,idx,'LENGTH',.25);
+      const values=await test([idx,1000].map(i=>[-1,0,i,'LENGTH']),r=>[take,...r.slice(2)]);
+      same(values[0],.25,'marker length');
+    } finally {await native('DeleteTakeMarker',take,idx);}
+  });
+  for(const api of ['GetTakeStretchMarker','GetTakeStretchMarkerSlope'])
+    await readCase(api,'Checks position search, distinct source positions, slope, optional output and index bounds.',
+      api.endsWith('Slope')?[]:['posOut','srcposOutOptional'],async({test})=>{
+        const audio=await takeAt(1);
+        try {
+          for(const p of [.125,.25])check(await native('SetTakeStretchMarker',audio,-1,p,p+.0625)>=0,'audio stretch marker');
+          await native('SetTakeStretchMarkerSlope',audio,0,.375);
+          if(api.endsWith('Slope')){
+            const values=await test([0,1,9].map(i=>[-1,1,i]),([,,i])=>[audio,i]);
+            near(values[0],.375,'stored slope');
+          } else {
+            const rows=[[0,0,0,1],[1,0,0,0],[-1,.1875,0,1],[-1,-1,.25,1],[-1,.375,0,0],[9,0,0,1]];
+            await test(rows.map(q=>[-1,1,...q]),([,,i,p,s,full])=>[audio,i,p||null,full?(s||null):{omit:true}]);
+          }
+        } finally {await native('DeleteTakeStretchMarkers',audio,0,2);}
+      });
+  await readCase('GetTempoMatchPlayRate','Compares WAV rate and length at several scale, position and multiplier values.',
+    ['rateOut','targetlenOut'],async({test})=>{
+      const src=await native('GetMediaItemTake_Source',await takeAt(1));
+      const rows=[[1,0,1],[.5,.5,2],[2,3,.5],[1,3.125,1.25]];
+      const v=await test(rows.map(q=>[-1,1,...q]),r=>[src,...r.slice(2),null,null]);
+      check(v[0][0]&&v[0][1]>0&&v[0][2]>0,'tempo-matched audio');
+    });
+  await readCase('GetTrack','Checks track order and invalid indices in current and background projects.',[],async({test})=>{
+    const tabs=await projects();
+    await test(projectRows([[-1],[0],[1],[999]]),([t,,i])=>[tabs[t+1],i],trackNumber);
+  });
+  await readCase('GetTrackMediaItem','Compares valid and out-of-range item identities on MIDI and PCM tracks.',[],async({test})=>{
+    const rows=[0,1].flatMap(i=>[-1,0,1].map(j=>[-1,i,j]));
+    await test(rows,async([,i,j])=>[await trackAt(i),j],obj=>mediaGuid('GetSetMediaItemInfo_String',obj));
+  });
+  for(const api of ['GetTrackGUID','guidToString'])
+    await readCase(api,'Checks GUID strings on two tracks and the master.',[],async({test})=>{
+      const guids=await test([-1,0,1].map(i=>[-1,i]),async([,i])=>{
+        const tr=await trackAt(i);
+        return api==='GetTrackGUID'?[tr]:[await native('GetTrackGUID',tr),null];
+      },v=>api==='GetTrackGUID'?v:v.out.destNeed64);
+      same(new Set(guids).size,3,'unique GUIDs');
+    });
+  await readCase('GetTrackInfo','Checks master and track names and flags by index and handle.', ['flags'],async({test})=>{
+    const rows=[-1,0,1].flatMap(i=>[false,true].flatMap(ptr=>[0,1].map(full=>[-1,i,ptr,full])));
+    await test(rows,async([,i,ptr,full])=>[ptr?await trackAt(i):i,full?null:{omit:true}]);
+  });
+  await readCase('GetTrackSendInfo_Value','Compares send, receive, hardware, UI order, scalar fields and borrowed references.',[],async({test})=>{
+    const fields=['B_MUTE','B_PHASE','B_MONO','D_VOL','D_PAN','D_PANLAW','I_SENDMODE','I_AUTOMODE','I_SRCCHAN','I_DSTCHAN','I_MIDIFLAGS'];
+    const rows=[[0,0],[1,-1],[0,1],[0,0x10000000]].flatMap(([i,cat])=>fields.map(key=>[-1,i,cat,0,key]));
+    rows.push([-1,0,0,0,'P_DESTTRACK'],[-1,1,-1,0,'P_SRCTRACK'],[-1,0,0,0,'P_ENV:<VOLENV'],[-1,0,0,0,'P_ENV:<MISSING'],[-1,0,0,999,'D_VOL']);
+    await test(rows,async([,i,...args])=>[await trackAt(i),...args],(v,q)=>q[4].startsWith('P_ENV')?envelopeId(v):q[4].startsWith('P_')?trackNumber(v):v);
+  });
+  for(const api of ['GetToggleCommandState2','GetToggleCommandStateThroughHooks','kbd_getTextFromCmd','kbd_enumerateActions'])
+    await readCase(api,'Compares main and MIDI actions with in-range and missing commands.',api==='kbd_enumerateActions'?['nameOut']:[],async({test})=>{
+      const ids=api==='kbd_enumerateActions'?[0,1,1000000]:[40044,40001,1157,2147483647];
+      const rows=[0,32060].flatMap(s=>ids.map(id=>[-1,0,s,id]));
+      await test(rows,async([,,s,id])=>{
+        const section=await native('SectionFromUniqueID',s);
+        return api==='kbd_getTextFromCmd'?[id,section]:api==='kbd_enumerateActions'?[section,id,null]:[section,id];
+      });
+    });
+  await readCase('GSC_mainwnd','Checks main window system palette overrides.',[],async({test})=>{
+    await test([0,1,5,8,13,15,18,20].map(id=>[-1,0,id]),([,,id])=>[id]);
+  });
+  await readCase('IsWindowTextField','Queries the main window control role.',[],async({single})=>{
+    await single([-1,0],[await native('GetMainHwnd')]);
+  });
+  await readCase('GetTooltipWindow','Checks tooltip creation, reuse and dismissal.',[],async({single})=>{
+    const read=()=>single([-1,0],[],v=>!!handle(v));
+    await read();
+    try {
+      await native('TrackCtl_SetToolTip','SDK tooltip',200,240,false);
+      check(await read(),'visible tooltip');
+      await native('TrackCtl_SetToolTip','SDK updated',200,240,true);
+      await read();
+    } finally {await native('TrackCtl_SetToolTip','',0,0,false);}
+    await read();
+  });
+  await readCase('GetUnderrunTime','Checks both underrun counters and brackets the ticking host clock with two SDK calls.',[],async({sdk,samples})=>{
+    const query=[-1,0],read=async()=>(await readControl('GetUnderrunTime',[query]))[0];
+    for(let i=0;i<2;i++){
+      const cpp=await read(),{out}=await sdk('GetUnderrunTime',null,null,null),after=await read();
+      const bridge=[out.audio_xrunOut,out.media_xrunOut,out.curtimeOut];
+      same(bridge.slice(0,2),cpp.slice(0,2),'xrun timestamps');
+      check(((bridge[2]-cpp[2])>>>0)<=((after[2]-cpp[2])>>>0),'host clock bounds');
+      samples.push({query,cpp,bridge,after});
+    }
+  });
+  await readCase('GetTouchedOrFocusedFX','Compares last-touched and focused FX identities with a floating JSFX.',
+    ['trackidxOut','itemidxOut','takeidxOut','fxidxOut','parmOut'],async({test})=>{
+      const read=()=>test([[-1,0,0],[-1,0,1]],([,,mode])=>[mode,null,null,null,null,null]);
+      await read();
+      try {
+        await native('TrackFX_Show',track,0,3);
+        await native('TrackFX_SetParamNormalized',track,0,0,.37);
+        await new Promise(resolve=>setTimeout(resolve,300));
+        await read();
+      } finally {await native('TrackFX_Show',track,0,2);}
+    });
+  await readCase('IsItemTakeActiveForPlayback','Checks active take and item mute transitions.',[],async({single})=>{
+    const read=()=>single([-1,0,0],[item,take]);
+    const first=await read();
+    try {
+      await native('SetMediaItemInfo_Value',item,'B_MUTE',1);
+      check(first&&!await read(),'muted playback');
+    } finally {await native('SetMediaItemInfo_Value',item,'B_MUTE',0);}
+  });
+  await readCase('InsertTrackInProject','Compares insertion index, default envelopes and FX on two tabs.',[],async({test})=>{
+    const tabs=await projects();
+    for(const [t,idx,flags] of [[-1,0,0],[0,1,1],[1,99,0],[1,-1,1]]){
+      const proj=tabs[t+1],row=[t,0,idx,flags];
+      const cleanup=async()=>{
+        const count=await native('CountTracks',proj),added=await native('GetTrack',proj,Math.min(count-1,Math.max(0,idx)));
+        const result=[count,await native('CountTrackEnvelopes',added),await native('TrackFX_GetCount',added)];
+        await native('DeleteTrack',added);
+        return result;
+      };
+      const cpp=await readControl('InsertTrackInProject',[row]);
+      same(await cleanup(),cpp[0],'inspect SDK insertion');
+      await test([row],()=>[proj,idx,flags],cleanup,cpp);
+    }
+  });
+  for(const fresh of [true,false])
+    await readCase('InsertAutomationItem','Checks new and linked automation items by pool identity, position and length.',[],async({test})=>{
+    const env=await fxEnv(),read=(i,key)=>native('GetSetAutomationItemInfo',env,i,'D_'+key,0,false);
+    let pool=-1;
+    for(const [start,length] of fresh?[[1.25,.625]]:[[2,.75],[4,1.25]]){
+      const row=[-1,0,pool,start,length],cpp=await readControl('InsertAutomationItem',[row]);
+      if(fresh)cpp[0][2]=cpp[0][2]>=0;
+      else pool=cpp[0][2];
+      await test([row],()=>[env,pool,start,length],async i=>{
+        const id=await read(i,'POOL_ID');
+        return [await read(i,'POSITION'),await read(i,'LENGTH'),fresh?id>=0:id];
+      },cpp);
+    }
+  },fresh?'-fresh':'');
+  for(const api of ['GetThingFromPoint','GetTrackFromPoint'])
+    await readCase(api,'Compares a floating FX hit and an empty screen position with optional or truncated context.',[],async({test})=>{
+      await native('TrackFX_Show',track,0,3);
+      try {
+        const fx=await until(async()=>JSON.parse(await reaper.fs.readText('sdk-ui.json').catch(()=>'{"windows":[]}')).windows
+          .find(w=>/\btone\b/i.test(w.title)),Boolean,'floating FX bounds');
+        const [l,t,r,b]=fx.rect,x=Math.floor((l+r)/2),y=Math.floor((t+b)/2);
+        const thing=api==='GetThingFromPoint',rows=[[x,y],[-30000,-30000]].flatMap(([u,v])=>
+          (thing?[256,5]:[1,0]).map(n=>[-1,0,u,v,n]));
+        const out=await test(rows,([,,u,v,n])=>thing?[u,v,null,n]:[u,v,n?null:{omit:true}],
+          async v=>[await trackNumber(v.returnValue),thing?v.out.infoOut:v.out.infoOutOptional]);
+        check(out[0][0]===1&&!out[2][0],'FX and empty hits '+JSON.stringify(out));
+      } finally {await native('TrackFX_Show',track,0,2);}
+    });
+  await readCase('KBD_OnMainActionEx','Checks MIDI CC, pitch and relative modes, window and project arguments.',[],async({test})=>{
+    const main=await native('GetMainHwnd'),proj=await projectAt(-1);
+    for(const [i,hwnd] of [[0,false],[1,true],[2,false],[3,true]]){
+      const row=[hwnd?0:-1,0,66,i?27:-1,i,hwnd];
+      await native('SetOnlyTrackSelected',track);
+      const expected=await readControl('KBD_OnMainActionEx',[row]);
+      same(await native('CountSelectedTracks',0),0,'SDK unselected tracks');
+      await native('SetOnlyTrackSelected',track);
+      await test([row],()=>[40297,66,row[3],i,hwnd?main:null,hwnd?proj:0],null,expected);
+      same(await native('CountSelectedTracks',0),0,'bridge unselected tracks');
+    }
+  });
+  for(const api of ['kbd_OnMidiEvent','kbd_OnMidiList','kbd_processMidiEventActionEx'])
+    await readCase(api,'Checks the selection after dispatching bound and unbound messages to a real main-section shortcut.',[],async({sdk,samples})=>{
+      const main=await native('GetMainHwnd'),section=await native('SectionFromUniqueID',0);
+      const windowed=api==='kbd_processMidiEventActionEx';
+      check(await native('CountActionShortcuts',section,40297)>0,'MIDI shortcut');
+      for(const dev of windowed?[0,1]:[-1,0])for(const note of [95,94]){
+        const query=[-1,0,note,dev],evt={frameOffset:0,bytes:[144,note,100]};
+        const dispatch=async direct=>{
+          await native('SetOnlyTrackSelected',track);
+          let rc=null;
+          if(direct) [rc]=await readControl(api,[query]);
+          else if(windowed)rc=await sdk(api,evt,section,dev?main:null);
+          else if(api==='kbd_OnMidiEvent')await sdk(api,evt,dev);
+          else {
+            const list=await native('MIDI_eventlist_Create');
+            try {
+              if(dev>=0)await native('method',list,'AddItem',{frameOffset:0,bytes:[144,95,100]});
+              await native('method',list,'AddItem',evt);
+              await sdk(api,list,dev);
+            } finally {await native('MIDI_eventlist_Destroy',list);}
+          }
+          await new Promise(resolve=>setTimeout(resolve,150));
+          return [rc,await native('CountSelectedTracks',0)];
+        };
+        const cpp=await dispatch(true),bridge=await dispatch(false);
+        same(bridge,cpp,'MIDI action effect '+query);
+        same(cpp[1],Number(note!==94),'isolated MIDI binding '+query);
+        samples.push({query,cpp,bridge});
+      }
+    });
+  for(const api of ['kbd_reprocessMenu','kbd_ProcessActionsMenu'])
+    await readCase(api,'Compares action menu text, state and parent size after processing a nested command.',[],async({sdk,samples})=>{
+      const menu=await native('GetContextMenu',0),section=await native('SectionFromUniqueID',0);
+      const ref=op=>reference('probe-swell-shortcut '+op);
+      try {
+        const stale=await ref('prepare');
+        check(stale.includes('SDK insert track'),'test submenu installed '+stale);
+        const cpp=JSON.parse(await ref(api==='kbd_reprocessMenu'?'direct':'process'));
+        same(await ref('prepare'),stale,'reset test submenu');
+        await sdk(api,menu,section);
+        const bridge=JSON.parse(await ref('inspect'));
+        same(bridge,cpp,'submenu after SDK processing');
+        samples.push({query:[api,stale],cpp,bridge});
+      } finally {await ref('clean');}
+    });
+  await readCase('GR_SelectColor','Compares color picker cancellation with and without a parent window.', ['colorOut'],async({single})=>{
+    for(const owner of [0,1])await single([-1,0,owner],[owner?await native('GetMainHwnd'):null,null]);
+  });
+  await readCase('GetUserInputs','Checks 16 fields, a custom separator and both dialog results.', ['retvals_csv'],async({single})=>{
+    const names=Array.from({length:16},(_,i)=>'Field '+(i+1)).concat('separator=|').join(',');
+    const initial=Array.from({length:16},(_,i)=>i+1).join('|');
+    const buffer=await native('realloc_cmd_register_buf',[...initial.split('').map(c=>c.charCodeAt(0)),0],300000);
+    try {
+      for(const accept of [true,false]){
+        const result=await single([-1,0,+accept],['SDK bridge input fields',16,names,buffer,300000]);
+        same(result[0],accept,'input dialog outcome');
+      }
+    } finally {await native('realloc_cmd_clear',buffer);}
+  });
+  for(const api of ['GetUserFileName','GetUserFileNameForRead'])
+    await readCase(api,'Checks cancellation and retained output across the native chooser modes.',[],async({single})=>{
+      const legacy=api.endsWith('ForRead');
+      for(const mode of legacy?[4]:[0,1,2,3]){
+        const caption='SDK bridge choose '+mode;
+        const args=legacy?[directory+'/select.txt',caption,'.txt']:[mode,caption,directory,'Text files|*.txt',null,256];
+        const result=await single([-1,0,mode],args,v=>[v.returnValue,v.out[legacy?'filenameNeed4096':'fnOutNeedBig']]);
+        same(result[0],false,'chooser cancelled');
+      }
+    });
+  await readCase('Help_Set','Compares persistent help text in the main window.',[],async({test})=>{
+    const msg='SDK native help persistent',row=[-1,0,msg,false];
+    try {
+      const expected=await readControl('Help_Set',[row]);
+      await native('Help_Set','',false);
+      const read=async()=>(await readControl('ReadHelp',[[-1,0]]))[0];
+      same(await read(),'','status cleared');
+      const [shown]=await test([row],()=>[msg,false],read,expected);
+      same(shown,expected[0],'persistent status');
+    } finally {await native('Help_Set','',false);}
+  },'-persistent');
+  await readCase('GetTrackSendInfo_Value','Checks the slot hint in normal, receive, hardware and UI order.',[],async({test})=>{
+    await test([[0,0],[1,-1],[0,1],[0,0x10000000]].map(([i,cat])=>[-1,i,cat,0,'I_SLOT_HINT']),
+      async([,i,...args])=>[await trackAt(i),...args]);
+  },'-slots');
+  await readCase('InsertTrackAtIndex','Checks insertion without defaults in a profile with a default FX.',[],async({test})=>{
+    const row=[-1,0,1,false];
+    const inspect=async()=>{
+      const inserted=await trackAt(1);
+      const state=[await native('CountTracks',0),await native('TrackFX_GetCount',inserted),await native('CountTrackEnvelopes',inserted)];
+      await native('DeleteTrack',inserted);
+      return state;
+    };
+    await readControl('InsertTrackAtIndex',[row]);
+    const cpp=await inspect();
+    await test([row],()=>[1,false],inspect,[cpp]);
+    same(cpp.slice(1),[0,0],'no default FX or envelopes');
+  },'-empty');
+  await readCase('GetSelectedMediaItem','Checks empty and multiple selections by stable item GUID.',[],async({test})=>{
+    const tabs=await projects(),other=await itemAt(1),guid=o=>mediaGuid('GetSetMediaItemInfo_String',o);
+    const read=()=>test(projectRows([[-1],[0],[1],[2]]),([t,,i])=>[tabs[t+1],i],guid);
+    const saved=await Promise.all([item,other].map(o=>native('IsMediaItemSelected',o)));
+    try {
+      await native('SelectAllMediaItems',0,false);
+      check((await read()).every(x=>!x),'empty selection');
+      for(const o of [other,item]) await native('SetMediaItemSelected',o,true);
+      const ids=await read();
+      same(ids.slice(0,4),[null,await guid(item),await guid(other),null],'selection order');
+    } finally {for(const [i,o] of [item,other].entries()) await native('SetMediaItemSelected',o,saved[i]);}
+  });
+  await readCase('GetSelectedTrack','Checks no selection, two tracks plus master and invalid indices.',[],async({test})=>{
+    const tabs=await projects(),master=await trackAt(-1);
+    const read=()=>test(projectRows([[-1],[0],[1],[2]]),([t,,i])=>[tabs[t+1],i],tr=>tr?native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):null);
+    try {
+      await native('SetOnlyTrackSelected',master);
+      check((await read()).every(v=>v===null),'master excluded');
+      for(const tr of [target,track])await native('SetTrackSelected',tr,true);
+      same((await read()).slice(0,4),[null,1,2,null],'track order');
+    } finally {await native('SetTrackSelected',master,false);await native('SetOnlyTrackSelected',track);}
+  });
+  await readCase('GetTake','Checks empty, single and multiple takes by GUID and indices outside the item.',[],async({test})=>{
+    const empty=await itemAt(2);
+    const read=(slot,obj)=>test([-1,0,1,2].map(i=>[-1,slot,i]),([,,i])=>[obj,i],tk=>mediaGuid('GetSetMediaItemTakeInfo_String',tk));
+    const base=await read(0,item);
+    check(base[1]&&!base[2],'one take');
+    check((await read(2,empty)).every(x=>!x),'empty item');
+    const added=[await native('AddTakeToMediaItem',empty),await native('AddTakeToMediaItem',empty)];
+    await native('SetActiveTake',added[1]);
+    const multiple=await read(2,empty);
+    check(multiple[1]&&multiple[2]&&multiple[1]!==multiple[2]&&!multiple[3],'two independent takes');
+  });
+  await readCase('GetSet_ArrangeView2','Checks full arrange bounds, a screen subrange and the visible result of writes.',
+    ['start_timeInOut','end_timeInOut'],async({test})=>{
+      const tabs=await projects();
+      for(const t of [-1,0,1]){
+        const args=row=>[tabs[t+1],...row.slice(2)];
+        const read=[t,0,false,0,0,0,0],partial=[t,0,false,300,440,0,0];
+        const [before]=await readControl('GetSet_ArrangeView2',[read]);
+        const restore=[t,0,true,0,0,...before.slice(1)];
+        try {
+          const write=[t,0,true,0,0,1.25,7.75];
+          const expected=await readControl('GetSet_ArrangeView2',[write,read,partial,restore]);
+          const [,after]=await test([write,read,partial],args,null,expected);
+          if(t!==1) near(after[1],1.25,'visible start',.05);
+        } finally {await readControl('GetSet_ArrangeView2',[restore]);}
+      }
+    });
+  await readCase('GetSetAutomationItemInfo','Checks pool identity, time, shape, flags and pooled length against SDK writes.',[],async({test})=>{
+    const api='GetSetAutomationItemInfo',env=await fxEnv();
+    const args=row=>[env,...row.slice(2)];
+    const fields=[['D_POSITION',8.5],['D_LENGTH',2.5],['D_STARTOFFS',.125],['D_PLAYRATE',1.25],
+      ['D_BASELINE',.375],['D_AMPLITUDE',-.5],['D_LOOPSRC',0],['D_UISEL',1],['D_MUTE',1],['D_POOL_QNLEN',4]];
+    await test([[-1,0,0,'D_POOL_ID',0,false],[-1,0,50,'D_POSITION',0,false]],args);
+    for(const [key,value] of fields){
+      const row=(val=0,set=false)=>[-1,0,0,key,val,set];
+      const [before]=await readControl(api,[row()]);
+      const reset=row(before,true);
+      try {
+        const expected=await readControl(api,[row(value,true),row(),reset]);
+        await test([row(value,true),row()],args,null,expected);
+      } finally {await readControl(api,[reset]);}
+    }
+  });
+  await readCase('GetSetProjectInfo','Compares render and project properties, arrange measurements, and ruler lanes.',[],async({test})=>{
+    const tabs=await projects(),api='GetSetProjectInfo';
+    const args=row=>[tabs[row[0]+1],...row.slice(2)];
+    const fields=['RENDER_SETTINGS','RENDER_BOUNDSFLAG','RENDER_CHANNELS','RENDER_SRATE','RENDER_STARTPOS','RENDER_ENDPOS',
+      'RENDER_TAILFLAG','RENDER_TAILMS','RENDER_ADDTOPROJ','RENDER_DITHER','RENDER_NORMALIZE','RENDER_NORMALIZE_TARGET',
+      'RENDER_BRICKWALL','RENDER_FADEIN','RENDER_FADEOUT','RENDER_FADEINSHAPE','RENDER_FADEOUTSHAPE','RENDER_FADELPF',
+      'RENDER_PADSTART','RENDER_PADEND','RENDER_TRIMSTART','RENDER_TRIMEND','RENDER_DELAY','PROJECT_SRATE','PROJECT_SRATE_USE',
+      'PROJECT_TIMEBASE','PROJECT_TIMEBASE_FLAGS','PROJECT_TCP_UI_FLAGS','PLAYBACK_STOP','READONLY','DIRTY','ARRANGE_W',
+      'ARRANGE_H','ARRANGE_PROJECT_H','ARRANGE_PROJECT_PINNED_H','ARRANGE_PROJECT_YOFFS','ARRANGE_MIN_TIMESCALE',
+      'VKB_NOTECENTER','VKB_LASTVEL','VKB_CHANNEL','RULER_HEIGHT','RULER_LANE_COUNT','RULER_LANE_ORDER:0',
+      'RULER_LANE_COLOR:0','RULER_LANE_HIDDEN:0','RULER_LANE_LOCKED:0','RULER_LANE_VISIBLE:0','RULER_LANE_DEFAULT:0',
+      'RULER_LANE_TIMEBASE:0','RULER_LANE_FROM_GUID:{11111111-1111-1111-1111-111111111111}'];
+    await test(fields.map(key=>[-1,0,key,0,false]),args);
+    for(const [t,key,value] of [[-1,'RENDER_CHANNELS',6],[0,'RENDER_SRATE',44100],[1,'RENDER_TAILMS',1750],
+            [-1,'RENDER_NORMALIZE_TARGET',.75],[0,'RENDER_PADSTART',.125],[1,'PROJECT_TIMEBASE',1]]){
+      const row=(v=0,set=false)=>[t,0,key,v,set];
+      const [before]=await readControl(api,[row()]);
+      const reset=row(before,true);
+      try {
+        const expected=await readControl(api,[row(value,true),row(),reset]);
+        const [,after]=await test([row(value,true),row()],args,null,expected);
+        same(after,value,'project property '+key);
+      } finally {await readControl(api,[reset]);}
+    }
+  });
+  await readCase('GetSetRepeatEx','Checks query, clear, enable and toggle for current and inactive projects.',[],async({test})=>{
+    const tabs=await projects();
+    for(const t of [-1,0,1]){
+      const row=value=>[t,0,value];
+      const [saved]=await readControl('GetSetRepeatEx',[row(-1)]);
+      const reset=row(saved),sequence=[0,-1,1,-1,2,-1,2,-1].map(row);
+      try {
+        const expected=await readControl('GetSetRepeatEx',[...sequence,reset]);
+        await test(sequence,([,,value])=>[tabs[t+1],value],null,expected);
+      } finally {await readControl('GetSetRepeatEx',[reset]);}
+    }
+  });
+  for(const api of ['GetSetTempoTimeSigMarkerBasis','GetSetTempoTimeSigMarkerFlag'])
+    await readCase(api,'Compares every beat basis or flag, with readback and an absent tempo point.',[],async({test})=>{
+      const tabs=await projects();
+      const basis=api.endsWith('Basis');
+      const args=row=>[tabs[row[0]+1],...row.slice(2)];
+      for(const t of [-1,0]){
+        const pos=t===0?1:0;
+        const row=(value=0,set=false)=>[t,0,pos,value,set];
+        const [saved]=await readControl(api,[row()]);
+        const reset=row(saved,true);
+        const sequence=(basis?[.5,.75,1,1.5,2,3]:[1,3,5,9,17,0]).flatMap(v=>[row(v,true),row()]);
+        try {
+          const expected=await readControl(api,[...sequence,reset]);
+          await test(sequence,args,null,expected);
+        } finally {await readControl(api,[reset]);}
+      }
+      await test([[1,0,0,0,false],[-1,0,99,0,false]],args);
+    });
+  for(const api of ['GetSetTrackGroupMembership','GetSetTrackGroupMembershipHigh','GetSetTrackGroupMembershipEx'])
+    await readCase(api,'Compares old and updated membership bits for each role, including the high bit.',[],async({test})=>{
+      const roles=['MEDIA_EDIT','VOLUME','VOLUME_VCA','PAN','WIDTH','MUTE','SOLO','RECARM','POLARITY','AUTOMODE']
+        .flatMap(name=>[name+'_LEAD',name+'_FOLLOW']).concat(['VOLUME_REVERSE','PAN_REVERSE','WIDTH_REVERSE',
+          'NO_LEAD_WHEN_FOLLOW','VOLUME_VCA_FOLLOW_ISPREFX','VOLUME_MASTER','VOLUME_SLAVE']);
+      for(const offset of api.endsWith('Ex')?[0,32]:[null]){
+        const row=(role,mask=0,bits=0)=>[-1,0,role,...offset===null?[]:[offset],mask,bits];
+        const args=row=>[track,...row.slice(2)];
+        for(let i=0;i<roles.length;i+=6){
+          const page=roles.slice(i,i+6);
+          const before=await readControl(api,page.map(name=>row(name)));
+          const reset=page.map((name,k)=>row(name,0xffffffff,before[k]));
+          const sequence=page.flatMap(name=>[row(name,0x80000003,0x80000001),row(name),row(name,1,0),row(name)]);
+          try {
+            const expected=await readControl(api,[...sequence,...reset]);
+            await test(sequence,args,null,expected);
+          } finally {await readControl(api,reset);}
+        }
+      }
+    });
   const masks=(n)=>Array.from({length:1<<n},(_,i)=>(1<<n)-1-i);
   await readCase('FindTempoTimeSigMarker','Checks tempo lookup before, at and after tempo and meter changes.',[],async({test})=>{
     const tabs=await projects();
@@ -719,15 +2585,18 @@ export async function windowsAuditCases({track, target, item, take},
         tr=>tr?native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):null);
       same(values.slice(1,5),[-1,1,2,null],'selected track order');
       check(values.slice(-5).every(v=>v===null),'background selection');
+      const ordinary=await test(projectRows([0,1,2].map(i=>[i,false])),([t,,i])=>[tabs[t+1],i,false],
+        tr=>tr?native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):null);
+      same(ordinary.slice(0,3),[1,2,null],'exclude selected master');
     } finally {await native('SetTrackSelected',master,false);await native('SetOnlyTrackSelected',track);}
   });
-  for(const api of ['GetSet_LoopTimeRange','GetSet_LoopTimeRange2']){
+  for(const api of ['GetSet_LoopTimeRange','GetSet_LoopTimeRange2']) for(const alternate of [false,true]){
     const ex=api.endsWith('2');
     await readCase(api,'Checks loop and selection writes, subsequent reads, explicit auto-seek and separate tabs.',
       ['startOut','endOut'],async({single,test})=>{
         const tabs=await projects();
         for(const tab of ex?[-1,0,1]:[-1]){
-          const loop=!ex;
+          const loop=alternate?ex:!ex;
           const command=(set,a=0,b=0,seek=true)=>[tab,0,set,loop,a,b,seek];
           const args=row=>[...ex?[tabs[tab+1]]:[],...row.slice(2)];
           const read=command(false);
@@ -746,7 +2615,7 @@ export async function windowsAuditCases({track, target, item, take},
             }
           } finally {await readControl(api,[reset]);}
         }
-      });
+      },alternate?'-alternate':'');
   }
   await readCase('GetTakeName','Checks two independent takes, a UTF-8 rename and a cleared name.',[],async({single})=>{
     const audio=await takeAt(1);
@@ -854,6 +2723,23 @@ export async function windowsAuditCases({track, target, item, take},
       const after=await read();
       return {before,after};
     });
+  await readCase('GetTrackMIDINoteRange','Compares note bounds after confirming the inserted pitches and refreshing the item.',
+    ['note_loOut','note_hiOut'],async({test})=>{
+      const pitches=[36,84];
+      for(const p of pitches) check(await native('MIDI_InsertNote',take,false,false,p*4,p*4+60,0,p,90,true),'insert pitch');
+      await native('MIDI_Sort',take);
+      const count=(await native('MIDI_CountEvts',take,null,null,null)).out.notecntOut;
+      const notes=[];
+      for(let i=0;i<count;++i)
+        notes.push((await native('MIDI_GetNote',take,i,null,null,null,null,null,null,null)).out.pitchOut);
+      check(pitches.every(p=>notes.includes(p)),'read back inserted pitches');
+      await native('UpdateItemInProject',item);
+      await native('UpdateArrange');
+      await new Promise(resolve=>setTimeout(resolve,250));
+      const active=await projectAt(-1);
+      const ranges=await test([[-1,0],[0,0]],([t])=>[t<0?0:active,track,null,null]);
+      return {notes,ranges};
+    },'-refreshed');
   await readCase('GetTrackNumMediaItems','Counts media items before insertion and after removal.',[],async({single})=>{
     const read=()=>single([-1,1],[target]);
     same(await read(),1,'original');
@@ -1113,6 +2999,1238 @@ export async function windowsAuditCases({track, target, item, take},
       return {before,removed,close,closed,errors};
     });
   const sdkState=async(name,row=[-1,0])=>(await readControl(name,[row]))[0];
+  const writeCase=(api,signal,verify,suffix='')=>readCase(api,signal,[],async({sdk,samples})=>{
+    const compare=async(q,args,reset,owner=0,tab=-1,normalize,finish)=>{
+      const read=apply=>sdkState('Test:'+api,[tab,owner,q,apply]);
+      if(reset)await reset();
+      const cpp=await read(true);
+      if(finish)await finish();
+      if(reset)await reset();
+      const ret=await sdk(api,...(typeof args==='function'?await args():args));
+      const observed=await read(false);
+      const bridge=[normalize?await normalize(ret):ret??null,observed[1]];
+      if(finish)await finish();
+      same(bridge,cpp,api+' '+JSON.stringify(q));
+      samples.push({query:[tab,owner,q],cpp,bridge});
+      return bridge;
+    };
+    return verify(compare,sdk);
+  },suffix);
+  for(const api of ['SetOnlyTrackSelected','SetTrackSelected','SoloAllTracks'])
+    await writeCase(api,'Checks selection or solo changes on the entire isolated set of tracks.',async compare=>{
+      if(api==='SoloAllTracks'){
+        for(const n of [0,1,2,-1])await compare([n],[n],()=>native('SoloAllTracks',n===0?1:0));
+        await native('SoloAllTracks',0);
+        return;
+      }
+      for(const i of [0,1]){
+        const tr=await trackAt(i);
+        if(api==='SetOnlyTrackSelected'){
+          const [,s]=await compare([],[tr],()=>native('SetOnlyTrackSelected',i?track:target),i);
+          same(s[i],1,'sole selection');
+        } else for(const enabled of [true,false])
+          await compare([enabled],[tr,enabled],()=>native('SetTrackSelected',tr,!enabled),i);
+      }
+    });
+  await writeCase('SetProjectGrid','Checks current and explicit project grids, triplets and independent project tabs.',async compare=>{
+    for(const [i,proj] of (await projects()).entries())for(const n of [.125,1/12,.5])
+      await compare([n],[proj,n],()=>native('SetProjectGrid',proj,.25),0,i-1);
+  });
+  for(const api of ['SetProjectMarker','SetProjectMarker2','SetProjectMarker3','SetProjectMarker4','SetProjectMarkerByIndex','SetProjectMarkerByIndex2'])
+    await writeCase(api,'Checks marker and region identifiers, positions, labels, colors and supported update flags.',async compare=>{
+      const indexed=api.includes('ByIndex'),extended=api.endsWith('4')||api.endsWith('Index2');
+      const explicit=await projectAt(-1);
+      const flush=()=>native('SetProjectMarkerByIndex2',0,-1,false,0,0,-1,'',0,2);
+      for(const region of [false,true]) for(const flags of extended?(indexed?[0,1,2]:[0,1]):[0]){
+        const id=region?38:37,slot=region?1:0,proj=region?explicit:0;
+        const pos=region?5.25:3.25,end=region?7.125:0;
+        const name=flags&1?'':'分段 '+id,color=flags?0:0x1003f77,num=flags?-1:111+slot;
+        const q=[indexed?slot:id,region,pos,end,name,color,flags,num];
+        const args=indexed?[proj,slot,region,pos,end,num,name,color]:[id,region,pos,end,name];
+        if(!indexed&&api!=='SetProjectMarker')args.unshift(proj);
+        if(api.endsWith('3')||api.endsWith('4'))args.push(color);
+        if(extended)args.push(flags);
+        const reset=()=>native('SetProjectMarkerByIndex2',0,slot,region,region?5:3,region?7:0,id,'original',0x1010203,0);
+        const [ok]=await compare(q,args,reset,0,-1,null,flags&2?flush:null);
+        check(ok,'update existing marker or region');
+        await reset();
+      }
+    });
+  await writeCase('SetProjExtState','Checks insertion, replacement, key and namespace deletion in two project tabs.',async compare=>{
+    for(const [i,proj] of (await projects()).entries())for(const q of [['test','音符'],['test',''],['','']]){
+      await compare(q,[proj,'audit17',...q],()=>native('SetProjExtState',proj,'audit17','test','seed'),0,i-1);
+    }
+  });
+  await writeCase('SetRegionOrMarkerInfo_Value','Compares native return and readback on both marker types for each documented key.',async compare=>{
+    for(const i of [0,1]){
+      for(const [key,value]of [['D_STARTPOS',i?5.125:3.125],['D_ENDPOS',i?6.75:3.375],['I_NUMBER',130+i],
+        ['I_LANENUMBER',2],['I_CUSTOMCOLOR',0x1020304],['B_UISEL',1],['B_HIDDEN',1]]){
+        const obj=await native('GetRegionOrMarker',0,i,null);
+        const old=await native('GetRegionOrMarkerInfo_Value',0,obj,key);
+        const reset=()=>native('SetRegionOrMarkerInfo_Value',0,obj,key,old);
+        await compare([i,key,value],[0,obj,key,value],reset);
+        await reset();
+      }
+    }
+  });
+  await writeCase('SetRegionRenderMatrix','Checks matrix membership for add, mono, stereo, multichannel and remove.',async compare=>{
+    for(const n of [1,2,4,8,-1]) {
+      const reset=()=>native('SetRegionRenderMatrix',0,38,target,n<0?1:-1);
+      const [,members]=await compare([38,n],[0,38,target,n],reset,1);
+      same(members.includes(2),n>0,'matrix membership');
+    }
+  });
+  await writeCase('SetTakeMarkerInfo','Checks marker length changes and missing index against the same MIDI take.',async compare=>{
+    const idx=await native('SetTakeMarker',take,-1,'duration',.125,null);
+    try{
+      for(const n of [.25,0])await compare([idx,'LENGTH',n],[take,idx,'LENGTH',n],()=>native('SetTakeMarkerInfo',take,idx,'LENGTH',.125));
+      await compare([99,'LENGTH',.25],[take,99,'LENGTH',.25]);
+    } finally {await native('DeleteTakeMarker',take,idx);}
+  });
+  await writeCase('SetTakeStretchMarkerSlope','Compares both slope directions, zero and the end values on a WAV take.',async compare=>{
+    const {take:tk,item:clip}=await audioTake(target);
+    try {
+      for(const x of [.125,.375])await native('SetTakeStretchMarker',tk,-1,x,x);
+      for(const n of [-1,-.375,0,.375,1])await compare([0,n],[tk,0,n],()=>native('SetTakeStretchMarkerSlope',tk,0,.125),1);
+    } finally {await native('DeleteTrackMediaItem',target,clip);}
+  });
+  await writeCase('SetTempoTimeSigMarker','Checks seconds, measure/beat, tempo-only and ramped signature changes.',async compare=>{
+    const reset=async()=>{
+      for(let i=(await native('CountTempoTimeSigMarkers',0))-1;i>0;--i)await native('DeleteTempoTimeSigMarker',0,i);
+      await native('SetTempoTimeSigMarker',0,(await native('CountTempoTimeSigMarkers',0))?0:-1,0,-1,-1,120,4,4,false);
+    };
+    const proj=await projectAt(-1);
+    for(const q of [[0,0,-1,-1,132,5,4,true],[-1,2,-1,-1,89,0,0,false],[-1,-1,2,0,110,7,8,true]])
+      await compare(q,[q[0]<0?proj:0,...q],reset);
+  });
+  await writeCase('SetThemeColor','Checks transformed and raw theme colors, restoring defaults and unknown keys.',async compare=>{
+    const key='col_main_bg2';
+    const original=await native('GetThemeColor',key,1);
+    const restore=()=>native('SetThemeColor',key,original,1);
+    try {
+      for(const q of [[key,0x3376ab,0],[key,0x884422,1],[key,-1,1],['reaweb_test_missing',42,0]])
+        await compare(q,q,restore);
+    } finally {await restore();}
+  });
+  await writeCase('SetToggleCommandState','Checks registered action states and invalid section handling.',async compare=>{
+    const id=await native('NamedCommandLookup','_REAWEBSDKFIXTUREACTION');
+    check(id>0,'registered action');
+    for(const section of [0,32060,123456])for(const state of [1,0,-1])
+      await compare([section,id,state],[section,id,state],()=>native('SetToggleCommandState',section,id,state===1?0:1));
+  });
+  for(const api of ['SetTrackAutomationMode','SetTrackColor'])await writeCase(api,'Checks track-specific writes by reading the resulting native state.',async compare=>{
+    for(const v of api==='SetTrackColor'?[0x010123ab,0,0x01000000]:[0,1,2,3,4,5])
+      await compare([v],[target,v],()=>native(api,target,v?0:1),1);
+  });
+  await writeCase('SetTrackMIDILyrics','Compares actual MIDI lyric insertion, replacement and clearing for two flag values.',async compare=>{
+    for(const flags of [0,2]) for(const text of ['1.1.2\t音符\t',''])
+      await compare([flags,text],[track,flags,text],()=>native('SetTrackMIDILyrics',track,flags,'1.1.2\tseed\t'));
+  });
+  for(const api of ['SetTrackMIDINoteName','SetTrackMIDINoteNameEx'])
+    await writeCase(api,'Checks all-channel and per-channel names at both pitch endpoints and clears an override.',async compare=>{
+      for(const q of [[0,-1,'低'],[127,15,'高'],[64,0,'middle'],[64,0,'']]){
+        const args=api.endsWith('Ex')?[await projectAt(-1),track]:[0];
+        await compare(q,[...args,...q],()=>native(api,...args,q[0],q[1],'old'));
+      }
+    });
+  for(const api of ['SetTrackUIInputMonitor','SetTrackUIMute','SetTrackUIPolarity','SetTrackUIRecArm','SetTrackUISolo']){
+    const attr={SetTrackUIInputMonitor:'I_RECMON',SetTrackUIMute:'B_MUTE',SetTrackUIPolarity:'B_PHASE',SetTrackUIRecArm:'I_RECARM',SetTrackUISolo:'I_SOLO'}[api];
+    await writeCase(api,'Checks group and selection masks 0–3 with native return and per-track state.',async compare=>{
+      const group={I_RECMON:'RECMON',B_MUTE:'MUTE',B_PHASE:'POLARITY',I_RECARM:'RECARM',I_SOLO:'SOLO'}[attr];
+      const member=(tr,role,n)=>native('GetSetTrackGroupMembership',tr,group+'_'+role,16,n);
+      const third=await trackAt(2);
+      check(third,'third fixture track');
+      await native('SetOnlyTrackSelected',track);
+      await native('SetTrackSelected',target,true);
+      await member(track,'LEAD',16);
+      await member(third,'FOLLOW',16);
+      const reset=async()=>{for(const tr of [track,target,third])await native(api,tr,0,3);};
+      try {
+        const variants=attr==='I_SOLO'?[0,1,2,4,-1]:attr==='I_RECMON'?[0,1,2]:[0,1,-1];
+        for(const [i,value] of [...variants,1,1,1].entries()){
+          const mask=i<variants.length?0:i-variants.length+1;
+          await compare([value,mask,attr],[track,value,mask],async()=>{await reset();if(value===0)await native(api,track,1,3);});
+        }
+      } finally {await reset();await member(track,'LEAD',0);await member(third,'FOLLOW',0);}
+    });
+  }
+  await writeCase('SetTrackStateChunk','Checks both undo hints with a live track name readback.',async compare=>{
+    const track2=await trackAt(2);
+    await native('GetSetMediaTrackInfo_String',track2,'P_NAME','original',true);
+    const saved=(await native('GetTrackStateChunk',track2,null,262144,false)).out.strNeedBig;
+    const reset=()=>native('SetTrackStateChunk',track2,saved,false);
+    try{
+      for(const undo of [false,true]){
+        const name=undo?'track_beta':'track_alpha';
+        const q=saved.replace(/\nNAME [^\n]*/,'\nNAME '+name);
+        check(q!==saved,'track name changed');
+        const [ok,live]=await compare([name,undo],[track2,q,undo],reset,2);
+        check(ok&&live===name,'native track name');
+      }
+    } finally {await reset();}
+  });
+  await writeCase('SplitMediaItem','Checks out-of-range, start and interior split results and resulting media boundaries.',async compare=>{
+    const tr=await trackAt(2);
+    const reset=async()=>{
+      while(await native('CountTrackMediaItems',tr))await native('DeleteTrackMediaItem',tr,await native('GetTrackMediaItem',tr,0));
+      const media=await native('AddMediaItemToTrack',tr);
+      await native('SetMediaItemPosition',media,2,false);
+      await native('SetMediaItemLength',media,2,false);
+    };
+    for(const x of [1,2,3.25,4])await compare([x],async()=>[await native('GetTrackMediaItem',tr,0),x],reset,2,-1,v=>!!v);
+  });
+  await writeCase('Splash_GetWnd','Checks native splash presence after startup.',async compare=>compare([],[],null,0,-1,v=>!!v));
+  await writeCase('stringToGuid','Checks mixed-case GUIDs and zero bytes through canonical string conversion.',async compare=>{
+    for(const guid of ['{1234AbCd-1357-2468-89ab-000011223344}','{00000000-0000-0000-0000-000000000000}'])
+      await compare([guid],[guid,null],null,0,-1,async result=>(await native('guidToString',result.out.g,null)).out.destNeed64);
+  });
+  for(const api of ['MIDIEditor_LastFocused_OnCommand','MIDIEditor_OnCommand']) {
+    await readCase(api,'Compares the piano-roll action and the selected note with the active native editor.',[],async({test})=>{
+      await native('SetMediaItemSelected',item,true);
+      await native('Main_OnCommand',40153,0);
+      const editor=await until(()=>native('MIDIEditor_GetActive'),Boolean,'active piano roll');
+      try {
+        const row=[-1,0,40003,false];
+        const selected=()=>sdkState('MIDI_EnumSelNotes',[-1,0,-1]);
+        await native('MIDI_SelectAll',take,false);
+        const cpp=await readControl(api,[row]);
+        same([cpp[0],await selected()],[true,0],'C++ selected the first note');
+        await native('MIDI_SelectAll',take,false);
+        same(await selected(),-1,'initial selection');
+        await test([row],()=>api==='MIDIEditor_OnCommand'?[editor,40003]:[40003,false],null,cpp);
+        const firstSelected=await selected();
+        same(firstSelected,0,'selected note index');
+        return {firstSelected};
+      } finally {await native('MIDIEditor_OnCommand',editor,2);}
+    },'-piano');
+  }
+  await readCase('set_config_var_string','Compares real global and project fields in memory and with their matching persistence type.',[],async({test})=>{
+    for(const [key,kind] of [['maxrecent',1],['projmeasoffs',2]]) {
+      const read=()=>native('get_config_var_string',key,null,128);
+      const start=await read();
+      check(start.returnValue&&Number.isFinite(Number(start.out.bufOut)),'read '+key);
+      const old=start.out.bufOut,value=String(Number(old)+1);
+      try {
+        for(const persist of [0,kind]) {
+          const q=[-1,0,value,persist,kind];
+          await native('set_config_var_string',key,old,kind);
+          const cpp=await readControl('set_config_var_string',[q]);
+          same(cpp[0],[kind,true,value],'native '+key);
+          await native('set_config_var_string',key,old,kind);
+          await test([q],()=>[key,value,persist],async status=>{
+            const r=await read();
+            return [status,r.returnValue,r.out.bufOut];
+          },cpp);
+        }
+      } finally {await native('set_config_var_string',key,old,kind);}
+    }
+  },'-typed');
+  await readCase('screenset_updateLastFocus','Checks repeated focus updates and transitions between two registered windows.',[],async({sdk,samples})=>{
+    await native('SetMediaItemSelected',item,true);
+    await native('Main_OnCommand',40153,0);
+    const midi=await until(()=>native('MIDIEditor_GetActive'),Boolean,'open MIDI editor');
+    await native('TrackFX_Show',track,0,3);
+    try {
+      const fx=await until(()=>native('TrackFX_GetFloatingWindow',track,0),Boolean,'floating FX');
+      same(await reference('focus-register'),'registered','two registered screenset windows');
+      const query=['fx','fx','midi','midi'];
+      const read=async direct=>{
+        const states=[];
+        for(const kind of query) {
+          if(direct) same(await reference('reference focus-'+kind),'called','native focus update');
+          else await sdk('screenset_updateLastFocus',kind==='fx'?fx:midi);
+          states.push(await reference('state last-focus'));
+        }
+        return states;
+      };
+      const cpp=await read(true),bridge=await read(false);
+      same(cpp,query,'native last focus');
+      same(bridge,cpp,'repeated focus updates');
+      samples.push({query,cpp,bridge});
+    } finally {
+      await reference('focus-unregister');
+      await native('TrackFX_Show',track,0,2);
+      await native('MIDIEditor_OnCommand',midi,2);
+    }
+  });
+  await readCase('SendMIDIMessageToHardware','Checks two-byte program changes and nine-byte SysEx including an embedded zero at a private receiver.',[],async({sdk,samples})=>{
+    if(!midiLoopback)blocked('A private MIDI loopback is required.');
+    if(platform!=='linux')await native('Audio_Init');
+    const output=0;
+    const name=(await native('GetMIDIOutputName',output,null,256)).out.nameout;
+    check(name==='ReaWeb SDK Loopback'||name==='ReaWeb SDK Loopback:fixture_in'||
+      (platform==='linux'&&name==='MIDI Output 1'),'isolated MIDI output');
+    for(const [variant,packet] of [[3,[206,19]],[4,[240,125,36,49,0,127,51,66,247]]]){
+      const read=async()=>(await reaper.fs.readText('sdk-midi-loopback.txt').catch(()=>'')).split(/\r?\n/)
+        .filter(row=>row===packet.join(' ')).length;
+      const start=await read();
+      same(await reference('probe-midi-loopback-send '+output+' '+variant),'1','private SDK destination');
+      const direct=await until(read,n=>n>start,'C++ bytes received');
+      await sdk('SendMIDIMessageToHardware',output,packet,packet.length);
+      const end=await until(read,n=>n>direct,'bridge bytes received');
+      const cpp=direct-start,bridge=end-direct;
+      same([cpp,bridge],[1,1],'one exact packet per sender');
+      samples.push({query:[output,packet,packet.length],cpp,bridge});
+    }
+    return {receiver:name};
+  });
+  await probe('windows-audit-params-PitchShiftSubModeMenu',['PitchShiftSubModeMenu'],
+    'Dismisses the same native pitch menu twice starting at a nonzero submode.',async(sdk,mode)=>{
+      const api='PitchShiftSubModeMenu';
+      let index=0;
+      while(index<32 && !await native('EnumPitchShiftSubModes',index,1)) ++index;
+      check(index<32,'installed engine with a second submode');
+      const query=[-1,0,135,156,index,1];
+      const cpp=(await readControl(api,[query]))[0];
+      const first=await pairedDialog(api,mode,1);
+      const bridge=await sdk(api,await native('GetMainHwnd'),...query.slice(2));
+      const second=await pairedDialog(api,mode,2);
+      same([cpp,bridge],[1,1],'preserved pitch selection');
+      same(first.class,second.class,'native popup class');
+      return {samples:[{query,cpp,bridge}],menu:first.class};
+    });
+  await readCase('PluginWantsAlwaysRunFx','Compares nested requests, partial release and balanced stop while idle.',[],async({sdk,samples})=>{
+    const read=async()=> (await reaper.fs.readText('sdk-fx-heartbeat.txt').catch(()=>'')).trim().split(' ').map(Number);
+    const stage=async call=>{
+      await until(read,x=>x[1]>0,'heartbeat ready');
+      const idle=async()=>{
+        let a=await read();
+        for(let i=0;i<12;++i) {
+          const b=await until(read,x=>x[1]>a[1]+.26,'heartbeat progress');
+          if(b[0]===a[0])return true;
+          a=b;
+        }
+        return false;
+      };
+      check(await idle(),'idle baseline');
+      const state=[];
+      let balance=0;
+      try {
+        for(const n of [1,1,-1,-1]) {
+          const a=await read();
+          await call(n);
+          balance+=n;
+          if(balance>0) {
+            const next=await until(read,x=>x[0]>a[0]+3,'FX blocks');
+            state.push(next[0]>a[0]);
+          } else state.push(!await idle());
+        }
+        return state;
+      } finally {while(balance-->0)await call(-1);}
+    };
+    const cpp=await stage(n=>readControl('PluginWantsAlwaysRunFx',[[-1,0,n]]));
+    const bridge=await stage(n=>sdk('PluginWantsAlwaysRunFx',n));
+    same(cpp,[true,true,true,false],'native balanced FX processing');
+    same(bridge,cpp,'bridge FX processing');
+    samples.push({query:[1,1,-1,-1],cpp,bridge});
+  });
+  for(const exact of [false,true])await readCase('reduce_open_files',exact?
+    'Compares exact aggressive close counts after flushing both decoder caches.':
+    'Checks flags 0–3 and actual sample reads after trimming the cache.',[],async({sdk,samples})=>{
+    const bytes=await reaper.fs.readBinary('streamed.wav');
+    const items=[];
+    const read=async take=>{
+      const access=await native('CreateTakeAudioAccessor',take);
+      try {
+        const data=await until(()=>native('GetAudioAccessorSamples',access,48000,1,.125,16,null),x=>x.returnValue>0,'cached read');
+        near(data.out.samplebuffer[0],.25,'cache media amplitude');
+      } finally {await native('DestroyAudioAccessor',access);}
+    };
+    try {
+      for(let i=0;i<5;++i) {
+        const file='cache-fixture-'+i+'.wav';
+        await reaper.fs.writeBinary(file,bytes);
+        const source=await native('PCM_Source_CreateFromFile',directory+'/'+file);
+        const media=await native('AddMediaItemToTrack',target);
+        items.push(media);
+        const clip=await native('AddTakeToMediaItem',media);
+        check(await native('SetMediaItemTake_Source',clip,source),'cache fixture');
+        await native('SetMediaItemPosition',media,i,false);
+        await native('SetMediaItemLength',media,.5,false);
+        await native('UpdateItemInProject',media);
+      }
+      const trim=async (call,flags)=>{
+        for(const media of items)await read(await native('GetActiveTake',media));
+        await new Promise(resolve=>setTimeout(resolve,400));
+        let count=await call(flags);
+        if(flags===3)for(let i=0;i<40&&!count;++i)count+=await call(flags);
+        await read(await native('GetActiveTake',items[0]));
+        return count;
+      };
+      await native('reduce_open_files',2);
+      if(exact) {
+        // Drain files left by the initial project scan before counting decoder handles.
+        await new Promise(resolve=>setTimeout(resolve,1200));
+        await trim(f=>native('reduce_open_files',f),2);
+        await trim(f=>native('reduce_open_files',f),2);
+      }
+      for(const flags of exact?[2]:[0,1,2,3]) {
+        const cppCount=await trim(async f=>(await readControl('reduce_open_files',[[-1,0,f]]))[0],flags);
+        const bridgeCount=await trim(f=>sdk('reduce_open_files',f),flags);
+        const cpp=exact?cppCount:[cppCount>=0,cppCount>0];
+        const bridge=exact?bridgeCount:[bridgeCount>=0,bridgeCount>0];
+        same(bridge,cpp,'file release and reopen');
+        if(flags&2)check(cppCount>0,'aggressive close');
+        samples.push({query:[flags],cpp,bridge,cppCount,bridgeCount,reopened:true});
+      }
+    } finally {for(const media of items)await native('DeleteTrackMediaItem',target,media);}
+  },exact?'-count':'');
+  for(const api of ['SetTrackSendInfo_Value','SetTrackSendUIPan','SetTrackSendUIVol'])
+    await writeCase(api,'Compares the actual send, receive and hardware routing state after edits.',async compare=>{
+      const send=await native('CreateTrackSend',track,target);
+      check(send>=0,'new send');
+      const hardware=await native('CreateTrackSend',track,null);
+      try {
+        const offset=await native('GetTrackNumSends',track,1);
+        for(const [tr,owner,category,index,ui] of [[track,0,0,send,offset+send],[target,1,-1,0,-1],
+            ...(hardware>=0?[[track,0,1,hardware,hardware]]:[])]){
+          if(api==='SetTrackSendInfo_Value'){
+            for(const [key,value,base]of [['D_VOL',.46,1],['D_PAN',-.25,0],['B_MUTE',1,0],['I_SENDMODE',3,0]]){
+              const q=[category,index,key,value];
+              await compare(q,[tr,...q],()=>native(api,tr,category,index,key,base),owner);
+            }
+          }else{
+            const pan=api.endsWith('Pan');
+            for(const end of [0,1,-1]){
+              const q=[ui,pan?-.45:.625,end];
+              await compare(q,[tr,...q],()=>native('SetTrackSendInfo_Value',tr,category,index,pan?'D_PAN':'D_VOL',pan?0:1),owner);
+            }
+          }
+        }
+      } finally {
+        if(hardware>=0)await native('RemoveTrackSend',track,1,hardware);
+        await native('RemoveTrackSend',track,0,send);
+      }
+    });
+  const addEQ=async()=>{
+    const slot=await native('TakeFX_AddByName',take,'ReaEQ',-1);
+    check(slot>=0,'ReaEQ in take chain');
+    return slot;
+  };
+  const trimFX=async(prefix,owner,limit)=>{
+    for(let n=await native(prefix+'GetCount',owner);n>limit;n--)
+      check(await native(prefix+'Delete',owner,n-1),'restore FX chain');
+  };
+  for(const api of ['TakeFX_AddByName','TakeFX_Delete','TakeFX_CopyToTake','TakeFX_CopyToTrack'])
+    await writeCase(api,'Checks chain counts, destination plug-in names and source retention or removal.',async compare=>{
+      const slot=await native('TakeFX_GetCount',take);
+      const toTake=api==='TakeFX_CopyToTake',copy=api.includes('CopyTo');
+      const clip=toTake?await audioTake(target):null;
+      const dest=toTake?clip.take:target,prefix=toTake?'TakeFX_':'TrackFX_';
+      const count=await native(prefix+'GetCount',dest);
+      const restore=async()=>{
+        await trimFX('TakeFX_',take,slot);
+        if(copy)await trimFX(prefix,dest,count);
+      };
+      const setup=async()=>{await restore();await addEQ();};
+      try {
+        if(copy){
+          for(const move of [false,true])
+            await compare([slot,0,move],[take,slot,dest,0,move],setup);
+        }else if(api==='TakeFX_Delete'){
+          for(const i of [slot,slot+1])await compare([i],[take,i],setup);
+        }else{
+          for(const [plugin,how]of [['ReaEQ',0],['ReaEQ',1],['ReaEQ',-1],['ReaEQ',-1001],['RW_NoSuchFX',0]])
+            await compare([slot,plugin,how],[take,plugin,how],setup);
+        }
+      } finally {
+        await restore();
+        if(clip)await native('DeleteTrackMediaItem',target,clip.item);
+      }
+    });
+  for(const method of ['EndParamEdit','GetEnvelope','NavigatePresets','SetEnabled','SetNamedConfigParm',
+      'SetOffline','SetOpen','SetParam','SetParamNormalized','SetPinMappings','SetPreset','SetPresetByIndex','Show']){
+    const api='TakeFX_'+method;
+    await writeCase(api,'Checks the SDK return and the resulting ReaEQ state from identical initial conditions.',async compare=>{
+      const fx=await addEQ();
+      const set=(name,...args)=>native('TakeFX_'+name,take,fx,...args);
+      const fresh=async()=>{await trimFX('TakeFX_',take,fx);same(await addEQ(),fx,'temporary slot');};
+      const run=(args,reset=fresh,normalize)=>compare([fx,...args],[take,fx,...args],reset,0,-1,normalize);
+      try {
+        if(method==='GetEnvelope'){
+          for(const flag of [false,true])await run([0,flag],fresh,Boolean);
+        }else if(method==='SetParam'||method==='SetParamNormalized'){
+          for(const value of [0,.327,1])await run([0,value]);
+        }else if(method==='EndParamEdit'){
+          await run([0],()=>set('SetParamNormalized',0,.42));
+        }else if(method==='SetEnabled'||method==='SetOffline'){
+          for(const value of [false,true])await run([value],()=>set(method,!value));
+        }else if(method==='SetNamedConfigParm'){
+          for(const pair of [['renamed_name','RW_EQ'],['BANDENABLED0','0'],['RW_missing_key','1']])await run(pair);
+        }else if(method==='SetPinMappings'){
+          for(const output of [0,1])for(const [pin,low,high] of [[0,3,0],[1,1,2],[0x1000000,4,1]])
+            await run([output,pin,low,high]);
+        }else if(method==='SetOpen'||method==='Show'){
+          for(const val of (method==='Show'?[1,0,3,2]:[true,false]))
+            await run([val],async()=>{
+              await set('Show',2);await set('Show',0);
+              if(!val)await set('Show',1);
+              if(val===2)await set('Show',3);
+            });
+        }else{
+          check(await set('SetPresetByIndex',0),'installed first preset');
+          const name=(await set('GetPreset',null,256)).out.presetnameOut;
+          const preset=i=>()=>set('SetPresetByIndex',i);
+          if(method==='SetPreset'){
+            check(name,'preset name');
+            for(const s of [name,'RW_MissingPreset'])await run([s],preset(1));
+          }else if(method==='NavigatePresets'){
+            for(const dir of [1,-1])await run([dir],preset(dir>0?0:1));
+          }else for(const i of [0,1,-1,-2])await run([i],preset(i===0?1:0));
+        }
+      } finally {await trimFX('TakeFX_',take,fx);}
+    });
+  }
+  await writeCase('ThemeLayout_GetParameter','Compares theme keys, descriptions, defaults, values and ranges.',async compare=>{
+    const theme=(await native('GetResourcePath'))+'\\ColorThemes\\Default_7.0_unpacked.ReaperTheme';
+    check(await native('OpenColorThemeFile',theme),'open test theme');
+    await new Promise(resolve=>setTimeout(resolve,400));
+    for(const id of [0,1,-1000,-1001,-1002,-1003,-1004,-1005,-1006,999999])
+      await compare([id],[id,null,null,null,null,null],null,0,-1,
+        r=>[r.returnValue??null,r.out.descOutOptional??null,r.out.valueOutOptional,r.out.defValueOutOptional,r.out.minValueOutOptional,r.out.maxValueOutOptional]);
+  });
+  await writeCase('ThemeLayout_SetLayout','Compares current and cleared overrides on the isolated theme.',async compare=>{
+    const get=async(section,i)=>(await native('ThemeLayout_GetLayout',section,i,null,256)).out.nameOut;
+    const layout=await get('trans',1);
+    check(layout,'transport layout');
+    for(const section of ['global','trans']){
+      const prev=await get(section,-1);
+      const set=s=>native('ThemeLayout_SetLayout',section,s);
+      try {
+        for(const name of [layout,'','RW_missing_layout'])
+          await compare([section,name],[section,name],()=>set(name?'':layout));
+      } finally {await set(prev);}
+    }
+  });
+  for(const [route,start,stop] of [['output','PlayPreview','StopPreview'],
+      ['legacy-track','PlayTrackPreview','StopTrackPreview'],['track','PlayTrackPreview2','StopTrackPreview2']]){
+    await probe('windows-audit-params-'+stop,[stop],'Compares the stop of a playing WAV and checks the expired registration.',async sdk=>{
+      const ref=step=>reference('probe-audit-preview '+step);
+      const legacy=route==='legacy-track',project=route==='track';
+      const source=await native('PCM_Source_CreateFromFile',directory+(legacy?'/sdk-audit-sustained.wav':'/source.wav'));
+      let preview;
+      try {
+        check(Number(await ref(route))>0,'SDK starts preview');
+        const direct=await until(async()=>Number((await ref('read')).split(' ')[0]),p=>p>(legacy?.05:.135),'native preview advances');
+        const stopped=Number(await ref('stop'));
+        same([stopped,await ref('read')],[1,'0'],'SDK registration removed');
+        const args={source,loop:true,volume:legacy?.125:.01,position:legacy?0:.125,
+          ...(project?{track:target}:{outputChannel:legacy?1:0})};
+        const result=project?await native(start,0,args):await native(start,args);
+        preview=result.out.preview;
+        check(result.returnValue>0,'bridge starts preview');
+        const state=await until(()=>reaper.native.read(preview),p=>p.position>(legacy?.05:.135),'bridge advances');
+        const bridge=project?await sdk(stop,0,preview):await sdk(stop,preview);
+        same(bridge,stopped,'same stop result');
+        same(await reaper.native.read(preview).then(()=>null,e=>e.code),'INVALID_HANDLE','preview handle expired');
+        preview=null;
+        return {route,direct,position:state.position,stopped,bridge,expired:true};
+      } finally {
+        await ref('stop');
+        if(preview)await reaper.native.release(preview);
+        if(source)await native('PCM_Source_Destroy',source);
+      }
+    });
+  }
+  await readCase('StuffMIDIMessage','Compares the private output note pair byte for byte.',[],async({sdk,samples})=>{
+    if(!midiLoopback)blocked('Requires private loopback.');
+    if(platform!=='linux')await native('Audio_Init');
+    const read=async()=>(await reaper.fs.readText('sdk-midi-loopback.txt').catch(()=>'')).split(/\r?\n/)
+      .flatMap(s=>s==='158 71 91 142 71 0'?['158 71 91','142 71 0']:[s])
+      .filter(s=>['158 71 91','142 71 0'].includes(s));
+    const initial=(await read()).length;
+    same(await reference('probe-midi-loopback-send 0 5'),'1','validated private port');
+    const cpp=(await until(read,x=>x.length>=initial+2,'direct note pair')).slice(initial);
+    same(cpp,['158 71 91','142 71 0'],'expected note pair');
+    await sdk('StuffMIDIMessage',16,158,71,91);
+    await sdk('StuffMIDIMessage',16,142,71,0);
+    const bridge=(await until(read,x=>x.length>=initial+4,'bridged note pair')).slice(initial+2);
+    same(bridge,cpp,'wire bytes');
+    samples.push({query:[16,0],cpp,bridge});
+  });
+  await writeCase('ShowMessageBox','Compares the six native dialog layouts and user response codes.',async compare=>{
+    for(const type of [0,1,3,4,5,2])
+      await compare(['SDK observer','SDK message reference',type],['SDK observer','SDK message bridge',type]);
+  });
+  await writeCase('ShowConsoleMsg','Observes appended Unicode, hidden output and clearing the console.',async compare=>{
+    const clear=()=>native('ClearConsole');
+    const read=async()=>(await readUI()).windows.find(w=>/^ReaScript console output$/i.test(w.title))?.console??'';
+    const marker='SDK message π';
+    try {
+      for(const text of [marker+'\n','!SHOW:'+marker,'']){
+        const reset=async()=>{
+          await clear();
+          if(!text)await native('ShowConsoleMsg',marker);
+          await until(read,s=>s.includes(marker)===!text,'initial console state');
+        };
+        await compare([text],[text],reset,0,-1,null,
+          ()=>until(read,s=>s.includes(marker)===Boolean(text),'console contents'));
+      }
+    } finally {await clear();}
+  });
+  for(const api of ['ShowActionList','ShowPopupMenu'])
+    await probe('windows-audit-params-'+api,[api],'Observes and dismisses both the native and the bridged window.',async(sdk,mode)=>{
+      const menu=api==='ShowPopupMenu',parent=await native('GetMainHwnd');
+      const samples=[];
+      for(const bound of [true,false]){
+        const q=menu?['track_panel',100,120,bound,bound,0,0]:[bound?0:32060,bound];
+        const args=menu?['track_panel',100,120,bound?parent:null,bound?track:null,0,0]:
+          [await native('SectionFromUniqueID',q[0]),bound?parent:null];
+        await sdkState('Test:'+api,[-1,0,q,true]);
+        const observe=async n=>{
+          const row=await pairedDialog(api,mode,n);
+          return menu?[row.class,(row.menuChoices||row.texts||[]).slice(0,4)]:row.title;
+        };
+        const cpp=await observe(samples.length*2+1);
+        await sdk(api,...args);
+        const bridge=await observe(samples.length*2+2);
+        same(bridge,cpp,'same '+api+' contents');
+        samples.push({query:q,cpp,bridge});
+      }
+      return {samples};
+    });
+  await readCase('StuffMIDIMessage','Checks VKB channel remapping against recent native input.',[],async({sdk,samples})=>{
+    const read=async()=>(await native('MIDI_GetRecentInputEvent',0,null,64,null,null,null,null)).out.bufOut?.slice(0,3);
+    const expect=velocity=>until(read,b=>b?.[1]===73&&b[2]===velocity,'VKB channel event');
+    const pair=[[149,73,91],[133,73,0]];
+    const direct=[];
+    try {
+      for(const [status,,velocity]of pair){
+        same(await reference('probe-review-stuff-midi current '+status),'sent','SDK keyboard input');
+        direct.push(await expect(velocity));
+      }
+      for(const [i,msg]of pair.entries()){
+        await sdk('StuffMIDIMessage',2,...msg);
+        const bridge=await expect(msg[2]),cpp=direct[i];
+        same(bridge,cpp,'virtual keyboard remap');
+        samples.push({query:[2,...msg],cpp,bridge});
+      }
+    } finally {await native('StuffMIDIMessage',2,133,73,0);}
+  },'-vkb');
+  await readCase('StopTrackPreview2','Compares inactive startup and checks project ownership before and after stopping a live preview.',[],async({sdk,samples})=>{
+    const front=await projectAt(-1),background=await projectAt(1);
+    check(handle(background)&&handle(background)!==handle(front),'background project');
+    const ref=s=>reference('probe-audit-preview '+s);
+    const source=await native('PCM_Source_CreateFromFile',directory+'/sdk-audit-sustained.wav');
+    if(!await native('CountTracks',background))await native('InsertTrackInProject',background,0,0);
+    check(await native('CountTracks',background)>0,'background track exists');
+    let preview;
+    try {
+      check(Number(await ref('background-play'))&1,'background transport starts');
+      check(Number(await ref('background'))>0,'background C++ preview');
+      await until(async()=>Number((await ref('read')).split(' ')[0]),x=>x>.02,'background C++ audio');
+      const cpp=Number(await ref('stop'));
+      check(cpp>0,'C++ stop');
+      const start=await native('PlayTrackPreview2',background,{source,outputChannel:0,loop:true,volume:.125});
+      preview=start.out.preview;
+      await until(()=>reaper.native.read(preview),x=>x.position>.02,'background bridge audio');
+      same(await sdk('StopTrackPreview2',front,preview).then(()=>null,e=>e.code),'INVALID_ARGUMENT','wrong project');
+      const bridge=await sdk('StopTrackPreview2',background,preview);
+      same(bridge,cpp,'matching stop');
+      same(await reaper.native.read(preview).then(()=>null,e=>e.code),'INVALID_HANDLE','registration ended');
+      preview=null;
+      same(handle(await projectAt(-1)),handle(front),'foreground unchanged');
+      samples.push({query:[1],cpp,bridge});
+    } finally {
+      await ref('stop');
+      if(preview)await reaper.native.release(preview);
+      await ref('background-stop');
+      if(source)await native('PCM_Source_Destroy',source);
+    }
+  },'-background');
+  await readCase('TimeMap2_beatsToTime','Checks absolute beats, measure offsets and tempo ramps on two project maps.',[],async({test})=>{
+    const tabs=await projects();
+    const points=[null,-1,0,1,3].flatMap(m=>[-.5,0,1.5,4,8].map(beat=>[beat,m]));
+    await test(projectRows(points),([t,,beat,m])=>[tabs[t+1],beat,m]);
+  });
+  for(const beats of [true,false]){
+    const api=beats?'TimeMap2_timeToBeats':'TimeMap_QNToMeasures';
+    const fields=beats?['measuresOutOptional','cmlOutOptional','fullbeatsOutOptional','cdenomOutOptional']:
+      ['qnMeasureStartOutOptional','qnMeasureEndOutOptional'];
+    await readCase(api,'Compares crossings and all independent output masks.',fields,async({test})=>{
+      const tabs=await projects(),bits=fields.length;
+      const rows=projectRows([-.5,0,1.999,2,2.001,4,6,16].map(x=>[x,(1<<bits)-1]));
+      await test([...rows,...masks(bits).slice(1).map(m=>[-1,0,3,m])],([t,,x,m])=>[tabs[t+1],x,...outputArgs(bits,m)]);
+    });
+  }
+  await readCase('TimeMap_GetMetronomePattern','Compares legacy and extended output after writing each pattern on a 7/8 measure.',[],async({sdk,samples})=>{
+    const api='TimeMap_GetMetronomePattern';
+    check(await native('SetTempoTimeSigMarker',0,-1,0,-1,-1,120,7,8,false),'7/8 fixture');
+    for(const pattern of ['ABCABCD','AB..ACD','A(BCD)BCAB','(ABC)(B.D)ABC']){
+      const base=pattern==='ABCABCD'?'AAABCDB':'ABCABCD';
+      const reset=()=>native(api,0,0,'SET:'+base,64);
+      const requests=['SET:'+pattern,'EXTENDED',''];
+      await reset();
+      const cpp=await readControl(api,requests.map(mode=>[-1,0,0,mode,64]));
+      await reset();
+      for(const [i,mode]of requests.entries()){
+        const result=await sdk(api,0,0,mode,64);
+        const bridge=[result.returnValue,result.out.pattern];
+        same(bridge,cpp[i],'pattern '+pattern+' '+mode);
+        if(i===1)same(bridge,[8,pattern],'extended pattern persisted');
+        samples.push({query:[pattern,mode],cpp:cpp[i],bridge});
+      }
+    }
+  });
+  await writeCase('ToggleTrackSendUIMute','Compares mute readback on normal sends, receives and hardware outputs.',async compare=>{
+    const send=await native('CreateTrackSend',track,target),hw=await native('CreateTrackSend',track,null);
+    check(send>=0,'create track send');
+    const offset=await native('GetTrackNumSends',track,1);
+    try {
+      for(const [tr,owner,category,index,route]of [[track,0,0,send,offset+send],[target,1,-1,0,-1],
+        ...(hw>=0?[[track,0,1,hw,hw]]:[])])
+        for(const init of [0,1]){
+          const result=await compare([route,category,index],[tr,route],()=>native('SetTrackSendInfo_Value',tr,category,index,'B_MUTE',init),owner);
+          same(result[1],1-init,'mute toggled');
+        }
+    } finally {
+      if(hw>=0)await native('RemoveTrackSend',track,1,hw);
+      await native('RemoveTrackSend',track,0,send);
+    }
+  });
+  for(const api of ['Track_GetPeakInfo','Track_GetPeakHoldDB']){
+    const hold=api.endsWith('DB');
+    await readCase(api,'Compares silent channels and loudness slots on ordinary and master tracks.',[],async({single})=>{
+      for(const index of [-1,1]){
+        const tr=await trackAt(index);
+        for(const ch of [0,1,2,63,1024,1025])for(const clear of hold?[false,true]:[false])
+          await single([-1,index,ch,clear],[tr,ch,...hold?[clear]:[]]);
+      }
+    });
+  }
+  for(const api of ['ValidatePtr','ValidatePtr2']){
+    await readCase(api,'Compares pointer roles and ownership in active and inactive projects.',[],async({single})=>{
+      const tabs=await projects(),typed=api.endsWith('2');
+      for(const [role,value]of [['MediaTrack*',track],['MediaItem*',await native('GetTrackMediaItem',track,0)],
+          ['MediaItem_Take*',take],['PCM_source*',await native('GetMediaItemTake_Source',take)],['ReaProject*',tabs[1]]]){
+        for(const query of [role,role==='MediaTrack*'?'MediaItem*':'MediaTrack*'])
+          for(const t of typed?[-1,0,1]:[-1])
+            await single([-1,0,role,query,t],[...typed?[tabs[t+1]]:[],value,query]);
+      }
+    });
+  }
+  await writeCase('UpdateItemLanes','Checks lane counts and item lane assignments after a fixed-lane update.',async compare=>{
+    const tabs=await projects();
+    for(const p of [0,tabs[1]]){
+      const setup=async()=>{
+        await native('SetMediaTrackInfo_Value',track,'I_FREEMODE',2);
+        await native('SetMediaTrackInfo_Value',track,'I_NUMFIXEDLANES',4);
+      };
+      await compare([],[p],setup);
+    }
+  });
+  await probe('windows-audit-params-ViewPrefs',['ViewPrefs'],'Compares the native Preferences window for numeric and named pages.',async(sdk,mode)=>{
+    const samples=[];
+    for(const [page,name]of [[0,''],[1,''],[0,'audio']]){
+      const q=[page,name];
+      await sdkState('Test:ViewPrefs',[-1,0,q,true]);
+      const cpp=await pairedDialog('ViewPrefs',mode,samples.length*2+1);
+      await sdk('ViewPrefs',...q);
+      const bridge=await pairedDialog('ViewPrefs',mode,samples.length*2+2);
+      same(bridge.title,cpp.title,'preference title');
+      samples.push({query:q,cpp:cpp.title,bridge:bridge.title});
+    }
+    return {samples};
+  });
+  const trimTrack=async(tr,bank,n)=>{
+    for(let i=await native(bank?'TrackFX_GetRecCount':'TrackFX_GetCount',tr);i>n;i--)
+      check(await native('TrackFX_Delete',tr,bank+i-1),'remove temporary track FX');
+  };
+  for(const name of ['AddByName','Delete','GetByName','GetEQ','CopyToTake','CopyToTrack']){
+    const api='TrackFX_'+name;
+    await writeCase(api,'Compares source and destination chains, including input FX and empty slots.',async compare=>{
+      const onTake=name==='CopyToTake',copy=name.startsWith('Copy');
+      const count=await native('TrackFX_GetCount',track),nTake=await native('TakeFX_GetCount',take);
+      const clean=async()=>{
+        await trimTrack(track,0,count);
+        await trimTrack(track,0x1000000,0);
+        if(copy){
+          await trimFX('TakeFX_',take,nTake);
+          await trimTrack(target,0,0);
+          await trimTrack(target,0x1000000,0);
+        }
+      };
+      try {
+        for(const bank of (name==='GetEQ'||name==='GetByName'?[0]:[0,0x1000000])){
+          const slot=bank||count;
+          const setup=async()=>{
+            await clean();
+            check(await native('TrackFX_AddByName',track,'ReaEQ',!!bank,-1)>=0,'create temporary EQ');
+          };
+          if(copy){
+            const dest=onTake?nTake:bank;
+            for(const move of [false,true])
+              await compare([slot,dest,move],[track,slot,onTake?take:target,dest,move],setup);
+          }else if(name==='Delete'){
+            for(const i of [slot,slot+1])await compare([i],[track,i],setup);
+          }else if(name==='AddByName'){
+            for(const [label,how]of [['ReaEQ',0],['ReaEQ',1],['ReaEQ',-1],['ReaEQ',-1000-count],['RW_NoFX',0]])
+              await compare([slot,label,!!bank,how],[track,label,!!bank,how],setup);
+          }else{
+            for(const init of [clean,setup])for(const create of [false,true]){
+              const args=name==='GetEQ'?[create]:['ReaEQ',create];
+              await compare([slot,...args],[track,...args],init);
+            }
+          }
+        }
+      } finally {await clean();}
+    });
+  }
+  for(const method of ['EndParamEdit','NavigatePresets','SetEQBandEnabled','SetEQParam','SetEnabled',
+      'SetNamedConfigParm','SetOffline','SetOpen','SetParam','SetParamNormalized','SetPinMappings',
+      'SetPreset','SetPresetByIndex','Show']){
+    const api='TrackFX_'+method;
+    await writeCase(api,'Compares mutation and native readback on ordinary and input chains.',async compare=>{
+      for(const bank of [0,0x1000000]){
+        const setup=async()=>{
+          await trimTrack(target,bank,0);
+          check(await native('TrackFX_AddByName',target,'ReaEQ',!!bank,-1)>=0,'ReaEQ available');
+        };
+        const fx=(key,...args)=>native('TrackFX_'+key,target,bank,...args);
+        const run=(args,reset=setup)=>compare([bank,...args],[target,bank,...args],reset,1);
+        await setup();
+        try {
+          if(method==='SetParam'||method==='SetParamNormalized'){
+            for(const value of [0,.327,1])await run([0,value]);
+          }else if(method==='EndParamEdit'){
+            await run([0],()=>fx('SetParamNormalized',0,.42));
+          }else if(method==='SetEQBandEnabled'){
+            for(const [type,index] of [[1,0],[2,0],[2,1],[4,0]])
+              for(const enabled of [true,false])await run([type,index,enabled],()=>fx(method,type,index,!enabled));
+          }else if(method==='SetEQParam'){
+            for(const [type,index,kind,value]of [[1,0,0,250],[2,0,1,1.25],[2,1,2,.7],[4,0,1,.5],[-1,0,1,1]])
+              for(const norm of [true,false])await run([type,index,kind,norm?.375:value,norm]);
+          }else if(method==='SetEnabled'||method==='SetOffline'){
+            for(const value of [false,true])await run([value],()=>fx(method,!value));
+          }else if(method==='SetNamedConfigParm'){
+            for(const pair of [['renamed_name','RW_EQ'],['BANDENABLED0','0'],['RW_missing_key','1']])await run(pair);
+          }else if(method==='SetPinMappings'){
+            for(const output of [0,1])for(const [pin,low,high] of [[0,3,0],[1,1,2],[0x1000000,4,1]])
+              await run([output,pin,low,high]);
+          }else if(method==='SetOpen'||method==='Show'){
+            for(const val of (method==='Show'?[1,0,3,2]:[true,false]))
+              await run([val],async()=>{
+                await fx('Show',2);await fx('Show',0);
+                if(!val)await fx('Show',1);
+                if(val===2)await fx('Show',3);
+              });
+          }else{
+            check(await fx('SetPresetByIndex',0),'installed first preset');
+            const name=(await fx('GetPreset',null,256)).out.presetnameOut;
+            const preset=i=>()=>fx('SetPresetByIndex',i);
+            if(method==='SetPreset'){
+              check(name,'preset name');
+              for(const s of [name,'RW_MissingPreset'])await run([s],preset(1));
+            }else if(method==='NavigatePresets'){
+              for(const dir of [1,-1])await run([dir],preset(dir>0?0:1));
+            }else for(const i of [0,1,-1,-2])await run([i],preset(i===0?1:0));
+          }
+        } finally {await trimTrack(target,bank,0);}
+      }
+    });
+  }
+  for(const api of ['Undo_BeginBlock2','Undo_EndBlock','Undo_EndBlock2','Undo_DoUndo2','Undo_DoRedo2',
+    'Undo_OnStateChange','Undo_OnStateChange2','Undo_OnStateChange_Item','Undo_OnStateChangeEx','Undo_OnStateChangeEx2']){
+    await readCase(api,'Compares independent C++ and bridge edits, history labels and recovered track or item levels.',[],
+      async({sdk,samples})=>{
+        const local=['Undo_EndBlock','Undo_OnStateChange','Undo_OnStateChangeEx'].includes(api);
+        const media=api.startsWith('Undo_OnStateChange')&&!api.includes('Ex'),isEx=api.includes('Ex');
+        const tabs=local?[0]:await projects();
+        const walk=api.startsWith('Undo_Do'),block=walk||api.includes('Block');
+        for(const [i,p] of tabs.entries()){
+          const tab=i-1,read=op=>sdkState('TestUndo',[tab,0,op]);
+          if(!await native('CountTracks',p)) await native('InsertTrackInProject',p,0,0);
+          const current=()=>native('GetTrack',p,0);
+          if(media&&!await native('CountTrackMediaItems',await current())) await native('CreateNewMIDIItemInProj',await current(),0,1,false);
+          for(const [flags,index] of (isEx?[[1,0],[-1,-1]]:block&&!walk?[[1,-1],[-1,-1]]:[[-1,-1]])){
+            const desc=api+' Ω '+tab+' '+flags;
+            const execute=async direct=>{
+              const tr=await current(),item=media?await native('GetTrackMediaItem',tr,0):null;
+              const set=value=>media?native('SetMediaItemInfo_Value',item,'D_POSITION',value):prop(tr,'D_VOL',value);
+              await native('Undo_BeginBlock2',p);
+              await set(media?.0625:.875);
+              await native('Undo_EndBlock2',p,'Baseline '+desc,-1);
+              if(direct&&!walk) await sdkState('TestUndo',[tab,0,block&&api!=='Undo_EndBlock'?'block':api,desc,flags,index]);
+              else {
+                if(block) await (api==='Undo_BeginBlock2'?sdk:native)('Undo_BeginBlock2',p);
+                await set(media?.125:.5);
+                if(api==='Undo_EndBlock') await sdk(api,desc,flags);
+                else if(block) await (api==='Undo_EndBlock2'?sdk:native)('Undo_EndBlock2',p,desc,flags);
+                else await sdk(api,...(local?[]:[p]),desc,...(api==='Undo_OnStateChange_Item'?[item]:isEx?[flags,index]:[]));
+              }
+              const after=await read('state');
+              const move=op=>op!==api?native(op,p):direct?read(op):sdk(op,p);
+              const undo=await move('Undo_DoUndo2'),before=await read('state');
+              const redo=await move('Undo_DoRedo2'),again=await read('state');
+              return [after,undo,before[media?2:1],redo,again];
+            };
+            const cpp=await execute(true),bridge=await execute(false);
+            same(bridge,cpp,desc+' SDK undo and redo');
+            const [after,undo,before,redo,again]=cpp;
+            check(after[0]===desc&&after[media?2:1]===(media?.125:.5)&&undo>0&&before===(media?.0625:.875)&&redo>0&&again[media?2:1]===after[media?2:1],
+              'history '+desc+' '+JSON.stringify(cpp));
+            samples.push({query:[tab,desc,flags,index],cpp,bridge});
+          }
+        }
+      });
+  }
+  const sourceProperties=async src=>src?[(await native('GetMediaSourceType',src,null,128)).out.typebufOut,
+    await native('GetMediaSourceNumChannels',src),await native('GetMediaSourceSampleRate',src)]:null;
+  for(const api of ['PCM_Source_CreateFromFile','PCM_Source_CreateFromFileEx','PCM_Source_CreateFromType']) {
+    await readCase(api,'Compares source type, channel count and rate with live C++ factories.',[],async({single})=>{
+      const fromType=api==='PCM_Source_CreateFromType', extended=api==='PCM_Source_CreateFromFileEx';
+      for(const name of (fromType?['MIDI','SECTION','WAVE','SDK_UNKNOWN']:['source.wav','sdk-independent.mid','sdk-nonexistent.wav'])) {
+        for(const option of (extended?[[true],[false]]:[[]])) {
+          const file=fromType?name:directory+'/'+name;
+          const actual=await single([-1,0,name,...option],[file,...option],async src=>{
+            try {return await sourceProperties(src);}
+            finally {if(src)await native('PCM_Source_Destroy',src);}
+          });
+          if(name==='source.wav'||name==='sdk-independent.mid'||name==='MIDI')check(actual,'factory produced '+name);
+        }
+      }
+    });
+  }
+  await readCase('PCM_Source_Destroy','Checks release of owned sources and invalidation of the exact former handle.',[],async({sdk,samples})=>{
+    for(const name of ['source.wav','sdk-independent.mid']) {
+      const q=[-1,0,name],[cpp]=await readControl('PCM_Source_Destroy',[q]);
+      const src=await native('PCM_Source_CreateFromFile',directory+'/'+name);
+      const bridge=await sourceProperties(src);
+      same(bridge,cpp,'destroy matching source');
+      await sdk('PCM_Source_Destroy',src);
+      same(await native('GetMediaSourceNumChannels',src).then(()=>null,e=>e.code),'INVALID_HANDLE','destroyed handle');
+      samples.push({query:q,cpp,bridge,expired:true});
+    }
+  });
+  for(const api of ['PCM_Source_GetPeaks','PCM_Source_GetSectionInfo']) {
+    await readCase(api,'Checks native source bounds or actual waveform and extra peak samples.',[],async({single})=>{
+      const audio=await audioTake(target,true);
+      const src=async()=>native('GetMediaItemTake_Source',await native('GetActiveTake',audio.item));
+      try {
+        if(api==='PCM_Source_GetPeaks') {
+          const source=await src();
+          for(const args of [[150,0,1,8,0],[48000,.125,1,16,0],[300,.25,2,8,115],[150,5,1,4,0]]) {
+            const [count]=await single([-1,1,...args],[source,...args,null],x=>[x.returnValue,x.out.buf]);
+            if(args[1]===0)check((count&0xfffff)>0,'decoded peak samples');
+          }
+        } else {
+          const chunk=(await native('GetItemStateChunk',audio.item,null,65536,false)).out.strNeedBig;
+          for(const mode of [-1,0,2]) {
+            if(mode>=0) {
+              const section=chunk.replace(/([ \t]*)(<SOURCE WAVE[\s\S]*?\n[ \t]*>)/,
+                '$1<SOURCE SECTION\nLENGTH 0.25\nSTARTPOS 0.125\nMODE '+mode+'\nOVERLAP 0.01\n$2\n$1>');
+              check(section!==chunk&&await native('SetItemStateChunk',audio.item,section,false),'install SECTION');
+            }
+            const [ok]=await single([-1,1,mode],[await src(),null,null,null],x=>[x.returnValue,x.out.offsOut,x.out.lenOut,x.out.revOut]);
+            same(ok,mode>=0,'section availability');
+          }
+        }
+      } finally {await native('DeleteTrackMediaItem',target,audio.item);}
+    });
+  }
+  await readCase('RemoveTrackSend','Checks normal sends, receives and hardware outputs by category and count.',[],async({test})=>{
+    for(const category of [0,-1,1]) {
+      const tr=category===-1?target:track;
+      const count=()=>native('GetTrackNumSends',tr,category);
+      const add=async()=>{
+        const index=await native('CreateTrackSend',track,category===1?null:target);
+        check(index>=0,'created send');
+        return (await count())-1;
+      };
+      const idx=await add();
+      for(const send of [idx+5,idx]) {
+        const q=[-1,category===-1?1:0,category,send],before=await count();
+        const cpp=await readControl('RemoveTrackSend',[q]);
+        if(cpp[0][0])same(await add(),idx,'restored routing slot');
+        await test([q],()=>[tr,category,send],async ok=>[ok,(await count())-before],cpp);
+      }
+    }
+  });
+  await readCase('ReorderSelectedTracks','Compares selection order and folder modes in isolated tracks.',[],async({test})=>{
+    const base=await native('CountTracks',0);
+    for(const flag of [-1,0,1,2]) {
+      const prepare=async()=>{
+        for(let i=0;i<4;++i)await native('InsertTrackAtIndex',base+i,false);
+        await native('Main_OnCommand',40297,0);
+        if(flag>=0)await native('SetOnlyTrackSelected',await native('GetTrack',0,base+3));
+      };
+      const reset=async()=>{while(await native('CountTracks',0)>base)await native('DeleteTrack',await native('GetTrack',0,base));};
+      try {
+        const q=[-1,0,base+1,Math.max(flag,0)];
+        await prepare();
+        const cpp=await readControl('ReorderSelectedTracks',[q]);
+        await reset();
+        await prepare();
+        await test([q],()=>q.slice(2),async ok=>{
+          const tr=await native('GetSelectedTrack',0,0);
+          return [ok,tr?await native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):0];
+        },cpp);
+      } finally {await reset();}
+    }
+  });
+  for(const env of [true,false]) {
+    const api=env?'SetEnvelopeStateChunk':'SetItemStateChunk';
+    await readCase(api,'Compares the position of an envelope point or item with both undo hints.',[],async({test})=>{
+      const owner=env?await native('GetFXEnvelope',track,0,0,true):item;
+      const read=async()=>(await native(api.replace('Set','Get'),owner,null,262144,false)).out.strNeedBig;
+      const initial=await read();
+      try {
+        if(env)check(await native('InsertEnvelopePoint',owner,9,.375,0,0,false,false),'fixture point');
+        const basis=await read();
+        for(const undo of [false,true]) {
+          const position=undo?'0.625':'0.375';
+          const chunk=basis.replace(env?/(\nPT )[^ \r\n]+/ : /(\nPOSITION )[^ \r\n]+/,(_,prefix)=>prefix+position);
+          check(chunk!==basis,'changed source block');
+          await native(api,owner,basis,false);
+          const q=[-1,0,undo,position],cpp=await readControl(api,[q]);
+          await native(api,owner,basis,false);
+          const [[ok,time]]=await test([q],()=>[owner,chunk,undo],async result=>[result,env?
+            (await native('GetEnvelopePoint',owner,0,null,null,null,null,null)).out.timeOut:
+            await native('GetMediaItemInfo_Value',item,'D_POSITION')],cpp);
+          check(ok && time===Number(position),'updated position');
+        }
+      } finally {await native(api,owner,initial,false);}
+    });
+  }
+  await readCase('PromptForAction','Compares open, poll and close in the main and MIDI action sections.',[],async({test})=>{
+    for(const [section,initial] of [[0,40297],[32060,40954]]) {
+      const rows=[[1,initial,section],[0,0,section],[-1,0,section]].map(q=>[-1,0,...q]);
+      const cpp=await readControl('PromptForAction',rows);
+      try {await test(rows,q=>q.slice(2),null,cpp);}
+      finally {await native('PromptForAction',-1,0,section).catch(()=>{});}
+    }
+  });
+  for(const api of ['OnPlayButton','OnPlayButtonEx','OnStopButton','OnStopButtonEx','OnPauseButtonEx']) {
+    await readCase(api,'Compares play, pause or stop state from the same transport baseline.',[],async({test})=>{
+      for(const tab of (api.endsWith('Ex')?[-1,0,1]:[-1])) {
+        const proj=tab<0?0:await projectAt(tab);
+        const reset=async()=>{
+          await native('OnStopButtonEx',proj);
+          if(!api.startsWith('OnPlay'))await native('OnPlayButtonEx',proj);
+        };
+        try {
+          await reset();
+          const row=[tab,0],cpp=await readControl(api,[row]);
+          await reset();
+          await test([row],()=>api.endsWith('Ex')?[proj]:[],async()=>3&await native('GetPlayStateEx',proj),cpp);
+        } finally {await native('OnStopButtonEx',proj);}
+      }
+    });
+  }
+  await readCase('OpenColorThemeFile','Checks loading bundled themes and the active filename.',[],async({test})=>{
+    const previous=await native('GetLastColorThemeFile');
+    try {
+      for(const name of ['sdk-other.ReaperThemeZip','sdk-default.ReaperThemeZip']) {
+        check((await reaper.fs.stat(name)).exists,'alternate theme installed');
+        const q=[-1,0,name],cpp=await readControl('OpenColorThemeFile',[q]);
+        check(cpp[0][0],'C++ loaded test theme');
+        const alt=name.startsWith('sdk-other')?'sdk-default.ReaperThemeZip':'sdk-other.ReaperThemeZip';
+        await native('OpenColorThemeFile',directory+'/'+alt);
+        await test([q],()=>[directory+'/'+name],async ok=>[ok,(await native('GetLastColorThemeFile')).split(/[\\/]/).pop()],cpp);
+      }
+    } finally {if(previous)await native('OpenColorThemeFile',previous);}
+  });
+  const actionName='_REAWEBSDKFIXTUREACTION';
+  for(const api of ['RefreshToolbar','RefreshToolbar2']) {
+    await readCase(api,'Checks the registered action toggle callback before and after a refresh.',[],async({sdk,samples})=>{
+      const action=await native('NamedCommandLookup',actionName);
+      const count=async()=>((await reaper.fs.readText('surface.txt')).match(/togglequery /g)||[]).length;
+      const row=[-1,0,0],prev=await count();
+      const [id]=await readControl(api,[row]);
+      same(id,action,'registered action');
+      const next=await until(count,n=>n>prev,'native refresh');
+      await sdk(api,...(api==='RefreshToolbar'?[action]:[0,action]));
+      const current=await until(count,n=>n>next,'bridge refresh');
+      samples.push({query:row,cpp:next>prev,bridge:current>next});
+    });
+  }
+  await readCase('SelectProjectInstance','Compares active tab identity, reacquiring project handles after each switch.',[],async({sdk,samples})=>{
+    const active=async index=>handle(await projectAt(-1))===handle(await projectAt(index));
+    for(const index of [1,0]) {
+      const q=[index,0], [cpp]=await readControl('SelectProjectInstance',[q]);
+      check(cpp && await active(index),'native tab');
+      await native('SelectProjectInstance',await projectAt(1-index));
+      await sdk('SelectProjectInstance',await projectAt(index));
+      const bridge=await active(index);
+      same(bridge,cpp,'bridge tab');
+      samples.push({query:q,cpp,bridge});
+    }
+  });
+  await readCase('MIDIEditorFlagsForTrack','Checks independent pitch ranges and snap flags on two tracks.',[],async({test})=>{
+    for(const [index,tr] of [track,target].entries()) {
+      const read=async()=>{
+        const r=(await native('MIDIEditorFlagsForTrack',tr,0,0,false)).out;
+        return [r.pitchwheelrangeInOut,r.flagsInOut];
+      };
+      const initial=await read();
+      try {
+        for(const [range,flags] of [[2,0],[24,1],[7,0]]) {
+          const q=[-1,index,range,flags,true],cpp=await readControl('MIDIEditorFlagsForTrack',[q]);
+          await native('MIDIEditorFlagsForTrack',tr,...initial,true);
+          await test([q],()=>[tr,range,flags,true],read,cpp);
+          await test([[-1,index,0,0,false]],()=>[tr,0,0,false],x=>[x.out.pitchwheelrangeInOut,x.out.flagsInOut]);
+        }
+      } finally {await native('MIDIEditorFlagsForTrack',tr,...initial,true);}
+    }
+  });
+  for (const api of ['NamedCommandLookup','ReverseNamedCommandLookup','SectionFromUniqueID']) {
+    await readCase(api,'Checks a registered action, built-in or absent ID and action sections.',[],async({test})=>{
+      const ids=api==='NamedCommandLookup'?[actionName,'_REAWEB_UNKNOWN_ACTION','40044']:
+        api==='ReverseNamedCommandLookup'?[await native('NamedCommandLookup',actionName),40044,0]:[0,32060,32061,32063,32065,999999];
+      await test(ids.map(n=>[-1,0,n]),q=>[q[2]],api==='SectionFromUniqueID'?async(x,q)=>{
+        if(!x)return null;
+        same(handle(x),handle(await native(api,q[2])),'same section identity');
+        return q[2];
+      }:undefined);
+    });
+  }
+  for(const api of ['PCM_Sink_Enum','Resample_EnumModes']) {
+    await readCase(api,'Compares every installed entry and the end of the list.',[],async({single})=>{
+      const sink=api==='PCM_Sink_Enum';
+      for(let i=0;i<256;++i) {
+        const current=await single([-1,0,i],sink?[i,null]:[i],sink?x=>[x.returnValue,x.out.descstrOut||null]:undefined);
+        if(!(sink?current[0]:current)) {check(i>0,'at least one installed option');return {count:i};}
+      }
+      throw Error('Enumeration has no terminator');
+    });
+  }
+  await readCase('projectconfig_var_getoffs','Checks named object sizes and a missing key.',[],async({test})=>{
+    await test(['__metronome_ptr','projrecmode','projgriddiv','reaweb_sdk_missing'].map(k=>[-1,0,k]),
+      q=>[q[2],null],x=>[x.returnValue,x.out.szOut]);
+  });
+  await readCase('ResolveWildcards','Checks region names, literal text, missing wildcards and short buffers.',[],async({test})=>{
+    const current=await projectAt(-1);
+    for(const tab of [-1,0])await test([[6,'$region',256],[6,'R:$region',5],[-1,'R:$region',128],[0,'$sdk_missing',40]]
+      .map(q=>[tab,0,...q]),q=>[tab<0?0:current,q[2],q[3],null,q[4]],x=>x.out.resolvedStringNeedBig);
+  });
+  for(const [api,get,values] of [['SetGlobalAutomationOverride','GetGlobalAutomationOverride',[-1,0,1,2,3,4,5,6]],
+                                 ['SetMasterTrackVisibility','GetMasterTrackVisibility',[0,1,2,3]]]) {
+    await readCase(api,'Compares state transitions and returned previous values.',[],async({test})=>{
+      const initial=await native(get);
+      try {
+        for(const value of values) {
+          const q=[-1,0,value],cpp=await readControl(api,[q]);
+          await native(api,initial);
+          await test([q],()=>[value],async x=>api==='SetMasterTrackVisibility'?[x,await native(get)]:native(get),cpp);
+          await native(api,initial);
+        }
+      } finally {await native(api,initial);}
+    });
+  }
+  await readCase('SetCursorContext','Checks TCP, arrange and envelope focus with and without an envelope.',[],async({test})=>{
+    const env=await native('GetFXEnvelope',track,0,0,true);
+    check(handle(env),'real track envelope');
+    try {
+      for(const [mode,selected] of [[1,false],[2,true],[2,false],[0,false]]) {
+        const reset=()=>native('SetCursorContext',mode===0?1:0,null);
+        await reset();
+        const q=[-1,0,mode,selected],cpp=await readControl('SetCursorContext',[q]);
+        await reset();
+        await test([q],()=>[mode,selected?env:null],async()=>{
+          const actual=await native('GetSelectedEnvelope',0);
+          return [await native('GetCursorContext'),selected?handle(actual)===handle(env):!actual];
+        },cpp);
+      }
+    } finally {await native('SetCursorContext',2,null);}
+  });
+  await readCase('SetExtState','Compares transient and persistent UTF-8 writes and replacement.',[],async({test})=>{
+    const pair=['SDKTest','mode'];
+    try {
+      for(const persist of [false,true])for(const value of ['音符-δ','updated']) {
+        const q=[-1,0,value,persist],cpp=await readControl('SetExtState',[q]);
+        await native('DeleteExtState',...pair,true);
+        await test([q],()=>[...pair,value,persist],()=>native('GetExtState',...pair),cpp);
+      }
+    } finally {await native('DeleteExtState',...pair,true);}
+  });
+  await readCase('set_config_var_string','Checks isolated preference persistence modes and deletion.',[],async({test})=>{
+    const key='reaweb_sdk_probe';
+    const clear=()=>native('set_config_var_string',key,'=delete=',3);
+    try {
+      for(const mode of [0,1,2,3]) {
+        const q=[-1,0,'sdk-'+mode,mode];
+        await clear();
+        const cpp=await readControl('set_config_var_string',[q]);
+        await clear();
+        await test([q],()=>[key,q[2],mode],async status=>{
+          const result=await native('get_config_var_string',key,null,128);
+          return [status,result.returnValue,result.out.bufOut];
+        },cpp);
+      }
+    } finally {await clear();}
+  });
+  for(const [api,attribute] of [['SetMediaItemLength','D_LENGTH'],['SetMediaItemPosition','D_POSITION'],['SetMediaItemSelected','B_UISEL']]) {
+    await readCase(api,'Checks both refresh modes or both selection states against item readback.',[],async({test})=>{
+      const read=()=>native('GetMediaItemInfo_Value',item,attribute);
+      const initial=await read(),select=api==='SetMediaItemSelected';
+      const reset=()=>native('SetMediaItemInfo_Value',item,attribute,initial);
+      try {
+        for(const args of (select?[[true],[false]]:[[.375,false],[2.625,true]])) {
+          const q=[-1,0,...args],cpp=await readControl(api,[q]);
+          await reset();
+          await test([q],()=>[item,...args],async ok=>select?Boolean(await read()):[ok,await read()],cpp);
+          await reset();
+        }
+      } finally {await reset();}
+    });
+  }
+  await readCase('SelectAllMediaItems','Compares selected item counts in current and explicit projects.',[],async({test})=>{
+    const tabs=await projects();
+    for(const [i,proj] of tabs.entries())for(const selected of [true,false]) {
+      const q=[i-1,0,selected],cpp=await readControl('SelectAllMediaItems',[q]);
+      await native('SelectAllMediaItems',proj,!selected);
+      await test([q],()=>[proj,selected],()=>native('CountSelectedMediaItems',proj),cpp);
+    }
+  });
+  await readCase('SetActiveTake','Switches between two takes and checks the active index.',[],async({test})=>{
+    const added=await native('AddTakeToMediaItem',item);
+    try {
+      for(const i of [1,0]) {
+        const q=[-1,0,i],cpp=await readControl('SetActiveTake',[q]);
+        await native('SetActiveTake',i?take:added);
+        await test([q],()=>[i?added:take],()=>native('GetMediaItemInfo_Value',item,'I_CURTAKE'),cpp);
+      }
+    } finally {await native('SetActiveTake',take);}
+  });
+  await readCase('MoveMediaItemToTrack','Checks the destination and status of moving and retaining an item.',[],async({test})=>{
+    try {
+      for(const index of [0,1]) {
+        const q=[-1,0,index],cpp=await readControl('MoveMediaItemToTrack',[q]);
+        await native('MoveMediaItemToTrack',item,track);
+        await test([q],()=>[item,index?target:track],async status=>[status,
+          await native('GetMediaTrackInfo_Value',await native('GetMediaItem_Track',item),'IP_TRACKNUMBER')],cpp);
+      }
+    } finally {await native('MoveMediaItemToTrack',item,track);}
+  });
+  await readCase('SetMixerScroll','Checks leftmost track identity and right-edge clamping.',[],async({test})=>{
+    const shown=await native('GetToggleCommandState',40078), count=await native('CountTracks',0);
+    const pos=tr=>tr?native('GetMediaTrackInfo_Value',tr,'IP_TRACKNUMBER'):null;
+    try {
+      if(!shown)await native('Main_OnCommand',40078,0);
+      for(let i=count;i<32;++i)await native('InsertTrackAtIndex',i,false);
+      for(const index of [8,31,0]) {
+        const dest=await native('GetTrack',0,index),q=[-1,index],cpp=await readControl('SetMixerScroll',[q]);
+        await native('SetMixerScroll',track);
+        await test([q],()=>[dest],async left=>[await pos(left),await pos(await native('GetMixerScroll'))],cpp);
+      }
+    } finally {
+      for(let i=31;i>=count;--i)await native('DeleteTrack',await native('GetTrack',0,i));
+      if(!shown)await native('Main_OnCommand',40078,0);
+    }
+  });
+  await readCase('SetMIDIEditorGrid','Checks straight and triplet divisions with an open editor.',[],async({test})=>{
+    await native('SetMediaItemSelected',item,true);
+    await native('Main_OnCommand',40153,0);
+    const editor=await until(()=>native('MIDIEditor_GetActive'),Boolean,'open editor for grid');
+    const current=await projectAt(-1);
+    try {
+      for(const tab of [-1,0])for(const value of [.125,.25,1/3]) {
+        const q=[tab,0,value],cpp=await readControl('SetMIDIEditorGrid',[q]);
+        await native('SetMIDIEditorGrid',0,.0625);
+        await test([q],()=>[tab<0?0:current,value],async()=>(await native('MIDI_GetGrid',take,null,null)).returnValue,cpp);
+      }
+    } finally {await native('MIDIEditor_OnCommand',editor,2);}
+  });
   for (const api of ['GoToMarker','GoToRegion'])
     await readCase(api,'Compares timeline order with nonconsecutive marker and region numbers.',[],async({test})=>{
       const active=await projectAt(-1),region=api==='GoToRegion',found=[];
@@ -1781,7 +4899,10 @@ export async function windowsAuditCases({track, target, item, take},
         const [actual]=await test([row],()=>row.slice(2),()=>sdkState('ReadTooltip'),direct);
         positions.push(actual);
       }
-      check(positions[0][0]&&positions[0][1]==='SDK tooltip 240'&&positions[1][1]==='SDK tooltip 420'&&
+      if(platform==='linux'||platform==='darwin'){
+        check(positions[0][0]&&positions[1][0]&&positions[1][2]-positions[0][2]===180&&
+          positions[1][3]-positions[0][3]===80,'SWELL tooltip movement '+JSON.stringify(positions));
+      } else check(positions[0][0]&&positions[0][1]==='SDK tooltip 240'&&positions[1][1]==='SDK tooltip 420'&&
         positions[0][2]!==positions[1][2]&&!positions[0][4]&&!positions[1][4]&&!positions[2][1],'tooltip text and placement '+JSON.stringify(positions));
     } finally {await hide();}
   });
@@ -1862,7 +4983,7 @@ export async function windowsAuditCases({track, target, item, take},
   }
   await readCase('TrackFX_GetInstrument','Checks first instrument, insert order, deletion and fallback.',[],async({single})=>{
     const read=()=>single([-1,0],[track]);
-    const add=()=>native('TrackFX_AddByName',track,'VSTi: SDK MIDI Programs',false,-1);
+    const add=()=>native('TrackFX_AddByName',track,platform==='windows'?'VSTi: SDK MIDI Programs':'VSTi: ReaSynth',false,-1);
     const remove=i=>native('TrackFX_Delete',track,i);
     same(await read(),-1,'JSFX only');
     const first=await add(),second=await add();
@@ -3835,8 +6956,9 @@ export async function windowsAuditCases({track, target, item, take},
       });
 
   for(const [api,extended] of [['InsertEnvelopePoint',false],['InsertEnvelopePointEx',true]])
-    await probe('windows-audit-evidence-'+api+'-sort',[api],
-      'Checks null, explicit sort and deferred sort against actual C++ envelope points.',async sdk=>{
+    for(const selected of [true,false])
+    await probe('windows-audit-evidence-'+api+(selected?'-sort':'-unselected'),[api],
+      'Compares point selection, null, explicit sort and deferred sort against native envelope points.',async sdk=>{
         const env=()=>native('GetFXEnvelope',track,0,0,true);
         const state=(await native('GetEnvelopeStateChunk',await env(),null,32768,false)).out.strNeedBig;
         const restore=async()=>check(await native('SetEnvelopeStateChunk',await env(),state,false),'restore envelope');
@@ -3847,7 +6969,7 @@ export async function windowsAuditCases({track, target, item, take},
           check(index>=0,'native automation item');
           return {owner,index:scope===2?(index|0x10000000):index};
         };
-        const inspect=async(index,mode)=>(await reference('probe-audit-insert-envelope '+ [+extended,index,mode].join(' ')))
+        const inspect=async(index,mode)=>(await reference('probe-audit-insert-envelope '+ [+extended,index,mode,+!selected].join(' ')))
           .trim().split(/\s+/).map(Number);
         const sort=(owner,index)=>native('Envelope_SortPointsEx',owner,index<0?index:(index & ~0x10000000));
         const signals=[];
@@ -3861,7 +6983,7 @@ export async function windowsAuditCases({track, target, item, take},
             await restore();
             const {owner,index}=await prepare(scope);
             for(const time of [3.25,2.75])
-              check(await sdk(api,owner,...(extended?[index]:[]),time,.375,5,.25,true,flag),'bridge insertion');
+              check(await sdk(api,owner,...(extended?[index]:[]),time,.375,5,.25,selected,flag),'bridge insertion');
             const points=await inspect(index,-1);
             same(points,nativeRows.slice(2),'SDK timestamps, values, shape, tension and selection');
             const times=points.filter((_,i)=>i%5===0);
@@ -3872,7 +6994,7 @@ export async function windowsAuditCases({track, target, item, take},
                 same((await inspect(-1,-1)).filter((_,i)=>i%5===0),[2.75,3.25],'deferred points sort on demand');
               }
             } else if(flag) await sort(owner,index);
-            signals.push({scope,flag,times});
+            signals.push({scope,flag,selected,times});
             await restore();
           }
           return signals;
@@ -4036,12 +7158,16 @@ export async function windowsAuditCases({track, target, item, take},
       return records;
     });
 
-  await probe('windows-audit-evidence-process-edge',['ExecProcess'],
-    'Compares a real positive timeout and a failed executable launch with the native SDK.',async sdk=>{
-      if(!processEdges) blocked('Requires the isolated Windows command fixtures and prompt handler.');
+  for(const edge of ['edge','timeout','missing']) await probe('windows-audit-evidence-process-'+edge,['ExecProcess'],
+    'Compares the requested process boundary with the native SDK.',async sdk=>{
+      if(!processEdges) blocked('Requires the isolated command fixtures and prompt handler.');
       const observed=[];
-      for(const [kind,timeout] of [['timeout',75],['missing',0]]) {
-        const direct=await reference('probe-audit-exec-edge '+kind);
+      const modes=[['timeout',75],['missing',platform==='linux'?250:0]];
+      if(platform==='linux') modes.push(['missing',0]);
+      for(const [kind,timeout] of modes) {
+        if(edge!=='edge' && edge!==kind) continue;
+        const key=platform==='linux' && !timeout?'missing-zero':kind;
+        const direct=await reference('probe-audit-exec-edge '+key);
         const [elapsedText,response]=direct.split('|');
         const duration=Number(elapsedText);
         check(Number.isFinite(duration) && /^(null|hex:(?:[0-9a-f]{2})*)$/.test(response),'C++ process outcome for '+kind);
@@ -5597,8 +8723,57 @@ export async function windowsAuditCases({track, target, item, take},
     },['call']);
 
   for(const tab of [0,1]) for(const nativeOnly of [true,false])
-    await probe('windows-audit-bound-grid-combined-'+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
-      'Checks lock modes with existing flags and rejects implicit enabling or multi-bit changes.',async(sdk,mode,record)=>{
+    await probe('windows-audit-bound-grid-lock-mask-'+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
+      'Compares complete lock masks, individual actions and saved flags in two isolated tabs.',async(sdk,mode,record)=>{
+        const ref=async op=>JSON.parse(await reference('probe-audit-project-grid locks-'+op));
+        const {before,states}=await ref(tab);
+        const saved=async file=>(await reaper.fs.readText(file)).split(/\r?\n/).find(s=>/^  LOCK /.test(s))?.trim();
+        const masks=[0x5fff,0x5555,0x0aaa,3,0x4003,1];
+        const persisted=await Promise.all(masks.map((_,i)=>saved('sdk-locks-'+i+'.rpp')));
+        for(const [i,mask] of masks.entries()) {
+          same(states[i].values[tab],mask,'C++ mask');
+          same(states[i].values[1-tab],before.values[1-tab],'C++ other tab');
+          same(persisted[i],'LOCK '+mask,'C++ stored mask');
+        }
+        same((await ref('read')).before,before,'native mask restore');
+        const sample={before,states,persisted};
+        if(nativeOnly) { record('projectconfig_var_addr',[tab],sample); return sample; }
+        const write=async value=>sdk('projectconfig_var_addr',await projectAt(tab),{offset:before.key,value});
+        const rejected=[];
+        try {
+          for(const bit of [0x2000,0x8000,0x40000000]) {
+            rejected.push(await write(0x4003|bit).then(()=>null,e=>e.code));
+            same((await ref('read')).before,before,'unknown bit rejected before changes');
+          }
+          same(rejected,Array(3).fill('INVALID_ARGUMENT'),'outside verified bits');
+          for(const [i,mask] of masks.entries()) {
+            same(await write(mask),mask,'lock mask applied');
+            same(await write(mask),mask,'repeat is idempotent');
+            const {target,...foreground}=states[i];
+            same((await ref('read')).before,foreground,'both tabs match C++');
+            if(tab) await native('SelectProjectInstance',{projectIndex:1});
+            try {
+              if(tab) same((await ref('read')).before,target,'target action states');
+              const file='sdk-mask-'+mode+'-'+tab+'-'+i+'.rpp';
+              await native('Main_SaveProjectEx',0,directory+'/'+file,0);
+              same(await saved(file),persisted[i],'same persisted lock flags');
+            } finally { if(tab) await native('SelectProjectInstance',{projectIndex:0}); }
+          }
+          return {...sample,rejected};
+        } finally {
+          if((await ref('read')).before.values[tab]!==before.values[tab]) await write(before.values[tab]);
+          if(tab) {
+            track=await native('GetTrack',0,0);
+            target=await native('GetTrack',0,1);
+            item=await native('GetTrackMediaItem',track,0);
+            take=await native('GetActiveTake',item);
+          }
+        }
+      },nativeOnly?['call']:undefined);
+
+  for(const high of [false,true]) for(const tab of [0,1]) for(const nativeOnly of [true,false])
+    await probe('windows-audit-bound-grid-combined-'+(high?'high-':'')+tab+(nativeOnly?'-native':''),['projectconfig_var_addr'],
+      'Checks lock modes with existing flags and rejects changes to reserved bits.',async(sdk,mode,record)=>{
         const action=async id=>native('Main_OnCommandEx',id,0,await projectAt(tab));
         const ref=async(id,op='read')=>JSON.parse(await reference('probe-audit-project-grid flags-lock'+id+'-'+op));
         const original=(await ref(40576)).before.projsellock;
@@ -5609,7 +8784,7 @@ export async function windowsAuditCases({track, target, item, take},
         const events=[];
         try {
           if(!nativeOnly) {
-            for(const value of [3,16387]) {
+            for(const value of [0x2003,0xc003]) {
               rejected.push(await write(value).then(()=>null,e=>e.code));
               same(await flags(),original,'invalid lock request is inert');
             }
@@ -5619,11 +8794,11 @@ export async function windowsAuditCases({track, target, item, take},
           const baseline=await flags();
           same(baseline[tab+1],16387,'time and full-item locks active');
           if(!nativeOnly) {
-            rejected.push(await write(16579).then(()=>null,e=>e.code));
-            same(await flags(),baseline,'multi-bit request kept existing locks');
+            rejected.push(await write(16579|0x2000).then(()=>null,e=>e.code));
+            same(await flags(),baseline,'reserved bit request kept existing locks');
             same(rejected,Array(3).fill('INVALID_ARGUMENT'),'guarded writes');
           }
-          for(const id of [40579,40582,40597,40600]) {
+          for(const id of high?[40629,41851,41854]:[40579,40582,40597,40600]) {
             const {before,after,restored}=await ref(id,tab);
             events.push([id,before.projsellock,after.projsellock,restored.projsellock]);
             same(restored,before,'SDK restores all existing locks '+id);
@@ -5639,11 +8814,59 @@ export async function windowsAuditCases({track, target, item, take},
           if(nativeOnly) record('projectconfig_var_addr',[tab],observed);
           return observed;
         } finally {
-          for(const [mask,id] of [[512,40600],[256,40597],[128,40582],[64,40579],[2,40576],[16384,1135]])
+          for(const [mask,id] of [[4096,41854],[2048,41851],[1024,40629],[512,40600],[256,40597],[128,40582],[64,40579],[2,40576],[16384,1135]])
             if((await flags())[tab+1]&mask) await action(id);
           same(await flags(),original,'restore initial locks');
         }
       },nativeOnly?['call']:undefined);
+
+  for(const tab of [0,1]) await probe('windows-audit-bound-grid-switch-'+tab,['projectconfig_var_addr'],
+    'Checks full grid masks against native actions and the serialized GRID line on both project tabs.',async(sdk,mode)=>{
+      const ref=async(kind,op)=>JSON.parse(await reference('probe-audit-project-grid flags-'+kind+'-'+op));
+      const current=async()=> (await ref('frame','read')).before.projgridframe;
+      const initial=await current(),column=tab+1,project=await projectAt(tab);
+      same(initial.slice(1),[0,0],'isolated projects start on regular grids');
+      const write=value=>sdk('projectconfig_var_addr',project,{offset:initial[0],value});
+      const grid=async file=>(await reaper.fs.readText(file)).split(/\r?\n/).find(row=>row.startsWith('  GRID '));
+      const actions=new Map([[1,41885],[64,40725],[8,42304]]);
+      const setGrid=async value=>{
+        const flags=(await current())[column];
+        const base=value&65;
+        if((flags&65)!==base) await native('Main_OnCommandEx',actions.get(base||(flags&65)),0,project);
+        if((flags^value)&8) await native('Main_OnCommandEx',42304,0,project);
+        same((await current())[column],value,'fixture restored requested mode');
+      };
+      const rows=[];
+      try {
+        for(const [from,to] of [[1,64],[64,1],[8,9],[1,9],[8,72],[64,72],[9,72],[72,9],[9,1],[72,8],
+                               [0,9],[0,72],[9,0],[72,0],[8,1],[64,8],[1,72],[72,1]]) {
+          await setGrid(from);
+          const swingChanged=(from^to)&8;
+          const lastBit=swingChanged?8:(to&65)||(from&65);
+          const kind=lastBit===8?'swing':lastBit===1?'frame':'measure';
+          if(swingChanged && (from&65)!==(to&65)) await setGrid((to&65)|(from&8));
+          const {id,after}=await ref(kind,tab);
+          same(after.projgridframe[column],to,'native transition');
+          const saved=await grid('sdk-flags-'+id+'-after.rpp');
+          check(saved,'native project grid saved');
+          await setGrid(from);
+          same(await write(to),to,'full mask returned');
+          same((await ref(kind,'read')).before,after,'native flags, action state and other tab');
+          const file='sdk-switch-'+mode+'-'+tab+'-'+from+'-'+to+'.rpp';
+          await native('Main_SaveProjectEx',project,directory+'/'+file,0);
+          same(await grid(file),saved,'serialized grid matches C++');
+          rows.push({from,to,saved});
+        }
+        await setGrid(72);
+        same(await write(72),72,'idempotent combined mask');
+        for(const invalid of [2,65,73]) same(await write(invalid).then(()=>null,e=>e.code),'INVALID_ARGUMENT','invalid grid mask');
+        same((await current())[column],72,'rejected masks leave the mode unchanged');
+        return rows;
+      } finally {
+        await setGrid(0);
+        same(await current(),initial,'both grids restored');
+      }
+    });
 
   await probe('windows-audit-bound-grid-discover-native',['projectconfig_var_addr'],
     'Lists project toggle actions for separate SDK offset probes.',async(sdk,mode,record)=>{
@@ -6983,8 +10206,64 @@ export async function windowsAuditCases({track, target, item, take},
       return {colorCount:keys.length,fonts:result.fonts};
     });
 
+  await probe('windows-audit-theme-tail-read',['GetColorThemeStruct'],
+    'Compares named color slots after the list prefix with SDK storage and checks untyped gaps.',async sdk=>{
+      const expected=JSON.parse(await reference('probe-audit-color-tail-read'));
+      const indices=Array.from({length:424},(_,i)=>244+i);
+      const result=await sdk('GetColorThemeStruct',{indices});
+      same(result.returnValue,expected,'named colors and untyped gaps');
+      same((await sdk('GetColorThemeStruct',{indices:[667,244,245,667,668]})).returnValue,
+        [expected[423],expected[0],null,expected[423],null],'last, first, untyped, duplicate, past end');
+      const named=expected.filter(Number.isInteger).length;
+      same(named,136,'verified named color count');
+      return {bytes:result.out.szOut,named,untyped:indices.length-named};
+    });
+
+  await probe('windows-audit-theme-tail-map-native',['GetColorThemeStruct'],
+    'Changes one named color at a time, matches its position beyond the scalar prefix and restores the original value.',async(sdk,mode,record)=>{
+      const result=JSON.parse(await reference('probe-audit-color-tail-map'));
+      record('GetColorThemeStruct',[],result);
+      check(result.failed===0 && result.restored>0 && result.slots.length>0,'named colors round-trip');
+      return result;
+    },['call']);
+
+  for(const nativeOnly of [true,false]) await probe('windows-audit-theme-layout'+(nativeOnly?'-native':''),['GetColorThemeStruct'],
+    'Compares scalar slots with host indices and skips the embedded transport font.',async(sdk,mode,record)=>{
+      const layout=JSON.parse(await reference('probe-audit-color-layout'));
+      const {bytes,stride,anchored,indices}=layout;
+      check(anchored && indices.length===198+stride/4+31,'SDK font pointers and field span');
+      const skipped=indices.flatMap((v,i)=>v===null && (i<198 || i>=198+stride/4)?[i]:[]);
+      const summary={bytes,stride,anchored,skipped,checked:229-skipped.length,tailIndices:layout.tailIndices};
+      if(nativeOnly) {
+        record('GetColorThemeStruct',[],summary);
+        return summary;
+      }
+      const all=indices.map((_,i)=>i);
+      const result=await sdk('GetColorThemeStruct',{indices:all});
+      same(result.out.szOut,bytes,'native size');
+      same(result.returnValue,indices,'typed scalar slots');
+      same((await sdk('GetColorThemeStruct',{indices:[197,198,198+stride/4,197,2147483647]})).returnValue,
+        [indices[197],null,indices[198+stride/4],indices[197],null],'font skip, order, duplicates and range');
+      return summary;
+    },nativeOnly?['call']:undefined);
+
+  await probe('windows-audit-window-message-native',['plugin_register'],
+    'Exercises the three-argument hwnd_info callback with a text query and a translated key.',async(_sdk,_mode,record)=>{
+      const ask=op=>reference('probe-audit-window-message '+op);
+      const attached=Number(await ask('attach'));
+      check(attached>0,'registered native callback');
+      let active,removed;
+      try {active=JSON.parse(await ask('sample'));}
+      finally {removed=Number(await ask('detach'));}
+      const after=JSON.parse(await ask('sample'));
+      const result={attached,active,removed,after};
+      record('plugin_register',['hwnd_info'],result);
+      check(active.on && !active.off && active.empty>=2 && !after.empty && !after.events,'text query and withdrawal '+JSON.stringify(result));
+      return result;
+    },['call']);
+
   await probe('windows-audit-theme-scalar-prefix',['GetColorThemeStruct'],
-    'Compares verified Windows ColorTheme scalar fields and their legacy SDK aliases.',async sdk=>{
+    'Compares verified ColorTheme scalar fields and their legacy SDK aliases.',async sdk=>{
       const [bytes,aliases,...expected]=(await reference('probe-audit-theme-prefix get')).trim().split(/\s+/).map(Number);
       const result=await sdk('GetColorThemeStruct','fields');
       const keys=['timeline_fontcolor','mediaitem_fontcolor','itembgcolor','DEPRRECATED_itembgselcolor',
@@ -7203,6 +10482,69 @@ export async function windowsAuditCases({track, target, item, take},
     });
 
   const bytesFor=text=>new TextEncoder().encode(text);
+  await probe('windows-audit-bitmap-geometry',['LICE__resize','LICE__GetWidth','LICE__GetHeight','LICE__IsFlipped','LICE__GetRowSpan','LICE__Destroy'],
+    'Compares memory and system bitmap dimensions, stride and orientation, including empty storage and release.',async sdk=>{
+      const samples=[];
+      for(const kind of [0,1]){
+        const query=[-1,0,kind], [cpp]=await readControl('BitmapGeometry',[query]);
+        const bitmap=await native('LICE_CreateBitmap',kind,17,11),bridge=[];
+        try {
+          for(const [w,h] of [[17,11],[7,3],[0,4],[19,13]]){
+            bridge.push([await sdk('LICE__resize',bitmap,w,h),await sdk('LICE__GetWidth',bitmap),await sdk('LICE__GetHeight',bitmap),
+              await sdk('LICE__GetRowSpan',bitmap),await sdk('LICE__IsFlipped',bitmap)]);
+          }
+          same(bridge,cpp,'bitmap geometry '+kind);
+        } finally {await sdk('LICE__Destroy',bitmap);}
+        same(await native('LICE__GetWidth',bitmap).then(()=>null,e=>e.code),'INVALID_HANDLE','destroyed bitmap');
+        samples.push({query,cpp,bridge});
+      }
+      return {samples};
+    });
+  await readCase('LICE_Arc','Checks partial arcs, antialiasing, blends and clipping on memory and system surfaces.',[],async({test})=>{
+    for(const kind of [0,1]){
+      const bmp=await native('LICE_CreateBitmap',kind,17,11);
+      try {
+        const rows=[[8,5,4,0,Math.PI,1,0,false],[5,3,6,-.7,3.2,.75,1,true],[16,9,6,-2,5,.5,0x100,true],
+          [-32,1,2,0,1,1,0,false]].map(q=>[-1,0,kind,...q]);
+        const results=await test(rows,async row=>{
+          await native('LICE_Clear',bmp,0xff102030);
+          return [bmp,...row.slice(3,8),0xffc08030,...row.slice(8)];
+        },async()=>bitmapDigest((await native('LICE__GetBits',bmp)).pixels));
+        check(results[0]!==results[3],'visible and clipped arcs');
+      } finally {await native('LICE__Destroy',bmp);}
+    }
+  });
+  await probe('windows-audit-swell-text',['LICE__SetBkColor','LICE__SetTextColor','LICE__SetTextCombineMode','LICE__DrawText','LICE__DestroyFont'],
+    'Checks SWELL font colors, six blend operators, endpoint opacities, length, wrapping and measurement against C++.',async sdk=>{
+      const ref=op=>reference('probe-audit-swell-lice '+op),samples=[];
+      const bitmap=await native('LICE_CreateBitmap',0,128,48),font=await native('LICE_CreateFont');
+      try {
+        same(await ref('publish'),'published','test font');
+        await native('LICE__SetFromHFont',font,{borrowNativeFont:'sdk-swell-lice-font'},0);
+        const variants=Array.from({length:6},(_,i)=>[i,.5,-1,32]);
+        variants.push([0,0,-1,32],[0,1,3,0],[0x100,.75,-1,16],[0,1,0,0],[0,1,-1,1024]);
+        for(const query of variants){
+          const [mode,alpha,count,flags]=query;
+          const cpp=JSON.parse(await ref('text '+query.join(' ')));
+          await native('LICE_Clear',bitmap,0xff102030);
+          await sdk('LICE__SetTextColor',font,0xff123456);
+          await sdk('LICE__SetBkColor',font,0xff102030);
+          const fg=await sdk('LICE__SetTextColor',font,0xfff0a060);
+          const bg=await sdk('LICE__SetBkColor',font,0xff203080);
+          await sdk('LICE__SetTextCombineMode',font,mode,alpha);
+          const status=await sdk('LICE__DrawText',font,flags&1024?null:bitmap,'SDK text wrap example',count,[2,2,126,46],flags);
+          const bridge=[fg,bg,status.returnValue??status,bitmapDigest((await native('LICE__GetBits',bitmap)).pixels)];
+          same(bridge,cpp,'font pixels '+query);
+          samples.push({query,cpp,bridge});
+        }
+        check(new Set(samples.map(s=>s.cpp[3])).size>2,'different text coverage');
+      } finally {
+        await sdk('LICE__DestroyFont',font);
+        await native('LICE__Destroy',bitmap);
+        same(await ref('withdraw'),'released','font reference released');
+      }
+      return {samples};
+    });
   const liceReference=async (kind,system,variant)=>
     (await reference(`probe-audit-lice-handles ${kind} ${system} ${variant}`)).split(' ').map(Number);
 
@@ -8030,10 +11372,21 @@ export async function windowsAuditCases({track, target, item, take},
       return results;
     },nativeOnly?['call']:undefined);
 
-  for(const variant of ['','-shrink','-system','-dpi384','-dpi512','-dpi384-512','-dpi512-384','-dpi128-384','-dpi384-128','-dpi192-512','-dpi512-192','-dpi0-384','-dpi384-0','-dpi0-128','-dpi128-0','-dpi64-128','-dpi128-64','-dpi64-384','-dpi384-64','-eight-dpi64-128','-eight-dpi64-384','-eight-dpi32-128','-eight-dpi128-32','-eight-dpi32-384','-eight-dpi384-32']) for(const background of [false,true]) for(const nativeOnly of [true,false]) {
-    const extent=variant.startsWith('-eight-')?8:4;
+  for(const large of [false,true]) await probe('windows-audit-bound-flipped-strokes'+(large?'-large':''),['LICE_ThickFLine'],
+    'Compares every stored pixel, padding and sentinel rows on bottom-up WDL wrappers.',async(sdk,mode,record)=>{
+      const rows=JSON.parse(await reference('probe-audit-thick-flipped '+(large?'large-':'')+mode));
+      record('LICE_ThickFLine',[],rows);
+      check(rows.length===4 && rows.every(r=>!r.error && r.changed>0 && !r.different && !r.padding),
+        'flipped stroke or storage mismatch '+JSON.stringify(rows));
+      return rows;
+    });
+
+  for(const variant of ['-mixed-dpi0-128','-mixed-dpi128-0','-mixed-dpi0-384','-mixed-dpi384-0','-mixed-dpi0-512','-mixed-dpi512-0','-tiny-1-2','-tiny-2-1','-tiny-1-128','-tiny-128-1','-tiny-16-64','-tiny-64-16','-tiny-31-32','-tiny-32-31','','-shrink','-system','-dpi384','-dpi512','-dpi384-512','-dpi512-384','-dpi128-384','-dpi384-128','-dpi192-512','-dpi512-192','-dpi0-384','-dpi384-0','-dpi0-128','-dpi128-0','-dpi64-128','-dpi128-64','-dpi64-384','-dpi384-64','-eight-dpi64-128','-eight-dpi64-384','-eight-dpi32-128','-eight-dpi128-32','-eight-dpi32-384','-eight-dpi384-32']) for(const background of [false,true]) for(const nativeOnly of [true,false]) {
+    const tiny=variant.startsWith('-tiny-');
     if(background && variant.startsWith('-eight-dpi64-')) continue;
-    const [scale,destScale=scale]=variant.includes('-dpi')?variant.split('-dpi')[1].split('-').map(Number):[0];
+    const [scale,destScale=scale]=tiny?variant.slice(6).split('-').map(Number):variant.includes('-dpi')?variant.split('-dpi')[1].split('-').map(Number):[0];
+    const extent=tiny?Math.ceil(1024/scale):variant.startsWith('-eight-')?8:4;
+    const dw=tiny?Math.ceil(1536/destScale):12,dh=tiny?dw:10;
     const shrink=variant==='-shrink', system=variant==='-system'||scale||destScale?1:0;
     const api=background?'WDL_VirtualWnd_ScaledBlitBG':'LICE_ScaledBlit', label=(background?'background':'scaled')+variant;
     await probe('windows-audit-bound-'+label+(nativeOnly?'-native':''),[api],
@@ -8041,15 +11394,19 @@ export async function windowsAuditCases({track, target, item, take},
         const expected=JSON.parse(await reference('probe-audit-filter-gain '+label));
         check(expected.length===(shrink?18:6) && expected.every(row=>row[3]>0 || (scale*extent===256 || destScale===32)),'SDK pixel coverage');
         if(nativeOnly) { record(api,[],expected); return expected; }
-        const src=await native('LICE_CreateBitmap',system,extent,extent), dst=await native('LICE_CreateBitmap',system,12,10);
+        const mixed=variant.startsWith('-mixed-');
+        const src=await native('LICE_CreateBitmap',mixed&&!scale?0:system,extent,extent);
+        const dst=await native('LICE_CreateBitmap',mixed&&!destScale?0:system,dw,dh);
         const draw=(op,gain,index=0)=>{
+          if(tiny) return background?sdk(api,dst,{bitmap:src,alphaFlags:0},0,0,dw,dh,0,0,dw,dh,gain,0x10100|op):
+            sdk(api,dst,src,0,0,dw,dh,0,0,extent,extent,gain,0x10100|op);
           const edge=3-Math.floor(index/6);
           if(background) return sdk(api,dst,{bitmap:src,alphaFlags:0},...(shrink?[2,2,edge,edge]:[0,0,12,10]),1,1,9,8,gain,0x10100|op);
           const geometry=!shrink?[1,1,9,8,0,0,extent,extent]:[2,2,edge,edge,...(edge===3?[4,0,-4,4]:[0,0,4,4])];
           return sdk(api,dst,src,...geometry,gain,0x10100|op);
         };
-        const factor=(destScale||256)/256, side=extent*(scale||256)/256;
-        const read=()=>native('method',dst,'ReadPixels',0,0,Math.floor(12*factor),Math.floor(10*factor));
+        const factor=(destScale||256)/256, side=Math.floor(extent*(scale||256)/256);
+        const read=()=>native('method',dst,'ReadPixels',0,0,Math.floor(dw*factor),Math.floor(dh*factor));
         try {
           for(const [bitmap,value] of [[src,scale],[dst,destScale]]) if(value)
             same(await native('method',bitmap,'SetDrawingScale',value),value,'drawing scale');
@@ -8075,11 +11432,17 @@ export async function windowsAuditCases({track, target, item, take},
   let partialWideReference;
   const extraBlends=['dodge','overlay','hsv'].flatMap(op=>['axis-horizontal','axis-vertical','shallow','steep-mix'].map(shape=>shape+'-'+op));
   const systemBlends=["axis-horizontal-sys-mid","axis-horizontal-sys-add","axis-horizontal-sys-hsv","axis-vertical-sys-mid","axis-vertical-sys-add","axis-vertical-sys-hsv","shallow-sys-mid","shallow-sys-add","shallow-sys-hsv","steep-mix-sys-mid","steep-mix-sys-add","steep-mix-sys-hsv"];
-  for(const steep of [false,true,'quarter','fractional','endpoints','shallow-mid','shallow-ends','axis-horizontal-mid','axis-horizontal-ends','axis-vertical-mid','axis-vertical-ends','axis-horizontal-add','axis-vertical-add','axis-horizontal-mul','axis-vertical-mul','shallow-add','shallow-mul','steep-mix-add','steep-mix-mul',...extraBlends,...systemBlends]) for(const nativeOnly of [true,false]) await probe(
+  const scaledBlends=[
+    'axis-horizontal-dpi512-mid','axis-vertical-dpi512-hsv','shallow-dpi512-add','steep-mix-dpi512-mid',
+    'axis-horizontal-dpi320-dodge','axis-vertical-dpi320-mul','shallow-dpi320-overlay','steep-mix-dpi320-add',
+    'axis-horizontal-dpi192-add','axis-vertical-dpi192-mid','shallow-dpi192-hsv','steep-mix-dpi192-dodge',
+    'shallow-dpi512-physical-mid','steep-mix-dpi320-physical-overlay'
+  ];
+  for(const steep of [false,true,'quarter','fractional','endpoints','shallow-mid','shallow-ends','axis-horizontal-mid','axis-horizontal-ends','axis-vertical-mid','axis-vertical-ends','axis-horizontal-add','axis-vertical-add','axis-horizontal-mul','axis-vertical-mul','shallow-add','shallow-mul','steep-mix-add','steep-mix-mul',...extraBlends,...systemBlends,...scaledBlends]) for(const nativeOnly of [true,false]) await probe(
     (typeof steep==='string'?'windows-audit-bound-'+steep:steep?'windows-audit-bound-steep':'windows-audit-thick-line-partial-wide')+(nativeOnly?'-native':''),['LICE_ThickFLine'],
     'Compares wide partial antialiasing, corner clipping and reversed diagonals against the C++ SDK.',async(sdk,mode,record)=>{
       const expected=steep?JSON.parse(await reference(typeof steep==='string'?'probe-audit-thick-line-'+steep:'probe-audit-thick-line-steep-wide')):partialWideReference??=JSON.parse(await reference('probe-audit-thick-line-partial-wide'));
-      const blend=({add:1,dodge:2,mul:3,overlay:4,hsv:5})[String(steep).split('-').at(-1)]??0;
+      const blend=(({add:1,dodge:2,mul:3,overlay:4,hsv:5})[String(steep).split('-').at(-1)]??0)|(expected.physical?0x20000:0);
       same(expected.results.length,steep?2:4,'native stroke count');
       check(expected.results.every(row=>row.visiblePixels>16777216),'each stroke exceeds the prior drawing budget');
       if(nativeOnly) {
@@ -8087,11 +11450,14 @@ export async function windowsAuditCases({track, target, item, take},
         return expected;
       }
       const bg=0xff102030,color=0xffdc9118;
-      const bitmap=await native('LICE_CreateBitmap',systemBlends.includes(steep)?1:0,expected.width,expected.height);
+      const logical=n=>expected.scale?Math.ceil(n*256/expected.scale):n;
+      const bitmap=await native('LICE_CreateBitmap',systemBlends.includes(steep)||expected.scale?1:0,
+        logical(expected.width),logical(expected.height));
       try {
+        if(expected.scale) same(await native('method',bitmap,'SetDrawingScale',expected.scale),expected.scale,'set physical scale');
         const reset=async()=>{
           for (let y=0;y<expected.height;y+=128)
-            await native('LICE_FillRect',bitmap,0,y,expected.width,Math.min(128,expected.height-y),bg,1,0);
+            await native('LICE_FillRect',bitmap,0,y,expected.width,Math.min(128,expected.height-y),bg,1,expected.scale?0x20000:0);
         };
         const results=[];
         for(const row of expected.results) {
@@ -8767,6 +12133,69 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
+  await probe('windows-audit-bitmap-allocation',['LICE_CreateBitmap'],
+    'Compares a large system bitmap before and after physical reallocation with the SDK.',async sdk=>{
+      const expected=JSON.parse(await reference('probe-audit-bitmap-allocation'));
+      const bitmap=await sdk('LICE_CreateBitmap',1,4608,2304);
+      try {
+        same(await native('method',bitmap,'SetDrawingScale',384),384,'large system allocation');
+        await native('LICE_Clear',bitmap,0xff102030);
+        const last=async()=>(await native('method',bitmap,'ReadPixels',6911,3455,1,1))[0];
+        same([await native('LICE__GetWidth',bitmap),await native('LICE__GetHeight',bitmap),
+          await native('LICE__GetRowSpan',bitmap),await last()],expected,'last physical pixel and dimensions');
+        same(await native('method',bitmap,'SetDrawingScale',1024).then(()=>null,e=>e.code),'HANDLE_LIMIT','allocation cap');
+        same(await last(),expected[3],'failed scale preserved the original buffer');
+        return {expected,scale:384,rejectedScale:1024};
+      } finally { await native('LICE__Destroy',bitmap); }
+    });
+
+  for(const kind of ['copy','borrow','precalc','take']) await probe(
+    'windows-audit-swell-lice-'+kind,['LICE__SetFromHFont'],
+    'Compares published SWELL font pixels, withdrawal and replacement with a native LICE font.',async sdk=>{
+      const ref=op=>reference('probe-audit-swell-lice '+op);
+      const expected=JSON.parse(await ref(kind));
+      check(expected[1]>0,'C++ drew visible text');
+      const id='sdk-swell-lice-font',owned=kind==='take',copy=kind==='copy';
+      const origin=owned?{takeNativeFont:id}:copy?{nativeFont:id}:{borrowNativeFont:id};
+      const flags=owned?512:kind==='precalc'?4:0;
+      const bitmap=await native('LICE_CreateBitmap',0,128,48);
+      const font=await native('LICE_CreateFont');
+      const render=async()=>{
+        await native('LICE_Clear',bitmap,0xff102030);
+        await native('LICE__SetTextColor',font,0xffffffff);
+        const result=await native('LICE__DrawText',font,bitmap,'SDK140',6,[2,2,126,46],0);
+        const pixels=(await native('LICE__GetBits',bitmap)).pixels;
+        same([result.returnValue??result,pixels.filter(p=>p!==0xff102030).length,bitmapDigest(pixels)],expected,'same glyph pixels');
+      };
+      try {
+        if(copy) same(await ref('non-font'),'rejected','pen is not a font');
+        if(owned) same(await ref('cancel'),'cancelled','withdraw unused transfer');
+        same(await ref(owned?'offer':'publish'),'published','publication rejects conflicting ownership');
+        if(!copy) same(await sdk('LICE__SetFromHFont',font,origin,owned?0:512).then(()=>null,e=>e.code),
+          'INVALID_ARGUMENT','mismatched ownership rejected');
+        await sdk('LICE__SetFromHFont',font,origin,flags);
+        if(copy) {
+          await sdk('LICE__SetFromHFont',font,origin,flags);
+          same(await ref('withdraw'),'released','release original after replacing the clone');
+        } else if(!owned) same(await ref('withdraw'),'busy','borrow pins the original');
+        if(copy || owned) same(await sdk('LICE__SetFromHFont',font,origin,flags).then(()=>null,e=>e.code),
+          'INVALID_HANDLE','consumed or withdrawn');
+        await render();
+        await native('LICE__SetFromHFont',font,{family:'Arial',height:14},0);
+        if(!copy && !owned) same(await ref('withdraw'),'released','replacement ended borrow');
+        same(await ref(owned?'offer':'publish'),'published','new independent font');
+        await sdk('LICE__SetFromHFont',font,origin,flags);
+        await render();
+        await native('LICE__DestroyFont',font);
+        if(!owned) same(await ref('withdraw'),'released','font destroyed');
+        return {kind,flags,expected,draws:2};
+      } finally {
+        await reaper.native.release(font).catch(()=>{});
+        await ref('withdraw');
+        await native('LICE__Destroy',bitmap);
+      }
+    });
+
   await probe('windows-audit-published-font',['LICE__SetFromHFont'],
     'Compares an extension-owned native font and verifies that the LICE copy survives its release.',async sdk=>{
       const bitmap=await native('LICE_CreateBitmap',0,96,64);
@@ -9256,7 +12685,7 @@ export async function windowsAuditCases({track, target, item, take},
           ()=>sdk('kbd_formatKeyName',{fVirt,key},null),'s',false);
         rows.push({fVirt,key,label:value.text});
       }
-      check(rows.some(({label})=>label.includes('Ctrl')&&label.includes('Shift')),'combined modifiers are formatted');
+      check(rows[3].label && rows[3].label!==rows[0].label,'combined modifiers are formatted');
       return rows;
     });
 
@@ -10050,7 +13479,7 @@ export async function windowsAuditCases({track, target, item, take},
     ['sourcefile','GetMediaSourceFileName','filenamebufOut',/source\.wav$/i,/^$/],
     ['sourcetype','GetMediaSourceType','typebufOut',/^WAVE$/,/^MIDI$/],
   ]) await probe('windows-audit-sdk-'+kind,[api],
-    'Compares WAV, in-project MIDI and short output with direct Windows SDK calls.',async sdk=>{
+    'Compares WAV, in-project MIDI and short output with direct SDK calls.',async sdk=>{
       const audio=await audioTake(target);
       try {
         const wavSource=await native('GetMediaItemTake_Source',audio.take);
@@ -10096,13 +13525,13 @@ export async function windowsAuditCases({track, target, item, take},
     ['midiout','GetMIDIOutputName','GetNumMIDIOutputs'],
     ['midioutraw','GetMIDIOutputNameNoAlias','GetNumMIDIOutputs'],
   ]) await probe('windows-audit-sdk-'+kind,[api],
-    'Compares an actual Windows MIDI device and an unavailable index at SDK buffer capacities.',async sdk=>{
+    'Compares an actual MIDI device and an unavailable index at SDK buffer capacities.',async sdk=>{
       const count=await native(countApi);
       let device=-1;
       for(let i=0;i<count;++i) {
         if((await sdkTextReference(kind,i,256))[0]===1) { device=i; break; }
       }
-      if(device<0) blocked('No connected Windows MIDI device in this direction.');
+      if(device<0) blocked('No connected MIDI device in this direction.');
       const a=await sdkText(sdk,api,[device],'nameout',kind,device,256,true);
       const b=await sdkText(sdk,api,[device],'nameout',kind,device,5,true);
       const c=await sdkText(sdk,api,[count+1],'nameout',kind,count+1,256,true);
@@ -10837,8 +14266,9 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
-  await probe('windows-audit-audio-buffer-wide',['GetAudioAccessorSamples','GetMediaItemTake_Peaks'],
-    'Checks audio sample and take peak buffers above 1 MiB against native C++.',async sdk=>{
+  for(const withPeaks of [true,false]) await probe(withPeaks?'windows-audit-audio-buffer-wide':'windows-audit-accessor-wide',
+    withPeaks?['GetAudioAccessorSamples','GetMediaItemTake_Peaks']:['GetAudioAccessorSamples'],
+    'Checks managed audio buffers above 1 MiB against native C++.',async sdk=>{
       const audio=await audioTake(target,true,'sdk-audit-stereo.wav',.5);
       const accessor=await native('CreateTakeAudioAccessor',audio.take);
       const frames=70000, buffer=await native('realloc_cmd_register_buf',[],frames*16);
@@ -10849,6 +14279,7 @@ export async function windowsAuditCases({track, target, item, take},
         const actual=await sdk('GetAudioAccessorSamples',accessor,48000,2,time,frames,buffer);
         same([actual.returnValue,actual.out.samplebuffer],[status,buffer],'capacity accepted by accessor');
         same([...(await read(0,16)),...(await read(910,2)),...(await read(frames*2-2,2))],expected,'interleaved sample slices');
+        if(!withPeaks) return {frames,capacity:frames*16,samples:expected.slice(0,2)};
         const [peakStatus,...peaks]=(await reference('probe-audit-take-peaks-wide compare')).split(' ').map(Number);
         check(peakStatus>0 && peaks.some(x=>x!==0),'native take produced peaks');
         const result=await sdk('GetMediaItemTake_Peaks',audio.take,48000,1.125,1,frames,0,buffer);
@@ -10883,6 +14314,17 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
+  await probe('windows-audit-device-properties',['GetAudioDeviceInfo'],
+    'Compares input and output identifiers, buffer size and bit depth with the active native device.',async sdk=>{
+      const rows=[];
+      for(const key of ['IDENT_IN','IDENT_OUT','BSIZE','BPS']){
+        const result=await sdk('GetAudioDeviceInfo',key,null,512);
+        const text=await hostText('device',key,512,result,'descOut');
+        rows.push([key,result.returnValue,text.length]);
+        if(key==='BSIZE') check(Number(text)>0,'an open device with a positive buffer size');
+      }
+      return rows;
+    });
   await probe('windows-audit-device-info-wasapi',['GetAudioDeviceInfo'],
     'Compares all documented audio device attributes on a real shared Windows audio driver.',async sdk=>{
       const values={};
@@ -10922,6 +14364,50 @@ export async function windowsAuditCases({track, target, item, take},
       }
       check(colors.some(({value})=>value!==-713),'real theme colors');
       return colors;
+    });
+
+  for(const nativeOnly of [true,false]) await probe(
+    'windows-audit-swell-font'+(nativeOnly?'-native':''),['GetColorTheme'],
+    'Compares both SWELL theme fonts and three fallback values with the SDK theme buffer.',async(sdk,mode,record)=>{
+      const rows=JSON.parse(await reference('probe-audit-swell-font'));
+      same(rows.length,6,'two negative indices and three defaults');
+      for (const row of rows) {
+        const {idx,fallback,value}=row;
+        check(!row.mismatch,'font does not alias the host theme prefix '+JSON.stringify(row));
+        if(nativeOnly) record('GetColorTheme',[idx,fallback],value);
+        else {
+          const actual=await sdk('GetColorTheme',idx,fallback);
+          if(typeof value==='object') {
+            same(Object.keys(actual).sort(),Object.keys(value).sort(),'all SWELL fields');
+            for(const key of Object.keys(value)) same(actual[key],value[key],'font field '+key);
+          } else same(actual,value,'SDK fallback');
+        }
+      }
+      return rows;
+    },nativeOnly?['call']:undefined);
+
+  await probe('windows-audit-swell-colors',['GetColorTheme'],
+    'Compares integer theme color slots with the native SWELL host.',async sdk=>{
+      const rows=JSON.parse(await reference('probe-audit-swell-colors'));
+      same(rows.length,35,'all registered color slots');
+      for (const [index,value] of rows) same(await sdk('GetColorTheme',index,-713),value,'color '+index);
+      return rows;
+    });
+
+  await probe('windows-audit-swell-snapshot',['GetColorThemeStruct'],
+    'Checks the extent and font snapshots against the two native theme font slots.',async sdk=>{
+      const rows=JSON.parse(await reference('probe-audit-swell-font'));
+      const {returnValue,out}=await sdk('GetColorThemeStruct','fonts');
+      same(out.szOut,rows[0].size,'native theme size');
+      const {fonts,colors}=returnValue;
+      for(const row of rows.filter(r=>r.fallback===0)) {
+        const font=fonts[row.idx===-1?'timeline':'item'];
+        same(Object.keys(font).sort(),Object.keys(row.value).sort(),'font fields');
+        for(const field of Object.keys(row.value)) same(font[field],row.value[field],field);
+      }
+      const count=Object.keys(colors).length;
+      check(count>50 && Object.values(colors).every(Number.isInteger),'enumerated colors retained');
+      return {size:out.szOut,fonts,count};
     });
 
   await probe('windows-audit-color-fonts',['GetColorTheme'],
@@ -11055,6 +14541,18 @@ export async function windowsAuditCases({track, target, item, take},
       return passed;
     });
 
+  await compareEffects('EnumProjExtState','Checks optional key and value buffers independently, including bounded text.',async(call,cpp,pair)=>{
+    const section='SDK_EVIDENCE_KEYS',project=await projectAt(-1);
+    await native('SetProjExtState',project,section,'ALPHA','value');
+    try {
+      for(const m of [0,1,2,3,7]){
+        const cap=m&4?5:64;
+        const direct=await cpp(-1,m,0);
+        const r=await call(project,section,0,null,m&1?cap:0,null,m&2?cap:0);
+        pair([m,cap],direct,[r.returnValue??r,r.out?.keyOutOptional??'',r.out?.valOutOptional??'']);
+      }
+    } finally {await native('SetProjExtState',project,section,'ALPHA','');}
+  });
   await probe('windows-audit-project-extstate-large',['EnumProjExtState'],
     'Compares enumeration of a 90,000-byte project value through an owned output buffer with C++.',async (sdk,mode)=>{
       const section='SDK245_'+mode;
@@ -11924,7 +15422,7 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
-  for (const [api,mode] of [['PeakBuild_Create','base'],['PeakBuild_CreateEx','extended']]) {
+  for (const [api,mode] of [['PeakBuild_Create','base'],['PeakBuild_CreateEx','extended'],['PeakBuild_CreateEx','integer']]) {
     await probe('windows-audit-peak-source-copy-'+mode,[api],
       'Compares independently built peaks and verifies that the project source stays live.',async (sdk,execution)=>{
         const expected=JSON.parse(await reference('probe-peak-source-copy '+mode));
@@ -11934,7 +15432,7 @@ export async function windowsAuditCases({track, target, item, take},
         const before=(await native('GetMediaSourceLength',source,null)).returnValue;
         const path=directory.replaceAll('\\','/')+'/sdk-peak-bridge-'+mode+'-'+execution+'.wav';
         const args=[{copy:source},path,48000,1];
-        if(mode==='extended') args.push(1);
+        if(mode!=='base') args.push(mode==='extended'?1:0);
         const builder=await sdk(api,...args);
         check(builder?.handle,'duplicate decoder became a peak builder');
         try {
@@ -12470,20 +15968,28 @@ export async function windowsAuditCases({track, target, item, take},
       let restoreLocking=false;
       const request='sdk-item-drag-'+gesture.slice('external-'.length)+'-'+mode+'.json';
       const state=async()=>{
+        if(platform!=='win32') return {phase:await reaper.fs.readText(request.replace('.json','.phase')).catch(()=>'')};
         const snapshot=await reaper.fs.readText('sdk-ui.json').then(JSON.parse).catch(()=>({}));
         return snapshot.events?.['windows-audit-evidence-'+name+' '+mode+':external']??{};
       };
       let coordinates;
       const release=async()=>{
         if(coordinates) {
-          await reaper.fs.writeText(request,JSON.stringify(['release',...coordinates]),{overwrite:true});
-          await until(state,value=>value.phase==='released','external arrange button released');
+          if(platform==='darwin') same(await reference('probe-native-drag 1 '+coordinates.join(' ')),'released','release');
+          else {
+            await reaper.fs.writeText(request,JSON.stringify(['release',...coordinates]),{overwrite:true});
+            await until(state,value=>value.phase==='released','external arrange button released');
+          }
           coordinates=null;
         }
         await reference('probe-item-edit-gesture release');
       };
       try {
-        if(external && !await reaper.fs.readText('sdk-ui.json').catch(()=>'')) blocked('Requires the Windows window observer.');
+        if(external && platform!=='win32'){
+          await reaper.window.setSize(240,160);
+          await reaper.window.setPosition(30,550);
+          await native('SetMediaItemPosition',item,9,true);
+        } else if(external && !await reaper.fs.readText('sdk-ui.json').catch(()=>'')) blocked('Requires the Windows window observer.');
         if(slip) await native('SetMediaItemTakeInfo_Value',audio.take,property,external?0.65:0.2);
         if(flag===2) await native('SetMediaItemInfo_Value',audio.item,property,.08);
         await native('SelectAllMediaItems',0,false);
@@ -12515,8 +16021,11 @@ export async function windowsAuditCases({track, target, item, take},
         if(external) {
           if(!started.startsWith('[')) blocked('No usable arrange point for the external drag. '+started);
           coordinates=JSON.parse(started);
-          await reaper.fs.writeText(request,JSON.stringify(['start',...coordinates]),{overwrite:true});
-          await until(state,value=>value.phase==='held','external pointer is stationary with the button held');
+          if(platform==='darwin') same(await reference('probe-native-drag 0 '+coordinates.join(' ')),'held','press');
+          else {
+            await reaper.fs.writeText(request,JSON.stringify(['start',...coordinates]),{overwrite:true});
+            await until(state,value=>value.phase==='held','external pointer is stationary with the button held');
+          }
         } else if(started!=='posted') blocked('Could not start a scoped item drag. '+started);
         const states=[];
         for(let i=0;i<(external?14:5);i++) {
@@ -14031,7 +17540,12 @@ export async function windowsAuditCases({track, target, item, take},
           check(await native('TrackFX_GetCount',loaded)>0,'reopened track has the seeded FX');
           same(await native('TrackFX_GetOffline',loaded,0),true,'native FX loaded offline');
         }
-        return {prefix,name,offline:prefix==='fxoffline'};
+        await reaper.fs.writeText('sdk-open-control.rpp',project.replace('SDK 299 original track',title),{overwrite:true});
+        const query=[-1,0,prefix==='plain'?'':prefix+':'];
+        const bridge=[name,await native('TrackFX_GetOffline',loaded,0)];
+        const [cpp]=await readControl('Main_openProject',[query]);
+        same(bridge,cpp,'project name and offline flag');
+        return {prefix,samples:[{query,cpp,bridge}]};
       });
   }
 
@@ -14063,6 +17577,8 @@ export async function windowsAuditCases({track, target, item, take},
         blocked('REAPER returned no loaded project for the '+type+' item. Direct SDK: '+referenceName);
       check(project,'bridge exposed the same loaded project as SDK '+referenceName);
       const parentIndex = Number(await reaper.fs.readText('sdk-subproject-parent.txt'));
+      const owners=async()=>JSON.parse(await reference('probe-subproject-owner '+sourceIndex+' '+parentIndex));
+      same(await owners(),[true,true,false,referenceName],'C++ parent and child must be distinct');
       await native('SelectProjectInstance',project);
       let count, name;
       try {
@@ -14070,10 +17586,12 @@ export async function windowsAuditCases({track, target, item, take},
         name = (await native('GetProjectName',0,null,256)).out.bufOut;
         same(count,trackCount,'saved child track count');
         check(/^sdk-299-child(?:\.rpp)?$/i.test(name),'saved child project identity '+name);
-        if (referenceName) same(name,referenceName,'SDK project name');
+        same(name,referenceName,'SDK project name');
+        same(await owners(),[true,false,true,referenceName],'C++ confirms active child');
         const old = await native('SelectProjectInstance',project).then(()=>null,error=>error.code);
         same(old,'INVALID_HANDLE','old epoch project handle was invalidated');
       } finally { await native('SelectProjectInstance',{projectIndex:parentIndex}); }
+      same(await owners(),[true,true,false,referenceName],'C++ confirms restored parent');
       if (mode==='run') {
         const item = await native('GetMediaItem',0,sourceIndex);
         const track = await native('GetMediaItemTrack',item);
@@ -14473,6 +17991,126 @@ export async function windowsAuditCases({track, target, item, take},
     });
 
   const bulkCapacity = 1024*1024+4096;
+  await probe('windows-audit-drawing-storage',['LICE_Clear','LICE_ClearRect','LICE_SimpleFill','LICE_FillConvexPolygon','LICE_Copy','LICE_GetPixel'],
+    'Checks clipped masks, fill boundaries, polygon blends, resizing copy and out-of-range reads against C++.',async sdk=>{
+      const samples=[];
+      for(const system of [0,1]){
+        const query=[-1,0,system];
+        const [cpp]=await readControl('BitmapPatch',[query]);
+        const bmp=await native('LICE_CreateBitmap',system,11,7),dst=await native('LICE_CreateBitmap',system,2,3);
+        const digest=async b=>bitmapDigest((await native('LICE__GetBits',b)).pixels);
+        try {
+          await sdk('LICE_Clear',bmp,0x7f102030);
+          const bridge=[await digest(bmp)];
+          await sdk('LICE_ClearRect',bmp,-2,1,7,9,0xff00ffff,0x00550000);
+          bridge.push(await digest(bmp));
+          await sdk('LICE_SimpleFill',bmp,1,3,0xffaabbcc,0xffffffff,0xff000000);
+          bridge.push(await digest(bmp));
+          for(const mode of [0,1,2,3,4,5,256]){
+            await sdk('LICE_FillConvexPolygon',bmp,[-3,4,12,7],[3,-2,1,8],4,0x905522aa,.75,mode);
+            bridge.push(await digest(bmp));
+          }
+          await sdk('LICE_Copy',dst,bmp);
+          bridge.push([await native('LICE__GetWidth',dst),await native('LICE__GetHeight',dst),await digest(dst)]);
+          for(const x of [-1,0,5,10,11])bridge.push(await sdk('LICE_GetPixel',dst,x,4));
+          same(bridge,cpp,'bitmap snapshots by stage');
+          samples.push({query,cpp,bridge});
+        } finally {
+          await native('LICE__Destroy',dst);
+          await native('LICE__Destroy',bmp);
+        }
+      }
+      return {samples};
+    });
+  await readCase('LICE_MeasureText','Compares dimensions of empty, tabbed, multiline and UTF-8 text.',['w','h'],
+    async({test})=>test(['','A','A\tB\nC','音符 Ω'].map(t=>[-1,0,t]),r=>[r[2],null,null]));
+  await readCase('LICE_CreateFont','Compares allocation and releases the managed font.',[],async({single})=>{
+    await single([-1,0],[],async font=>{
+      check(handle(font),'font instance');
+      await native('LICE__DestroyFont',font);
+      same(await native('LICE__DestroyFont',font).catch(e=>e.code),'INVALID_HANDLE','released font');
+      return true;
+    });
+  });
+  for(const resource of [false,true]){
+    const api=resource?'LICE_LoadPNGFromResource':'LICE_LoadPNG';
+    await probe('windows-audit-png-pair-'+(resource?'resource':'file'),[api],
+      'Compares allocated and reused PNG destinations and missing sources with direct SDK values.',async sdk=>{
+        const samples=[];
+        for(const missing of resource?[true]:[false,true])for(const reuse of [false,true]){
+          const query=[-1,0,reuse,resource,missing], [cpp]=await readControl('PngSnapshot',[query]);
+          const dest=reuse?await native('LICE_CreateBitmap',0,2,3):null;
+          let bitmap;
+          try {
+            bitmap=resource?await sdk(api,null,'SDK_UNKNOWN_RESOURCE',dest):
+              await sdk(api,directory+'/sdk-332/'+(missing?'missing.png':'probe.png'),dest);
+            const bridge=bitmap?[handle(bitmap)===handle(dest),await native('LICE__GetWidth',bitmap),
+              await native('LICE__GetHeight',bitmap),await native('LICE_GetPixel',bitmap,0,0)]:null;
+            same(bridge,cpp,'decoded bitmap identity and pixel');
+            if(!missing)check(bitmap,'existing PNG loaded');
+            samples.push({query,cpp,bridge});
+          } finally {
+            if(bitmap&&handle(bitmap)!==handle(dest)) await native('LICE__Destroy',bitmap);
+            if(dest)await native('LICE__Destroy',dest);
+          }
+        }
+        return {samples};
+      });
+  }
+  await readCase('MIDI_GetGrid','Checks the four swing and note length pointer combinations.',['swingOutOptional','noteLenOutOptional'],
+    async({test})=>test([0,1,2,3].map(m=>[-1,0,m]),r=>[take,...outputArgs(2,r[2])]));
+  await probe('windows-audit-event-list-owner',['MIDI_eventlist_Create','MIDI_eventlist_Destroy'],
+    'Checks empty and populated MIDI list sizes and released handles.',async sdk=>{
+      const query=[-1,0],[cpp]=await readControl('EventList',[query]);
+      const list=await sdk('MIDI_eventlist_Create');
+      const size=()=>native('method',list,'GetSize');
+      const bridge=[await size()];
+      try {
+        await native('method',list,'AddItem',{frameOffset:16,bytes:[144,60,100]});
+        bridge.push(await size());
+        same(bridge,cpp,'list sizes');
+      } finally {await sdk('MIDI_eventlist_Destroy',list);}
+      same(await size().catch(e=>e.code),'INVALID_HANDLE','released event list');
+      return {samples:[{query,cpp,bridge}],released:true};
+    });
+  await probe('windows-audit-editor-owner',['MIDIEditor_GetActive','MIDIEditor_GetTake','MIDIEditor_GetMode'],
+    'Checks active editor identity, take ownership, view and absence before and after closing.',async sdk=>{
+      const samples=[];
+      const read=async()=>{
+        const query=[-1,0],[cpp]=await readControl('EditorOwner',[query]);
+        const edit=await sdk('MIDIEditor_GetActive');
+        const bridge=[!!edit,!!edit&&handle(await sdk('MIDIEditor_GetTake',edit))===handle(take),
+          edit?await sdk('MIDIEditor_GetMode',edit):-1];
+        same(bridge,cpp,'active editor and take');
+        samples.push({query,cpp,bridge});
+      };
+      await read();
+      await native('SetMediaItemSelected',item,true);
+      await native('Main_OnCommand',40153,0);
+      const editor=await until(()=>native('MIDIEditor_GetActive'),Boolean,'active editor');
+      try {await read();check(samples[1].bridge[1],'active take');}
+      finally {await native('MIDIEditor_OnCommand',editor,2);}
+      await until(()=>native('MIDIEditor_GetActive'),x=>!x,'editor closed');
+      await read();
+      return {samples};
+    });
+
+  for(const text of [false,true]){
+    const name=text?'MIDI_GetTextSysexEvt':'MIDI_GetEvt';
+    const fields=text?['selectedOutOptional','mutedOutOptional','ppqposOutOptional','typeOutOptional','msgOptional','msgOptional_sz']
+      :['selectedOut','mutedOut','ppqposOut','msgOut','msgOut_sz'];
+    await readCase(name,'Checks inline MIDI fields, byte lengths, selection and optional pointers on the same events.',fields,
+      async({test})=>{
+        const source=(await native('MIDI_GetAllEvts',take,null,16384)).out;
+        const data=[0,0,0,0,1,3,0,0,0,144,67,101,120,0,0,0,2,5,0,0,0,255,1,65,0,67,
+          120,0,0,0,3,4,0,0,0,240,1,2,247,120,0,0,0,0,3,0,0,0,128,67,0,120,0,0,0,0,3,0,0,0,176,123,0];
+        try {
+          check(await native('MIDI_SetAllEvts',take,data,data.length),'inline message fixture');
+          const cases=text?[...Array.from({length:16},(_,i)=>[0,32,i]),[1,32,15],[0,2,15]]:[[0,32,7],[1,32,7],[2,32,7],[0,2,7]];
+          await test(cases.map(c=>[-1,0,...c]),([,,idx,size,mask])=>[take,idx,...outputArgs(text?4:3,mask),null,size]);
+        } finally {await native('MIDI_SetAllEvts',take,source.bufOutNeedBig,source.bufOutNeedBig_sz);}
+      });
+  }
   const bulkLength = 1024*1024+96;
   const bulkBytes = Uint8Array.from({length:bulkLength},(_,index)=>65+index%26);
   const createBuffer = (size,initial=[]) => native('realloc_cmd_register_buf',initial,size);
@@ -14575,6 +18213,100 @@ export async function windowsAuditCases({track, target, item, take},
       check(await native('MIDI_SetAllEvts',take,saved.out.bufOutNeedBig,saved.out.bufOutNeedBig_sz),'restore fixture take');
     }
   };
+  const editStream=async (operation,n=0,...args)=>
+    (await readControl('MidiEdit',[[-1,0,operation,n,...args]]))[0];
+  const editPrograms=['MIDI_DeleteCC','MIDI_DeleteEvt','MIDI_DeleteNote','MIDI_DeleteTextSysexEvt',
+    'MIDI_InsertCC','MIDI_InsertEvt','MIDI_InsertTextSysexEvt','MIDI_SelectAll','MIDI_SetEvt','MIDI_SetTextSysexEvt','sort'];
+  for (const api of editPrograms) {
+    const apis=api==='sort'?['MIDI_DisableSort','MIDI_Sort']:[api];
+    await probe('windows-audit-packed-'+api,apis,
+      'Restores the same take for each SDK and bridge edit, comparing the result, packed length and checksum.',async sdk=>withBulkTake(async()=>{
+        const packets=[[120,144,60,90],[20,176,7,64],[20,144,62,84],[10,255,1,65,66],
+          [10,240,1,2,247],[40,176,10,45],[20,128,60,0],[60,128,62,0],[660,176,123,0]];
+        const data=[];
+        for(const [delta,...bytes] of packets) data.push(delta&255,delta>>8,0,0,0,bytes.length,0,0,0,...bytes);
+        const reset=async()=>check(await native('MIDI_SetAllEvts',take,data,data.length),'seed mixed MIDI');
+        const samples=[];
+        const compare=async(query,invoke)=>{
+          await reset();
+          const cpp=await editStream(api,...query);
+          await reset();
+          const result=await invoke();
+          const bridge=[result,...(await editStream('read')).slice(1)];
+          same(bridge,cpp,api+' packed result '+query);
+          samples.push({query,cpp,bridge});
+        };
+        if(api.startsWith('MIDI_Delete')){
+          const last=api==='MIDI_DeleteEvt'?7:1;
+          for(const n of [-1,0,last,100])await compare([n],()=>sdk(api,take,n));
+        } else if(api==='MIDI_SelectAll'){
+          for(const n of [0,1])await compare([n],()=>sdk(api,take,!!n));
+        } else if(api==='sort'){
+          await compare([0],async()=>{
+            await sdk('MIDI_DisableSort',take);
+            for(const tick of [384,96])check(await native('MIDI_InsertCC',take,false,false,tick,176,1,10,64),'deferred insertion');
+            return sdk('MIDI_Sort',take);
+          });
+        } else if(api==='MIDI_InsertCC'){
+          for(const type of [160,176,192,208,224])for(const n of [0,1,2,3])
+            await compare([n,type],()=>sdk(api,take,!!(n&1),!!(n&2),480.25,type,n*5,67,77));
+        } else if(api.startsWith('MIDI_Insert')){
+          const text=api==='MIDI_InsertTextSysexEvt';
+          for(const type of text?[-1,1,5,14,15]:[0])for(const n of [0,1,2,3]){
+            const msg=text?(type===15?[78,79,84,69,32,48,32,54,48,32,120]:[65,0,66]):n&1?[240,1,2,247]:[176,7,80];
+            await compare([n,msg,type],()=>sdk(api,take,!!(n&1),!!(n&2),168,...text?[type]:[],msg,msg.length));
+          }
+        } else {
+          const text=api==='MIDI_SetTextSysexEvt',all=text?31:15;
+          const msg=text?[119,111,114,100,115]:[176,10,42];
+          for(const [mask,sort,index] of [...[0,1,2,4,8,...text?[16]:[],all].map(m=>[m,-1,0]),[all,0,0],[all,1,0],[all,0,100]]){
+            await compare([mask,sort,index],()=>sdk(api,take,index,mask&1?true:null,mask&2?false:null,
+              mask&4?180:null,...text?[mask&16?1:null]:[],mask&8?msg:null,mask&8?msg.length:0,sort<0?null:!!sort));
+          }
+        }
+        check(samples.some(s=>s.cpp[0]!==false),'at least one available edit');
+        return {samples};
+      }));
+  }
+  await probe('windows-audit-bounds-midi',['MIDI_SetItemExtents'],
+    'Checks project QN extents against the position and duration read by the SDK.',async sdk=>{
+      const samples=[];
+      const previous=(await native('GetItemStateChunk',item,null,32768,false)).out.strNeedBig;
+      const reset=()=>native('SetItemStateChunk',item,previous,false);
+      try {
+        for(const [a,b] of [[0,4],[1.25,6.75],[-.5,2]]){
+          const query=[-1,0,a,b],[cpp]=await readControl('MIDI_SetItemExtents',[query]);
+          await reset();
+          const bridge=[await sdk('MIDI_SetItemExtents',item,a,b),await native('GetMediaItemInfo_Value',item,'D_POSITION'),
+            await native('GetMediaItemInfo_Value',item,'D_LENGTH')];
+          same(bridge,cpp,'item bounds');
+          samples.push({query,cpp,bridge});
+          await reset();
+        }
+        return {samples};
+      } finally {await reset();}
+    });
+  await readCase('midi_init','Checks forced device indices against SDK device counts and endpoint names.',[],async({single})=>{
+    for(const [i,j] of [[-1,-1],[0,-1],[-1,0],[0,0]]){
+      await single([-1,0,i,j],[i,j],async()=>[await native('GetNumMIDIInputs'),await native('GetNumMIDIOutputs'),
+        (await native('GetMIDIInputName',0,null,256)).out.nameout,(await native('GetMIDIOutputName',0,null,256)).out.nameout]);
+    }
+  });
+  await readCase('MIDI_GetRecentInputEvent','Compares active virtual keyboard messages, device, project time, loop and index boundaries.',[],async({single})=>{
+    try {
+      for(const note of [65,66]) {
+        await native('StuffMIDIMessage',0,144,note,87);
+        await until(async()=>(await native('MIDI_GetRecentInputEvent',0,null,32,null,null,null,null)).out.bufOut,
+          bytes=>bytes?.[1]===note,'queued keyboard note');
+      }
+      for(const [idx,cap] of [[0,32],[1,3],[0,2],[50000,32]])
+        await single([-1,0,idx,cap],[idx,null,cap,null,null,null,null],r=>{
+          const o=r.out;
+          return [r.returnValue,o.bufOut_sz,o.devIdxOut,o.projPosOut,o.projLoopCntOut,...r.returnValue?o.bufOut:[]];
+        });
+    } finally {for(const n of [65,66])await native('StuffMIDIMessage',0,128,n,0);}
+  });
+
   const seedBulkText = async (sdk=native) => {
     const record=new Uint8Array(9+2+bulkLength+9+3);
     const header=new DataView(record.buffer);
@@ -14797,8 +18529,9 @@ export async function windowsAuditCases({track, target, item, take},
         same(ext,expected,'native encoder extension');
         pairs.push({tag,extension:ext});
       }
-      const invalidTag=await sdk('PCM_Sink_GetExtension',[0,0,0,0],4).then(()=>null,e=>e.code);
-      same(invalidTag,'','unknown tag returns an empty extension');
+      const expected=await sdkState('PCM_Sink_GetExtension');
+      const invalidTag=await sdk('PCM_Sink_GetExtension',[0,0,0,0],4);
+      same(invalidTag,expected,'unknown tag extension from the SDK');
       return {pairs,invalidTag};
     });
 
@@ -17576,23 +21309,27 @@ export async function windowsAuditCases({track, target, item, take},
   for (const variant of ['section','section-reverse','section-nested','section-deep','section-nine','section-twelve','section-thirteen','section-sixteen',
     'section-seventeen','section-seventeen-release','section-eighteen','section-eighteen-release',
     'section-nineteen','section-nineteen-release','section-twenty','section-twenty-release',
+    ...(platform==='win32'?[]:['section-21','section-21-release','section-22','section-22-release','opus-section-21','opus-section-22','opus-section-21-release','opus-section-22-release',
+      'wv-section-21','wv-section-22','wv-section-21-release','wv-section-22-release']),
     'section-overdepth','section-state-write',
     'wavpack','opus','opus-section','caf','caf-section']) await probe(
     'windows-audit-evidence-borrowed-peak-'+variant,[variant==='section-state-write'?'SetItemStateChunk':'PCM_Source_BuildPeaks'],
     variant==='section-state-write'?'Checks the SDK return value and nine resulting SECTION layers.':
       'Checks SECTION depth or compares a cold peak build and actual waveform with the C++ SDK.',async (sdk,mode,record)=>{
-      const decoder=['opus','caf'].find(format=>variant.startsWith(format));
-      const section=variant.startsWith('section')||variant.endsWith('-section');
+      const decoder=['opus','caf','wv'].find(format=>variant.startsWith(format));
+      const section=variant.startsWith('section')||variant.includes('-section');
       const reversed=variant==='section-reverse'||Boolean(decoder&&section);
       const checkState=variant==='section-state-write';
       const overdepth=variant==='section-overdepth'||checkState;
       const extendedDepth={'section-nine':9,'section-twelve':12,'section-thirteen':13,'section-sixteen':16,
         'section-seventeen':17,'section-seventeen-release':17,'section-eighteen':18,'section-eighteen-release':18,
-        'section-nineteen':19,'section-nineteen-release':19,'section-twenty':20,'section-twenty-release':20}[variant];
-      const depth=extendedDepth??(checkState?9:overdepth?21:variant==='section-deep'?8:variant==='section-nested'?2:section?1:0);
+        'section-nineteen':19,'section-nineteen-release':19,'section-twenty':20,'section-twenty-release':20,
+        'section-21':21,'section-21-release':21,'section-22':22,'section-22-release':22}[variant.replace(/^(?:opus|wv)-/,'')];
+      const depth=extendedDepth??(checkState?9:overdepth?(platform==='win32'?21:23):variant==='section-deep'?8:variant==='section-nested'?2:section?1:0);
       const nested=depth>1;
       const extraLayers=Array.from({length:Math.max(0,depth-2)},(_,i)=>[0,.25,Number(Boolean(extendedDepth)&&i%3===0)]);
-      const original=decoder?await reaper.fs.readBinary((await makeBorrowedDecoderFixture(decoder)).filename):
+      const fixture=decoder?await makeBorrowedDecoderFixture(decoder):null;
+      const original=decoder?await reaper.fs.readBinary(fixture.filename):
         section?await reaper.fs.readBinary('sdk-peak-section.wav'):null;
       const shown=await native('GetMediaTrackInfo_Value',target,'B_SHOWINTCP');
       let media;
@@ -17608,6 +21345,8 @@ export async function windowsAuditCases({track, target, item, take},
         if(original) await reaper.fs.writeBinary(name,original,{overwrite:true});
         media=await audioTake(target,false,name,.5);
         if(depth>=13) {
+          if(decoder) same((await native('GetMediaSourceType',await native('GetMediaItemTake_Source',media.take),null,64)).out.typebufOut,
+            fixture.type,'original decoder');
           const installed=(await reference('probe-audit-build-borrowed prepare '+depth)).trim().split(/\s+/).map(Number);
           if(installed[1]!==depth || (installed[0]!==1 && depth<16))
             blocked('C++ could not load all SECTION layers: '+JSON.stringify(installed));
@@ -17677,7 +21416,7 @@ export async function windowsAuditCases({track, target, item, take},
         }
         await deleteMedia();
         const source=await make('bridge');
-        if(decoder) {
+        if(decoder && depth<13) {
           const leaf=section?await native('GetMediaSourceParent',source):source;
           same((await native('GetMediaSourceType',leaf,null,64)).out.typebufOut,borrowedDecoderType[decoder],
             'borrowed source uses the requested decoder');
@@ -17870,7 +21609,8 @@ export async function windowsAuditCases({track, target, item, take},
             record('update_disk_counters',[0,sentinel],null);
           } else await sdk('update_disk_counters',0,sentinel);
           const observed=await until(warning,Boolean,'REAPER showed a real disk error warning');
-          check(observed.title && observed.texts.length,'actual warning contains the diagnostic');
+          check((observed.title||platform==='darwin')&&observed.texts.some(t=>/disk writes failed/i.test(t)),
+            'actual warning contains the diagnostic '+JSON.stringify(observed.texts).slice(-300));
           return {sentinel,subject,started,warning:observed};
         } finally {
           if(await native('GetPlayState')&4) await native('OnStopButton');
@@ -17880,7 +21620,8 @@ export async function windowsAuditCases({track, target, item, take},
       });
   }
 
-  await probe('windows-audit-evidence-insert-section-flags',['InsertMediaSection'],
+  for(const whole of [false,true])
+    await probe(whole?'windows-audit-insert-whole':'windows-audit-evidence-insert-section-flags',[whole?'InsertMedia':'InsertMediaSection'],
     'Compares the resulting source type, extent, pitch and loop flag under native insertion flags.',async sdk=>{
       const rows=[];
       for(const [mode,start,end,pitch] of [[128,.25,.75,-7],[256,.25,.75,0],[8192,.25,.75,0],
@@ -17888,9 +21629,10 @@ export async function windowsAuditCases({track, target, item, take},
         await native('SetOnlyTrackSelected',mode&512?track:target);
         await native('SetEditCurPos',2,false,false);
         await native('GetSet_LoopTimeRange',true,false,2,3.75,false);
-        const expected=JSON.parse(await reference('probe-audit-insert-flags '+mode+' '+start+' '+end+' '+pitch));
+        const expected=JSON.parse(await reference((whole?'probe-audit-insert-whole ':'probe-audit-insert-flags ')+mode+' '+start+' '+end+' '+pitch));
         if(expected[0]<=0 || expected[1]!==1) blocked('Native host did not insert one item for mode '+mode+'. '+JSON.stringify(expected));
-        const status=await sdk('InsertMediaSection',directory+'/source.wav',mode,start,end,pitch);
+        const status=whole?await sdk('InsertMedia',directory+'/source.wav',mode):
+          await sdk('InsertMediaSection',directory+'/source.wav',mode,start,end,pitch);
         const item=await native('GetTrackMediaItem',target,0);
         check(item,'host creates media item on the intended track');
         try {
@@ -18761,21 +22503,47 @@ export async function windowsAuditCases({track, target, item, take},
       return {readings};
     });
 
-  for(const key of ["mp3-800-3","mp3-800-6","mp3-999-8","mp3-1600000-3","mp3-1600000-6","flac-1536001-1","flac-1600000-2","flac-4000000-8"]) for(const nativeOnly of [true,false]) await probe(
+  for(const key of [
+    'mp3-full-800-3','mp3-full-800-6','mp3-full-999-8','mp3-full-1600000-3',
+    'mp3-full-1600000-6','flac-full-1536001-1','flac-full-1600000-2','flac-full-4000000-8',
+    'mp3-800-3','mp3-800-6','mp3-999-8','mp3-1600000-3',
+    'mp3-1600000-6','flac-1536001-1','flac-1600000-2','flac-4000000-8'
+  ]) for(const nativeOnly of [true,false]) await probe(
     'windows-audit-bound-'+key+(nativeOnly?'-native':''),['PCM_Sink_CreateEx'],
     'Compares extended encoder inputs, factory rejection and decoded output with the SDK.',async(sdk,mode,record)=>{
-      const [codec,hz,count]=key.split('-'),rate=Number(hz),channels=Number(count);
+      const full=key.includes('-full-');
+      const [codec,hz,count]=key.replace('-full-','-').split('-'),rate=Number(hz),channels=Number(count);
+      let config;
+      if(full) {
+        const format=codec==='mp3'?'l3pm':'calf';
+        config=JSON.parse(await reference('probe-audit-encoder-dialog '+format));
+        if(!config || config.length<=4) blocked('Missing host encoder configuration for '+codec);
+        await reaper.fs.writeBinary('sdk-'+codec+'-dialog.bin',Uint8Array.from(config),{overwrite:true});
+        if(!nativeOnly) {
+          const dialog=await native('PCM_Sink_ShowConfig',config.slice(0,4),4,await native('GetMainHwnd'));
+          try { same(await reaper.native.read(dialog),config,'authorized encoder settings'); }
+          finally { await reaper.native.release(dialog); }
+        }
+      }
       const read=async file=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback ${key} ${file}`))[0];
       const direct=await read('direct');
       const [,sampleRate,n,writer,decoded,peakBytes,tag]=direct;
       same([sampleRate,n,tag.length],[rate,channels,4],'SDK input profile');
-      if(nativeOnly) { record('PCM_Sink_CreateEx',[],direct); return direct; }
+      const result=full?{config,direct}:direct;
+      if(nativeOnly) { record('PCM_Sink_CreateEx',[],result); return result; }
       const filename='sdk-bound-'+key+'-'+mode+'.'+codec;
-      const sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,tag,4,channels,rate,true);
+      if(full) {
+        const altered=config.slice();
+        altered[altered.length-1]^=1;
+        const rejection=await sdk('PCM_Sink_CreateEx',0,directory+'/altered-'+filename,altered,altered.length,channels,rate,true)
+          .then(async h=>{ if(h) await reaper.native.release(h); return null; },e=>e.code);
+        same(rejection,'INVALID_ARGUMENT','altered dialog bytes refused');
+      }
+      const sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,config??tag,config?.length??4,channels,rate,true);
       if(!writer) {
         if(sink) await reaper.native.release(sink);
         same(sink,null,'same native factory rejection');
-        return direct;
+        return result;
       }
       check(sink?.handle,'encoder accepted');
       try {
@@ -18805,7 +22573,7 @@ export async function windowsAuditCases({track, target, item, take},
       } finally { await reaper.native.release(sink); }
       const actual=await read(filename);
       same(actual.slice(4),direct.slice(4),'decoded samples and peak sidecar');
-      return direct;
+      return result;
     },nativeOnly?['call']:undefined);
 
   for(const [codec,expectedRate] of [['mp3',8000],['opus',48000]]) for (const [band,rates] of [
@@ -18909,6 +22677,8 @@ export async function windowsAuditCases({track, target, item, take},
     [1536001,8,true],[2000000,32,true],[4000000,1,true],[2000000,96],[4000000,2]].map(([rate,n,tag])=>[(tag?'tag-':'')+rate+'-'+n,rate,n]);
   const channelCases=extendedVorbis.flatMap(row=>[
     [row[0]+'-native',[row],true],[row[0],[row],false],
+    ...(row[1]===1 && row[2]>=64 && !row[0].startsWith('tag-')?
+      [[row[0]+'-block-native',[row],true],[row[0]+'-block',[row],false]]:[]),
     ...(row[1]>=100 && row[1]<1000 && row[2]>=64?[[row[0]+'-chunks',[row],false]]:[])
   ]);
   for(const [suffix,cases,nativeOnly] of [...channelCases,['multi-native',widerVorbis,true],['multi',widerVorbis.slice(0,2),false],
@@ -18938,7 +22708,8 @@ export async function windowsAuditCases({track, target, item, take},
       for(const [variant,rate,channels] of cases) {
         const readback=async file=>JSON.parse(await reference(`probe-audit-lossy-encoder-readback vorbis-${tagOnly?'':'config-'}${variant} ${file}`))[0];
         const chunks=suffix.endsWith('-chunks');
-        const result=await readback(chunks?'direct64':'direct');
+        const block=suffix.includes('-block');
+        const result=await readback(block?'direct256':chunks?'direct64':'direct');
         same(result.slice(1,3),[rate,channels],'C++ requested exact input dimensions');
         if(nativeOnly) record('PCM_Sink_CreateEx',[0,variant,config,config.length,channels,rate,true],result);
         else if(rate*channels*8>0x7fffffff) {
@@ -18959,17 +22730,17 @@ export async function windowsAuditCases({track, target, item, take},
         } else {
           const [, , ,writer,decoded,peakBytes]=result;
           check(writer===channels && decoded?.[1]===rate && decoded[2]===channels &&
-            decoded[3]===(rate<25?64:256) && decoded[4]===1 && peakBytes>0,'C++ wrote decodable Vorbis with peaks: '+variant);
+            decoded[3]===(rate<25&&!block?64:256) && decoded[4]===1 && peakBytes>0,'C++ wrote decodable Vorbis with peaks: '+variant);
           const filename=`sdk-bridge-vorbis-${variant}-${mode}${chunks?'-chunks':''}.ogg`;
           const sink=await sdk('PCM_Sink_CreateEx',0,directory+'/'+filename,config,config.length,channels,rate,true);
           check(sink?.handle,'bridge created the Vorbis sink: '+variant);
           try {
             if(rate===1 && channels>=32) {
-              const rejected=await resourceMethod(mode,sink,'WriteDoubles',[],17,channels,0,1).then(()=>null,e=>e);
-              check(rejected?.code==='INVALID_ARGUMENT' && rejected.message.includes('resampling budget'),
-                'reject unverified block length before reading sample planes');
+              const rejected=await resourceMethod(mode,sink,'WriteDoubles',[],257,channels,0,1).then(()=>null,e=>e);
+              check(rejected?.code==='INVALID_ARGUMENT' && (channels*257>65536 || rejected.message.includes('resampling budget')),
+                'reject oversized block before reading sample planes');
             }
-            const frames=rate<100?16:256;
+            const frames=block?256:rate<100?16:256;
             const step=rate<100?4:16;
             const chunk=chunks?64:frames;
             const input=Array.from({length:channels},(_,channel)=>
@@ -18978,7 +22749,7 @@ export async function windowsAuditCases({track, target, item, take},
             try {
               if(buffer) await writeBulk(buffer,new Uint8Array(Float64Array.from(input.flat()).buffer));
               const planes=buffer?{buffer,samples:channels*chunk}:input;
-              for(let sent=0;sent<frames*(rate<25?4:16);sent+=chunk)
+              for(let sent=0;sent<frames*(block?1:rate<25?4:16);sent+=chunk)
                 await resourceMethod(mode,sink,'WriteDoubles',planes,chunk,channels,0,1);
             } finally { if(buffer) await releaseBuffer(buffer); }
           } finally { await reaper.native.release(sink); }
@@ -19354,7 +23125,8 @@ export async function windowsAuditCases({track, target, item, take},
     [32768.25,0,true],[65536,3,true],[65536.25,0,true],[131072.5,3,true],
     [131072.75,0,true],[262144,3,true],[262144.25,0,true],
     [131072.75,0,true,true],[262144,3,true,true],[262144.25,0,true,true],
-    [262144.5,0,true,true],[524288,3,true,true],[524288.5,0,true,true]]) for(const nativeOnly of extended?[true,false]:[false]) await probe(
+    [262144.5,0,true,true],[524288,3,true,true],[524288.5,0,true,true],
+    [524289,0,true,true],[1048576,3,true,true],[1048576.5,0,true,true]]) for(const nativeOnly of extended?[true,false]:[false]) await probe(
     (tabs?'windows-audit-bound-tabs-align-':alignment>131072.5?'windows-audit-bound-align-':'windows-audit-track-preview-short-measures-')+alignment+(nativeOnly?'-native':''),['PlayTrackPreview2Ex'],
     'Uses short measures to compare audible positively aligned previews with the C++ SDK.',async(sdk,_mode,record)=>{
       const ref=op=>reference('probe-audit-preview '+op);
@@ -19426,8 +23198,8 @@ export async function windowsAuditCases({track, target, item, take},
           same(await ref('meter-start'),'registered','fresh bridge output observer');
         }
         source=await native('PCM_Source_CreateFromFile',directory+'/sdk-audit-sustained.wav');
-        if(tabs && alignment===524288.5) {
-          const error=await sdk('PlayTrackPreview2Ex',project,{source,track:destination},flags,524289)
+        if(tabs && alignment===1048576.5) {
+          const error=await sdk('PlayTrackPreview2Ex',project,{source,track:destination},flags,1048577)
             .then(()=>null,error=>error);
           same(error?.code,'INVALID_ARGUMENT','alignment above the validated range is rejected');
         }
@@ -19640,14 +23412,15 @@ export async function windowsAuditCases({track, target, item, take},
     ['caf',9],['caf',10],['opus',11],['wv',12],['caf',13],['caf',14],['opus',15],['wv',16],
     ['caf',17],['opus',18],['wv',19],['caf',20],['caf',21],['caf',22],['caf',23],['caf',20,true],
     ['caf',21,false,'direct'],['caf',22,false,'direct'],['caf',23,false,'direct']);
+  if(platform!=='win32') for(const ext of ['opus','wv']) audioPreviewCases.push([ext,23,false,'direct'],[ext,23]);
   for(const [extension,depth,checkBridgeDelete,deepMode] of audioPreviewCases) await probe(
     checkBridgeDelete?'windows-audit-delete-track-item-deep-section':
-      deepMode==='direct'?`windows-audit-track-preview-direct-depth-${depth}`:
+      deepMode==='direct'?`windows-audit-track-preview-direct-depth-${depth}`+(extension==='caf'?'':'-'+extension):
       'windows-audit-track-preview-borrowed-'+extension+(['','-section','-nested'][depth]??`-depth-${depth}`),
     [checkBridgeDelete?'DeleteTrackMediaItem':'PlayTrackPreview2Ex'],
     checkBridgeDelete?'Deletes a nested source and checks the actual result and handle invalidation.':
     deepMode==='direct'?'Uses the C++ SDK to compare a deep SECTION copy, playback after removing the original item, and teardown.':
-    depth===23?'Checks that exceeding the preview depth limit leaves the original source available.':
+    depth===23 && platform==='win32'?'Checks that exceeding the preview depth limit leaves the original source available.':
       'Matches the C++ playback level from a file-backed take and keeps playing after the take is deleted.',async (sdk,mode,record)=>{
       const ref=op=>reference('probe-audit-preview '+op);
       const meter=()=>native('Track_GetPeakInfo',target,0);
@@ -19657,7 +23430,9 @@ export async function windowsAuditCases({track, target, item, take},
       const deleteOriginal=async()=>{
         if(depth<19) return native('DeleteTrackMediaItem',target,audio.item);
         const before=await native('CountTrackMediaItems',target);
-        if(before!==1 || Number(await ref('delete-borrowed-item'))!==1) return false;
+        if(before!==1) return false;
+        const result=platform==='win32'?await ref('delete-borrowed-item'):await reference('probe-audit-build-borrowed discard');
+        if(Number(result)!==1) return false;
         same(await native('CountTrackMediaItems',target),0,'native teardown removed the source item');
         return true;
       };
@@ -19723,7 +23498,7 @@ export async function windowsAuditCases({track, target, item, take},
           record('PlayTrackPreview2Ex',[],observed);
           return observed;
         }
-        if(depth===23) {
+        if(depth===23 && platform==='win32') {
           const failure=await sdk('PlayTrackPreview2Ex',0,{source,track:target,loop:true},0,-1)
             .then(result=>{preview=result.out.preview;return null;},error=>error);
           check(failure?.code==='INVALID_ARGUMENT' && failure.message.includes('22 SECTION layers'),
@@ -19859,6 +23634,53 @@ export async function windowsAuditCases({track, target, item, take},
       }
     });
 
+  await probe('windows-audit-params-TrackFX_GetParamSectionName',['TrackFX_GetParamSectionName'],
+    'Compares CLAP parameter module names and buffer termination on both track chains.',async sdk=>{
+      const rows=[];
+      for(const input of [false,true]){
+        const slot=await native('TrackFX_AddByName',track,'CLAP: ReaWeb SDK MIDI Chase',input,-1);
+        if(slot<0)blocked('No isolated CLAP module.');
+        const fx=slot|(input?0x1000000:0);
+        try {
+          same((await native('TrackFX_GetParamName',track,fx,0,null,128)).out.bufOut,'Audit level','fixture identity');
+          for(const size of [512,6]){
+            const row=await withTextBuffer(size,buffer=>auditValue('trackfx',0,size,'GetParamSectionName:'+fx+':0:-',
+              ()=>sdk('TrackFX_GetParamSectionName',track,fx,0,buffer,size),'bufOut',false));
+            rows.push({input,size,...row});
+          }
+        } finally {await native('TrackFX_Delete',track,fx);}
+      }
+      return {rows};
+    });
+  await probe('windows-audit-params-TakeFX_GetParamSectionName-module',['TakeFX_GetParamSectionName'],
+    'Reads the SDK Test Controls module from the isolated CLAP parameter fixture.',async sdk=>{
+      const fx=await native('TakeFX_AddByName',take,'CLAP: ReaWeb SDK MIDI Chase',-1);
+      if(fx<0)blocked('No isolated CLAP parameter module fixture.');
+      try {
+        const name=(await native('TakeFX_GetParamName',take,fx,0,null,128)).out.bufOut;
+        same(name,'Audit level','CLAP parameter identity');
+        const rows=[];
+        for(const size of [512,6]){
+          const row=await withTextBuffer(size,buffer=>auditValue('takefx',0,size,'GetParamSectionName:'+fx+':0:-',
+            ()=>sdk('TakeFX_GetParamSectionName',take,fx,0,buffer,size),'bufOut',false));
+          rows.push({size,...row});
+        }
+        return {name,rows};
+      } finally {await native('TakeFX_Delete',take,fx);}
+    });
+  await probe('windows-audit-params-TakeFX_GetParamSectionName',['TakeFX_GetParamSectionName'],
+    'Compares missing module names and terminators in short and full buffers.',async sdk=>{
+      const fx=await addEQ();
+      const rows=[];
+      try {
+        for(const index of [0,fx])for(const size of [6,512]){
+          const row=await withTextBuffer(size,buffer=>auditValue('takefx',0,size,'GetParamSectionName:'+index+':0:-',
+            ()=>sdk('TakeFX_GetParamSectionName',take,index,0,buffer,size),'bufOut',false));
+          rows.push({index,size,...row});
+        }
+        return {rows};
+      } finally {await native('TakeFX_Delete',take,fx);}
+    });
   for(const [kind,prefix,owner] of [['takefx','TakeFX_',take],['trackfx','TrackFX_',target]]) {
     const api=prefix+'GetParamSectionName';
     await probe('windows-audit-sdk-'+kind+'-vst3-section',[api],

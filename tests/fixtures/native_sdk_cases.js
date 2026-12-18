@@ -47,6 +47,16 @@ async function probe(name, targets, signal, verify, modes=['call','run']) {
       return result;
     };
     const sdk=async (apiName,...args)=>{
+      if(settings.cppSetup && apiName==='SetTempoTimeSigMarker') {
+        same(args,[0,-1,1.5,-1,-1,60,0,0,false],'C++ tempo marker inputs');
+        same(await observerValue('probe-media-tempo marker',until),'1','C++ tempo marker');
+        return record(apiName,args,true);
+      }
+      if(settings.cppSetup && apiName==='MarkProjectDirty') {
+        same(args,[0],'C++ current project');
+        same(await observerValue('probe-sdk-save-mark',until),'1','C++ project dirty flag');
+        return record(apiName,args,null);
+      }
       const result=mode==='call' || (requested && !targets.includes(apiName)) ? await native(apiName,...args)
         : await api.run('return globalThis[input.name](...input.args)',{name:apiName,args});
       return record(apiName,args,result);
@@ -54,7 +64,7 @@ async function probe(name, targets, signal, verify, modes=['call','run']) {
     try {
       const observed=await verify(sdk,mode,record);
       check(operations.length>0,'No target operation returned');
-      cases.push({name,mode,status:'pass',signal,operations,observed});
+      cases.push({name,mode:settings.cppSetup?'cpp':mode,status:'pass',signal,operations,observed});
     } catch(error) {
       cases.push({name,mode,targets,status:error.blocked?'blocked':'fail',signal,
         error:[error.code,error.details?.api,error.message].filter(Boolean).join(' '),
@@ -1668,6 +1678,48 @@ async function primary() {
           if(fx>=0) await native('TrackFX_Delete',target,fx).catch(()=>{});
         }
       },['call']);
+  if(selected.has('source-midi-replacement-latency-paired'))
+    await probe('source-midi-replacement-latency-paired',['GetMediaItemTake_Source'],
+    'Compares closed replacement ranges from a captured MIDI recording with SDK playback of the same ranges.',async(sdk,entry)=>{
+      const captures=JSON.parse(await reaper.fs.readText('sdk-recorded-blocks.txt'));
+      const initial=[[24,72,0,60],[72,164,1,61],[255,330,0,62],[265,360,1,63],[490,580,0,64],[510,590,1,65],[1800,2000,0,67]];
+      await native('SetCurrentBPM',0,120,false);
+      const rows=[];
+      for(const {label,blocks,recorded} of captures) {
+        const text=[blocks.length,...blocks.flatMap(({timing,events,cutoff})=>[
+          [...timing,events.length,cutoff,0].join(' '),...events.map(row=>row.join(' '))])].join('\n');
+        await reaper.fs.writeText('sdk-replacement-blocks.txt',text,{overwrite:true});
+        for(const variant of [0,1,2,3]) {
+          const replay=async bridge=>{
+            const take=await seededTake(target,initial,0,4);
+            try {
+              const source=await sdk('GetMediaItemTake_Source',take.take);
+              if(!bridge) {
+                const count=Number(await observerValue('probe-midi-preview replace-replay '+variant,until));
+                same(count,blocks.length,'C++ accepted the replacement ranges');
+              } else for(const {timing,events,cutoff} of blocks) {
+                const [captured,time,itemTime,sampleRate,playRate,frames,mode]=timing;
+                const list=await native('MIDI_eventlist_Create');
+                try {
+                  for(const [frameOffset,...bytes] of events) await native('method',list,'AddItem',{frameOffset,bytes});
+                  const latency=[captured,0,.05,-.05][variant];
+                  const spec={time,itemTime,sampleRate,playRate,frames,mode,latency,events:list,quantizeCutoff:cutoff};
+                  const status=(await resourceMethod(entry,source,'Extended',0x10005,spec)).returnValue;
+                  check(status>0,'accepted '+label+' mode '+mode);
+                } finally {await api.release(list);}
+              }
+              await native('MIDI_Sort',take.take);
+              return await midiEvents(take.take);
+            } finally {await native('DeleteTrackMediaItem',target,take.item);}
+          };
+          const cpp=await replay(false),bridge=await replay(true);
+          same(bridge,cpp,label+' latency '+variant);
+          if(recorded) same(cpp,recorded,label+' recorded events');
+          rows.push({label,variant,cpp,bridge,original:JSON.stringify(cpp)===JSON.stringify(recorded)});
+        }
+      }
+      return rows;
+    });
   for(const recording of ['source-midi-record-replacement','source-midi-virtual-replacement']) if(selected.has(recording))
     await probe(recording,['GetMediaItemTake_Source'],
     'Compares three real MIDI replacement recordings with native replays.',async sdk=>{
@@ -11792,6 +11844,43 @@ async function primary() {
       }
       return rows;
     },['call']);
+  if(selected.has('source-midi-preview-paired'))
+    await probe('source-midi-preview-paired',['GetMediaItemTake_Source'],
+    'Pairs SDK and native method calls on identical routed MIDI sources and project clocks.',async sdk=>{
+      const fixture=await previewFileTake();
+      await sdk('GetMediaItemTake_Source',fixture.take);
+      await native('SetMediaItemInfo_Value',fixture.item,'B_MUTE',1);
+      const observe=command=>observerValue('probe-midi-preview '+command,until);
+      const rows=[];
+      const listen=async(command,bridge,trace)=>{
+        const before=await until(previewMonitor,row=>row?.blocks>4,'monitor available');
+        const [start,status,bpm,route]=(await observe(command+(bridge?' via-bridge':''))).split(' ');
+        let after,stop;
+        try {
+          same(start,'1','start '+command);
+          same(route,bridge?'bridge':undefined,'tempo path');
+          await delay(2250);
+          after=await previewMonitor();
+        } finally {if(start==='1') stop=Number(await observe('stop'));}
+        same(stop,1,'stop '+command);
+        check(after.blocks>before.blocks,'monitor advanced');
+        const played=after.midi.slice(before.midi.length).filter(previewNoteOn);
+        const context=trace?(await observe('trace-summary')).split(' ').map(Number):null;
+        if(trace) check(context.length===10 && context[0]>0,'trace '+command);
+        return {status:Number(status),bpm:Number(bpm),stop,context,blocks:after.blocks-before.blocks,
+          notes:played.map(row=>row[2]),frames:played.slice(1).map((x,i)=>x[0]-played[i][0]),rate:after.rate};
+      };
+      for(const project of [0,1]) for(const [position,tempo,transport,trace] of
+        [[0,120,0,false],[0,0,1,false],[1.75,0,1,false],...(project?[]:[[.25,110,0,true],[.25,0,1,true],[1.625,0,1,true]])]) {
+        const command=[trace?'traced-project':'project-preview',project,position,tempo,transport].join(' ');
+        const cpp=await listen(command,false,trace),bridge=await listen(command,true,trace);
+        for(const key of ['status','bpm','stop','notes','rate']) same(bridge[key],cpp[key],command+' '+key);
+        if(tempo) check(cpp.notes.length>=4,'fixed BPM control '+command);
+        check(bridge.frames.every((x,i)=>Math.abs(x-cpp.frames[i])<=1),'MIDI intervals '+command);
+        rows.push({project,position,tempo,transport,trace,cpp,bridge});
+      }
+      return rows;
+    },['call']);
   if(selected.has('source-midi-overlap-raw'))
     await probe('source-midi-overlap-raw',['GetMediaItemTake_Source'],
     'Compares inserted and raw overlapping MIDI note representations and actual transport events.',async sdk=>{
@@ -12061,6 +12150,34 @@ async function primary() {
       same(released,2,'release both SDK lists after closing');
       return {samples,released};
     });
+  const compareEditorPreview=async(source,messages,expected,wait)=>{
+    const invoke=async(...args)=>(await native('method',source,'Extended',...args)).returnValue;
+    const results=[];
+    let before=await previewMonitor();
+    for(const bytes of [...messages,null]) {
+      let response;
+      if(bytes) {
+        const list=await native('MIDI_eventlist_Create');
+        try {
+          await native('method',list,'AddItem',{frameOffset:0,bytes});
+          const editor=await invoke(0x1000c);
+          response=[await invoke(0x10009,list),editor].join(' ');
+        } finally {await api.release(list);}
+      } else response=String(await invoke(0x10009,null));
+      await delay(wait);
+      const after=await previewMonitor();
+      check(after.blocks>before.blocks,'preview monitor advancing');
+      const ref=expected[results.length];
+      const notes=events=>events.filter(row=>previewNoteOn(row)||previewNoteOff(row)).map(row=>row.slice(1));
+      const row={response,notes:notes(after.midi.slice(before.midi.length)),audio:after.audio-before.audio};
+      same(row.response,ref.response,'preview status');
+      same(row.notes,notes(ref.events||ref.midi),'preview notes');
+      same(row.audio>0,ref.audio>0,'preview signal');
+      results.push(row);
+      before=after;
+    }
+    return results;
+  };
   for(const name of ['source-midi-audition-secondary','source-midi-audition-file']) if(selected.has(name))
     await probe(name,['GetMediaItemTake_Source'],
     'Compares the primary editor and a secondary source, including file-backed MIDI.',async sdk=>{
@@ -12106,6 +12223,12 @@ async function primary() {
             next=after;
           }
           result.routes[role]=observations;
+          if(file) {
+            result.bridge??={};
+            result.bridge[role]=await compareEditorPreview(suffix?peer:main,
+              [[on,pitch,velocity],[off,pitch,offVelocity]],observations,235);
+            next=await previewMonitor();
+          }
         }
       } finally {
         await native('MIDIEditor_OnCommand',editor,2);
@@ -12145,6 +12268,43 @@ async function primary() {
       }
       return rows;
     },['call']);
+  const compareMidiDecode=async command=>{
+    const observe=async suffix=>JSON.parse(await observerValue('probe-midi-preview '+command+suffix,until));
+    const cpp=await observe('');
+    const {bridge,error}=await observe(' via-bridge');
+    check(bridge && Array.isArray(cpp.notes),command+' '+(error||'missing decoder output'));
+    same(bridge,cpp,command);
+    return {cpp,bridge};
+  };
+  if(selected.has('source-midi-paired-maps'))
+    await probe('source-midi-paired-maps',['GetMediaItemTake_Source'],
+    'Checks matching source and project offsets on embedded and file MIDI across two tempo maps.',async sdk=>{
+      const rows=[];
+      for(const file of [false,true]) {
+        for(const [first,last] of [[130,65],[84,151]]) {
+          const count=await native('CountTempoTimeSigMarkers',0);
+          check(await native('SetTempoTimeSigMarker',0,count?0:-1,0,-1,-1,first,0,0,false),'set initial BPM');
+          check(await native('SetTempoTimeSigMarker',0,count>1?1:-1,1.25,-1,-1,last,0,0,false),'set tempo marker');
+          const fixture=file?await previewFileTake():await seededTake(target,[[120,220,0,65],[1080,1180,0,66],
+            [2040,2140,0,67],[3000,3100,0,68],[3960,4060,0,69]],0,6);
+          await sdk('GetMediaItemTake_Source',fixture.take);
+          for(const start of [.125,1.375]) {
+            await native('SetEditCurPos2',0,start,false,false);
+            const bpm=await native('TimeMap2_GetDividedBpmAtTime',0,start);
+            same(bpm,start<1.25?first:last,'project segment');
+            const row={file,first,last,start,bpm};
+            for(const variant of ['aligned','aligned-copy']) {
+              const fixed=await compareMidiDecode('decode-'+variant+' 108 '+start);
+              row[variant]={fixed,zero:await compareMidiDecode('decode-'+variant+' 0 '+start)};
+            }
+            rows.push(row);
+          }
+          await native('DeleteTrackMediaItem',target,fixture.item);
+        }
+      }
+      check(rows.every(row=>row['aligned-copy'].fixed.cpp.notes.length>0),'fixed tempo decodes MIDI copies');
+      return rows;
+    },['call']);
   if(selected.has('source-midi-preview-native-clock'))
     await probe('source-midi-preview-native-clock',['GetMediaItemTake_Source'],
     'Checks MIDI preview with zero BPM against explicit project-time locations before and after a tempo point.',async sdk=>{
@@ -12152,16 +12312,15 @@ async function primary() {
       check(await native('SetTempoTimeSigMarker',0,-1,1.5,-1,-1,60,0,0,false),'insert the project tempo point');
       const fixture=await previewFileTake();
       await sdk('GetMediaItemTake_Source',fixture.take);
-      const observe=command=>observerValue('probe-midi-preview '+command,until);
       const result=[];
       for(const position of [0,1.75]) {
         await native('SetEditCurPos2',0,position,false,false);
         const variants={};
         for(const [label,command] of [['take','decode-take-notified 0'],['copy','decode-copy-notified 0'],
           ['projectBpm','decode-forced 0'],['fixed','decode-fixed 120']]) {
-          variants[label]=JSON.parse(await observe(command+' '+position));
+          variants[label]=await compareMidiDecode(command+' '+position);
         }
-        check(variants.fixed.notes.length>=4,'fixed BPM control decodes the MIDI notes');
+        check(variants.fixed.cpp.notes.length>=4,'fixed BPM control decodes the MIDI notes');
         result.push({position,variants});
       }
       return {projectTempo:[120,60],result};
@@ -12246,6 +12405,8 @@ async function primary() {
           if(traced) result.afterSdk=await readTrace();
           result.sdk={start,release,restart,stop,lateNotes:settled.midi.slice(stopped.midi.length).filter(previewNoteOn),
             audioAfterStop:settled.audio-stopped.audio};
+          if(!traced) result.bridge=await compareEditorPreview(source,
+            [[on,pitch,velocity],[off,pitch,offVelocity],[on,pitch,velocity]],[start,release,restart,stop],260);
           result.effect=start.events.some(previewNoteOn)&&start.audio>0&&release.events.some(previewNoteOff)&&
             restart.events.some(previewNoteOn)&&restart.audio>0&&stop.events.some(previewNoteOff)&&
             result.sdk.audioAfterStop===0&&result.sdk.lateNotes.length===0;
@@ -12350,7 +12511,7 @@ async function primary() {
       const fixture=await seededTake(target,[[120,220,0,65],[1080,1180,0,66],[2040,2140,0,67],[3000,3100,0,68]],0,6);
       await native('SetMediaItemInfo_Value',fixture.item,'B_MUTE',1);
       await sdk('GetMediaItemTake_Source',fixture.take);
-      const decode=async kind=>JSON.parse(await observerValue('probe-midi-preview decode-'+kind+'-notified 0',until));
+      const decode=kind=>compareMidiDecode('decode-'+kind+'-notified 0 0');
       return {take:await decode('take'),duplicate:await decode('copy')};
     },['call']);
   const fileState=raw=>{
@@ -14808,7 +14969,8 @@ async function mediaCases({track,target,take,stop}) {
       const editor=await native('MIDIEditor_GetActive');
       if(editor) await native('MIDIEditor_OnCommand',editor,2);
     };
-    const inactiveEditors=async()=>{
+    const inactiveEditors=async(sdk)=>{
+      const comparisons=[];
       await native('InsertTrackAtIndex',2,false);
       await native('InsertTrackAtIndex',3,false);
       const tracks=[target,await native('GetTrack',0,2),await native('GetTrack',0,3)];
@@ -14820,6 +14982,14 @@ async function mediaCases({track,target,take,stop}) {
         const numbers=text=>text.trim() ? text.trim().split(/\s+/).map(Number) : [];
         const [state,a,b]=raw.split('|').map(numbers);
         check(state.length===5 && a && b && [...state,...a,...b].every(Number.isFinite),'native editor snapshot '+raw);
+        if (sdk && command==='active-id') {
+          const active=await sdk('MIDIEditor_GetActive');
+          const owner=active && await native('MIDIEditor_GetTake',active);
+          const index=owner ? 1+midis.findIndex(midi=>midi.take.handle===owner.handle) : 0;
+          check(!active || (index===1 || index===2),'active editor has a known take');
+          same(index,state[0],'active MIDI editor identity agrees with C++');
+          comparisons.push([state[0],index]);
+        }
         return {result:state[0],states:state.slice(1,4),a,b};
       };
       await openEditor(midis[0]);
@@ -14829,13 +14999,12 @@ async function mediaCases({track,target,take,stop}) {
       const before=await read('attach-b');
       same([before.result,before.states,before.a,before.b],[1,[1,1,2],[1],[2,3]],'source is associated with B');
       same((await read('active-id')).result,2,'target A is inactive');
-      return {midis,read,observe,before};
+      return {midis,read,observe,before,comparisons};
     };
     for(const layout of ['floating','docked']) {
       await probe('midi-source-directed-'+layout,['MIDIEditor_GetActive'],
         'Compares targeted native mouse messages without moving the system pointer.',async sdk=>{
-          const {read,observe,midis}=await inactiveEditors();
-          await sdk('MIDIEditor_GetActive');
+          const {read,observe,midis,comparisons}=await inactiveEditors(sdk);
           try {
             if(layout==='docked') {
               const entries=(await observe('activation-actions')).split(' | ');
@@ -14882,7 +15051,7 @@ async function mediaCases({track,target,take,stop}) {
                 'covered activation switches the intended editor and preserves source membership');
               covered={from,target,active:after.result,screenMiss:true,webCovered:true};
             }
-            return {layout,sequences,covered,reliable:sequences.some(sequence=>sequence.reliable)};
+            return {layout,comparisons,sequences,covered,reliable:sequences.some(sequence=>sequence.reliable)};
           } finally {await read('close-a'); await read('close-b');}
         },['call']);
     }
@@ -14941,8 +15110,7 @@ async function mediaCases({track,target,take,stop}) {
     for(const layout of ['floating','docked']) {
       await probe('midi-source-activewindow-'+layout,['MIDIEditor_GetActive'],
         'Checks whether native top-level activation changes the active MIDI editor.',async sdk=>{
-          const {read,observe,midis}=await inactiveEditors();
-          await sdk('MIDIEditor_GetActive');
+          const {read,observe,midis,comparisons}=await inactiveEditors(sdk);
           try {
             if(layout==='docked') {
               const entries=(await observe('activation-actions')).split(' | ');
@@ -14977,7 +15145,7 @@ async function mediaCases({track,target,take,stop}) {
               same(await selection(),beforeSelection,'click left the item selection intact');
               clicks.push({from,target,inputEvents:click.result,activeAfterTick:after.result,messages});
             }
-            return {layout,attempts,clicks,reliable:new Set(attempts.map(row=>row.target)).size===2 &&
+            return {layout,comparisons,attempts,clicks,reliable:new Set(attempts.map(row=>row.target)).size===2 &&
               attempts.every(row=>(row.mask&5)===5 && row.activeAfterTick===row.target)};
           } finally { await read('close-a'); await read('close-b'); }
         },['call']);
@@ -15158,8 +15326,7 @@ async function mediaCases({track,target,take,stop}) {
     for(const layout of ['floating','docked']) {
       await probe('midi-source-editor-reopen-'+layout,['MIDIEditor_GetActive'],
         'Runs the REAPER open action and checks the original editor, restored selection, and retained attachment.',async sdk=>{
-          const {read,observe}=await inactiveEditors();
-          await sdk('MIDIEditor_GetActive');
+          const {read,observe,comparisons}=await inactiveEditors(sdk);
           try {
             if(layout==='docked') {
               const actions=(await observe('activation-actions')).split(' | ');
@@ -15189,7 +15356,7 @@ async function mediaCases({track,target,take,stop}) {
             const reliable=attempts.length===4 && attempts.every(attempt=>
               attempt.openedExisting && attempt.activeAfterRestore && attempt.preservedWindows &&
               attempt.activeAfterTick===attempt.target);
-            return {layout,docks,attempts,reliable};
+            return {layout,comparisons,docks,attempts,reliable};
           } finally { await read('close-a'); await read('close-b'); }
         },['call']);
     }
@@ -16297,6 +16464,15 @@ async function mediaCases({track,target,take,stop}) {
         const midi=await editorSource(target,48);
         const {showNotation,clefs}=await notationFixture(sdk,mode);
         const log=[];
+        const readStaff=async()=>{
+          const [visible,status,flags,bare]=(await observerValue('probe-midi-source-state',until)).split(' ').map(Number);
+          const source=await sdk('GetMediaItemTake_Source',midi.take);
+          const state=await resourceMethod(mode,source,'Extended',0x1000c);
+          const plain=await resourceMethod(mode,source,'Extended',0x1000c,null);
+          same([visible,state.returnValue,state.out.flags,state.out.hidden,plain.returnValue,plain.out],
+            [1,status,flags,!!(flags&1),bare,null],'editor state after changing clef');
+          return {editor:{visible,status,flags,bare},...await clefs(midi.take)};
+        };
         try {
           await showNotation(await openEditor(midi));
           await delay(400);
@@ -16308,12 +16484,12 @@ async function mediaCases({track,target,take,stop}) {
             await delay(200);
             const bass=await menu(0);
             if(bass!=='1') {log.push(['bass',bass]);continue;}
-            const first=await clefs(midi.take);
+            const first=await readStaff();
             await menu(2);
             await delay(200);
             const grand=await menu(0);
             if(grand!=='2') {log.push(['grand',grand]);continue;}
-            return {bass,grand,first,second:await clefs(midi.take)};
+            return {bass,grand,first,second:await readStaff()};
           }
           blocked('Native notation menu state '+JSON.stringify(log));
         } finally {await closeEditor();}

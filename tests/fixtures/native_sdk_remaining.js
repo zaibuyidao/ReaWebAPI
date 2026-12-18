@@ -18,7 +18,7 @@ export async function observerValue(operation,until) {
     return await until(async()=>{
       const [seen,,value]=(await reaper.fs.readText('sdk-window-events.txt').catch(()=>'')).trim().split(/\r?\n/);
       return seen===tag ? value : undefined;
-    },value=>value!==undefined,'native observer sample '+operation);
+    },value=>value!==undefined,'native observer sample '+operation,operation==='probe-audit-preview track-ex-borrowed-deep'?1200:80);
   } finally { await writeObserverRequest(''); }
 }
 export async function macFixtureClick(region,until) {

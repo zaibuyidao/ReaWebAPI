@@ -10,6 +10,9 @@
 #include <vector>
 #include <cstdio>
 #include <string_view>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 namespace {
 using namespace reaweb;
@@ -21,7 +24,21 @@ std::string guid_text(const GUID* value) {
     value->Data4[2], value->Data4[3], value->Data4[4], value->Data4[5], value->Data4[6], value->Data4[7]);
   return std::string(text);
 }
+#ifdef __linux__
+// A failed ExecProcess exec can run exit handlers in the forked child.
+// Only the host owns the UI connections and the worker threads.
+struct RuntimeOwner {
+  const pid_t pid = getpid();
+  std::unique_ptr<Runtime> instance;
+  ~RuntimeOwner() {
+    if (getpid() != pid) instance.release();
+  }
+};
+RuntimeOwner runtime_owner;
+auto& runtime = runtime_owner.instance;
+#else
 std::unique_ptr<Runtime> runtime;
+#endif
 int (*register_api)(const char*, void*) = nullptr;
 void (*console)(const char*) = nullptr;
 std::string last_error;
@@ -29,11 +46,28 @@ std::vector<std::pair<std::string, void*>> registrations;
 thread_local bool on_plugin_thread=false;
 HWND plugin_main_window=nullptr;
 std::map<std::pair<int,std::string>,std::shared_ptr<void>> published_native_objects;
-#ifdef _WIN32
 struct PublishedFont {
   HFONT font=nullptr;
   ~PublishedFont() { if (font) DeleteObject(font); }
 };
+#ifndef _WIN32
+bool is_swell_font(HGDIOBJ object) {
+  // SWELL has no GetObjectType. Only another font displaces the selected font.
+  LOGFONT spec{};
+  spec.lfHeight=-12;
+  auto reference=CreateFontIndirect(&spec);
+  if (!reference) return false;
+  auto dc=SWELL_CreateMemContext(nullptr,2,2);
+  bool valid=false;
+  if (dc) {
+    auto previous=SelectObject(dc,reference);
+    valid=previous && SelectObject(dc,object)==reference;
+    if (previous) SelectObject(dc,previous);
+    SWELL_DeleteGfxContext(dc);
+  }
+  DeleteObject(reference);
+  return valid;
+}
 #endif
 bool can_publish_dock_window(void* object) {
   const auto window=static_cast<HWND>(object);
@@ -83,9 +117,14 @@ bool valid_published_object(int kind,void* object) {
     return api.address && api.invoke;
   }
   if (kind==REAWEB_NATIVE_DOCK_WINDOW) return can_publish_dock_window(object);
+  if (kind==REAWEB_NATIVE_FONT || kind==REAWEB_NATIVE_OWNED_FONT) {
 #ifdef _WIN32
-  if (kind==REAWEB_NATIVE_FONT || kind==REAWEB_NATIVE_OWNED_FONT)
     return GetObjectType(static_cast<HGDIOBJ>(object))==OBJ_FONT;
+#else
+    return is_swell_font(static_cast<HGDIOBJ>(object));
+#endif
+  }
+#ifdef _WIN32
   if (kind==REAWEB_NATIVE_RESOURCE_MODULE) {
     const auto value=reinterpret_cast<uintptr_t>(object);
     constexpr uintptr_t resource_flags=3; // LoadLibraryEx data/image resource handle tags.
@@ -114,7 +153,6 @@ int publish_native_object(int kind,const char* id,void* object,int publish) noex
     if (publish) {
       if (!valid_published_object(kind,object)) return 0;
       if (kind==REAWEB_NATIVE_OWNED_FONT || kind==REAWEB_NATIVE_FONT) {
-#ifdef _WIN32
         for (const auto& [id,value]:published_native_objects)
           if (value.get()==object && (kind==REAWEB_NATIVE_OWNED_FONT || id.first==REAWEB_NATIVE_OWNED_FONT))
             return 0;
@@ -125,7 +163,6 @@ int publish_native_object(int kind,const char* id,void* object,int publish) noex
           owner->font=static_cast<HFONT>(object);
           return 1;
         }
-#endif
       }
       if (found!=published_native_objects.end()) return found->second.get()==object;
       published_native_objects.emplace(key,std::shared_ptr<void>(object,[](void*){}));

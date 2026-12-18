@@ -108,8 +108,10 @@ struct NativeTask {
   unsigned project_selections = 0;
   using SortComparator = std::function<int(const unsigned char*, const unsigned char*, size_t)>;
   const SortComparator* sort_comparator = nullptr;
+  uint64_t bitmap_allocation_host_pixels = 0;
   uint64_t bitmap_clear_host_pixels = 0;
   uint64_t thick_line_host_pixels = 0;
+  uint64_t thick_line_copy_pixels = 0;
   template<class F> decltype(auto) interact(F&& operation) {
     if (auto notify=std::move(notify_interaction)) notify();
     using Clock=std::chrono::steady_clock;
@@ -139,9 +141,7 @@ Json native_registration(NativeTask&, const Json&, const Json&, void*);
 double native_preview_tempo(const Json& value);
 void* published_native_object(NativeTask&,const Json&,int,const char*);
 std::shared_ptr<void> retain_published_native_object(NativeTask&,const Json&,int,const char*);
-#ifdef _WIN32
 Json native_theme_font(const void*);
-#endif
 void set_native_font_dependency(NativeTask&,const Json&,std::shared_ptr<void>);
 std::string native_shared_identifier(NativeTask&,const Json&);
 void tick_native_registrations(Host& host);

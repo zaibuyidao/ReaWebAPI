@@ -19,6 +19,7 @@ using OscInput = void (*)(const char*,const double*);
 Window main_window, midi_editor;
 OscInput osc_input;
 bool osc_sent;
+constexpr unsigned retry_button=4;
 #ifdef __APPLE__
 NSTimer* timer;
 bool dismissEvaluation;
@@ -159,7 +160,8 @@ BOOL visit_window(HWND window, LPARAM context) {
   unsigned command=0;
   if (!snapshot.action.empty() && window!=snapshot.main &&
       std::sscanf(snapshot.action.c_str(),"%llx %u",&id,&command)==2 && id==token &&
-      (command==0 || command==IDOK || command==IDCANCEL || command==IDYES || command==IDNO || command==VK_ESCAPE)) {
+      (command==0 || command==IDOK || command==IDCANCEL || command==retry_button ||
+       command==IDYES || command==IDNO || command==VK_ESCAPE)) {
     snapshot.target=window;
     snapshot.command=command;
   }
@@ -254,7 +256,8 @@ void answer(HWND window, unsigned command, const std::string& value) {
       return;
     }
   }
-  NSString* title=command==IDYES ? @"Yes" : command==IDNO ? @"No" : command==IDCANCEL ? @"Cancel" : @"OK";
+  NSString* title=command==IDYES ? @"Yes" : command==IDNO ? @"No" : command==IDCANCEL ? @"Cancel" :
+                  command==retry_button ? @"Retry" : @"OK";
   if (NSButton* button=find_button(view,title)) {
     [button performClick:nil];
     return;
@@ -419,9 +422,11 @@ std::string sdk_clef_menu(HWND editor,int y,int choice) {
   if (!editor) return "no editor";
   HWND score=nullptr;
   EnumChildWindows(editor,[](HWND child,LPARAM data)->BOOL {
-    RECT r{};
-    GetClientRect(child,&r);
-    if (!IsWindowVisible(child) || r.right<400 || r.bottom<120) return TRUE;
+    if (!IsWindowVisible(child)) return TRUE;
+    char kind[128]{};
+    GetClassName(child,kind,sizeof(kind));
+    // Cocoa SWELL can expose the notation view by control ID without a class name.
+    if (std::strcmp(kind,"MIDIScoreWindow") && (kind[0] || GetWindowLong(child,GWL_ID)!=1002)) return TRUE;
     *reinterpret_cast<HWND*>(data)=child;
     return FALSE;
   },reinterpret_cast<LPARAM>(&score));
@@ -462,9 +467,10 @@ std::string sdk_clef_menu(HWND editor,int y,int choice) {
         [menu cancelTracking];
       }];
     }];
-  POINT screen{45,y};
-  ClientToScreen(score,&screen);
-  SendMessage(score,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(score),MAKELPARAM(screen.x,screen.y));
+  const auto point=MAKELPARAM(45,y);
+  SendMessage(score,WM_MOUSEMOVE,0,point);
+  SendMessage(score,WM_RBUTTONDOWN,MK_RBUTTON,point);
+  SendMessage(score,WM_RBUTTONUP,0,point);
   [center removeObserver:token];
   return found ? std::to_string(checked) : "menu "+labels;
 }
@@ -551,6 +557,29 @@ void start_sdk_ui_observer(const char* app, Window main, Window midi, OscInput o
 #endif
   }
 }
+
+#ifdef __APPLE__
+bool drag_sdk_item(HWND window,int x,int y,int destination,bool release) {
+  id obj=(id)window;
+  NSWindow* host=[obj isKindOfClass:[NSWindow class]]?(NSWindow*)obj:[(NSView*)obj window];
+  if (!host || !host.isVisible) return false;
+  const auto post=[&](NSEventType type,int column) {
+    const auto point=[host convertPointFromScreen:NSMakePoint(column,y)];
+    auto* event=[NSEvent mouseEventWithType:type location:point modifierFlags:0
+      timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:host.windowNumber
+      context:nil eventNumber:0 clickCount:1 pressure:type==NSEventTypeLeftMouseUp?0:1];
+    [host sendEvent:event];
+  };
+  if (release) post(NSEventTypeLeftMouseUp,destination);
+  else {
+    focus_sdk_window(window);
+    post(NSEventTypeMouseMoved,x);
+    post(NSEventTypeLeftMouseDown,x);
+    for(int i=1;i<=8;++i)post(NSEventTypeLeftMouseDragged,x+(destination-x)*i/8);
+  }
+  return true;
+}
+#endif
 
 void stop_sdk_ui_observer() {
 #ifdef __APPLE__

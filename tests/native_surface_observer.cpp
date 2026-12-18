@@ -13,8 +13,8 @@
 #include <fstream>
 #include <set>
 #include <thread>
-#ifdef _WIN32
 #include "runtime/native_api.hpp"
+#ifdef _WIN32
 #include <audioclient.h>
 #include <commctrl.h>
 #include <dshow.h>
@@ -25,6 +25,7 @@
 #include <psapi.h>
 #include <wrl/client.h>
 #else
+#include <swell/swell-dlggen.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -32,6 +33,7 @@
 #include <signal.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <CoreFoundation/CFRunLoop.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #else
@@ -77,6 +79,7 @@ void stop_sdk_ui_observer();
 void focus_sdk_window(HWND window);
 std::string sdk_clef_menu(HWND editor,int y,int choice);
 bool click_sdk_window(HWND window,int x,int y);
+bool drag_sdk_item(HWND window,int x,int y,int destination,bool release);
 bool sdk_is_separate_key_window(HWND target,HWND main);
 bool observe_dock_invalidations(const std::vector<HWND>& views);
 void stop_dock_invalidations();
@@ -263,9 +266,7 @@ private:
   bool finished=false;
 };
 
-#ifdef _WIN32
 bool auditRenderDiagnostic(const char* path);
-#endif
 
 pcmsink_register_t fixtureEncoder{
   [](const char** desc) {
@@ -285,9 +286,7 @@ pcmsink_register_t fixtureEncoder{
       const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(fixtureGetFunc("PCM_Sink_Create"));
       return create && path ? create(path,"evaw",4,channels,rate,peaks) : nullptr;
     }
-#ifdef _WIN32
     if (auditRenderDiagnostic(path)) return nullptr;
-#endif
     auto sink=new FixtureSink(path,size>4 ? static_cast<const unsigned char*>(cfg)[4] : -1);
     const std::string_view filename=path ? path : "";
     if (filename.find("track-hint-source-") != filename.npos || filename.find("track-hint-only-") != filename.npos) {
@@ -893,9 +892,10 @@ bool saveTraceRegistered=false;
 std::string saveTraceDirectory;
 #ifdef _WIN32
 bool renderFixtureRegistered=false;
-std::string auditSaveGate;
+#endif
 std::string auditScriptGate;
 std::string auditDiagnosticDirectory;
+std::string auditSaveGate;
 UINT_PTR auditContextTimer=0;
 std::function<void()> auditContextWork;
 
@@ -914,15 +914,21 @@ bool scheduleAuditContext(std::function<void()> work,UINT delay=15) {
 
 bool pumpAuditContext(const std::string& base,const char* ready,int receive_window=0) {
   std::ofstream(base+"-ready.txt",std::ios::trunc) << ready;
-  const auto start=GetTickCount64();
-  const auto deadline=start+4500;
+  const auto start=std::chrono::steady_clock::now();
+  const auto deadline=start+std::chrono::milliseconds(4500);
   const auto receive=reinterpret_cast<const char*(*)(int)>(fixtureHostFunction("ReaWeb_Receive"));
-  while (GetTickCount64()<deadline) {
+  while (std::chrono::steady_clock::now()<deadline) {
     if (std::ifstream(base+"-done.txt")) return true;
-    if (receive_window && receive && GetTickCount64()>=start+1600) {
+    if (receive_window && receive && std::chrono::steady_clock::now()-start>=std::chrono::milliseconds(1600)) {
       receive(receive_window);
       return true;
     }
+#ifdef __APPLE__
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,true);
+#elif defined(__linux__)
+    SWELL_RunMessageLoop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+#else
     MSG msg{};
     if (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
       if (msg.message==WM_QUIT) {
@@ -932,6 +938,7 @@ bool pumpAuditContext(const std::string& base,const char* ready,int receive_wind
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     } else MsgWaitForMultipleObjectsEx(0,nullptr,15,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+#endif
   }
   return false;
 }
@@ -952,6 +959,7 @@ void* auditScriptVararg(void**,int count) {
   return nullptr;
 }
 char auditScriptDefinition[]="void\0\0\0Runs the isolated SDK script diagnostic callback.";
+std::thread::id auditMainThread;
 bool auditRenderDiagnostic(const char* path) {
   if (!path || auditDiagnosticDirectory.empty()) return false;
   const std::string_view filename(path);
@@ -967,15 +975,13 @@ bool auditRenderDiagnostic(const char* path) {
       std::ofstream(gate+"-setter.txt",std::ios::trunc) << "called";
     }
   } else {
-    const auto main=reinterpret_cast<HWND(*)()>(fixtureGetFunc("GetMainHwnd"));
-    const bool onMain=main && GetWindowThreadProcessId(main(),nullptr)==GetCurrentThreadId();
+    const bool onMain=std::this_thread::get_id()==auditMainThread;
     const bool completed=onMain && pumpAuditContext(gate,"active");
     if (!onMain) std::ofstream(gate+"-ready.txt",std::ios::trunc) << "render worker";
     std::ofstream(gate+"-closed.txt",std::ios::trunc) << completed;
   }
   return true;
 }
-#endif
 void traceSave(const char* event,int value,INT64 size=0) {
   char stage[32]{};
   const auto marker=std::fopen((saveTraceDirectory+"sdk-save-stage.txt").c_str(),"r");
@@ -995,13 +1001,10 @@ bool traceSaveAction(int command,int) {
 void traceSavePostAction(int command,int) {
   if (command==40026 || command==40022) traceSave("post",command);
 }
-#ifdef _WIN32
 std::string auditLoadGate;
 int auditLoadWindow=0;
-#endif
 project_config_extension_t saveTraceConfig{
   [](const char* line,ProjectStateContext*,bool undo,project_config_extension_t*) {
-#ifdef _WIN32
     if (undo || auditLoadGate.empty() || std::strcmp(line+std::strspn(line," \t"),"REAWEB_SDK_AUDIT_LOAD 1")) return false;
     const auto gate=std::exchange(auditLoadGate,{});
     const auto current=reinterpret_cast<ReaProject*(*)()>(fixtureHostFunction("GetCurrentProjectInLoadSave"));
@@ -1009,13 +1012,9 @@ project_config_extension_t saveTraceConfig{
     const bool completed=pumpAuditContext(gate,project ? "active" : "missing",auditLoadWindow);
     std::ofstream(gate+"-closed.txt",std::ios::trunc) << completed;
     return true;
-#else
-    return false;
-#endif
   },
   [](ProjectStateContext* context,bool undo,project_config_extension_t*) {
     traceSave("config",undo ? 1 : 0,context->GetOutputSize());
-#ifdef _WIN32
     if (!undo && !auditSaveGate.empty()) {
       const auto gate=std::exchange(auditSaveGate,{});
       using Current=ReaProject*(*)();
@@ -1023,7 +1022,6 @@ project_config_extension_t saveTraceConfig{
       const bool completed=pumpAuditContext(gate,current && current() ? "active" : "missing");
       std::ofstream(gate+"-closed.txt",std::ios::trunc) << completed;
     }
-#endif
     if (!undo) context->AddLine("REAWEB_SDK_SAVE_TRACE 1");
   },
   nullptr,nullptr
@@ -1638,20 +1636,22 @@ public:
   ~WindowObserver() {
     unwatch();
     unregisterFocusWindows();
+    if (auditScreensetInstalled) removeAuditScreenset();
 #ifdef _WIN32
     closePublishedDockWindow();
     closePublishedFont();
     releaseAuditItemGesture();
     stopAuditPreview();
-    stopAuditPreviewMeter();
-    if (auditScreensetInstalled) removeAuditScreenset();
     if (secondaryListHandler) RemoveVectoredExceptionHandler(secondaryListHandler);
     if (moveFixtureLock!=INVALID_HANDLE_VALUE) CloseHandle(moveFixtureLock);
     if (const auto base=guardedSecondaryList.exchange(0))
       VirtualFree(reinterpret_cast<void*>(base),0,MEM_RELEASE);
 #else
+    releaseTestDock();
     stopPortableAuditPreview();
+    if (swellLiceFont) probeSwellLiceFont("withdraw");
 #endif
+    stopAuditPreviewMeter();
     if (const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
         publish && surface)
       publish(REAWEB_NATIVE_CONTROL_SURFACE,"sdk-audit-native-surface",static_cast<IReaperControlSurface*>(surface.get()),0);
@@ -1667,9 +1667,9 @@ public:
     tickSliceDense();
     tickSliceStall();
 #endif
-    char command[384]{};
+    char command[2048]{};
     if (auto file=std::fopen(request.c_str(),"r")) {
-      std::fgets(command,sizeof(command),file);
+      if (!std::fgets(command,sizeof(command),file) || std::strlen(command)==sizeof(command)-1) command[0]=0;
       std::fclose(file);
     }
     if (target!=command) {
@@ -2033,7 +2033,6 @@ private:
     return action==SCREENSET_ACTION_GETHWND && (!query || query==window) ? reinterpret_cast<LRESULT>(window) : 0;
   }
 
-#ifdef _WIN32
   struct AuditScreenset {
     char id[32]="ReaWebSDKStateControl";
     unsigned char value=41;
@@ -2062,7 +2061,6 @@ private:
       auditScreensetInstalled=false;
     }
   }
-#endif
 
   void registerFocusWindows() {
     if (registeredFocus || !observedHostBase || !hostLayout.lastFocus) return;
@@ -3199,7 +3197,11 @@ private:
       const auto count=present ? sourceFileDescriptors(old) : 0;
       return std::to_string(present ? 0 : 2)+",-1,"+std::to_string(getpid())+","+std::to_string(count);
     };
-    if (step=="snapshot") { modeProbeResult=state(); return; }
+    if (step=="snapshot" || step=="snapshot-external") {
+      if (step=="snapshot-external") old=app/"sdk-retry"/old.filename();
+      modeProbeResult=state();
+      return;
+    }
     if (step=="hold" || step=="release") {
       // POSIX allows unlink of open files. Deny removal only in the private retry fixture.
       const auto dir=app/"sdk-retry";
@@ -3818,13 +3820,15 @@ private:
     }
   }
 
+#endif
+
   struct ExplorerAudio {
     audio_hook_register_t hook{};
     std::array<long long,64> pulses{};
     double rate{}, peak{};
     long long frame{},last{-1000000};
     unsigned size{};
-    int channels=0;
+    int channels=0,deviceOutputs=0;
     bool registered=false;
     void sample(int offset,double amplitude) {
       peak=std::max(peak,amplitude);
@@ -3846,8 +3850,8 @@ private:
       if (!post) return;
       auto& data=*static_cast<ExplorerAudio*>(hook->userdata1);
       data.rate=rate;
-      data.channels=hook->output_nch;
-      auto* samples=hook->output_nch>0 && hook->GetBuffer ? hook->GetBuffer(true,0) : nullptr;
+      data.channels=hook->output_nch>0 ? hook->output_nch : data.deviceOutputs;
+      auto* samples=data.channels>0 && hook->GetBuffer ? hook->GetBuffer(true,0) : nullptr;
       if (samples) for (int i=0;i<length;++i) data.sample(i,std::abs(samples[i]));
       data.frame+=length;
     }
@@ -3952,12 +3956,16 @@ private:
 #endif
 
   void probeMediaTempo() {
-#ifdef _WIN32
     char command[16]{};
     int action=0;
     if (std::sscanf(target.c_str(),"probe-media-tempo %15s %d",command,&action)<1) return;
     const auto open=reinterpret_cast<HWND(*)(const char*,bool)>(sdkFunction("OpenMediaExplorer"));
     const auto reg=reinterpret_cast<int(*)(bool,audio_hook_register_t*)>(sdkFunction("Audio_RegHardwareHook"));
+    if (!std::strcmp(command,"marker")) {
+      const auto set=reinterpret_cast<decltype(validation_SetTempoTimeSigMarker)>(sdkFunction("SetTempoTimeSigMarker"));
+      if (set) modeProbeResult=set(nullptr,-1,1.5,-1,-1,60,0,0,false) ? "1" : "0";
+      return;
+    }
     if (!std::strcmp(command,"open") || !std::strcmp(command,"play") || !std::strcmp(command,"open-midi") ||
         !std::strcmp(command,"open-rex")) {
       if (!open) return;
@@ -3972,12 +3980,19 @@ private:
       EnumChildWindows(explorerWindow,[](HWND child,LPARAM argument)->BOOL {
         if (!IsWindowVisible(child)) return TRUE;
         char type[96]{},label[256]{};
+#ifdef _WIN32
         GetClassNameA(child,type,96);
         GetWindowTextA(child,label,256);
+        const int id=GetDlgCtrlID(child);
+#else
+        GetClassName(child,type,96);
+        GetWindowText(child,label,256);
+        const int id=GetWindowLong(child,GWL_ID);
+#endif
         RECT area{};
         GetWindowRect(child,&area);
         auto& output=*reinterpret_cast<std::string*>(argument);
-        output+=" | "+std::to_string(GetDlgCtrlID(child))+" "+type+" "+label+" ["+
+        output+=" | "+std::to_string(id)+" "+type+" "+label+" ["+
           std::to_string(area.left)+","+std::to_string(area.top)+","+std::to_string(area.right)+","+
           std::to_string(area.bottom)+"]";
         return TRUE;
@@ -3986,9 +4001,13 @@ private:
       if (!explorerWindow) return;
       modeProbeResult="no position label";
       EnumChildWindows(explorerWindow,[](HWND child,LPARAM argument)->BOOL {
-        if (GetDlgCtrlID(child)!=1016) return TRUE;
         char position[128]{};
-        if (GetWindowTextA(child,position,128)<=0) return TRUE;
+#ifdef _WIN32
+        if (GetDlgCtrlID(child)!=1016 || !GetWindowTextA(child,position,128)) return TRUE;
+#else
+        if (GetWindowLong(child,GWL_ID)!=1016 || !GetWindowText(child,position,128)) return TRUE;
+#endif
+        if (!position[0]) return TRUE;
         *reinterpret_cast<std::string*>(argument)=position;
         return FALSE;
       },reinterpret_cast<LPARAM>(&modeProbeResult));
@@ -4012,6 +4031,9 @@ private:
       }
     } else if (!std::strcmp(command,"action")) {
       if (!explorerWindow || !action) return;
+#ifndef _WIN32
+      modeProbeResult=PostMessage(explorerWindow,WM_COMMAND,static_cast<WPARAM>(action),0) ? "1" : "0";
+#else
       modeProbeResult=PostMessageW(explorerWindow,WM_COMMAND,static_cast<WPARAM>(action),0) ? "1" : "0";
     } else if (!std::strcmp(command,"loop-start") || !std::strcmp(command,"loop-wide")) {
       explorerLoopback.start(!std::strcmp(command,"loop-wide"));
@@ -4021,9 +4043,12 @@ private:
     } else if (!std::strcmp(command,"loop-end")) {
       explorerLoopback.end();
       modeProbeResult="{\"status\":"+std::to_string(explorerLoopback.status.load())+",\"audio\":"+explorerLoopback.audio.json()+"}";
+#endif
     } else if (!std::strcmp(command,"begin")) {
       if (!reg || explorerAudio.registered) return;
       explorerAudio={};
+      const auto outputs=reinterpret_cast<int(*)()>(sdkFunction("GetNumAudioOutputs"));
+      explorerAudio.deviceOutputs=outputs ? outputs() : 0;
       explorerAudio.hook.OnAudioBuffer=&ExplorerAudio::listen;
       explorerAudio.hook.userdata1=&explorerAudio;
       explorerAudio.registered=reg(true,&explorerAudio.hook)>0;
@@ -4034,9 +4059,9 @@ private:
       explorerAudio.registered=false;
       modeProbeResult=explorerAudio.json();
     }
-#endif
   }
 
+#ifdef _WIN32
   void tickSliceHandoff() {
     if (!sliceHandoffAt || !sliceClockPreview || sliceClockPaused) return;
     const auto position=reinterpret_cast<double(*)(ReaProject*)>(sdkFunction("GetPlayPosition2Ex"));
@@ -5008,13 +5033,6 @@ private:
     DeleteObject(publishedFont);
     publishedFont=nullptr;
   }
-  void stopAuditPreviewMeter() {
-    if (!auditPreviewMeterActive) return;
-    using Register=int(*)(bool,audio_hook_register_t*);
-    if (const auto reg=reinterpret_cast<Register>(sdkFunction("Audio_RegHardwareHook")))
-      reg(false,&auditPreviewMeter);
-    auditPreviewMeterActive=false;
-  }
   void releaseAuditItemGesture() {
     if (itemEditUsingInput) {
       if (auditContextTimer) KillTimer(nullptr,auditContextTimer);
@@ -5042,18 +5060,6 @@ private:
   bool probeNativeValueAdapters() {
     const auto command=std::string_view(target).substr(0,target.rfind(' '));
 #ifdef _WIN32
-    if (command.rfind("probe-audit-localize ",0)==0) {
-      const auto localize=reinterpret_cast<const char*(*)(const char*,const char*,int)>(sdkFunction("LocalizeString"));
-      char kind[16]{};
-      int flags=0;
-      const std::string args(command.substr(sizeof("probe-audit-localize ")-1));
-      if (!localize || std::sscanf(args.c_str(),"%15s %d",kind,&flags)!=2) return true;
-      const std::string_view mode=kind;
-      const char* source=mode=="bad" ? "SDK number %d" : mode=="missing" ? "SDK missing" : "SDK name %s";
-      const auto value=localize(source,mode=="other" ? "reaweb_sdk_audit_missing" : "reaweb_sdk_audit",flags);
-      if (value) modeProbeResult=value;
-      return true;
-    }
     if (command.rfind("probe-audit-tempo-beats ",0)==0) {
       const auto convert=reinterpret_cast<double(*)(ReaProject*,double,const int*)>(sdkFunction("TimeMap2_beatsToTime"));
       if (!convert) return true;
@@ -5065,186 +5071,6 @@ private:
       out.precision(17);
       out << convert(nullptr,beat,measured ? &measure : nullptr);
       modeProbeResult=out.str();
-      return true;
-    }
-    if (command.rfind("probe-audit-set-take-marker ",0)==0) {
-      const auto set=reinterpret_cast<int(*)(MediaItem_Take*,int,const char*,double*,int*)>(sdkFunction("SetTakeMarker"));
-      const auto get=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
-      const auto take=fixtureTake(0);
-      if (!set || !get || !take) return true;
-      int index=-1,mask=0;
-      const std::string args(command.substr(sizeof("probe-audit-set-take-marker ")-1));
-      if (std::sscanf(args.c_str(),"%d %d",&index,&mask)!=2 || mask<0 || mask>3) return true;
-      double new_position=.375;
-      int new_color=0x0104080C,actual_color=0;
-      char name[128]{};
-      const int changed=set(take,index,"SDK optional marker",mask&1 ? &new_position : nullptr,mask&2 ? &new_color : nullptr);
-      const double position=get(take,changed>=0 ? changed : 0,name,sizeof(name),&actual_color);
-      std::ostringstream out;
-      out.precision(17);
-      out << changed << ' ' << position << ' ' << actual_color << '|' << name;
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (command.rfind("probe-audit-set-stretch-marker ",0)==0) {
-      const auto set=reinterpret_cast<int(*)(MediaItem_Take*,int,double,const double*)>(sdkFunction("SetTakeStretchMarker"));
-      const auto get=reinterpret_cast<int(*)(MediaItem_Take*,int,double*,double*)>(sdkFunction("GetTakeStretchMarker"));
-      const auto take=fixtureTake(1);
-      if (!set || !get || !take) return true;
-      int index=-1,with_source=0;
-      double position=0,source=.21875;
-      const std::string args(command.substr(sizeof("probe-audit-set-stretch-marker ")-1));
-      if (std::sscanf(args.c_str(),"%d %lf %d",&index,&position,&with_source)!=3) return true;
-      const int changed=set(take,index,position,with_source ? &source : nullptr);
-      const auto read=get(take,changed>=0 ? changed : 0,&position,&source);
-      std::ostringstream out;
-      out.precision(17);
-      out << changed << ' ' << read << ' ' << position << ' ' << source;
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (command=="probe-audit-track-razor-write") {
-      const auto property=reinterpret_cast<bool(*)(MediaTrack*,const char*,char*,bool)>(
-        sdkFunction("GetSetMediaTrackInfo_String"));
-      const auto track=fixtureTrack(0);
-      if (!property || !track) return true;
-      char input[]="1.25 1.75 \"\" 0.25 0.75";
-      std::array<char,1024> result{};
-      if (property(track,"P_RAZOREDITS_EXT",input,true) &&
-          property(track,"P_RAZOREDITS_EXT",result.data(),false))
-        modeProbeResult=result.data();
-      return true;
-    }
-    if (command=="probe-audit-midi-editor-absent") {
-      const auto mode=reinterpret_cast<int(*)(HWND)>(sdkFunction("MIDIEditor_GetMode"));
-      const auto take=reinterpret_cast<MediaItem_Take*(*)(HWND)>(sdkFunction("MIDIEditor_GetTake"));
-      const auto invoke=reinterpret_cast<bool(*)(HWND,int)>(sdkFunction("MIDIEditor_OnCommand"));
-      if (mode && take && invoke)
-        modeProbeResult=std::to_string(mode(nullptr))+" "+std::to_string(take(nullptr)!=nullptr)+" "+
-          std::to_string(invoke(nullptr,0));
-      return true;
-    }
-    if (command.rfind("probe-audit-midi-optionals ",0)==0) {
-      char operation[16]{};
-      int mask=0,sort=-1;
-      const std::string input(command.substr(sizeof("probe-audit-midi-optionals ")-1));
-      if (std::sscanf(input.c_str(),"%15s %d %d",operation,&mask,&sort)!=3 ||
-          mask<0 || mask>127 || sort < -1 || sort > 1) return true;
-      const auto take=fixtureTake(0);
-      const auto read=reinterpret_cast<bool(*)(MediaItem_Take*,char*,int*)>(sdkFunction("MIDI_GetAllEvts"));
-      if (!take || !read) return true;
-      const std::string_view mode=operation;
-      const bool defer=sort==1;
-      const auto no_sort=sort<0 ? nullptr : &defer;
-      const bool flag=true;
-      const int channel=3,pitch=66,velocity=101,status=0xe0,key=11,value=96;
-      const double start=180,end=275,position=270;
-      const auto select=[mask](int bit,const auto& value) {return mask&bit ? &value : nullptr;};
-      int result=-1;
-      if (mode=="note") {
-        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,const bool*,const bool*,const double*,const double*,
-          const int*,const int*,const int*,const bool*)>(sdkFunction("MIDI_SetNote"));
-        if (!edit) return true;
-        result=edit(take,0,select(1,flag),select(2,flag),select(4,start),select(8,end),select(16,channel),
-                    select(32,pitch),select(64,velocity),no_sort);
-      } else if (mode=="cc") {
-        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,const bool*,const bool*,const double*,const int*,
-          const int*,const int*,const int*,const bool*)>(sdkFunction("MIDI_SetCC"));
-        if (!edit) return true;
-        result=edit(take,0,select(1,flag),select(2,flag),select(4,position),select(8,status),select(16,channel),
-                    select(32,key),select(64,value),no_sort);
-      } else if (mode=="shape") {
-        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,int,double,const bool*)>(sdkFunction("MIDI_SetCCShape"));
-        if (!edit || mask>5) return true;
-        result=edit(take,0,mask,.375,no_sort);
-      } else if (mode=="insert") {
-        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,bool,bool,double,double,int,int,int,const bool*)>(
-          sdkFunction("MIDI_InsertNote"));
-        if (!edit) return true;
-        result=edit(take,true,true,330,400,3,66,101,no_sort);
-        result=edit(take,false,false,180,225,3,67,88,no_sort) && result;
-      } else if (mode!="read") return true;
-      std::array<char,16384> data{};
-      int size=static_cast<int>(data.size());
-      if (!read(take,data.data(),&size) || size<0 || size>static_cast<int>(data.size())) return true;
-      uint32_t hash=2166136261u;
-      for (int i=0;i<size;++i) hash=(hash^static_cast<unsigned char>(data[i]))*16777619u;
-      modeProbeResult=std::to_string(result)+" "+std::to_string(size)+" "+std::to_string(hash);
-      return true;
-    }
-    if (command.rfind("probe-audit-load-gate ",0)==0) {
-      const auto open=reinterpret_cast<void(*)(const char*)>(sdkFunction("Main_openProject"));
-      if (!open || !saveTraceRegistered || !auditLoadGate.empty()) return true;
-      char mode[5]{};
-      int window=0;
-      if (std::sscanf(std::string(command).c_str(),"probe-audit-load-gate %4s %d",mode,&window)<1 ||
-          (std::strcmp(mode,"call") && std::strcmp(mode,"run")) || window<0) return true;
-      const auto gate=saveTraceDirectory+"sdk-audit-load-"+mode;
-      if (scheduleAuditContext([gate,open,window] {
-        auditLoadGate=gate;
-        auditLoadWindow=window;
-        open(("noprompt:"+gate+".rpp").c_str());
-        auditLoadWindow=0;
-        auditLoadGate.clear();
-        std::ofstream(gate+"-finished.txt",std::ios::trunc) << "finished";
-      },window ? 500 : 15)) modeProbeResult="scheduled";
-      return true;
-    }
-    if (command.rfind("probe-audit-grid-optionals ",0)==0) {
-      const auto grid=reinterpret_cast<int(*)(ReaProject*,bool,double*,int*,double*)>(sdkFunction("GetSetProjectGrid"));
-      if (!grid) return true;
-      const std::string input(command.substr(sizeof("probe-audit-grid-optionals ")-1));
-      int set=0,mask=0,mode=0;
-      double division=0,amount=0;
-      if (std::sscanf(input.c_str(),"%d %d %lf %d %lf",&set,&mask,&division,&mode,&amount)!=5 ||
-          set<0 || set>1 || mask<0 || mask>7) return true;
-      const int flags=grid(nullptr,set!=0,mask&1 ? &division : nullptr,
-                           mask&2 ? &mode : nullptr,mask&4 ? &amount : nullptr);
-      std::ostringstream out;
-      out.precision(17);
-      out << flags << ' ' << division << ' ' << mode << ' ' << amount;
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (command.rfind("probe-audit-theme-flags ",0)==0) {
-      const auto color=reinterpret_cast<int(*)(const char*,int)>(sdkFunction("GetThemeColor"));
-      if (!color) return true;
-      const bool missing=command=="probe-audit-theme-flags missing";
-      const char* key=missing ? "reaw_sdk_no_such_color" : "col_tr1_bg";
-      modeProbeResult=std::to_string(color(key,0))+" "+std::to_string(color(key,1));
-      return true;
-    }
-    if (command=="probe-audit-exec-edge timeout" || command=="probe-audit-exec-edge missing") {
-      const bool slow=command=="probe-audit-exec-edge timeout";
-      const auto exec=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("ExecProcess"));
-      if (!exec) return true;
-      const auto path=request.substr(0,request.find_last_of('/'));
-      std::ifstream fixture(std::filesystem::u8path(path+
-        (slow ? "/sdk-audit-process-timeout.txt" : "/sdk-audit-process-missing.txt")));
-      std::string line;
-      if (!std::getline(fixture,line) || line.empty()) return true;
-      const auto start=std::chrono::steady_clock::now();
-      const auto result=exec(line.c_str(),slow ? 75 : 0);
-      const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
-      modeProbeResult=std::to_string(ms)+"|"+(result ? "hex:" : "null");
-      constexpr char hex[]="0123456789abcdef";
-      if (result) for (const unsigned char byte:std::string_view(result)) {
-        modeProbeResult.push_back(hex[byte>>4]);
-        modeProbeResult.push_back(hex[byte&15]);
-      }
-      return true;
-    }
-    if (command=="probe-audit-save-gate call" || command=="probe-audit-save-gate run") {
-      using Save=void(*)(ReaProject*,const char*,int);
-      const auto save=reinterpret_cast<Save>(sdkFunction("Main_SaveProjectEx"));
-      if (!save || !saveTraceRegistered) return true;
-      const auto gate=saveTraceDirectory+"sdk-audit-save-"+(command=="probe-audit-save-gate call" ? "call" : "run");
-      if (scheduleAuditContext([gate,save] {
-        auditSaveGate=gate;
-        save(nullptr,(gate+".rpp").c_str(),8);
-        auditSaveGate.clear();
-        std::ofstream(gate+"-saved.txt",std::ios::trunc) << "saved";
-      })) modeProbeResult="scheduled";
       return true;
     }
     if (command=="probe-audit-render-section-call" || command=="probe-audit-render-section-run") {
@@ -5259,76 +5085,7 @@ private:
       })) modeProbeResult="scheduled";
       return true;
     }
-    if (command.rfind("probe-audit-sink-diagnostic ",0)==0) {
-      const auto phase=command.substr(sizeof("probe-audit-sink-diagnostic ")-1);
-      if (auditDiagnosticDirectory.empty() || !fixtureEncoderRegistered ||
-          (phase!="direct-call" && phase!="direct-run" && phase!="bridge-call" && phase!="bridge-run")) return true;
-      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
-      if (!create) return true;
-      const auto gate=auditDiagnosticDirectory+"sdk-audit-render-sink-"+std::string(phase);
-      if (scheduleAuditContext([create,gate] {
-        const std::unique_ptr<PCM_sink> sink(create((gate+".rwfixture").c_str(),sinkTag,4,2,48000,false));
-        std::ofstream(gate+"-factory.txt",std::ios::trunc) << (sink ? "opened" : "failed");
-      })) modeProbeResult="scheduled";
-      return true;
-    }
-    if (command.rfind("probe-audit-diagnostic ",0)==0) {
-      const auto operation=command.substr(sizeof("probe-audit-diagnostic ")-1);
-      if (auditDiagnosticDirectory.empty()) return true;
-      const auto dispatch=reinterpret_cast<void(*)(int,int)>(sdkFunction("Main_OnCommand"));
-      if (!dispatch) return true;
-      if (operation.rfind("script-",0)==0) {
-        using Script=int(*)(bool,int,const char*,bool);
-        const auto add=reinterpret_cast<Script>(sdkFunction("AddRemoveReaScript"));
-        if (!add) return true;
-        const auto gate=auditDiagnosticDirectory+"sdk-audit-"+std::string(operation);
-        const auto path=gate+".lua";
-        std::ofstream(path,std::ios::trunc)
-          << "local f=assert(io.open([=[" << gate << "-entered.txt]=],'w'))\n"
-          << "f:write('lua'); f:close()\n"
-          << "reaper.ReaWebSDK_AuditScriptDiagnostic()\n"
-          << "reaper.ReaScriptError('SDK audit Lua script diagnostic')\n";
-        if (scheduleAuditContext([add,dispatch,path,gate] {
-          const auto number=add(true,0,path.c_str(),true);
-          std::ofstream(gate+"-action.txt",std::ios::trunc) << number;
-          if (number>0) {
-            auditScriptGate=gate;
-            dispatch(number,0);
-            auditScriptGate.clear();
-            add(false,0,path.c_str(),true);
-          }
-          std::ofstream(gate+"-finished.txt",std::ios::trunc) << "1";
-        })) modeProbeResult="scheduled";
-      } else if (operation.rfind("render-",0)==0) {
-        const auto pattern="sdk-audit-"+std::string(operation);
-        const auto settings=reinterpret_cast<double(*)(ReaProject*,const char*,double,bool)>(sdkFunction("GetSetProjectInfo"));
-        const auto strings=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
-        const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
-        if (!settings || !strings || !renderFixtureRegistered) return true;
-        if (scheduleAuditContext([pattern,settings,strings,extension,dispatch] {
-          for (const auto& pair:std::initializer_list<std::pair<const char*,double>>{
-                 {"RENDER_SETTINGS",0},{"RENDER_BOUNDSFLAG",0},{"RENDER_STARTPOS",0},
-                 {"RENDER_ENDPOS",.25},{"RENDER_CHANNELS",2},{"RENDER_ADDTOPROJ",0}})
-            settings(nullptr,pair.first,pair.second,true);
-          auto output=auditDiagnosticDirectory;
-          auto name=pattern;
-          char format[sizeof(renderFixtureTag)];
-          std::memcpy(format,renderFixtureTag,sizeof(format));
-          strings(nullptr,"RENDER_FILE",output.data(),true);
-          strings(nullptr,"RENDER_PATTERN",name.data(),true);
-          const bool written=strings(nullptr,"RENDER_FORMAT",format,true);
-          char configured[1024]{};
-          const bool read=strings(nullptr,"RENDER_FORMAT",configured,false);
-          const auto recognized=extension ? extension(renderFixtureTag,4) : nullptr;
-          std::ofstream(output+pattern+"-format.txt",std::ios::trunc)
-            << written << ' ' << read << ' ' << configured << ' ' << (recognized ? recognized : "unrecognized");
-          dispatch(42230,0);
-          std::ofstream(output+pattern+"-finished.txt",std::ios::trunc) << "1";
-        })) modeProbeResult="scheduled";
-      }
-      return true;
-    }
-#ifdef _WIN32
+    if (probeSinkDiagnostic(command)) return true;
     if (command.rfind("probe-audit-custom-menu-hook ",0)==0) {
       const auto operation=command.substr(sizeof("probe-audit-custom-menu-hook ")-1);
       const auto registration=reinterpret_cast<int(*)(const char*,void*)>(sdkFunction("plugin_register"));
@@ -5405,7 +5162,6 @@ private:
       }
       return true;
     }
-#endif
     if (command.rfind("probe-audit-custom-popup ",0)==0) {
       const auto action=command.substr(sizeof("probe-audit-custom-popup ")-1);
       if (action=="count") {
@@ -5464,49 +5220,8 @@ private:
     }
     if (command.rfind("probe-audit-preview ",0)==0) {
       const auto action=command.substr(sizeof("probe-audit-preview ")-1);
-      if (action=="meter-start" && !auditPreviewMeterActive) {
-        using Register=int(*)(bool,audio_hook_register_t*);
-        if (const auto reg=reinterpret_cast<Register>(sdkFunction("Audio_RegHardwareHook"))) {
-          auditPreviewFrames=0;
-          auditPreviewPeak=0;
-          auditPreviewMaximum=0;
-          auditPreviewBuffered=0;
-          auditPreviewChannels=0;
-          const auto outputs=reinterpret_cast<int(*)()>(sdkFunction("GetNumAudioOutputs"));
-          auditPreviewOutputs=outputs ? outputs() : 0;
-          auditPreviewMeter={};
-          auditPreviewMeter.userdata1=this;
-          auditPreviewMeter.OnAudioBuffer=[](bool post,int frames,double,audio_hook_register_t* hook) {
-            if (!post) return;
-            auto& self=*static_cast<WindowObserver*>(hook->userdata1);
-            self.auditPreviewChannels.store(hook->output_nch,std::memory_order_relaxed);
-            const int channels=hook->output_nch>0 ? hook->output_nch : self.auditPreviewOutputs;
-            const auto* output=hook->GetBuffer && channels>0 ? hook->GetBuffer(true,0) : nullptr;
-            if (output) self.auditPreviewBuffered.fetch_add(frames,std::memory_order_relaxed);
-            double peak=0;
-            if (output) for (int i=0;i<frames;++i) peak=std::max(peak,std::abs(static_cast<double>(output[i])));
-            self.auditPreviewPeak.store(peak,std::memory_order_relaxed);
-            if (peak>self.auditPreviewMaximum.load(std::memory_order_relaxed))
-              self.auditPreviewMaximum.store(peak,std::memory_order_relaxed);
-            self.auditPreviewFrames.fetch_add(frames,std::memory_order_release);
-          };
-          const auto accepted=reg(true,&auditPreviewMeter);
-          auditPreviewMeterActive=accepted>0;
-          modeProbeResult=auditPreviewMeterActive ? "registered" : std::to_string(accepted);
-        }
-      } else if (action=="meter-maximum" && auditPreviewMeterActive) {
-        modeProbeResult=reaweb::Json{{"frames",auditPreviewFrames.load(std::memory_order_acquire)},
-          {"peak",auditPreviewMaximum.load(std::memory_order_relaxed)},
-          {"buffered",auditPreviewBuffered.load(std::memory_order_relaxed)},
-          {"hookChannels",auditPreviewChannels.load(std::memory_order_relaxed)},
-          {"deviceChannels",auditPreviewOutputs}}.dump();
-      } else if (action=="meter-read" && auditPreviewMeterActive) {
-        modeProbeResult=std::to_string(auditPreviewFrames.load(std::memory_order_acquire))+" "+
-          std::to_string(auditPreviewPeak.load(std::memory_order_relaxed));
-      } else if (action=="meter-stop") {
-        stopAuditPreviewMeter();
-        modeProbeResult="stopped";
-      } else if (action=="stop") {
+      if (probePreviewMeter(action,auditPreview,auditPreviewProject)) return true;
+      if (action=="stop") {
         modeProbeResult=stopAuditPreview() ? "1" : "0";
       } else if (action=="delete-borrowed-item") {
         const auto get=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
@@ -5522,39 +5237,8 @@ private:
         const auto fade=reinterpret_cast<int(*)(ReaProject*,preview_register_t*,double,int)>(sdkFunction("StartPreviewFade"));
         const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
         if (fade && project) modeProbeResult=std::to_string(fade(project(-1,nullptr,0),auditPreview,action=="fade-in-long"?61:1.25,1));
-      } else if (action=="background-play" || action=="background-stop") {
-        const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-        const auto track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-        const auto play=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("OnPlayButtonEx"));
-        const auto stop=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("OnStopButtonEx"));
-        const auto state=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("GetPlayStateEx"));
-        const auto item=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
-        const auto set=reinterpret_cast<bool(*)(MediaItem*,const char*,double)>(sdkFunction("SetMediaItemInfo_Value"));
-        const auto locate=reinterpret_cast<void(*)(ReaProject*,double,bool,bool)>(sdkFunction("SetEditCurPos2"));
-        if (!list || !track || !play || !stop || !state || !item || !set || !locate) return true;
-        const auto other=list(1,nullptr,0);
-        if (!other) return true;
-        if (action=="background-play") {
-          if (auto* owner=track(other,0)) {
-            if (auto* extent=item(owner)) set(extent,"D_LENGTH",12);
-          }
-          locate(other,0,false,false);
-          play(other);
-        } else stop(other);
-        modeProbeResult=std::to_string(state(other));
-
-      } else if (action=="route") {
-        const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-        const auto guid=reinterpret_cast<GUID*(*)(MediaTrack*)>(sdkFunction("GetTrackGUID"));
-        const auto format=reinterpret_cast<void(*)(const GUID*,char*)>(sdkFunction("guidToString"));
-        const auto meter=reinterpret_cast<double(*)(MediaTrack*,int)>(sdkFunction("Track_GetPeakInfo"));
-        const auto track=fixtureTrack(1);
-        if (!list || !track || !guid || !format || !meter || !guid(track)) return true;
-        char id[64]{};
-        format(guid(track),id);
-        modeProbeResult=reaweb::Json{{"primary",list(-1,nullptr,0)==list(0,nullptr,0)},{"track",id},
-          {"sameTarget",!auditPreview || (auditPreviewProject==list(-1,nullptr,0) && auditPreview->preview_track==track)},
-          {"peak",meter(track,0)}}.dump();
+      } else if (probeBackgroundTransport(action)) {
+        return true;
       } else if (action=="background-meter") {
         const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
         const auto track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
@@ -5760,15 +5444,6 @@ private:
       return true;
     }
 #endif
-    if (command.rfind("probe-audit-sink-extension ",0)==0) {
-      const auto tag=command.substr(sizeof("probe-audit-sink-extension ")-1);
-      const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
-      if (extension && tag.size()==4) {
-        const auto result=extension(tag.data(),static_cast<int>(tag.size()));
-        modeProbeResult=result ? result : "none";
-      }
-      return true;
-    }
     if (command.rfind("probe-audit-encoder-profile ",0)==0) {
       const auto input=command.substr(sizeof("probe-audit-encoder-profile ")-1);
       const auto split=input.find(' ');
@@ -5869,167 +5544,6 @@ private:
       } else if (get(symbol)==api.address) {
         modeProbeResult=std::to_string(reinterpret_cast<int(*)(int)>(get(symbol))(41));
       }
-      return true;
-    }
-    if (command=="probe-audit-midi-item-null") {
-      const auto create=reinterpret_cast<MediaItem*(*)(MediaTrack*,double,double,const bool*)>(sdkFunction("CreateNewMIDIItemInProj"));
-      const auto get=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
-      const auto take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      const auto events=reinterpret_cast<int(*)(MediaItem_Take*,int*,int*,int*)>(sdkFunction("MIDI_CountEvts"));
-      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
-      const auto track=fixtureTrack(1);
-      if (!create || !get || !take || !events || !remove || !track) return true;
-      const auto item=create(track,1.125,1.625,nullptr);
-      if (!item) return true;
-      int notes=-1,ccs=-1,text=-1;
-      const auto active=take(item);
-      const int ok=active ? events(active,&notes,&ccs,&text) : 0;
-      std::ostringstream result;
-      result << get(item,"D_POSITION") << ' ' << get(item,"D_LENGTH") << ' ' << ok << ' '
-             << notes << ' ' << ccs << ' ' << text;
-      remove(track,item);
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (command=="probe-audit-midi-input-outside") {
-      const auto count=reinterpret_cast<int(*)()>(sdkFunction("GetNumMIDIInputs"));
-      const auto create=reinterpret_cast<midi_Input*(*)(int)>(sdkFunction("CreateMIDIInput"));
-      if (!count || !create) return true;
-      const auto index=count();
-      auto result=std::to_string(index);
-      for (const int device:{index,-1}) {
-        const auto port=create(device);
-        result+=" "+std::to_string(port!=nullptr);
-        if (port) port->Destroy();
-      }
-      modeProbeResult=std::move(result);
-      return true;
-    }
-    if (command=="probe-audit-stretch-delete") {
-      const auto create=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
-      const auto takeFn=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("AddTakeToMediaItem"));
-      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-      const auto set=reinterpret_cast<bool(*)(MediaItem_Take*,PCM_source*)>(sdkFunction("SetMediaItemTake_Source"));
-      const auto dispose=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
-      const auto mark=reinterpret_cast<int(*)(MediaItem_Take*,int,double,const double*)>(sdkFunction("SetTakeStretchMarker"));
-      const auto del=reinterpret_cast<int(*)(MediaItem_Take*,int,const int*)>(sdkFunction("DeleteTakeStretchMarkers"));
-      const auto count=reinterpret_cast<int(*)(MediaItem_Take*)>(sdkFunction("GetTakeNumStretchMarkers"));
-      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
-      const auto track=fixtureTrack(1);
-      if (!create || !takeFn || !open || !set || !dispose || !mark || !del || !count || !remove || !track) return true;
-      const auto item=create(track);
-      if (!item) return true;
-      const auto take=takeFn(item);
-      const auto path=request.substr(0,request.rfind('/'))+"/source.wav";
-      const auto source=take ? open(path.c_str()) : nullptr;
-      if (!source || !set(take,source)) {
-        if (source) dispose(source);
-        remove(track,item);
-        return true;
-      }
-      for (const double value:{.125,.25,.375,.5}) mark(take,-1,value,&value);
-      const int initial=count(take);
-      const int one=del(take,0,nullptr);
-      const int left=count(take);
-      const int n=2;
-      const int multiple=del(take,0,&n);
-      const int final=count(take);
-      modeProbeResult=std::to_string(initial)+" "+std::to_string(one)+" "+std::to_string(left)+" "+
-        std::to_string(multiple)+" "+std::to_string(final);
-      remove(track,item);
-      return true;
-    }
-    if (command.rfind("probe-audit-extstate-persist ",0)==0) {
-      const auto where=reinterpret_cast<const char*(*)()>(sdkFunction("GetResourcePath"));
-      const auto write=reinterpret_cast<void(*)(const char*,const char*,const char*,bool)>(sdkFunction("SetExtState"));
-      const auto del=reinterpret_cast<void(*)(const char*,const char*,bool)>(sdkFunction("DeleteExtState"));
-      const auto read=reinterpret_cast<const char*(*)(const char*,const char*)>(sdkFunction("GetExtState"));
-      if (!where || !write || !del || !read) return true;
-      constexpr const char* section="ReaWebAuditPersist";
-      constexpr const char* key="DiskKey";
-      constexpr const char* value="REAWEBSDK_PERSIST_SCRATCH";
-      const auto step=command.substr(sizeof("probe-audit-extstate-persist ")-1);
-      if (step=="has") {
-        const auto has=reinterpret_cast<bool(*)(const char*,const char*)>(sdkFunction("HasExtState"));
-        if (has) modeProbeResult=has(section,key) ? "1" : "0";
-        return true;
-      }
-      if (step=="seed") write(section,key,value,true);
-      else if (step=="volatile") del(section,key,false);
-      else if (step=="persistent") del(section,key,true);
-      std::ifstream input(std::filesystem::u8path(std::string(where())+"/reaper-extstate.ini"));
-      const std::string on_disk{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
-      const auto current=read(section,key);
-      modeProbeResult=std::to_string(current && std::strcmp(current,value)==0)+" "+
-        std::to_string(on_disk.find(value)!=std::string::npos);
-      return true;
-    }
-    if (command.rfind("probe-audit-insert-envelope ",0)==0 ||
-        command.rfind("probe-audit-update-envelope ",0)==0) {
-      const bool updating=command.rfind("probe-audit-update-envelope ",0)==0;
-      const auto env_at=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
-      const auto insert=reinterpret_cast<bool(*)(TrackEnvelope*,double,double,int,double,bool,bool*)>(sdkFunction("InsertEnvelopePoint"));
-      const auto insert_ex=reinterpret_cast<bool(*)(TrackEnvelope*,int,double,double,int,double,bool,bool*)>(sdkFunction("InsertEnvelopePointEx"));
-      const auto count=reinterpret_cast<int(*)(TrackEnvelope*,int)>(sdkFunction("CountEnvelopePointsEx"));
-      const auto get=reinterpret_cast<bool(*)(TrackEnvelope*,int,int,double*,double*,int*,double*,bool*)>(sdkFunction("GetEnvelopePointEx"));
-      const auto track=fixtureTrack(0);
-      if (!track || !env_at || !insert || !insert_ex || !count || !get) return true;
-      const auto env=env_at(track,0,0,true);
-      if (!env) return true;
-      const std::string args(command.substr(sizeof("probe-audit-insert-envelope ")-1));
-      int extended=0,index=-1,mode=-1,mask=0;
-      if (std::sscanf(args.c_str(),"%d %d %d %d",&extended,&index,&mode,&mask)<(updating ? 4 : 3) ||
-          mask<0 || mask>31) return true;
-      std::ostringstream result;
-      result.precision(17);
-      if (mode>=0) {
-        bool deferred=mode==2;
-        auto* no_sort=mode==0 ? nullptr : &deferred;
-        if (updating) {
-          const auto set=reinterpret_cast<bool(*)(TrackEnvelope*,int,double*,double*,int*,double*,bool*,bool*)>(
-            sdkFunction("SetEnvelopePoint"));
-          const auto set_ex=reinterpret_cast<bool(*)(TrackEnvelope*,int,int,double*,double*,int*,double*,bool*,bool*)>(
-            sdkFunction("SetEnvelopePointEx"));
-          if (!set || !set_ex) return true;
-          double time=3.375,value=.625,tension=-.25;
-          int shape=5;
-          bool selected=true;
-          auto* t=mask&1 ? &time : nullptr;
-          auto* v=mask&2 ? &value : nullptr;
-          auto* sh=mask&4 ? &shape : nullptr;
-          auto* tn=mask&8 ? &tension : nullptr;
-          auto* sel=mask&16 ? &selected : nullptr;
-          result << int(extended ? set_ex(env,index,0,t,v,sh,tn,sel,no_sort) : set(env,0,t,v,sh,tn,sel,no_sort)) << ' ';
-        } else {
-          for (const double time:{3.25,2.75}) {
-            const bool added=extended ? insert_ex(env,index,time,.375,5,.25,true,no_sort)
-                                      : insert(env,time,.375,5,.25,true,no_sort);
-            result << int(added) << ' ';
-          }
-        }
-      }
-      for (int point=0,points=count(env,index); point<points; ++point) {
-        double time=0,value=0,tension=0;
-        int shape=0;
-        bool selected=false;
-        if (get(env,index,point,&time,&value,&shape,&tension,&selected) &&
-            (updating || index>=0 || (time>=2.5 && time<3.5)))
-          result << time << ' ' << value << ' ' << shape << ' ' << tension << ' ' << int(selected) << ' ';
-      }
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (command=="probe-audit-unbound-accelerator") {
-      const auto translate=reinterpret_cast<int(*)(HWND,MSG*,KbdSectionInfo*)>(sdkFunction("kbd_translateAccelerator"));
-      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-      const auto main=reinterpret_cast<HWND(*)()>(sdkFunction("GetMainHwnd"));
-      if (!translate || !section || !main) return true;
-      MSG msg{};
-      msg.hwnd=main();
-      msg.message=WM_KEYDOWN;
-      msg.wParam=VK_F24;
-      msg.lParam=1;
-      modeProbeResult=std::to_string(translate(msg.hwnd,&msg,section(0)));
       return true;
     }
     if (command.rfind("probe-audit-project-measure-offset ",0)==0) {
@@ -6949,101 +6463,6 @@ private:
       modeProbeResult=result.dump();
       return true;
     }
-    if (command.rfind("probe-audit-project-grid ",0)==0) {
-      const auto action=command.substr(sizeof("probe-audit-project-grid ")-1);
-      const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      const auto address=reinterpret_cast<void*(*)(ReaProject*,int)>(sdkFunction("projectconfig_var_addr"));
-      const auto offset=reinterpret_cast<int(*)(const char*,int*)>(sdkFunction("projectconfig_var_getoffs"));
-      const auto run=reinterpret_cast<void(*)(int,int,ReaProject*)>(sdkFunction("Main_OnCommandEx"));
-      const auto state=reinterpret_cast<int(*)(int,int)>(sdkFunction("GetToggleCommandStateEx"));
-      if (!list || !address || !offset || !run || !state) return true;
-      if (action=="discover") {
-        const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-        const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
-        const auto group=section?section(0):nullptr;
-        if (!group || !enumerate) return true;
-        auto catalog=reaweb::Json::array();
-        for (int i=0;i<20000;++i) {
-          const char* name=nullptr;
-          const int id=enumerate(group,i,&name);
-          if (!id) break;
-          if (!name || id==40145 || id<1 || id>=53000) continue;
-          std::string label=name;
-          std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-          if (label.find("toggle")==std::string::npos || (label.find("group")==std::string::npos &&
-              label.find("grid")==std::string::npos && label.find("lock")==std::string::npos)) continue;
-          if (state(0,id)>=0) catalog.push_back({id,name,state(0,id)});
-        }
-        modeProbeResult=catalog.dump();
-        return true;
-      }
-      auto* active=list(-1,nullptr,0);
-      auto* other=list(active==list(0,nullptr,0)?1:0,nullptr,0);
-      if (action.rfind("flags-",0)==0) {
-        const auto option=action.substr(6);
-        const auto split=option.find('-');
-        const auto kind=option.substr(0,split);
-        int id=kind=="item" ? 1156 : kind=="track" ? 40771 : kind=="frame" ? 41885 :
-                     kind=="lock" ? 1135 : kind=="measure" ? 40725 : kind=="swing" ? 42304 : 0;
-        if (kind.size()==9 && kind.substr(0,4)=="lock") {
-          for (const int action_id:{40573,40576,40579,40582,40585,40588,40591,40594,40597,40600,40629,41851,41854})
-            if (kind.substr(4)==std::to_string(action_id)) id=action_id;
-        }
-        if (!id || split==option.npos || !active || !other || active==other) return true;
-        const auto op=option.substr(split+1);
-        const auto snap=[&] {
-          auto info=reaweb::Json{{"state",state(0,id)}};
-          for (const auto* field:{"projgroupsel","projgroupover","projgridframe","projshowgrid","projsellock"}) {
-            int size=0;
-            const int index=offset(field,&size);
-            if (index<=0 || size!=sizeof(int)) continue;
-            const auto* a=static_cast<const int*>(address(active,index));
-            const auto* b=static_cast<const int*>(address(other,index));
-            if (a && b) info[field]={index,*a,*b};
-          }
-          return info;
-        };
-        auto data=reaweb::Json{{"id",id},{"before",snap()}};
-        if (op=="0" || op=="1") {
-          const auto project=op=="0"?active:other;
-          const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
-          if (!save) return true;
-          const auto prefix=request.substr(0,request.find_last_of("/\\")+1)+"sdk-flags-"+std::to_string(id)+"-";
-          run(id,0,project);
-          data["after"]=snap();
-          save(project,(prefix+"after.rpp").c_str(),0);
-          run(id,0,project);
-          data["restored"]=snap();
-          save(project,(prefix+"restored.rpp").c_str(),0);
-        }
-        modeProbeResult=data.dump();
-        return true;
-      }
-      int size=0;
-      const auto key=offset("projshowgrid",&size);
-      if (!active || !other || active==other || key<=0 || size!=sizeof(int)) return true;
-      const auto snapshot=[&]() -> reaweb::Json {
-        const auto* a=static_cast<const int*>(address(active,key));
-        const auto* b=static_cast<const int*>(address(other,key));
-        if (!a || !b || active!=list(-1,nullptr,0)) return nullptr;
-        return reaweb::Json{{"foreground",*a},{"background",*b},{"state",state(0,40145)}};
-      };
-      reaweb::Json result{{"offset",key},{"before",snapshot()}};
-      if (action=="foreground" || action=="background") {
-        const auto target=action=="foreground"?active:other;
-        const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
-        if (!save) return true;
-        const auto prefix=request.substr(0,request.find_last_of("/\\")+1)+"sdk-grid-native-";
-        run(40145,0,target);
-        result["after"]=snapshot();
-        save(target,(prefix+"after.rpp").c_str(),0);
-        run(40145,0,target);
-        result["restored"]=snapshot();
-        save(target,(prefix+"restored.rpp").c_str(),0);
-      }
-      modeProbeResult=result.dump();
-      return true;
-    }
     if (command.rfind("probe-audit-project-record-mode ",0)==0) {
       const auto action=command.substr(sizeof("probe-audit-project-record-mode ")-1);
       const auto get=reinterpret_cast<void*(*)(ReaProject*,int)>(sdkFunction("projectconfig_var_addr"));
@@ -7509,55 +6928,6 @@ private:
       modeProbeResult="1";
       return true;
     }
-    if (command=="probe-audit-refresh-large" || command=="probe-audit-refresh-signed-range") {
-      const auto refresh=reinterpret_cast<void(*)(int)>(sdkFunction("PreventUIRefresh"));
-      const auto value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
-      const auto set=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
-      const auto layout=reinterpret_cast<void(*)(bool)>(sdkFunction("TrackList_AdjustWindows"));
-      const auto track=fixtureTrack(1);
-      if (!refresh || !value || !set || !layout || !track) return true;
-      const auto saved=value(track,"I_HEIGHTOVERRIDE");
-      const auto original=value(track,"I_TCPH");
-      const int requested=original==180 ? 160 : 180;
-      const int large=command=="probe-audit-refresh-signed-range" ? 4194304 : 4096;
-      refresh(large);
-      refresh(17);
-      set(track,"I_HEIGHTOVERRIDE",requested);
-      layout(false);
-      const auto suppressed=value(track,"I_TCPH");
-      refresh(-large);
-      layout(false);
-      const auto nested=value(track,"I_TCPH");
-      refresh(-17);
-      layout(false);
-      const auto after=value(track,"I_TCPH");
-      set(track,"I_HEIGHTOVERRIDE",saved);
-      layout(false);
-      modeProbeResult=std::to_string(static_cast<int>(original))+" "+std::to_string(requested)+" "+
-        std::to_string(static_cast<int>(suppressed))+" "+std::to_string(static_cast<int>(nested))+" "+
-        std::to_string(static_cast<int>(after));
-      return true;
-    }
-    if (command=="probe-audit-plugin-filters all" || command=="probe-audit-plugin-filters projects") {
-      const auto api=command=="probe-audit-plugin-filters all" ? "plugin_getFilterList" : "plugin_getImportableProjectFilterList";
-      const auto read=reinterpret_cast<const char*(*)()>(sdkFunction(api));
-      const auto filters=read ? read() : nullptr;
-      if (!filters) return true;
-      size_t count=0;
-      uint32_t digest=2166136261u;
-      for (size_t i=0; i<65536;) {
-        if (!filters[i]) {
-          modeProbeResult=std::to_string(count)+" "+std::to_string(digest);
-          break;
-        }
-        ++count;
-        while (i<65536 && filters[i]) digest=(digest^static_cast<unsigned char>(filters[i++]))*16777619u;
-        if (i==65536) break;
-        digest*=16777619u;
-        ++i;
-      }
-      return true;
-    }
 #ifdef _WIN32
     if (command.rfind("probe-audit-legacy-screenset ",0)==0) {
       const auto action=command.substr(sizeof("probe-audit-legacy-screenset ")-1);
@@ -7579,101 +6949,7 @@ private:
       modeProbeResult=std::to_string(invoked);
       return true;
     }
-    if (command.rfind("probe-audit-screenset ",0)==0) {
-      const auto action=command.substr(sizeof("probe-audit-screenset ")-1);
-      if (action=="publish" || action=="withdraw") {
-        static ReaWeb_NativeScreenset descriptor{
-          +[](int event,const char* id,void* user,void* data,int size)->intptr_t {
-            return AuditScreenset::callback(event,id,user,data,size);
-          },&auditScreenset};
-        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-        if (!publish) return true;
-        if (action=="publish" && !auditScreensetInstalled) auditScreenset={};
-        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_SCREENSET,"sdk-audit-screenset",&descriptor,action=="publish"));
-        return true;
-      }
-      if (action=="install" && !auditScreensetInstalled) {
-        const auto install=reinterpret_cast<void(*)(char*,screensetNewCallbackFunc,void*)>(sdkFunction("screenset_registerNew"));
-        if (!install) return true;
-        auditScreenset={};
-        install(auditScreenset.id,AuditScreenset::callback,&auditScreenset);
-        auditScreensetInstalled=true;
-      } else if (action=="change") auditScreenset.value=99;
-      else if (action=="remove" && auditScreensetInstalled) removeAuditScreenset();
-      modeProbeResult=std::to_string(auditScreenset.value)+" "+std::to_string(auditScreenset.saves)+" "+
-          std::to_string(auditScreenset.loads)+" "+std::to_string(auditScreensetInstalled);
-      return true;
-    }
 #endif
-    if (target.rfind("probe-audit-midi-scale ",0)==0) {
-      char mode[16]{};
-      int cap=0;
-      if (std::sscanf(target.c_str(),"probe-audit-midi-scale %15s %d",mode,&cap)!=2 || cap<1 || cap>4096)
-        return true;
-      if (std::strcmp(mode,"toggle")==0 || std::strcmp(mode,"list")==0) {
-        const auto get=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-        const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
-        const auto section=get ? get(32060) : nullptr;
-        if (!section || !enumerate) return true;
-        modeProbeResult="none";
-        for (int index=0;index<6000;++index) {
-          const char* action=nullptr;
-          const int command=enumerate(section,index,&action);
-          if (command<=0) break;
-          if (!action) continue;
-          std::string label=action;
-          std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){ return std::tolower(c); });
-          const bool isToggle=(label.find("key snap")!=label.npos || label.find("snap to key")!=label.npos ||
-                               label.find("snap to scale")!=label.npos) && label.find("toggle")!=label.npos;
-          const bool isList=label=="mode: event list" || label=="view: event list";
-          if ((std::strcmp(mode,"toggle")==0 && isToggle) || (std::strcmp(mode,"list")==0 && isList)) {
-            modeProbeResult=std::to_string(command);
-            break;
-          }
-        }
-        return true;
-      }
-#ifdef _WIN32
-      if (std::strcmp(mode,"click")==0) {
-        const auto get=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
-        const auto editor=get ? get() : nullptr;
-        if (!editor) return true;
-        struct Controls { HWND toggle=nullptr; std::string labels; } controls;
-        EnumChildWindows(editor,[](HWND window,LPARAM data)->BOOL {
-          auto& found=*reinterpret_cast<Controls*>(data);
-          char text[128]{},type[64]{};
-          if (!GetWindowTextA(window,text,sizeof(text)) || !GetClassNameA(window,type,sizeof(type))) return TRUE;
-          std::string label;
-          for (const unsigned char ch:std::string_view(text))
-            if (ch!='&' && ch!='\n' && ch!='\r') label+=static_cast<char>(std::tolower(ch));
-          if (found.labels.size()<512) found.labels+=std::string(type)+":"+label+" | ";
-          if (std::strcmp(type,"Button")==0 && (label=="key snap" || label=="scale")) {
-            found.toggle=window;
-            return FALSE;
-          }
-          return TRUE;
-        },reinterpret_cast<LPARAM>(&controls));
-        if (controls.toggle) {
-          PostMessageA(controls.toggle,BM_CLICK,0,0);
-          modeProbeResult="clicked";
-        } else modeProbeResult="no key-snap control "+controls.labels;
-        return true;
-      }
-#endif
-      const auto take=fixtureTake(0);
-      const auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int*,int*,char*,int)>(sdkFunction("MIDI_GetScale"));
-      if (!take || !read) return true;
-      std::array<char,4096> output{};
-      int root=0,mask=0;
-      const bool active=read(take,&root,&mask,output.data(),cap);
-      const auto end=std::find(output.begin(),output.begin()+cap,'\0');
-      if (end==output.begin()+cap) { modeProbeResult="unterminated"; return true; }
-      uint32_t digest=2166136261u;
-      for (auto i=output.begin();i!=end;++i) digest=(digest^static_cast<unsigned char>(*i))*16777619u;
-      modeProbeResult=std::to_string(active)+" "+std::to_string(root)+" "+std::to_string(mask)+" "+
-                      std::to_string(end-output.begin())+" "+std::to_string(digest);
-      return true;
-    }
     if (target.rfind("probe-audit-geometry ",0)==0) {
       char kind[16]{};
       int index=0;
@@ -7712,38 +6988,6 @@ private:
         changed+=value!=bg;
       }
       modeProbeResult=std::to_string(changed)+" "+std::to_string(digest);
-      return true;
-    }
-    if (target.rfind("probe-audit-save-options ",0)==0) {
-      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
-      const auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      int flags=0;
-      if (!save || !enumerate || std::sscanf(target.c_str(),"probe-audit-save-options %d",&flags)!=1 ||
-          flags<0 || flags>15) return true;
-      char original[4096]{}, after[4096]{};
-      const auto project=enumerate(-1,original,sizeof(original));
-      if (!project || !*original) return true;
-      const auto name="sdk-03103-direct-save-"+std::to_string(flags)+(flags&1 ? ".RTrackTemplate" : ".rpp");
-      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
-      save(project,path.c_str(),flags);
-      enumerate(-1,after,sizeof(after));
-      const bool retargeted=std::strcmp(original,after)!=0;
-      if (retargeted) save(project,original,8);
-      std::ostringstream output;
-      output << '[' << std::quoted(name) << ',' << retargeted << ']';
-      modeProbeResult=output.str();
-      return true;
-    }
-
-    if (target.rfind("probe-audit-track-template ",0)==0) {
-      int flags=0;
-      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
-      if (!save || std::sscanf(target.c_str(),"probe-audit-track-template %d",&flags)!=1 ||
-          flags<1 || flags>7 || !(flags&1)) return true;
-      const auto name="sdk120-direct-"+std::to_string(flags)+".RTrackTemplate";
-      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
-      save(nullptr,path.c_str(),flags);
-      modeProbeResult=name;
       return true;
     }
 #ifdef _WIN32
@@ -7975,96 +7219,6 @@ private:
       modeProbeResult=std::to_string(digest);
       return true;
     }
-    if (target.rfind("probe-audit-lice-handles ",0)==0) {
-      char kind[16]{};
-      int system=0,variant=0;
-      if (std::sscanf(target.c_str(),"probe-audit-lice-handles %15s %d %d",kind,&system,&variant)!=3 ||
-          system<0 || system>1 || variant<0 || variant>2) return true;
-      const std::string_view type=kind;
-      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
-      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,uint32_t,float,int)>(sdkFunction("LICE_PutPixel"));
-      const auto bits=reinterpret_cast<void*(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetBits"));
-      const auto stride=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetRowSpan"));
-      const auto flip=reinterpret_cast<bool(*)(LICE_IBitmap*)>(sdkFunction("LICE__IsFlipped"));
-      if (!create || !destroy || !clear || !put || !bits || !stride || !flip) return true;
-      if (type=="empty") {
-        const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
-        const auto width=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetWidth"));
-        const auto height=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetHeight"));
-        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bmp(create(system,7,5),destroy);
-        if (!resize || !width || !height || !bmp) return true;
-        resize(bmp.get(),variant==1 ? 7 : 0,variant==0 ? 5 : 0);
-        modeProbeResult=std::to_string(bits(bmp.get())!=nullptr)+" "+std::to_string(width(bmp.get()))+
-                        " "+std::to_string(height(bmp.get()));
-        return true;
-      }
-      const bool fontTest=type=="font", dcTest=type=="dc";
-      const int width=fontTest ? 96 : (variant==1 ? 128 : (variant==2 ? 129 : 7));
-      const int height=fontTest || variant!=0 ? 64 : 5;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bmp(create(system,width,height),destroy);
-      if (!bmp) return true;
-      int status=1;
-      clear(bmp.get(),0xff102030);
-      if (type=="bits") {
-        put(bmp.get(),1,0,0xff445566,1,0);
-        put(bmp.get(),width-1,height-1,0xffaabbcc,1,0);
-        put(bmp.get(),0,height-1,0xff778899,1,0);
-      } else if (dcTest) {
-        const auto get=reinterpret_cast<HDC(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetDC"));
-        if (!get) return true;
-        status=get(bmp.get())!=nullptr;
-        if (status) put(bmp.get(),2,3,0xff6688aa,1,0);
-#ifdef _WIN32
-      } else if (fontTest) {
-        const auto createFont=reinterpret_cast<LICE_IFont*(*)()>(sdkFunction("LICE_CreateFont"));
-        const auto destroyFont=reinterpret_cast<void(*)(LICE_IFont*)>(sdkFunction("LICE__DestroyFont"));
-        const auto set=reinterpret_cast<void(*)(LICE_IFont*,HFONT,int)>(sdkFunction("LICE__SetFromHFont"));
-        const auto color=reinterpret_cast<uint32_t(*)(LICE_IFont*,uint32_t)>(sdkFunction("LICE__SetTextColor"));
-        const auto draw=reinterpret_cast<int(*)(LICE_IFont*,LICE_IBitmap*,const char*,int,RECT*,unsigned)>(sdkFunction("LICE__DrawText"));
-        if (!createFont || !destroyFont || !set || !color || !draw) return true;
-        std::unique_ptr<LICE_IFont,decltype(destroyFont)> font(createFont(),destroyFont);
-        if (!font) return true;
-        LOGFONTW spec{};
-        spec.lfHeight=variant==0 ? -14 : -22;
-        spec.lfWeight=variant==0 ? FW_NORMAL : FW_BOLD;
-        spec.lfItalic=variant!=0;
-        spec.lfUnderline=variant==2;
-        std::copy_n(L"Arial",6,spec.lfFaceName);
-        if (variant==2) {
-          const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-          closePublishedFont();
-          if (!publish) return true;
-          publishedFont=CreateFontIndirectW(&spec);
-          if (!publishedFont || !publish(REAWEB_NATIVE_FONT,"sdk-audit-native-font",publishedFont,1)) {
-            closePublishedFont();
-            return true;
-          }
-        }
-        const auto native=CreateFontIndirectW(&spec);
-        if (!native) return true;
-        set(font.get(),native,512|(variant==1 ? 4 : 0));
-        color(font.get(),0xffffffff);
-        RECT rect{2,2,94,62};
-        status=draw(font.get(),bmp.get(),"SDK140",6,&rect,0);
-#endif
-      } else return true;
-      const auto pixels=static_cast<const uint32_t*>(bits(bmp.get()));
-      const int pitch=stride(bmp.get());
-      const bool flipped=flip(bmp.get());
-      if (!pixels || pitch<width) return true;
-      uint32_t digest=2166136261u;
-      int changed=0;
-      for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
-        const auto pixel=pixels[(flipped ? height-1-y : y)*pitch+x];
-        digest=(digest^pixel)*16777619u;
-        changed+=pixel!=0xff102030;
-      }
-      modeProbeResult=std::to_string(status)+" "+std::to_string(width)+" "+std::to_string(height)+" "+
-                      std::to_string(changed)+" "+std::to_string(digest);
-      return true;
-    }
 #ifdef _WIN32
     if (target.rfind("probe-audit-menu-reprocess ",0)==0) {
       char operation[16]{};
@@ -8161,80 +7315,11 @@ private:
       if (variant>4 && type!="keyformat" && type!="editzoom") return true;
       std::vector<char> output(capacity);
       int status=1;
-      if (type=="themelayout") {
-        const auto get=reinterpret_cast<bool(*)(const char*,int,char*,int)>(sdkFunction("ThemeLayout_GetLayout"));
-        char section[48]{};
-        int index=0;
-        if (!get || std::sscanf(key,"%47[^:]:%d",section,&index)!=2) return true;
-        status=get(section,index,output.data(),capacity);
-      } else if (type=="takefx" || type=="trackfx") {
-        char method[32]{}, config[64]{};
-        int index=0,param=0;
-        if (std::sscanf(key,"%31[^:]:%d:%d:%63s",method,&index,&param,config)<3) return true;
-        const auto inspect=[&](auto* object,const char* prefix) {
-          using Owner=decltype(object);
-          if (!object) return false;
-          const std::string api=std::string(prefix)+method;
-          const auto address=sdkFunction(api.c_str());
-          if (!address) return false;
-          const std::string_view operation=method;
-          if (operation=="GetFloatingWindow") {
-            const auto window=reinterpret_cast<HWND(*)(Owner,int)>(address)(object,index);
-            modeProbeResult=window && IsWindow(window) ? "1" : "0";
-          } else if (operation=="FormatParamValue" || operation=="FormatParamValueNormalized") {
-            status=reinterpret_cast<bool(*)(Owner,int,int,double,char*,int)>(address)
-                (object,index,param,.375,output.data(),capacity);
-          } else if (operation=="GetNamedConfigParm") {
-            status=reinterpret_cast<bool(*)(Owner,int,const char*,char*,int)>(address)
-                (object,index,config,output.data(),capacity);
-          } else if (operation=="GetFXName" || operation=="GetPreset") {
-            status=reinterpret_cast<bool(*)(Owner,int,char*,int)>(address)(object,index,output.data(),capacity);
-          } else if (operation=="GetUserPresetFilename") {
-            reinterpret_cast<void(*)(Owner,int,char*,int)>(address)(object,index,output.data(),capacity);
-          } else if (operation=="GetParamSectionName") {
-            const auto section=reinterpret_cast<void(*)(Owner,int,int,char*,int)>(address);
-            if (param>=0) section(object,index,param,output.data(),capacity);
-            else {
-              const auto count=reinterpret_cast<int(*)(Owner,int)>(sdkFunction((std::string(prefix)+"GetNumParams").c_str()));
-              if (!count) return false;
-              status=0;
-              for (int item=0,size=std::min(count(object,index),1024); item<size; ++item) {
-                output.front()='\0';
-                section(object,index,item,output.data(),capacity);
-                if (!output.front()) continue;
-                status=item+1;
-                break;
-              }
-            }
-          } else if (operation=="GetFormattedParamValue" || operation=="GetParamIdent" || operation=="GetParamName") {
-            status=reinterpret_cast<bool(*)(Owner,int,int,char*,int)>(address)(object,index,param,output.data(),capacity);
-          } else return false;
-          return true;
-        };
-        const auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
-        if (!(type=="takefx" ? inspect(fixtureTake(0),"TakeFX_") :
-            inspect(variant==1 && master ? master(nullptr) : fixtureTrack(1),"TrackFX_"))) return true;
-        if (!modeProbeResult.empty() && std::string_view(method)=="GetFloatingWindow") return true;
-      } else if (type=="metronome") {
+      if (type=="metronome") {
         const auto read=reinterpret_cast<int(*)(ReaProject*,double,char*,int)>(sdkFunction("TimeMap_GetMetronomePattern"));
         if (!read) return true;
         if (std::strcmp(key,"-")!=0) std::snprintf(output.data(),output.size(),"%s",key);
         status=read(nullptr,0,output.data(),capacity);
-      } else if (type=="peakex" || type=="peakex2") {
-        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-        const auto take=fixtureTake(1);
-        auto source=takeSource && take ? takeSource(take) : nullptr;
-        const auto path=source ? source->GetFileName() : nullptr;
-        if (!path || !*path) return true;
-        if (type=="peakex") {
-          const auto read=reinterpret_cast<void(*)(const char*,char*,int,bool)>(sdkFunction("GetPeakFileNameEx"));
-          if (!read) return true;
-          read(path,output.data(),capacity,variant!=0);
-        } else {
-          const auto read=reinterpret_cast<void(*)(const char*,char*,int,bool,const char*)>(sdkFunction("GetPeakFileNameEx2"));
-          if (!read) return true;
-          read(path,output.data(),capacity,variant!=0,key);
-        }
       } else if (type=="midiprogram" || type=="midiprogramex") {
         const int program=std::atoi(key);
         if (type=="midiprogram") {
@@ -8247,319 +7332,6 @@ private:
           if (!get || !track) return true;
           status=get(nullptr,track,program,output.data(),capacity);
         }
-      } else if (type=="projectname" || type=="projectpath" || type=="projectpathex") {
-        const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-        if (!projects) return true;
-        const auto project=variant ? projects(-1,nullptr,0) : nullptr;
-        if (type=="projectpath") {
-          const auto read=reinterpret_cast<void(*)(char*,int)>(sdkFunction("GetProjectPath"));
-          if (!read) return true;
-          read(output.data(),capacity);
-        } else {
-          const auto read=reinterpret_cast<void(*)(ReaProject*,char*,int)>(
-              sdkFunction(type=="projectname" ? "GetProjectName" : "GetProjectPathEx"));
-          if (!read) return true;
-          read(project,output.data(),capacity);
-        }
-      } else if (type=="extstate") {
-        const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("GetProjExtState"));
-        if (!read) return true;
-        status=read(nullptr,key,variant ? "MISSING" : "PAYLOAD",output.data(),capacity);
-      } else if (type=="midihash" || type=="miditrackhash") {
-        const auto read=[&](auto* object,const char* name) {
-          const auto get=reinterpret_cast<bool(*)(decltype(object),bool,char*,int)>(sdkFunction(name));
-          return object && get && get(object,variant!=0,output.data(),capacity);
-        };
-        status=type=="midihash" ? read(fixtureTake(0),"MIDI_GetHash") : read(fixtureTrack(0),"MIDI_GetTrackHash");
-      } else if (type=="edittext" || type=="editstate") {
-        const auto get=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
-        const auto editor=get ? get() : nullptr;
-        if (!editor) return true;
-        if (type=="edittext") {
-          const auto read=reinterpret_cast<bool(*)(HWND,const char*,char*,int)>(sdkFunction("MIDIEditor_GetSetting_str"));
-          if (!read) return true;
-          status=read(editor,key,output.data(),capacity);
-        } else {
-          const auto mode=reinterpret_cast<int(*)(HWND)>(sdkFunction("MIDIEditor_GetMode"));
-          const auto setting=reinterpret_cast<int(*)(HWND,const char*)>(sdkFunction("MIDIEditor_GetSetting_int"));
-          if (!mode || !setting) return true;
-          modeProbeResult=std::to_string(mode(editor))+" "+std::to_string(setting(editor,key));
-          return true;
-        }
-      } else if (type=="editzoom") {
-        const auto active=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
-        const auto read=reinterpret_cast<int(*)(HWND,const char*)>(sdkFunction("MIDIEditor_GetSetting_int"));
-        const auto write=reinterpret_cast<bool(*)(HWND,const char*,int)>(sdkFunction("MIDIEditor_SetSetting_int"));
-        const auto editor=active ? active() : nullptr;
-        if (!editor || !read || !write || std::strcmp(key,"pixels_per_timebase_unit")!=0) return true;
-        const int original=read(editor,key);
-        const bool changed=write(editor,key,variant);
-        modeProbeResult=std::to_string(changed)+" "+std::to_string(read(editor,key));
-        write(editor,key,original);
-        return true;
-
-      } else if (type=="menuhash") {
-        constexpr std::array<const char*,6> names{"Main file","Main edit","Track control panel context",
-          "Media item context","Main toolbar","ReaWeb SDK nonexistent menu"};
-        int index=0;
-        const auto read=reinterpret_cast<bool(*)(const char*,int,char*,int)>(sdkFunction("Menu_GetHash"));
-        if (!read || std::sscanf(key,"%d",&index)!=1 || index<0 || index>=static_cast<int>(names.size()) || variant>2)
-          return true;
-        status=read(names[index],variant,output.data(),capacity);
-      } else if (type=="imagepath") {
-        const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction("image_resolve_fn"));
-        if (!read) return true;
-        std::string path=request.substr(0,request.find_last_of("/\\")+1)+"sdk-332/"+key;
-        std::replace(path.begin(),path.end(),'\\','/');
-        read(path.c_str(),output.data(),capacity);
-      } else if (type=="relativepath" || type=="resolvepath" || type=="resolvepath2") {
-        std::string path=variant==1 ? key : request.substr(0,request.find_last_of("/\\")+1)+key;
-        std::replace(path.begin(),path.end(),'\\','/');
-        if (type=="resolvepath2") {
-          const auto read=reinterpret_cast<void(*)(const char*,char*,int,const char*)>(sdkFunction("resolve_fn2"));
-          if (!read) return true;
-          read(path.c_str(),output.data(),capacity,variant==1 ? "App" : nullptr);
-        } else {
-          const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction(type=="relativepath" ? "relative_fn" : "resolve_fn"));
-          if (!read) return true;
-          read(path.c_str(),output.data(),capacity);
-        }
-      } else if (type=="wildcards") {
-        const auto read=reinterpret_cast<void(*)(ReaProject*,double,const char*,char*,int)>(sdkFunction("ResolveWildcards"));
-        if (!read) return true;
-        read(nullptr,-1,"R:$region",output.data(),capacity);
-      } else if (type=="keyformat") {
-        const auto read=reinterpret_cast<void(*)(ACCEL*,char*)>(sdkFunction("kbd_formatKeyName"));
-        constexpr std::array<int,8> keys{0x20,0x4b,0x70,0x31,0x20,0x4b,0x70,0x31};
-        constexpr std::array<int,8> flags{1,9,17,5,0,3,13,29};
-        if (!read || variant>=static_cast<int>(keys.size()) || capacity<4096) return true;
-        ACCEL accelerator{};
-        accelerator.fVirt=static_cast<decltype(accelerator.fVirt)>(flags[variant]);
-        accelerator.key=static_cast<decltype(accelerator.key)>(keys[variant]);
-        read(&accelerator,output.data());
-      } else if (type=="commandname") {
-        const auto read=reinterpret_cast<void(*)(int,char*,KbdSectionInfo*)>(sdkFunction("kbd_getCommandName"));
-        const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-        int command=0;
-        if (!read || !section || capacity<4096 || std::sscanf(key,"%d",&command)!=1) return true;
-        const auto owner=section(variant ? 32060 : 0);
-        if (!owner) return true;
-        read(command,output.data(),owner);
-      } else if (type=="author") {
-        const auto read=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectAuthor"));
-        const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-        if (!read || !projects) return true;
-        read(variant ? projects(-1,nullptr,0) : nullptr,false,output.data(),capacity);
-      } else if (type=="projectnotes" || type=="projectinfo" || type=="midisupport") {
-        if (type=="projectnotes") {
-          const auto read=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectNotes"));
-          if (!read) return true;
-          if (variant==1) {
-            char fixture[]="SDK175 native control";
-            read(nullptr,true,fixture,0);
-          }
-          read(nullptr,false,output.data(),capacity);
-        } else if (type=="projectinfo") {
-          const auto read=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
-          if (!read) return true;
-          const bool metadata=std::strcmp(key,"METADATA_ALBUM")==0;
-          if (metadata) std::snprintf(output.data(),output.size(),"ID3:TALB");
-          status=read(nullptr,metadata ? "RENDER_METADATA" : key,output.data(),false);
-        } else {
-          const auto read=reinterpret_cast<const char*(*)(ReaProject*,MediaTrack*,int,const char*)>(
-              sdkFunction("GetSetTrackMIDISupportFile"));
-          const auto track=fixtureTrack(0);
-          if (!read || !track) return true;
-          const auto result=read(nullptr,track,variant,nullptr);
-          status=result!=nullptr;
-          if (result) std::snprintf(output.data(),output.size(),"%s",result);
-        }
-      } else if (type=="trackstate" || type=="trackstate2" || type=="trackchunk") {
-        const auto track=fixtureTrack(0);
-        if (!track) return true;
-        if (type=="trackstate") {
-          const auto read=reinterpret_cast<bool(*)(MediaTrack*,char*,int)>(sdkFunction("GetSetTrackState"));
-          if (!read) return true;
-          status=read(track,output.data(),capacity);
-        } else {
-          const auto read=reinterpret_cast<bool(*)(MediaTrack*,char*,int,bool)>(
-              sdkFunction(type=="trackstate2" ? "GetSetTrackState2" : "GetTrackStateChunk"));
-          if (!read) return true;
-          status=read(track,output.data(),capacity,variant!=0);
-        }
-      } else if (type=="markerprop" || type=="markertext") {
-        const auto get=reinterpret_cast<ProjectMarker*(*)(ReaProject*,int,const char*)>(sdkFunction("GetRegionOrMarker"));
-        const auto marker=get ? get(nullptr,variant,nullptr) : nullptr;
-        if (!marker) return true;
-        if (type=="markertext") {
-          const auto read=reinterpret_cast<bool(*)(ReaProject*,ProjectMarker*,const char*,char*,bool)>(
-              sdkFunction("GetSetRegionOrMarkerInfo_String"));
-          if (!read) return true;
-          status=read(nullptr,marker,key,output.data(),false);
-        } else {
-          const auto read=reinterpret_cast<void*(*)(ReaProject*,ProjectMarker*,const char*,void*)>(
-              sdkFunction("GetSetRegionOrMarkerInfo"));
-          if (!read) return true;
-          const auto pointer=reinterpret_cast<uintptr_t>(read(nullptr,marker,key,nullptr));
-          if (key[0]=='D') {
-            double value{};
-            if (!readHost(pointer,value)) return true;
-            std::snprintf(output.data(),output.size(),"%g",value);
-          } else if (key[0]=='B') {
-            unsigned char value{};
-            if (!readHost(pointer,value)) return true;
-            std::snprintf(output.data(),output.size(),"%d",value!=0);
-          } else {
-            int value{};
-            if (!readHost(pointer,value)) return true;
-            std::snprintf(output.data(),output.size(),"%d",value);
-          }
-        }
-      } else if (type=="sendprop" || type=="sendtext") {
-        if (variant>3) return true;
-        const int category=std::array<int,4>{0,-1,0x10000000,1}[variant];
-        const auto track=fixtureTrack(variant==1 ? 1 : 0);
-        if (!track) return true;
-        if (type=="sendtext") {
-          const auto read=reinterpret_cast<bool(*)(MediaTrack*,int,int,const char*,char*,bool)>(
-              sdkFunction("GetSetTrackSendInfo_String"));
-          if (!read) return true;
-          status=read(track,category,0,key,output.data(),false);
-        } else {
-          const auto read=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
-          if (!read) return true;
-          if (std::strcmp(key,"SLOT_WRITE")==0) {
-            int hint=2;
-            read(track,category,0,"I_SLOT_HINT",&hint);
-            modeProbeResult="written";
-            return true;
-          }
-          const auto value=read(track,category,0,key,nullptr);
-          if (!value) status=0;
-          else if (key[0]=='D') std::snprintf(output.data(),output.size(),"%g",*static_cast<double*>(value));
-          else if (key[0]=='B') std::snprintf(output.data(),output.size(),"%d",*static_cast<bool*>(value));
-          else if (key[0]=='I') std::snprintf(output.data(),output.size(),"%d",*static_cast<int*>(value));
-          else if (std::strcmp(key,"P_DESTTRACK")==0 || std::strcmp(key,"P_SRCTRACK")==0)
-            std::snprintf(output.data(),output.size(),"%d",value==fixtureTrack(key[2]=='D' ? 1 : 0));
-          else std::snprintf(output.data(),output.size(),"%s",static_cast<const char*>(value));
-        }
-      } else if (type=="takemarker") {
-        const auto take=fixtureTake(0);
-        const auto read=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
-        if (!read || !take) return true;
-        int color=0;
-        const double position=read(take,0,output.data(),capacity,&color);
-        const auto end=std::find(output.begin(),output.end(),'\0');
-        if (end==output.end()) { modeProbeResult="unterminated"; return true; }
-        uint32_t hash=2166136261u;
-        for (auto i=output.begin();i!=end+1;++i) hash=(hash^static_cast<unsigned char>(*i))*16777619u;
-        modeProbeResult=std::to_string(position)+" "+std::to_string(color)+" "+
-                        std::to_string(end-output.begin())+" "+std::to_string(hash);
-        return true;
-      } else if (type=="itemstate" || type=="itemstate2" || type=="itemtext" || type=="taketext" ||
-                 type=="tracktext" || type=="itemprop" || type=="trackprop" || type=="objectstate" ||
-                 type=="objectstate2") {
-        const auto track=fixtureTrack(0);
-        const auto take=fixtureTake(0);
-        const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-        const auto item=getItem && track ? getItem(track,0) : nullptr;
-        if (!track || !item || !take) return true;
-        if (type=="itemstate") {
-          const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int)>(sdkFunction("GetSetItemState"));
-          if (!read) return true;
-          status=read(item,output.data(),capacity);
-        } else if (type=="itemstate2") {
-          const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetSetItemState2"));
-          if (!read) return true;
-          status=read(item,output.data(),capacity,variant!=0);
-        } else if (type=="objectstate" || type=="objectstate2") {
-          void* object=nullptr;
-          if (std::strcmp(key,"track")==0) object=track;
-          else if (std::strcmp(key,"item")==0) object=item;
-          else if (std::strcmp(key,"envelope")==0) {
-            const auto env=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
-            if (env) object=env(track,0,0,false);
-          }
-          const auto release=reinterpret_cast<void(*)(void*)>(sdkFunction("FreeHeapPtr"));
-          if (!object || !release) return true;
-          char* text=nullptr;
-          if (type=="objectstate") {
-            const auto read=reinterpret_cast<char*(*)(void*,const char*)>(sdkFunction("GetSetObjectState"));
-            if (read) text=read(object,"");
-          } else {
-            const auto read=reinterpret_cast<char*(*)(void*,const char*,bool)>(sdkFunction("GetSetObjectState2"));
-            if (read) text=read(object,"",variant!=0);
-          }
-          if (!text) return true;
-          const std::unique_ptr<char,decltype(release)> owned(text,release);
-          const size_t bytes=std::strlen(text);
-          if (bytes>=output.size()) { modeProbeResult="unterminated"; return true; }
-          std::copy_n(text,bytes,output.data());
-        } else if (type=="itemprop" || type=="trackprop") {
-          const auto value=[&]() -> void* {
-            if (type=="itemprop") {
-              const auto get=reinterpret_cast<void*(*)(MediaItem*,const char*,void*)>(sdkFunction("GetSetMediaItemInfo"));
-              return get ? get(item,key,nullptr) : nullptr;
-            }
-            const auto get=reinterpret_cast<void*(*)(MediaTrack*,const char*,void*)>(sdkFunction("GetSetMediaTrackInfo"));
-            return get ? get(track,key,nullptr) : nullptr;
-          }();
-          const std::string_view field=key;
-          if (field=="IP_ITEMNUMBER" || field=="IP_TRACKNUMBER") {
-            std::snprintf(output.data(),output.size(),"%d",static_cast<int>(reinterpret_cast<intptr_t>(value)));
-          } else if (value) {
-            if (field=="P_TRACK") std::snprintf(output.data(),output.size(),"%d",value==track);
-            else if (field=="P_PROJECT") {
-              const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-              if (!projects) return true;
-              std::snprintf(output.data(),output.size(),"%d",value==projects(-1,nullptr,0));
-            } else if (field=="D_VOL") std::snprintf(output.data(),output.size(),"%g",*static_cast<double*>(value));
-            else if (field=="F_FREEMODE_Y" || field=="F_MCP_FXSEND_SCALE")
-              std::snprintf(output.data(),output.size(),"%g",*static_cast<float*>(value));
-            else if (field=="B_MUTE_ACTUAL" || field=="B_PHASE" || field=="B_HEIGHTLOCK")
-              std::snprintf(output.data(),output.size(),"%d",*static_cast<bool*>(value));
-            else if (field=="C_LOCK" || field=="C_BEATATTACHMODE" || field.rfind("C_LANEPLAYS:",0)==0)
-              std::snprintf(output.data(),output.size(),"%d",*static_cast<signed char*>(value));
-            else if (field=="I_GROUPID" || field=="I_CUSTOMCOLOR")
-              std::snprintf(output.data(),output.size(),"%d",*static_cast<int*>(value));
-            else return true;
-          } else status=0;
-        } else {
-          const auto read=[&](auto* object,const char* name) {
-            const auto get=reinterpret_cast<bool(*)(decltype(object),const char*,char*,bool)>(sdkFunction(name));
-            return get && get(object,key,output.data(),false);
-          };
-          if (type=="itemtext") status=read(item,"GetSetMediaItemInfo_String");
-          else if (type=="taketext") status=read(take,"GetSetMediaItemTakeInfo_String");
-          else {
-            const auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
-            auto* owner=variant==1 && master ? master(nullptr) : track;
-            status=read(owner,"GetSetMediaTrackInfo_String");
-          }
-        }
-      } else {
-        const auto get=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
-        const auto track=fixtureTrack(0);
-        const auto env=get && track ? get(track,0,0,false) : nullptr;
-        if (!env) return true;
-        if (type=="autoitem") {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,int,const char*,char*,bool)>(
-              sdkFunction("GetSetAutomationItemInfo_String"));
-          if (!read) return true;
-          status=read(env,variant,key,output.data(),false);
-        } else if (type=="envinfo") {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(sdkFunction("GetSetEnvelopeInfo_String"));
-          if (!read) return true;
-          status=read(env,key,output.data(),false);
-        } else if (type=="envstate") {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int)>(sdkFunction("GetSetEnvelopeState"));
-          if (!read) return true;
-          status=read(env,output.data(),capacity);
-        } else if (type=="envstate2") {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int,bool)>(sdkFunction("GetSetEnvelopeState2"));
-          if (!read) return true;
-          status=read(env,output.data(),capacity,variant!=0);
-        } else return true;
       }
       const auto terminator=std::find(output.begin(),output.end(),'\0');
       if (terminator==output.end()) { modeProbeResult="unterminated"; return true; }
@@ -8569,110 +7341,7 @@ private:
       modeProbeResult=std::to_string(status)+" "+std::to_string(terminator-output.begin())+" "+std::to_string(hash);
       return true;
     }
-    if (target.rfind("probe-audit-render-pattern ",0)==0) {
-      int capacity=0,withPath=0;
-      if (std::sscanf(target.c_str(),"probe-audit-render-pattern %d %d",&capacity,&withPath)!=2 ||
-          capacity<0 || capacity>8192) return true;
-      const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("ResolveRenderPattern"));
-      if (!read) return true;
-      const auto path=request.substr(0,request.find_last_of("/\\"));
-      std::vector<char> output(capacity);
-      const int needed=read(nullptr,withPath ? path.c_str() : nullptr,"probe-$project",capacity ? output.data() : nullptr,capacity);
-      const auto end=std::adjacent_find(output.begin(),output.end(),[](char left,char right){return !left && !right;});
-      if (!output.empty() && end==output.end()) { modeProbeResult="unterminated"; return true; }
-      uint32_t digest=2166136261u;
-      if (!output.empty()) for (auto it=output.begin();it!=end+1;++it)
-        digest=(digest^static_cast<unsigned char>(*it))*16777619u;
-      modeProbeResult=std::to_string(needed)+" "+std::to_string(digest);
-      return true;
-    }
-    if (target.rfind("probe-audit-mouse-reset-scope",0)==0) {
-      const auto write=reinterpret_cast<void(*)(const char*,int,const char*)>(sdkFunction("SetMouseModifier"));
-      const auto read=reinterpret_cast<void(*)(const char*,int,char*,int)>(sdkFunction("GetMouseModifier"));
-      if (!write || !read) return true;
-      const auto digest=[&](const char* context,int flag) {
-        char value[256]{};
-        read(context,flag,value,sizeof(value));
-        uint32_t hash=2166136261u;
-        for (const unsigned char ch:std::string_view(value)) hash=(hash^ch)*16777619u;
-        return "1 "+std::to_string(std::strlen(value))+" "+std::to_string(hash);
-      };
-      const char* drag="MM_CTX_ITEM";
-      const char* click="MM_CTX_ITEM_CLK";
-      std::ostringstream result;
-      const auto snapshot=[&] {
-        result << '[' << std::quoted(digest(drag,0)) << ',' << std::quoted(digest(drag,1))
-               << ',' << std::quoted(digest(click,0)) << ']';
-      };
-      write("-1",-1,"-1");
-      write(drag,0,"1 m");
-      result << '[' << std::quoted(digest(drag,0));
-      write("Media item left drag",0,"Move item");
-      result << ',' << std::quoted(digest(drag,0));
-      write(drag,1,"1 m");
-      write(click,0,"_REAWEBSDKFIXTUREACTION");
-      result << ',';
-      snapshot();
-      write(drag,-1,"-1");
-      result << ',';
-      snapshot();
-      write("-1",-1,"-1");
-      result << ',';
-      snapshot();
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
 
-    if (target.rfind("probe-audit-sdk-text ",0)==0) {
-      char kind[20]{};
-      int index=0,capacity=0;
-      if (std::sscanf(target.c_str(),"probe-audit-sdk-text %19s %d %d",kind,&index,&capacity)!=3 ||
-          capacity<2 || capacity>4096 || index<0 || index>4096) return true;
-      const std::string_view type=kind;
-      std::array<char,4096> output{};
-      int status=1;
-      if (type=="sourcefile" || type=="sourcetype" || type=="parenttype" || type=="parentfile") {
-        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-        const auto parent=reinterpret_cast<PCM_source*(*)(PCM_source*)>(sdkFunction("GetMediaSourceParent"));
-        const char* name=type=="sourcetype" || type=="parenttype" ? "GetMediaSourceType" : "GetMediaSourceFileName";
-        const auto read=reinterpret_cast<void(*)(PCM_source*,char*,int)>(sdkFunction(name));
-        const auto take=fixtureTake(index);
-        if (!take || !takeSource || !parent || !read) return true;
-        auto source=takeSource(take);
-        if (source && (type=="parenttype" || type=="parentfile")) source=parent(source);
-        status=source!=nullptr;
-        if (source) read(source,output.data(),capacity);
-      } else if (type=="peakname") {
-        const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction("GetPeakFileName"));
-        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-        const auto take=fixtureTake(index);
-        if (!read || !takeSource || !take) return true;
-        const auto source=takeSource(take);
-        const auto path=source ? source->GetFileName() : nullptr;
-        if (!path || !*path) return true;
-        read(path,output.data(),capacity);
-      } else if (type=="mouse" || type=="mousedrag") {
-        const auto read=reinterpret_cast<void(*)(const char*,int,char*,int)>(sdkFunction("GetMouseModifier"));
-        if (!read) return true;
-        read(type=="mouse" ? "MM_CTX_ITEM_CLK" : "MM_CTX_ITEM",index,output.data(),capacity);
-      } else {
-        const char* name=type=="midiin" ? "GetMIDIInputName" : type=="midiinraw" ? "GetMIDIInputNameNoAlias" :
-                         type=="midiout" ? "GetMIDIOutputName" : type=="midioutraw" ? "GetMIDIOutputNameNoAlias" : nullptr;
-        if (!name) return true;
-        const auto read=reinterpret_cast<bool(*)(int,char*,int)>(sdkFunction(name));
-        if (!read) return true;
-        status=read(index,output.data(),capacity);
-      }
-      const auto end=output.begin()+capacity;
-      const auto terminator=std::find(output.begin(),end,'\0');
-      if (terminator==end) { modeProbeResult="unterminated"; return true; }
-      uint32_t hash=2166136261u;
-      for (auto byte=output.begin();byte!=terminator;++byte)
-        hash=(hash^static_cast<unsigned char>(*byte))*16777619u;
-      modeProbeResult=std::to_string(status)+" "+std::to_string(terminator-output.begin())+" "+std::to_string(hash);
-      return true;
-    }
     if (target.rfind("probe-audit-theme-colors ",0)==0) {
       const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
       const auto enumerate=reinterpret_cast<const char*(*)(int,int*,const char**)>(sdkFunction("EnumThemeColors"));
@@ -8695,21 +7364,6 @@ private:
         hash*=16777619u;
       }
       modeProbeResult=std::to_string(size)+" "+std::to_string(colors.size())+" "+std::to_string(hash);
-      return true;
-    }
-    if (target.rfind("probe-audit-dock-read ",0)==0) {
-      const auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
-      char key[168]{};
-      if (read && std::sscanf(target.c_str(),"probe-audit-dock-read %167s",key)==1)
-        modeProbeResult=std::to_string(read(key));
-      return true;
-    }
-    if (target.rfind("probe-audit-menu-role ",0)==0) {
-      int role=-1;
-      if (!contextMenu || std::sscanf(target.c_str(),"probe-audit-menu-role %d",&role)!=1 || role<0 || role>3)
-        return true;
-      const auto menu=contextMenu(role);
-      modeProbeResult=std::to_string(menu!=nullptr)+" "+std::to_string(menu ? GetMenuItemCount(menu) : 0);
       return true;
     }
     if (target.rfind("probe-audit-icon-text ",0)==0) {
@@ -8888,316 +7542,6 @@ private:
       return true;
     }
 #ifdef _WIN32
-    if (target.rfind("probe-audit-indexed-colors",0)==0) {
-      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      const auto query=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
-      if (!load || !query) return true;
-      int size=0;
-      const auto base=static_cast<const char*>(load(&size));
-      constexpr int first=4*sizeof(LOGFONTA);
-      const int indices[]={0,39,229,238,198,2048,39};
-      std::ostringstream out;
-      out << size;
-      for (const int index:indices) {
-        out << ' ';
-        if (!base || first+(index+1)*int(sizeof(int))>size || index==198) {out << "null";continue;}
-        int actual=0;
-        std::memcpy(&actual,base+first+index*sizeof(int),sizeof(actual));
-        if (query(index,actual==INT32_MIN ? INT32_MAX : INT32_MIN)==actual) out << actual;
-        else out << "null";
-      }
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-deprecated-colors",0)==0 || target.rfind("probe-audit-tail-colors",0)==0) {
-      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
-      if (!load || !color) return true;
-      int size=0;
-      const auto theme=static_cast<const char*>(load(&size));
-      constexpr auto base=4*sizeof(LOGFONTA);
-      const bool tail=target.rfind("probe-audit-tail-colors",0)==0;
-      if (!theme || size<static_cast<int>(base+(tail ? 198 : 100)*sizeof(int))) return true;
-      std::ostringstream out;
-      out << size;
-      const std::vector<int> indices=tail ?
-        std::vector<int>{32,33,34,39,65,93,94,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197} :
-        std::vector<int>{26,27,30,31,43,56,57,98,99};
-      for (const int index:indices) {
-        int value=0;
-        std::memcpy(&value,theme+base+index*sizeof(int),sizeof(int));
-        out << ' ' << value << ' ' << color(index,INT32_MIN);
-      }
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-transport-font",0)==0) {
-      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      if (!load) return true;
-      int size=0;
-      const auto theme=static_cast<const char*>(load(&size));
-      constexpr auto offset=4*sizeof(LOGFONTA)+198*sizeof(int);
-      if (!theme || size<static_cast<int>(offset+sizeof(LOGFONTA))) return true;
-      LOGFONTA font{};
-      std::memcpy(&font,theme+offset,sizeof(font));
-      std::ostringstream out;
-      out << size << ' ' << font.lfHeight << ' ' << font.lfWidth << ' ' << font.lfEscapement
-          << ' ' << font.lfOrientation << ' ' << font.lfWeight << ' ' << int(font.lfItalic)
-          << ' ' << int(font.lfUnderline) << ' ' << int(font.lfStrikeOut) << ' ' << int(font.lfCharSet)
-          << ' ' << int(font.lfOutPrecision) << ' ' << int(font.lfClipPrecision)
-          << ' ' << int(font.lfQuality) << ' ' << int(font.lfPitchAndFamily);
-      for (const auto c:font.lfFaceName) {
-        if (!c) break;
-        out << ' ' << int(static_cast<unsigned char>(c));
-      }
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-color-transport",0)==0 || target.rfind("probe-audit-color-list",0)==0) {
-      const auto get=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      const auto legacy=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
-      if (!get || !legacy) return true;
-      int size=0;
-      const auto base=static_cast<const char*>(get(&size));
-      constexpr auto after_font=198+sizeof(LOGFONTA)/sizeof(int);
-      constexpr auto prefix=4*sizeof(LOGFONTA);
-      const bool list=target.rfind("probe-audit-color-list",0)==0;
-      const int stop=static_cast<int>(after_font)+(list ? 31 : 16);
-      if (!base || size<static_cast<int>(prefix+stop*sizeof(int))) return true;
-      std::ostringstream out;
-      out << size;
-      for (int i=static_cast<int>(after_font)+(list ? 16 : 0);i<stop;++i) {
-        if (list && i>static_cast<int>(after_font)+16 && i<static_cast<int>(after_font)+24) continue;
-        int value=0;
-        std::memcpy(&value,base+prefix+i*sizeof(int),sizeof(value));
-        out << ' ' << value << ' ' << legacy(i,INT32_MIN);
-      }
-      modeProbeResult=out.str();
-      return true;
-    }
-#endif
-    if (target.rfind("probe-audit-object-text ",0)==0) {
-      char kind[16]{};
-      int capacity=0,undo=0;
-      if (std::sscanf(target.c_str(),"probe-audit-object-text %15s %d %d",kind,&capacity,&undo)!=3 ||
-          capacity<2 || capacity>32768) return true;
-      const std::string_view type=kind;
-      std::vector<char> output(32768);
-      int status=0;
-      if (type=="envname" || type=="envchunk") {
-        const auto get=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
-        const auto track=fixtureTrack(0);
-        if (!get || !track) return true;
-        const auto env=get(track,0,0,true);
-        if (!env) return true;
-        if (type=="envname") {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int)>(sdkFunction("GetEnvelopeName"));
-          if (!read) return true;
-          status=read(env,output.data(),capacity);
-        } else {
-          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int,bool)>(sdkFunction("GetEnvelopeStateChunk"));
-          if (!read) return true;
-          status=read(env,output.data(),capacity,undo!=0);
-        }
-      } else if (type=="itemchunk") {
-        const auto get=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-        const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetItemStateChunk"));
-        const auto track=fixtureTrack(0);
-        if (!get || !read || !track) return true;
-        const auto item=get(track,0);
-        if (!item) return true;
-        status=read(item,output.data(),capacity,undo!=0);
-      } else if (type=="metadata" || type=="metadatapic") {
-        const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-        const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
-        const auto read=reinterpret_cast<int(*)(PCM_source*,const char*,char*,int)>(sdkFunction("GetMediaFileMetadata"));
-        const bool picture=type=="metadatapic";
-        static constexpr const char* keys[]={"","INFO:INAM","REAWEB:UNAVAILABLE"};
-        static constexpr const char* binary_keys[]={"","ID3:APIC","ID3:GEOB","ID3:PRIV","ID3:MCDI","ID3:UFID"};
-        if (!open || !destroy || !read || undo<0 || undo>=(picture ? 6 : 3)) return true;
-        const auto path=request.substr(0,request.find_last_of('/'))+(picture ? "/sdk-audit-cover.wav" : "/source.wav");
-        std::unique_ptr<PCM_source,decltype(destroy)> source(open(path.c_str()),destroy);
-        if (!source) return true;
-        status=read(source.get(),picture ? binary_keys[undo] : keys[undo],output.data(),capacity);
-      } else return true;
-      const auto end=std::find(output.begin(),output.end(),char(0));
-      if (end-output.begin()>=capacity) { modeProbeResult="overflow"; return true; }
-      uint32_t hash=2166136261u;
-      for (auto it=output.begin();it!=end;++it) hash=(hash^static_cast<unsigned char>(*it))*16777619u;
-      modeProbeResult=std::to_string(status)+" "+std::to_string(end-output.begin())+" "+std::to_string(hash);
-      return true;
-    }
-    if (target.rfind("probe-audit-host-text ",0)==0) {
-      char kind[16]{}, key[64]{};
-      int capacity=0;
-      if (std::sscanf(target.c_str(),"probe-audit-host-text %15s %63s %d",kind,key,&capacity)!=3 ||
-          capacity<2 || capacity>512) return true;
-      char output[512]{};
-      bool found=false;
-      const std::string_view label=kind;
-      if (label=="device" || label=="ini") {
-        const auto read=reinterpret_cast<bool(*)(const char*,char*,int)>(
-            sdkFunction(label=="device" ? "GetAudioDeviceInfo" : "get_config_var_string"));
-        if (!read) return true;
-        found=read(key,output,capacity);
-      } else if (label=="shortcut") {
-        const auto read=reinterpret_cast<bool(*)(KbdSectionInfo*,int,int,char*,int)>(sdkFunction("GetActionShortcutDesc"));
-        const auto section=actionSection ? actionSection(0) : nullptr;
-        if (!read || !section) return true;
-        found=read(section,40029,std::atoi(key),output,capacity);
-      } else return true;
-      const auto end=std::find(output,output+sizeof(output),char(0));
-      if (end>=output+capacity) { modeProbeResult="overflow"; return true; }
-      const std::string_view text(output,end-output);
-      uint32_t hash=2166136261u;
-      for (unsigned char byte:text) hash=(hash^byte)*16777619u;
-      modeProbeResult=std::to_string(found)+" "+std::to_string(text.size())+" "+std::to_string(hash);
-      return true;
-    }
-    if (target.rfind("probe-audit-owned-chunk ",0)==0) {
-      const auto release=reinterpret_cast<void(*)(void*)>(sdkFunction("FreeHeapPtr"));
-      const auto track=fixtureTrack(0);
-      const bool version2=target.rfind("probe-audit-owned-chunk second ",0)==0;
-      if (!release || !track) return true;
-      char* data=nullptr;
-      if (version2) {
-        const auto read=reinterpret_cast<char*(*)(void*,const char*,bool)>(sdkFunction("GetSetObjectState2"));
-        if (read) data=read(track,"",false);
-      } else {
-        const auto read=reinterpret_cast<char*(*)(void*,const char*)>(sdkFunction("GetSetObjectState"));
-        if (read) data=read(track,"");
-      }
-      if (!data) return true;
-      const std::string_view text=data;
-      uint32_t hash=2166136261u;
-      for (unsigned char byte:text) hash=(hash^byte)*16777619u;
-      modeProbeResult=std::to_string(text.size())+" "+std::to_string(hash);
-      release(data);
-      return true;
-    }
-    if (target.rfind("probe-audit-accessor-stereo ",0)==0) {
-      const auto take=fixtureTake(1);
-      const auto create=reinterpret_cast<AudioAccessor*(*)(MediaItem_Take*)>(sdkFunction("CreateTakeAudioAccessor"));
-      const auto destroy=reinterpret_cast<void(*)(AudioAccessor*)>(sdkFunction("DestroyAudioAccessor"));
-      const auto start=reinterpret_cast<double(*)(AudioAccessor*)>(sdkFunction("GetAudioAccessorStartTime"));
-      const auto read=reinterpret_cast<int(*)(AudioAccessor*,int,int,double,int,double*)>(sdkFunction("GetAudioAccessorSamples"));
-      if (!take || !create || !destroy || !start || !read) return true;
-      std::unique_ptr<AudioAccessor,decltype(destroy)> accessor(create(take),destroy);
-      if (!accessor) return true;
-      const auto time=start(accessor.get())+.125;
-      const int frames=target.rfind("probe-audit-accessor-stereo wide ",0)==0 ? 70000 : 8;
-      std::vector<double> samples(frames*2);
-      const auto result=read(accessor.get(),48000,2,time,frames,samples.data());
-      std::ostringstream out;
-      out.precision(17);
-      out << result << ' ' << time;
-      for (size_t i=0;i<16;++i) out << ' ' << samples[i];
-      if (frames>8) out << ' ' << samples[910] << ' ' << samples[911] << ' ' << samples[samples.size()-2] << ' ' << samples.back();
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-take-peaks-wide ",0)==0) {
-      const auto take=fixtureTake(1);
-      const auto read=reinterpret_cast<int(*)(MediaItem_Take*,double,double,int,int,int,double*)>(sdkFunction("GetMediaItemTake_Peaks"));
-      if (!take || !read) return true;
-      constexpr int frames=70000;
-      std::vector<double> peaks(2*frames);
-      int result;
-      if (target.rfind("probe-audit-take-peaks-wide source ",0)==0) {
-        const auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-        const auto readSource=reinterpret_cast<int(*)(PCM_source*,double,double,int,int,int,double*)>(sdkFunction("PCM_Source_GetPeaks"));
-        if (!source || !readSource || !source(take)) return true;
-        result=readSource(source(take),48000,.125,1,frames,0,peaks.data());
-      } else result=read(take,48000,1.125,1,frames,0,peaks.data());
-      std::ostringstream out;
-      out.precision(17);
-      out << result << ' ' << peaks[0] << ' ' << peaks[1] << ' ' << peaks[frames] << ' ' << peaks[frames+1];
-      modeProbeResult=out.str();
-      return true;
-    }
-#ifdef _WIN32
-    if (target.rfind("probe-audit-label-fonts ",0)==0) {
-      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
-      if (!load || !color) return true;
-      int bytes=0;
-      const auto theme=static_cast<const LOGFONTA*>(load(&bytes));
-      if (!theme || bytes<static_cast<int>(4*sizeof(LOGFONTA)) ||
-          color(-1,0)!=reinterpret_cast<INT_PTR>(theme) || color(-2,0)!=reinterpret_cast<INT_PTR>(theme+1)) return true;
-      std::ostringstream out;
-      out << bytes;
-      for (int index:{2,3}) {
-        const auto& font=theme[index];
-        out << ' ' << font.lfHeight << ' ' << font.lfWidth << ' ' << font.lfEscapement << ' ' << font.lfOrientation
-            << ' ' << font.lfWeight << ' ' << int(font.lfItalic) << ' ' << int(font.lfUnderline)
-            << ' ' << int(font.lfStrikeOut) << ' ' << int(font.lfCharSet) << ' ' << int(font.lfQuality);
-      }
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-theme-prefix ",0)==0) {
-      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
-      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
-      if (!structure || !color) return true;
-      int bytes=0;
-      struct Prefix { LOGFONTA fonts[4]; int values[198]; } snapshot{};
-      const auto theme=structure(&bytes);
-      if (!theme || bytes<static_cast<int>(sizeof(snapshot))) return true;
-      std::memcpy(&snapshot,theme,sizeof(snapshot));
-      const bool matches=snapshot.values[0]==color(0,0) && snapshot.values[1]==color(1,0) &&
-                         snapshot.values[2]==color(2,0) && snapshot.values[4]==color(4,0) &&
-                         snapshot.values[5]==color(5,0);
-      const bool arrays=target.find(" arrays ")!=std::string::npos;
-      const bool midi=target.find(" midi ")!=std::string::npos;
-      const bool indexed=target.find(" indexed ")!=std::string::npos;
-      const bool mixer=target.find(" mixer ")!=std::string::npos;
-      const bool group=target.find(" group ")!=std::string::npos;
-      const bool panel=target.find(" panel ")!=std::string::npos;
-      const bool ruler=target.find(" ruler ")!=std::string::npos;
-      const bool extended=target.find(" appearance ")!=std::string::npos;
-      const bool early=target.find(" early ")!=std::string::npos;
-      std::ostringstream out;
-      out << bytes << ' ' << matches;
-      if (arrays) {
-        for (const int i:{24,25,28,29,35,36,37}) out << ' ' << (snapshot.values[i]==color(i,0));
-      }
-      if (early) {
-        for (const int index:{32,33,34,39,50,55,58,62,65,93,94,97,41,42,59,60,95,96})
-          out << ' ' << (snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN))
-              << ' ' << snapshot.values[index];
-      } else if (ruler || extended) {
-        for (int index=ruler?140:153;index<(ruler?153:198);++index)
-          out << ' ' << (snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN))
-              << ' ' << snapshot.values[index];
-      } else if (panel) {
-        bool valid=true;
-        for (int index=82;index<108;++index)
-          valid=valid && snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN);
-        out << ' ' << valid;
-        for (const int index:{82,83,84,85,86,87,88,89,90,91,92,101,102,105,106,107})
-          out << ' ' << snapshot.values[index];
-      } else if (group) {
-        bool valid=true;
-        for (int index=108;index<140;++index)
-          valid=valid && snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN);
-        out << ' ' << valid;
-        for (int index=108;index<140;++index) out << ' ' << snapshot.values[index];
-      } else if (mixer) {
-        out << ' ' << (snapshot.values[38]==color(38,0) && snapshot.values[40]==color(40,0) &&
-                       snapshot.values[61]==color(61,0));
-        for (const int index:{44,45,46,47,48,49,51,52,53,54,63,64}) out << ' ' << snapshot.values[index];
-      } else if (indexed) {
-        for (const int i:{38,40,61,81,100,103,104})
-          out << ' ' << (snapshot.values[i]==color(i,0)) << ' ' << snapshot.values[i];
-      } else if (midi) {
-        bool verified=true;
-        for (int i=66;i<=80;++i) verified=verified && snapshot.values[i]==color(i,0);
-        out << ' ' << verified;
-        for (int i=66;i<=80;++i) out << ' ' << snapshot.values[i];
-      } else for (int i=0;i<(arrays ? 38 : 8);++i) out << ' ' << snapshot.values[i];
-      modeProbeResult=out.str();
-      return true;
-    }
     if (target.rfind("probe-audit-font-index ",0)==0) {
       const auto read=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
       int index=0,fallback=0;
@@ -9226,40 +7570,6 @@ private:
       int index=-1,fallback=0;
       if (read && std::sscanf(target.c_str(),"probe-audit-color-index %d %d",&index,&fallback)==2 && index>=0)
         modeProbeResult=std::to_string(read(index,fallback));
-      return true;
-    }
-    if (target.rfind("probe-audit-text-format ",0)==0) {
-      char kind[16]{};
-      int mode=-1;
-      int capacity=0;
-      if (std::sscanf(target.c_str(),"probe-audit-text-format %15s %d %d",kind,&capacity,&mode)<2 || capacity<2 || capacity>128)
-        return true;
-      const std::string_view label=kind;
-      char buffer[256]{};
-      if (label=="envelope") {
-        const auto envelope=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
-        const auto format=reinterpret_cast<void(*)(TrackEnvelope*,double,char*,int)>(sdkFunction("Envelope_FormatValue"));
-        const auto track=fixtureTrack(0);
-        if (!envelope || !format || !track) return true;
-        const auto env=envelope(track,0,0,true);
-        if (!env) return true;
-        format(env,.375,buffer,capacity);
-      } else if (label=="time") {
-        const auto format=reinterpret_cast<void(*)(double,char*,int)>(sdkFunction("format_timestr"));
-        if (!format) return true;
-        format(3661.375,buffer,capacity);
-      } else if (label=="length") {
-        const auto format=reinterpret_cast<void(*)(double,char*,int,double,int)>(sdkFunction("format_timestr_len"));
-        if (!format || mode< -1 || mode>5) return true;
-        format(3.25,buffer,capacity,2.125,mode);
-      } else if (label=="position") {
-        const auto format=reinterpret_cast<void(*)(double,char*,int,int)>(sdkFunction("format_timestr_pos"));
-        if (!format || mode< -1 || mode>5) return true;
-        format(61.375,buffer,capacity,mode);
-      } else return true;
-      const auto terminator=std::find(buffer,buffer+sizeof(buffer),char(0));
-      modeProbeResult=terminator>=buffer+capacity ? "overflow" :
-        std::to_string(terminator-buffer)+" "+std::string(buffer,terminator);
       return true;
     }
 #ifdef _WIN32
@@ -9338,90 +7648,7 @@ private:
     }
 #endif
 
-    if (target.rfind("probe-audit-editor-takes ",0)==0) {
-      const auto active=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
-      const auto list=reinterpret_cast<MediaItem_Take*(*)(HWND,int,bool)>(sdkFunction("MIDIEditor_EnumTakes"));
-      const auto guid=reinterpret_cast<bool(*)(MediaItem_Take*,const char*,char*,bool)>(sdkFunction("GetSetMediaItemTakeInfo_String"));
-      int index=0, editable=0;
-      if (!active || !list || !guid || std::sscanf(target.c_str(),"probe-audit-editor-takes %d %d",&index,&editable)!=2)
-        return true;
-      const auto editor=active();
-      if (!editor) return true;
-      const auto take=list(editor,index,editable!=0);
-      char value[64]{};
-      if (take) guid(take,"GUID",value,false);
-      modeProbeResult=take ? value : "null";
-      return true;
-    }
 
-    if (target.rfind("probe-audit-explorer-outputs ",0)==0) {
-      unsigned mask=0;
-      int capacity=0;
-      if (std::sscanf(target.c_str(),"probe-audit-explorer-outputs %u %d",&mask,&capacity)!=2 ||
-          mask>511 || capacity<1 || capacity>1024) return true;
-      const auto read=reinterpret_cast<bool(*)(char*,int,int*,double*,double*,double*,double*,double*,double*,char*,int)>(
-        sdkFunction("MediaExplorerGetLastPlayedFileInfo"));
-      if (!read) return true;
-      char filename[1024]{},extra[1024]{};
-      int mode=0;
-      std::array<double,6> values{};
-      const auto output=[&](unsigned index,auto* ptr) { return mask&(1u<<index) ? nullptr : ptr; };
-      const bool status=read(output(0,filename),mask&1 ? 0 : capacity,output(1,&mode),
-        output(2,&values[0]),output(3,&values[1]),output(4,&values[2]),output(5,&values[3]),
-        output(6,&values[4]),output(7,&values[5]),output(8,extra),mask&256 ? 0 : capacity);
-      std::ostringstream result;
-      result.precision(17);
-      result << '[' << status;
-      if (!(mask&1)) result << ',' << std::quoted(filename);
-      if (!(mask&2)) result << ',' << mode;
-      for (unsigned i=0;i<values.size();++i) if (!(mask&(4u<<i))) result << ',' << values[i];
-      if (!(mask&256)) result << ',' << std::quoted(extra);
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-resampler-modes ",0)==0) {
-      const auto make=reinterpret_cast<REAPER_Resample_Interface*(*)()>(sdkFunction("Resampler_Create"));
-      const auto modes=reinterpret_cast<const char*(*)(int)>(sdkFunction("Resample_EnumModes"));
-      int mode=0;
-      if (!make || !modes || std::sscanf(target.c_str(),"probe-audit-resampler-modes %d",&mode)!=1 || !modes(mode))
-        return true;
-      std::unique_ptr<REAPER_Resample_Interface> dsp(make());
-      if (!dsp) return true;
-      dsp->SetRates(48000,32000);
-      const int selected=dsp->Extended(RESAMPLE_EXT_SETRSMODE,reinterpret_cast<void*>(static_cast<intptr_t>(mode)),nullptr,nullptr);
-      std::ostringstream result;
-      result << '[' << selected;
-      for (int block=0;block<2;++block) {
-        ReaSample* buffer=nullptr;
-        const int frames=dsp->ResamplePrepare(96,2,&buffer);
-        if (!buffer || frames<1 || frames>8192) return true;
-        for (int i=0;i<frames*2;++i) buffer[i]=((i+(i&1)*17+block*381)%127-63)/128.0;
-        std::array<ReaSample,192> output{};
-        const int read=dsp->ResampleOut(output.data(),frames,96,2);
-        if (read<0 || read>96) return true;
-        uint32_t digest=2166136261u;
-        for (int i=0;i<read*2;++i)
-          digest=(digest^static_cast<uint32_t>(std::llround(output[i]*1e8)))*16777619u;
-        result << ",[" << frames << ',' << read << ',' << digest << ']';
-      }
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-encoder-extension-edge ",0)==0) {
-      const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
-      if (!extension) return true;
-      const auto kind=command.substr(sizeof("probe-audit-encoder-extension-edge ")-1);
-      const char zero[4]{};
-      const char* output=kind=="empty" ? extension(nullptr,0) : kind=="short" ? extension(zero,3) :
-        kind=="zero" ? extension(zero,4) : kind=="unknown" ? extension("zzzz",4) :
-        extension(kind.data(),static_cast<int>(kind.size()));
-      std::ostringstream result;
-      if (output) result << std::quoted(output); else result << "null";
-      modeProbeResult=result.str();
-      return true;
-    }
 
 #ifdef _WIN32
     if (command.rfind("probe-audit-midi-prefs ",0)==0) {
@@ -9579,87 +7806,6 @@ private:
     }
 #endif
 
-    if (target.rfind("probe-audit-take-spectrum-field ",0)==0) {
-      char key[96]{};
-      if (std::sscanf(target.c_str(),"probe-audit-take-spectrum-field %95s",key)!=1) return true;
-      const auto take=fixtureTake(1);
-      const auto read=reinterpret_cast<void*(*)(MediaItem_Take*,const char*,void*)>(sdkFunction("GetSetMediaItemTakeInfo"));
-      if (!take || !read) return true;
-      const auto value=read(take,key,nullptr);
-      if (!value) {modeProbeResult="0";return true;}
-      std::ostringstream out;
-      out.precision(17);
-      if (key[0]=='F') out << *static_cast<float*>(value);
-      else if (key[0]=='I') out << *static_cast<int*>(value);
-      else return true;
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-send-envelope ",0)==0) {
-      const auto owner=fixtureTrack(0);
-      const auto read=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
-      const auto named=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
-        sdkFunction("GetSetEnvelopeInfo_String"));
-      char key[64]{};
-      if (!owner || !read || !named || std::sscanf(target.c_str(),"probe-audit-send-envelope %63s",key)!=1) return true;
-      if (std::strcmp(key,"end")==0) {
-        modeProbeResult=read(owner,0,99,"I_DSTCHAN",nullptr) ? "present" : "null";
-        return true;
-      }
-      const auto envelope=static_cast<TrackEnvelope*>(read(owner,0,0,key,nullptr));
-      char guid[64]{};
-      if (envelope) named(envelope,"GUID",guid,false);
-      modeProbeResult=*guid ? guid : "null";
-      return true;
-    }
-
-    if (target.rfind("probe-audit-item-lane ",0)==0) {
-      const auto count=reinterpret_cast<int(*)(MediaTrack*)>(sdkFunction("CountTrackMediaItems"));
-      const auto at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      const auto read=reinterpret_cast<void*(*)(MediaItem*,const char*,void*)>(sdkFunction("GetSetMediaItemInfo"));
-      const auto owner=fixtureTrack(1);
-      const int size=count && owner ? count(owner) : 0;
-      if (!read || !at || size<1) return true;
-      const auto item=at(owner,size-1);
-      const auto value=[&](const char* key,auto fallback) {
-        const auto p=static_cast<decltype(fallback)*>(read(item,key,nullptr));
-        return p ? int(*p) : int(fallback);
-      };
-      std::ostringstream out;
-      out << '[' << value("I_FIXEDLANE",-999) << ',' << value("C_LANEPLAYS",static_cast<signed char>(-127)) <<
-             ',' << value("C_MUTE_SOLO",static_cast<signed char>(-127)) << ',' << value("B_MUTE_ACTUAL",false) <<
-             ',' << value("B_MUTE",false) << ',' << value("B_FIXEDLANE_HIDDEN",false) << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-peak-file ",0)==0) {
-      char name[32]{};
-      int rate=0,channels=0;
-      if (std::sscanf(target.c_str(),"probe-audit-peak-file %31s %d %d",name,&rate,&channels)!=3 ||
-          channels<1 || channels>2 || rate<8000 || rate>192000) return true;
-      const auto open=reinterpret_cast<REAPER_PeakGet_Interface*(*)(const char*,int,int)>(sdkFunction("PeakGet_Create"));
-      if (!open) return true;
-      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
-      const std::unique_ptr<REAPER_PeakGet_Interface> reader(open(path.c_str(),rate,channels));
-      if (!reader) { modeProbeResult="null"; return true; }
-      PCM_source_peaktransfer_t block{};
-      ReaSample highs[8]{},lows[8]{};
-      block.peaks=highs;
-      block.peaks_minvals=lows;
-      block.nchpeaks=channels;
-      block.samplerate=rate;
-      block.peakrate=20;
-      block.numpeak_points=4;
-      reader->GetPeakInfo(&block);
-      if (block.peaks_out<0 || block.peaks_out>4) return true;
-      std::ostringstream out;
-      out.precision(17);
-      out << '[' << reader->GetMaxPeakRes() << ',' << block.peaks_out;
-      for (int i=0;i<block.peaks_out*channels;++i) out << ',' << highs[i];
-      out << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
 
     if (target.rfind("probe-audit-stuff-output ",0)==0) {
       const auto stuff=reinterpret_cast<void(*)(int,int,int,int)>(sdkFunction("StuffMIDIMessage"));
@@ -9731,210 +7877,10 @@ private:
       return true;
     }
 #endif
-    if (target.rfind("probe-audit-null-take-source ",0)==0) {
-      const auto addItem=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
-      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
-      const auto addTake=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("AddTakeToMediaItem"));
-      const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-      const auto set=reinterpret_cast<bool(*)(MediaItem_Take*,PCM_source*)>(sdkFunction("SetMediaItemTake_Source"));
-      const auto track=fixtureTrack(1);
-      if (!addItem || !remove || !addTake || !get || !set || !track) return true;
-      auto item=addItem(track);
-      auto take=item ? addTake(item) : nullptr;
-      if (!take) {if (item) remove(track,item); return true;}
-      const auto previous=get(take);
-      const bool status=set(take,nullptr);
-      const auto next=get(take);
-      modeProbeResult="["+std::to_string(status)+","+std::to_string(previous==next)+","+std::to_string(next!=nullptr)+"]";
-      remove(track,item);
-      return true;
-    }
 
-    if (target.rfind("probe-audit-track-field ",0)==0) {
-      char key[96]{};
-      if (std::sscanf(target.c_str(),"probe-audit-track-field %95s",key)!=1) return true;
-      const auto read=reinterpret_cast<void*(*)(MediaTrack*,const char*,void*)>(sdkFunction("GetSetMediaTrackInfo"));
-      const auto envelope=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
-        sdkFunction("GetSetEnvelopeInfo_String"));
-      const auto track=fixtureTrack(0);
-      if (!track || !read || !envelope) return true;
-      auto* value=read(track,key,nullptr);
-      if (!value) {modeProbeResult="null";return true;}
-      const std::string_view field(key);
-      std::ostringstream out;
-      out.precision(17);
-      if (field.rfind("P_ENV:",0)==0) {
-        char guid[64]{};
-        if (!envelope(static_cast<TrackEnvelope*>(value),"GUID",guid,false)) return true;
-        out << std::quoted(guid);
-      } else if (key[0]=='P') out << std::quoted(static_cast<const char*>(value));
-      else if (key[0]=='D') out << *static_cast<double*>(value);
-      else if (key[0]=='F') out << *static_cast<float*>(value);
-      else if (key[0]=='I') out << *static_cast<int*>(value);
-      else if (key[0]=='C') out << static_cast<int>(*static_cast<signed char*>(value));
-      else if (key[0]=='B') out << int(*static_cast<bool*>(value));
-      else return true;
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-ruler-actions ",0)==0) {
-      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
-      if (!section || !enumerate) return true;
-      const auto group=section(0);
-      if (!group) return true;
-      std::ostringstream out;
-      out << '[';
-      bool comma=false;
-      for (int i=0;;++i) {
-        const char* name=nullptr;
-        const auto action=enumerate(group,i,&name);
-        if (action<=0) break;
-        if (!name) continue;
-        std::string key(name);
-        std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-        if (key.find("lane")==key.npos || (key.find("add")==key.npos && key.find("insert")==key.npos) ||
-            (key.find("ruler")==key.npos && key.find("marker")==key.npos && key.find("region")==key.npos)) continue;
-        if (comma) out << ',';
-        out << '[' << action << ',' << std::quoted(name) << ']';
-        comma=true;
-      }
-      out << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
+    if (probeUndoAndDisk()) return true;
 
-    if (target.rfind("probe-audit-disk-error ",0)==0) {
-      int sentinel=0;
-      if (std::sscanf(target.c_str(),"probe-audit-disk-error %d",&sentinel)!=1 ||
-          (sentinel!=-101010110 && sentinel!=-101010111)) return true;
-      const auto update=reinterpret_cast<void(*)(int,int)>(sdkFunction("update_disk_counters"));
-      const auto state=reinterpret_cast<int(*)()>(sdkFunction("GetPlayState"));
-      if (!update || !state || !(state()&4)) {modeProbeResult="inactive";return true;}
-      update(0,sentinel);
-      modeProbeResult="reported";
-      return true;
-    }
 
-    if (target.rfind("probe-audit-project-string ",0)==0 || target.rfind("probe-audit-project-write ",0)==0) {
-      const bool write=target.rfind("probe-audit-project-write ",0)==0;
-      char key[120]{},input[120]{};
-      const auto fields=target.c_str()+(write ? sizeof("probe-audit-project-write ") : sizeof("probe-audit-project-string "))-1;
-      if (std::sscanf(fields,"%119s %119s",key,input)!=2) return true;
-      const auto read=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
-      if (!read) return true;
-      std::vector<char> value(262144);
-      if (std::strcmp(input,"-")) std::memcpy(value.data(),input,std::strlen(input));
-      const bool status=read(nullptr,key,value.data(),write);
-      const auto end=std::find(value.begin(),value.end(),'\0');
-      if (end==value.end()) return true;
-      const std::string_view result(value.data(),end-value.begin());
-      if (!write && std::strcmp(key,"RENDER_TARGETS")==0) {
-        const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-        const auto add=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
-        const auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
-        if (!project || !add || !clear) return true;
-        std::vector<char> initial(65536);
-        char* registered=initial.data();
-        int capacity=static_cast<int>(initial.size());
-        const int token=add(&registered,&capacity);
-        if (token<0) return true;
-        const bool registered_status=read(project(-1,nullptr,0),key,registered,false);
-        std::string contents;
-        if (registered && capacity>0 && capacity<=262144) contents.assign(registered,std::find(registered,registered+capacity,'\0'));
-        clear(token);
-        std::ostringstream out;
-        out << '[' << int(registered_status) << ',' << std::quoted(contents) << ',' << std::quoted(std::string(result)) << ']';
-        modeProbeResult=out.str();
-        return true;
-      }
-      uint32_t digest=2166136261u;
-      for (const unsigned char c:result) digest=(digest^c)*16777619u;
-      modeProbeResult=std::to_string(status)+" "+std::to_string(result.size())+" "+std::to_string(digest);
-      return true;
-    }
-
-    if (target.rfind("probe-audit-midi-export-config ",0)==0) {
-      char mode[12]{},selected[5]{};
-      if (std::sscanf(target.c_str(),"probe-audit-midi-export-config %11s %4s",mode,selected)<1 ||
-          (std::strcmp(mode,"call") && std::strcmp(mode,"run"))) return true;
-      const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
-      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,double,int)>(sdkFunction("PCM_Sink_CreateMIDIFile"));
-      const auto createEx=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,double,int)>(sdkFunction("PCM_Sink_CreateMIDIFileEx"));
-      const auto newEvents=reinterpret_cast<MIDI_eventlist*(*)()>(sdkFunction("MIDI_eventlist_Create"));
-      const auto freeEvents=reinterpret_cast<void(*)(MIDI_eventlist*)>(sdkFunction("MIDI_eventlist_Destroy"));
-      const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      if (!enumerate || !create || !createEx || !newEvents || !freeEvents || !project) return true;
-      unsigned int tag=0;
-      for (int i=0;i<128;++i) {
-        const char* description=nullptr;
-        const auto type=enumerate(i,&description);
-        if (!type) break;
-        if (description && std::strstr(description,"MIDI")) {tag=type;break;}
-      }
-      if (std::strlen(selected)==4) std::memcpy(&tag,selected,4);
-      if (!tag) {modeProbeResult="no-midi-tag";return true;}
-      unsigned char config[4]{};
-      std::memcpy(config,&tag,sizeof(config));
-      const auto directory=request.substr(0,request.find_last_of("/\\")+1);
-      std::unique_ptr<MIDI_eventlist,decltype(freeEvents)> events(newEvents(),freeEvents);
-      if (!events) return true;
-      MIDI_event_t on{4800,3,{0x92,71,106}},off{12000,3,{0x82,71,7}};
-      events->AddItem(&on);
-      events->AddItem(&off);
-      const auto other=project(1,nullptr,0);
-      std::ostringstream out;
-      out << "[[" << int(config[0]) << ',' << int(config[1]) << ',' << int(config[2]) << ',' << int(config[3]) << ']';
-      for (int variant:{0,1,2}) {
-        const auto name=std::string("sdk-039-native-midi-")+mode+"-"+selected+"-"+std::to_string(variant)+".mid";
-        const auto file=directory+name;
-        const auto data=reinterpret_cast<const char*>(config);
-        const auto owner=variant==2 ? other : project(-1,nullptr,0);
-        const std::unique_ptr<PCM_sink> sink(variant==0 ? create(file.c_str(),data,4,111.,672) :
-          owner ? createEx(owner,file.c_str(),data,4,111.,672) : nullptr);
-        if (sink) sink->WriteMIDI(events.get(),24000,48000);
-        out << ",[" << (sink ? 1 : 0) << ',' << std::quoted(name) << ']';
-      }
-      out << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-insert-flags ",0)==0) {
-      int mode=0;
-      double start=0,end=0,pitch=0;
-      if (std::sscanf(target.c_str(),"probe-audit-insert-flags %d %lf %lf %lf",&mode,&start,&end,&pitch)!=4)
-        return true;
-      const auto insert=reinterpret_cast<int(*)(const char*,int,double,double,double)>(sdkFunction("InsertMediaSection"));
-      const auto count=reinterpret_cast<int(*)(MediaTrack*)>(sdkFunction("CountTrackMediaItems"));
-      const auto at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      const auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      const auto getSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-      const auto itemValue=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
-      const auto takeValue=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
-      const auto drop=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
-      const auto dst=fixtureTrack(1);
-      if (!insert || !count || !at || !active || !getSource || !itemValue || !takeValue || !drop || !dst || count(dst)!=0)
-        return true;
-      const auto path=request.substr(0,request.find_last_of("/\\")+1)+"source.wav";
-      const int status=insert(path.c_str(),mode,start,end,pitch);
-      std::ostringstream out;
-      out.precision(17);
-      const int items=count(dst);
-      out << '[' << status << ',' << items;
-      if (items==1) {
-        const auto item=at(dst,0);
-        const auto take=active(item);
-        const auto source=take ? getSource(take) : nullptr;
-        out << ',' << itemValue(item,"D_LENGTH") << ',' << itemValue(item,"B_LOOPSRC") <<
-               ',' << (take ? takeValue(take,"D_STARTOFFS") : 0.) <<
-               ',' << (take ? takeValue(take,"D_PITCH") : 0.) <<
-               ',' << std::quoted(source && source->GetType() ? source->GetType() : "");
-        drop(dst,item);
-      }
-      out << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
 
 #ifdef _WIN32
     if (command.rfind("probe-audit-customize-menu ",0)==0) {
@@ -10123,78 +8069,6 @@ private:
       return true;
     }
 #endif
-    if (target.rfind("probe-audit-raw-undo-fork ",0)==0) {
-      const auto begin=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("Undo_BeginBlock2"));
-      const auto end=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Undo_EndBlock2"));
-      const auto undo=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_DoUndo2"));
-      const auto go=reinterpret_cast<void(*)(ReaProject*,int,int)>(sdkFunction("Undo_SetCurPos"));
-      const auto entry=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetCurEntry"));
-      const auto count=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetNumEntries"));
-      const auto alt=reinterpret_cast<int(*)(ReaProject*,int)>(sdkFunction("Undo_IsEntryAltTree"));
-      const auto label=reinterpret_cast<const char*(*)(ReaProject*,int)>(sdkFunction("Undo_GetEntryDesc"));
-      const auto redo=reinterpret_cast<const char*(*)(ReaProject*)>(sdkFunction("Undo_CanRedo2"));
-      const auto set=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
-      const auto get=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
-      if (!begin || !end || !undo || !go || !entry || !count || !alt || !label || !redo || !set || !get) return true;
-      const auto change=[&](const char* title,double volume) {
-        const auto track=fixtureTrack(1);
-        if (!track) return false;
-        begin(nullptr);
-        const bool changed=set(track,"D_VOL",volume);
-        end(nullptr,title,-1);
-        return changed;
-      };
-      if (!change("SDK41 branch start",.25)) return true;
-      const int fork=entry(nullptr);
-      const bool two_steps=target.rfind("probe-audit-raw-undo-fork two-steps ",0)==0;
-      const bool history=two_steps || target.rfind("probe-audit-raw-undo-fork history ",0)==0;
-      for (const auto& [title,volume] : std::initializer_list<std::pair<const char*,double>>{
-           {"SDK41 branch A",.5},{"SDK41 branch B",.625},{"SDK41 branch C",.75}}) {
-        if (!change(title,volume)) return true;
-        if (two_steps) {
-          const auto step=std::string(title)+" finish";
-          if (!change(step.c_str(),volume-.0625) || entry(nullptr)<fork+2) {
-            modeProbeResult="second-edit-not-recorded";
-            return true;
-          }
-        }
-        bool moved=true;
-        if (history) go(nullptr,fork,0);
-        else moved=undo(nullptr)>0;
-        if (!moved || entry(nullptr)!=fork) {
-          modeProbeResult="not-at-fork";
-          return true;
-        }
-      }
-      const auto current=fixtureTrack(1);
-      if (!current) return true;
-      std::ostringstream out;
-      const auto next=redo(nullptr);
-      out << '[' << fork << ',' << get(current,"D_VOL") << ',' << std::quoted(next?next:"") << ", [";
-      for (int i=0,n=count(nullptr);i<n;++i) {
-        if (i) out << ',';
-        const auto title=label(nullptr,i);
-        out << '[' << i << ',' << alt(nullptr,i) << ',' << std::quoted(title?title:"") << ']';
-      }
-      out << "]]";
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-audit-undo-branch ",0)==0) {
-      const auto set=reinterpret_cast<void(*)(ReaProject*,int,int)>(sdkFunction("Undo_SetCurPos"));
-      const auto redo=reinterpret_cast<const char*(*)(ReaProject*)>(sdkFunction("Undo_CanRedo2"));
-      const auto cur=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetCurEntry"));
-      int index=0,direction=0;
-      if (!set || !redo || !cur || std::sscanf(target.c_str(),"probe-audit-undo-branch %d %d",&index,&direction)!=2)
-        return true;
-      set(nullptr,index,direction);
-      const auto label=redo(nullptr);
-      std::ostringstream out;
-      out << '[' << cur(nullptr) << ',' << std::quoted(label ? label : "") << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
-
     if (target.rfind("probe-audit-persist-extstate ",0)==0) {
       char mode[12]{};
       if (std::sscanf(target.c_str(),"probe-audit-persist-extstate %11s",mode)!=1 ||
@@ -10229,121 +8103,8 @@ private:
       modeProbeResult=out.str();
       return true;
     }
-    if (target.rfind("probe-audit-sink-factory ",0)==0) {
-      char codec[12]{};
-      int build=0;
-      if (std::sscanf(target.c_str(),"probe-audit-sink-factory %11s %d",codec,&build)!=2 ||
-          (build!=0 && build!=1)) return true;
-      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
-      if (!create) return true;
-      const std::string_view format(codec);
-      const char* tag=format=="default" ? nullptr : format=="flac" ? "calf" : format=="mp3" ? "l3pm" : "evaw";
-      const char* extension=format=="default" ? "wav" : codec;
-      const auto name=std::string("sdk-039-direct-")+codec+"-"+std::to_string(build)+"."+extension;
-      const auto file=request.substr(0,request.find_last_of("/\\")+1)+name;
-      int channels=0;
-      {
-        std::unique_ptr<PCM_sink> sink(create(file.c_str(),tag,tag ? 4 : 0,2,48000,build!=0));
-        if (!sink) {modeProbeResult="null";return true;}
-        channels=sink->GetNumChannels();
-        std::array<ReaSample,2048> left{},right{};
-        for (size_t i=0;i<left.size();++i) {
-          left[i]=(int(i%64)-32)/64.;
-          right[i]=0.125;
-        }
-        ReaSample* buffers[]={left.data(),right.data()};
-        for (int i=0;i<8;++i) sink->WriteDoubles(buffers,static_cast<int>(left.size()),2,0,1);
-      }
-      std::ostringstream out;
-      out << '[' << std::quoted(name) << ',' << channels << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
 
-    if (target.rfind("probe-audit-inactive-project ",0)==0) {
-      char action[20]{};
-      int cap=0;
-      if (std::sscanf(target.c_str(),"probe-audit-inactive-project %19s %d",action,&cap)!=2 ||
-          cap<1 || cap>1024) return true;
-      const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
-      const auto info=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
-      const auto getName=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectName"));
-      const auto getPath=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectPathEx"));
-      const auto author=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectAuthor"));
-      const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("GetProjExtState"));
-      const auto write=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,const char*)>(sdkFunction("SetProjExtState"));
-      if (!projects || !save || !info || !getName || !getPath || !author || !read || !write) return true;
-      const auto foreground=projects(-1,nullptr,0), other=projects(1,nullptr,0);
-      if (!foreground || !other || foreground==other) return true;
-      constexpr char section[]="REA_WEB_SDK_038";
-      const std::string_view step(action);
-      if (step=="seed") {
-        const auto dir=request.substr(0,request.find_last_of("/\\")+1);
-        const auto file=dir+"sdk-03103-inactive-audit.rpp";
-        char recording[]="background-recording";
-        info(other,"RECORD_PATH",recording,true);
-        char owner[]="SDK inactive author";
-        author(other,true,owner,sizeof(owner));
-        write(other,section,nullptr,nullptr);
-        write(foreground,section,nullptr,nullptr);
-        write(foreground,section,"VALUE","foreground");
-        write(other,section,"VALUE","sdk background extension state");
-        save(other,file.c_str(),8);
-        modeProbeResult=projects(-1,nullptr,0)==foreground ? "1" : "0";
-        return true;
-      }
-      std::array<char,1024> output{};
-      int status=1;
-      if (step=="name") getName(other,output.data(),cap);
-      else if (step=="path") getPath(other,output.data(),cap);
-      else if (step=="author") author(other,false,output.data(),cap);
-      else if (step=="set-author") {
-        char value[]="SDK revised inactive author";
-        author(other,true,value,sizeof(value));
-        author(other,false,output.data(),cap);
-      } else if (step=="state" || step=="missing" || step=="foreground" || step=="other-key") {
-        status=read(step=="foreground"?foreground:other,section,step=="missing"?"MISSING":step=="other-key"?"EXTRA":"VALUE",
-          output.data(),cap);
-      } else if (step=="set-state") status=write(other,section,"VALUE","sdk revised background state");
-      else if (step=="delete-key") status=write(other,section,"VALUE",nullptr);
-      else if (step=="delete-section") status=write(other,section,nullptr,nullptr);
-      else return true;
-      std::ostringstream result;
-      result << '[' << status << ',' << std::quoted(output.data()) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
 
-    if (target.rfind("probe-audit-project-name ",0)==0) {
-      const auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      int index=0,capacity=0;
-      if (!enumerate || std::sscanf(target.c_str(),"probe-audit-project-name %d %d",&index,&capacity)!=2 ||
-          capacity<0 || capacity>512) return true;
-      char buffer[512]{};
-      const auto current=enumerate(index,capacity ? buffer : nullptr,capacity);
-      const std::string_view path(buffer,std::find(buffer,buffer+sizeof(buffer),char(0))-buffer);
-      uint32_t hash=2166136261u;
-      for (unsigned char byte:path) hash=(hash^byte)*16777619u;
-      modeProbeResult=std::to_string(current!=nullptr)+" "+std::to_string(path.size())+" "+std::to_string(hash);
-      return true;
-    }
-    if (target.rfind("probe-audit-project-extstate ",0)==0) {
-      const auto enumerate=reinterpret_cast<bool(*)(ReaProject*,const char*,int,char*,int,char*,int)>(sdkFunction("EnumProjExtState"));
-      const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      char section[80]{};
-      int index=-1;
-      if (!enumerate || !project || std::sscanf(target.c_str(),"probe-audit-project-extstate %79s %d",section,&index)!=2 ||
-          std::strncmp(section,"SDK245_",7)) return true;
-      char key[128]{};
-      std::vector<char> storage(100000);
-      const bool ok=enumerate(project(-1,nullptr,0),section,index,key,sizeof(key),storage.data(),static_cast<int>(storage.size()));
-      const auto end=std::find(storage.begin(),storage.end(),char(0));
-      uint32_t hash=2166136261u;
-      for (auto it=storage.begin();it!=end;++it) hash=(hash^static_cast<unsigned char>(*it))*16777619u;
-      modeProbeResult=std::to_string(ok)+" "+std::to_string(end-storage.begin())+" "+std::to_string(hash)+" "+key;
-      return true;
-    }
 #ifdef _WIN32
     if (target.rfind("probe-audit-menu-duplicate ",0)==0) {
       const auto copy=reinterpret_cast<bool(*)(void*,void*)>(sdkFunction("DuplicateCustomizableMenu"));
@@ -10405,92 +8166,6 @@ private:
       info.precision(17);
       info << source->GetType() << ' ' << source->GetNumChannels() << ' ' << source->GetSampleRate() << ' ' << source->GetLength();
       modeProbeResult=info.str();
-      return true;
-    }
-    if (command=="probe-audit-take-spectrum state") {
-      const auto take=fixtureTake(1);
-      const auto get=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
-      if (!take || !get) return true;
-      std::ostringstream result;
-      result.precision(17);
-      constexpr const char* keys[]={"IP_SPECEDIT:CNT","D_SPECEDIT:0:POSITION","D_SPECEDIT:0:LENGTH",
-        "F_SPECEDIT:0:GAIN","B_SPECEDIT:0:SELECTED","I_SPECEDIT:0:TOPFREQ_CNT"};
-      for (const auto key:keys) result << get(take,key) << ' ';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (command=="probe-audit-hires stereo") {
-      const auto create=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-      const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
-      const auto hires=reinterpret_cast<void(*)(PCM_source*,PCM_source_peaktransfer_t*)>(sdkFunction("HiresPeaksFromSource"));
-      if (!create || !destroy || !hires) return true;
-      const auto file=request.substr(0,request.find_last_of("/\\")+1)+"sdk-hires-stereo.wav";
-      std::unique_ptr<PCM_source,decltype(destroy)> source(create(file.c_str()),destroy);
-      if (!source || source->GetNumChannels()!=2) return true;
-      std::array<ReaSample,16> high{},low{};
-      PCM_source_peaktransfer_t block{};
-      block.start_time=.005;
-      block.peakrate=1000;
-      block.samplerate=48000;
-      block.nchpeaks=2;
-      block.numpeak_points=8;
-      block.peaks=high.data();
-      block.peaks_minvals=low.data();
-      hires(source.get(),&block);
-      std::ostringstream result;
-      result.precision(17);
-      result << block.peaks_out << ' ' << block.output_mode << ' ' << block.peaks_minvals_used;
-      for (auto sample:high) result << ' ' << sample;
-      for (auto sample:low) result << ' ' << sample;
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-surface-exclusion ",0)==0) {
-      char event[16]{};
-      const auto track=fixtureTrack(0);
-      if (!surface || !track || std::sscanf(target.c_str(),"probe-surface-exclusion %15s",event)!=1) return true;
-      auto* excluded=static_cast<IReaperControlSurface*>(surface.get());
-      const std::string_view type=event;
-      if (type=="automation") {
-        const auto call=reinterpret_cast<void(*)(int,IReaperControlSurface*)>(sdkFunction("CSurf_SetAutoMode"));
-        if (!call) return true;
-        call(3,excluded);
-      } else if (type=="playstate") {
-        const auto call=reinterpret_cast<void(*)(bool,bool,bool,IReaperControlSurface*)>(sdkFunction("CSurf_SetPlayState"));
-        if (!call) return true;
-        call(true,true,false,excluded);
-      } else if (type=="repeat") {
-        const auto call=reinterpret_cast<void(*)(bool,IReaperControlSurface*)>(sdkFunction("CSurf_SetRepeatState"));
-        if (!call) return true;
-        call(true,excluded);
-      } else {
-        if (type=="pan" || type=="volume") {
-          const bool pan=type=="pan";
-          const auto call=reinterpret_cast<void(*)(MediaTrack*,double,IReaperControlSurface*)>(
-              sdkFunction(pan ? "CSurf_SetSurfacePan" : "CSurf_SetSurfaceVolume"));
-          if (!call) return true;
-          call(track,pan ? .4375 : .3125,excluded);
-        } else {
-          static constexpr std::pair<std::string_view,const char*> events[]={
-            {"mute","CSurf_SetSurfaceMute"},{"arm","CSurf_SetSurfaceRecArm"},
-            {"selected","CSurf_SetSurfaceSelected"},{"solo","CSurf_SetSurfaceSolo"}};
-          const auto match=std::find_if(std::begin(events),std::end(events),[&](const auto& pair){return pair.first==type;});
-          if (match==std::end(events)) return true;
-          const auto call=reinterpret_cast<void(*)(MediaTrack*,bool,IReaperControlSurface*)>(sdkFunction(match->second));
-          if (!call) return true;
-          call(track,true,excluded);
-        }
-      }
-      modeProbeResult="called";
-      return true;
-    }
-    if (target.rfind("probe-surface-publication ",0)==0) {
-      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-      if (publish && surface) {
-        const auto add=target.rfind("probe-surface-publication add ",0)==0;
-        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_CONTROL_SURFACE,"sdk-audit-native-surface",
-          static_cast<IReaperControlSurface*>(surface.get()),add));
-      }
       return true;
     }
 #ifdef _WIN32
@@ -10598,41 +8273,6 @@ private:
       modeProbeResult=state.str();
       return true;
     }
-    if (target.rfind("probe-host-docker-set ",0)==0) {
-      char id[96]{};
-      int slot=-1;
-      const auto write=reinterpret_cast<void(*)(const char*,int)>(sdkFunction("Dock_UpdateDockID"));
-      const auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
-      if (write && read && std::sscanf(target.c_str(),"probe-host-docker-set %95s %d",id,&slot)==2) {
-        write(id,slot);
-        modeProbeResult=std::to_string(read(id));
-      }
-      return true;
-    }
-    if (target.rfind("probe-host-menu-duplicate ",0)==0) {
-      char id[96]{};
-      const auto add=reinterpret_cast<bool(*)(const char*,const char*,const char*,bool)>(sdkFunction("AddCustomizableMenu"));
-      if (add && std::sscanf(target.c_str(),"probe-host-menu-duplicate %95s",id)==1) {
-        static std::set<std::string> names;
-        const auto name=names.emplace(id).first;
-        modeProbeResult=add(name->c_str(),nullptr,nullptr,false) ? "1" : "0";
-      }
-      return true;
-    }
-    if (target.rfind("probe-host-menu-many ",0)==0) {
-      char label[24]{};
-      if (std::sscanf(target.c_str(),"probe-host-menu-many %23s",label)!=1) return true;
-      const auto add=reinterpret_cast<bool(*)(const char*,const char*,const char*,bool)>(sdkFunction("AddCustomizableMenu"));
-      if (!add) return true;
-      static std::set<std::string> persistent;
-      int count=0;
-      for (int i=0;i<66;++i) {
-        const auto id=persistent.emplace(std::string("sdk-audit-native-many-")+label+"-"+std::to_string(i)).first;
-        count+=add(id->c_str(),nullptr,nullptr,false);
-      }
-      modeProbeResult=std::to_string(count);
-      return true;
-    }
     if (target.rfind("probe-docker-preference-open ",0)==0) {
       const auto write=reinterpret_cast<void(*)(const char*,int)>(sdkFunction("Dock_UpdateDockID"));
       const auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
@@ -10671,98 +8311,7 @@ private:
       modeProbeResult=std::to_string(state.document ? getDock(state.document,&floating) : -1);
       return true;
     }
-    if (target.rfind("probe-dock-fx-window ",0)==0) {
-      const auto open=reinterpret_cast<HWND(*)(MediaTrack*,int)>(sdkFunction("TrackFX_GetFloatingWindow"));
-      const auto track=fixtureTrack(0);
-      if (!track || !open) return true;
-      const auto window=open(track,0);
-      modeProbeResult=window && IsWindow(window) ? "open" : "closed";
-      return true;
-    }
 #endif
-    if (target.rfind("probe-osc-lifetime ",0)==0) {
-      const auto create=reinterpret_cast<void*(*)(void*,void*)>(sdkFunction("CreateLocalOscHandler"));
-      const auto destroy=reinterpret_cast<void(*)(void*)>(sdkFunction("DestroyLocalOscHandler"));
-      const auto send=reinterpret_cast<void(*)(void*,const char*,int)>(sdkFunction("SendLocalOscMessage"));
-      if (!create || !destroy || !send) return true;
-      static std::atomic<unsigned> feedback{0};
-      static void* handler=nullptr;
-      static ReaWeb_NativeOscReceiver receiver{+[](void* data,const char* packet,int size) {
-        constexpr char address[]="/track/1/mute";
-        if (packet && size>=static_cast<int>(sizeof(address)) && !std::memcmp(packet,address,sizeof(address)))
-          ++*static_cast<std::atomic<unsigned>*>(data);
-      },&feedback};
-      const bool expose=target.rfind("probe-osc-lifetime publish ",0)==0;
-      if (expose || target.rfind("probe-osc-lifetime withdraw ",0)==0) {
-        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-        if (!publish) return true;
-        if (expose) feedback=0;
-        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_OSC_RECEIVER,"sdk-audit-osc",&receiver,expose));
-        return true;
-      }
-      if (target.rfind("probe-osc-lifetime open ",0)==0 && !handler) {
-        feedback=0;
-        handler=create(receiver.user,reinterpret_cast<void*>(receiver.receive));
-      } else if (target.rfind("probe-osc-lifetime close ",0)==0 && handler) {
-        destroy(handler);
-        handler=nullptr;
-      } else if (target.rfind("probe-osc-lifetime send ",0)==0 && handler) {
-        constexpr unsigned char packet[]={'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,',','f',0,0,0x3f,0x80,0,0};
-        send(handler,reinterpret_cast<const char*>(packet),sizeof(packet));
-      } else if (target.rfind("probe-osc-lifetime address-only ",0)==0 && handler) {
-        constexpr char packet[]={'/','p','l','a','y',0,0,0};
-        send(handler,packet,sizeof(packet));
-        modeProbeResult=std::to_string(sizeof(packet));
-        return true;
-      } else if (target.rfind("probe-osc-lifetime nonzero-tail ",0)==0 && handler) {
-        constexpr char packet[]={'/','p','l','a','y',0,0,0,',','f',0,0,63,char(128),0,0,'x','y','z',0};
-        send(handler,packet,sizeof(packet));
-        modeProbeResult=std::to_string(sizeof(packet));
-        return true;
-      } else if (target.rfind("probe-osc-lifetime zero-tail ",0)==0 && handler) {
-        constexpr char packet[]={'/','p','l','a','y',0,0,0,',','f',0,0,63,char(128),0,0,0,0,0,0};
-        send(handler,packet,sizeof(packet));
-        modeProbeResult=std::to_string(sizeof(packet));
-        return true;
-      } else if (target.rfind("probe-osc-lifetime padded ",0)==0 && handler) {
-        constexpr char packet[]={'/','p','l','a','y',0,17,23,',','f',0,29,63,char(128),0,0};
-        send(handler,packet,sizeof(packet));
-        modeProbeResult=std::to_string(sizeof(packet));
-        return true;
-      } else if (target.rfind("probe-osc-lifetime sized ",0)==0 && handler) {
-        char kind[16]{};
-        int count=0;
-        if (std::sscanf(target.c_str(),"probe-osc-lifetime sized %15s %d",kind,&count)!=2 || count<1 ||
-            count>(std::strcmp(kind,"args")==0?13200:320))
-          return true;
-        std::vector<unsigned char> packet;
-        if (!std::strcmp(kind,"bundle")) {
-          packet={'#','b','u','n','d','l','e',0,0,0,0,0,0,0,0,1};
-          const unsigned char inner[]={0,0,0,24,'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,
-                                       ',','f',0,0,0x3f,0x80,0,0};
-          for (int i=0;i<count;++i) packet.insert(packet.end(),std::begin(inner),std::end(inner));
-        } else if (!std::strcmp(kind,"args")) {
-          packet={'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,','};
-          packet.insert(packet.end(),count,'f');
-          packet.resize((packet.size()+4)&~size_t(3),0);
-          for (int i=0;i<count;++i) packet.insert(packet.end(),{0x3f,0x80,0,0});
-        } else return true;
-        send(handler,reinterpret_cast<const char*>(packet.data()),static_cast<int>(packet.size()));
-        modeProbeResult=std::to_string(packet.size());
-        return true;
-      } else if (target.rfind("probe-osc-lifetime send-large ",0)==0 && handler) {
-        const char address[]="/track/1/name\0\0";
-        std::vector<char> packet(address,address+sizeof(address));
-        packet.insert(packet.end(),{',','s',0,0});
-        packet.insert(packet.end(),1200,'z');
-        packet.insert(packet.end(),{0,0,0,0});
-        send(handler,packet.data(),static_cast<int>(packet.size()));
-        modeProbeResult=std::to_string(packet.size());
-        return true;
-      }
-      modeProbeResult=std::to_string(handler!=nullptr)+" "+std::to_string(feedback.load());
-      return true;
-    }
     if (target.rfind("probe-midi-live-delay ",0)==0) {
       const auto create=reinterpret_cast<midi_Output*(*)(int,bool,int*)>(sdkFunction("CreateMIDIOutput"));
       const auto name=reinterpret_cast<bool(*)(int,char*,int)>(sdkFunction("GetMIDIOutputName"));
@@ -10815,43 +8364,6 @@ private:
       }
       return true;
     }
-    if (target.rfind("probe-audio-hook ",0)==0) {
-      const auto registration=reinterpret_cast<int(*)(bool,audio_hook_register_t*)>(sdkFunction("Audio_RegHardwareHook"));
-      if (!registration) return true;
-      struct ReferenceHook {
-        std::atomic<unsigned> pre{0}, post{0}, frames{0}, rate{0};
-        audio_hook_register_t hook{};
-        bool installed=false;
-        static void sample(bool post,int frames,double rate,audio_hook_register_t* hook) {
-          auto& state=*static_cast<ReferenceHook*>(hook->userdata1);
-          ++(post ? state.post : state.pre);
-          state.frames.store(frames);
-          state.rate.store(static_cast<unsigned>(rate));
-        }
-      };
-      static ReferenceHook state;
-      const bool expose=target.rfind("probe-audio-hook publish ",0)==0;
-      if (expose || target.rfind("probe-audio-hook withdraw ",0)==0) {
-        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-        if (!publish || state.installed) return true;
-        if (expose) {
-          state.pre=0; state.post=0; state.frames=0; state.rate=0;
-          state.hook={ReferenceHook::sample,&state,nullptr,0,0,nullptr};
-        }
-        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_AUDIO_HOOK,"sdk-audit-audio",&state.hook,expose));
-        return true;
-      }
-      if (target.rfind("probe-audio-hook start ",0)==0 && !state.installed) {
-        state.pre=0; state.post=0; state.frames=0; state.rate=0;
-        state.hook={ReferenceHook::sample,&state,nullptr,0,0,nullptr};
-        state.installed=registration(true,&state.hook)>0;
-      } else if (target.rfind("probe-audio-hook stop ",0)==0 && state.installed) {
-        if (registration(false,&state.hook)>0) state.installed=false;
-      }
-      modeProbeResult=std::to_string(state.installed)+" "+std::to_string(state.pre.load())+" "+
-        std::to_string(state.post.load())+" "+std::to_string(state.frames.load())+" "+std::to_string(state.rate.load());
-      return true;
-    }
     if (target.rfind("probe-queue-menu ",0)==0) {
       const auto add=reinterpret_cast<bool(*)(const char*,const char*,const char*,bool)>(sdkFunction("AddCustomizableMenu"));
       const auto hash=reinterpret_cast<bool(*)(const char*,int,char*,int)>(sdkFunction("Menu_GetHash"));
@@ -10864,211 +8376,6 @@ private:
       const bool added=add(ids[script],nullptr,nullptr,false);
       hash(ids[script],0,output,sizeof(output));
       modeProbeResult=std::to_string(added)+" "+std::to_string(before!=output);
-      return true;
-    }
-    if (target.rfind("probe-script-midi ",0)==0) {
-      const auto update=reinterpret_cast<int(*)(bool,int,const char*,bool)>(sdkFunction("AddRemoveReaScript"));
-      const auto describe=reinterpret_cast<int(*)(const char*)>(sdkFunction("NamedCommandLookup"));
-      const auto reverse=reinterpret_cast<const char*(*)(int)>(sdkFunction("ReverseNamedCommandLookup"));
-      if (!update || !describe || !reverse) return true;
-      const auto path=request.substr(0,request.find_last_of('/'))+"/sdk-midi-direct.lua";
-      const auto command=update(true,32060,path.c_str(),true);
-      const auto* id=command>0 ? reverse(command) : nullptr;
-      const std::string name=id && *id ? std::string("_")+id : std::string{};
-      const bool present=!name.empty() && describe(name.c_str())==command;
-      const auto removed=update(false,32060,path.c_str(),true);
-      modeProbeResult=present && removed>0 ? "true" : "false";
-      return true;
-    }
-    if (target.rfind("probe-normalization-ranges ",0)==0) {
-      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-      const auto calculate=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
-      if (!open || !calculate) return true;
-      const auto path=request.substr(0,request.find_last_of('/'))+"/sdk-normalization.wav";
-      std::unique_ptr<PCM_source> source(open(path.c_str()));
-      if (!source) return true;
-      std::ostringstream out;
-      out.precision(17);
-      out << '[' << calculate(source.get(),2,-12,.125,.25) << ',' << calculate(source.get(),2,-12,.25,.375)
-          << ',' << calculate(source.get(),2,-12,0,0) << ',' << calculate(source.get(),2,-12,0,.5)
-          << ',' << calculate(source.get(),2,-12,.125,.125) << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-normalization-long ",0)==0) {
-      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-      const auto calculate=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
-      if (!open || !calculate) return true;
-      const char* filename="sdk-audit-long.wav";
-      if (target.find(" pcm8 ")!=std::string::npos) filename="sdk-normalization-pcm8.wav";
-      if (target.find(" float32 ")!=std::string::npos) filename="sdk-normalization-float32.wav";
-      if (target.find(" float64 ")!=std::string::npos) filename="sdk-normalization-float64.wav";
-      if (target.find(" extensible ")!=std::string::npos) filename="sdk-normalization-extensible.wav";
-      const bool flac=target.find(" flac ")!=std::string::npos;
-      if (flac) filename="sdk-normalization-native.flac";
-      const auto path=request.substr(0,request.find_last_of('/'))+"/"+filename;
-      if (flac) {
-        const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const void*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
-        if (!create) return true;
-        constexpr char tag[]={'c','a','l','f'};
-        std::unique_ptr<PCM_sink> sink(create(path.c_str(),tag,sizeof(tag),1,48000,false));
-        if (!sink) return true;
-        std::vector<ReaSample> signal(48000);
-        ReaSample* channel=signal.data();
-        for (int second=0;second<4;++second) {
-          for (int i=0;i<48000;++i) signal[i]=std::sin(i*(6.283185307179586/120))*0.125*(second+1);
-          sink->WriteDoubles(&channel,48000,1,0,1);
-        }
-      }
-      std::unique_ptr<PCM_source> source(open(path.c_str()));
-      if (!source || (flac && std::strcmp(source->GetType(),"FLAC"))) return true;
-      std::ostringstream out;
-      out.precision(17);
-      if (std::strcmp(filename,"sdk-audit-long.wav")) {
-        out << '[' << source->GetLength();
-        for (int mode=0;mode<6;++mode) out << ',' << calculate(source.get(),mode,-12,0,0);
-        if (flac) out << ',' << calculate(source.get(),2,-12,.25,1) << ',' << calculate(source.get(),2,-12,3,3.75);
-        out << ']';
-        modeProbeResult=out.str();
-        return true;
-      }
-      out << '[' << source->GetLength() << ',' << calculate(source.get(),2,-12,0,0) << ','
-          << calculate(source.get(),2,-12,0,2) << ',' << calculate(source.get(),2,-12,8,10) << ']';
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-peaks-managed ",0)==0) {
-      using Calculate=int(*)(PCM_source_transfer_t*,PCM_source_peaktransfer_t*);
-      const bool floats=target.find("float ")!=std::string::npos;
-      const auto calculate=reinterpret_cast<Calculate>(sdkFunction(floats ? "CalculatePeaksFloatSrcPtr" : "CalculatePeaks"));
-      if (!calculate) return true;
-      const bool wide=target.find(" wide-")!=std::string::npos;
-      const int frames=wide ? 140000 : 16384;
-      std::vector<double> samples(frames*2);
-      std::vector<float> floatSamples(samples.size());
-      for (size_t i=0;i<samples.size();i+=2) {
-        if (wide && i%static_cast<size_t>(frames)>=4) continue;
-        const bool negative=i%4==0;
-        const bool second=i>=samples.size()/2;
-        floatSamples[i]=samples[i]=negative ? -.25 : (second ? .75 : .5);
-        floatSamples[i+1]=samples[i+1]=negative ? (second ? -.5 : -.75) : .125;
-      }
-      PCM_source_transfer_t audio{};
-      audio.nch=2;
-      audio.samplerate=wide ? 96000 : 48000;
-      audio.length=audio.samples_out=frames;
-      audio.time_s=.75;
-      audio.samples=reinterpret_cast<ReaSample*>(floats ? static_cast<void*>(floatSamples.data()) : samples.data());
-      PCM_source_peaktransfer_t peaks{};
-      ReaSample maxima[4]{},minima[4]{};
-      peaks.nchpeaks=2;
-      peaks.numpeak_points=2;
-      peaks.peakrate=audio.samplerate*2./frames;
-      peaks.samplerate=audio.samplerate;
-      peaks.start_time=audio.time_s;
-      peaks.peaks=maxima;
-      peaks.peaks_minvals=minima;
-      const auto status=calculate(&audio,&peaks);
-      std::ostringstream out;
-      out << '[' << status << ',' << peaks.peaks_out << ",[";
-      for (size_t i=0;i<4;++i) out << (i ? "," : "") << maxima[i];
-      out << "],[";
-      if (peaks.peaks_minvals_used)
-        for (size_t i=0;i<4;++i) out << (i ? "," : "") << minima[i];
-      out << "]]";
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-published-decoder ",0)==0) {
-      struct Decoder final : ISimpleMediaDecoder {
-        INT64 cursor=0;
-        std::array<char,4096> filename{};
-        bool opened=true;
-        ISimpleMediaDecoder* Duplicate() override { return new Decoder(*this); }
-        void Open(const char* file,int,int,int) override { if (file) std::snprintf(filename.data(),filename.size(),"%s",file); opened=true; }
-        void Close(bool) override { opened=false; }
-        const char* GetFileName() override { return filename[0] ? filename.data() : nullptr; }
-        const char* GetType() override { return "RWA_NATIVE_FIXTURE"; }
-        void GetInfoString(char*,int,char*,int) override {}
-        bool IsOpen() override { return opened; }
-        int GetNumChannels() override { return 1; }
-        int GetBitsPerSample() override { return 64; }
-        double GetSampleRate() override { return 48000; }
-        INT64 GetLength() override { return 48000; }
-        INT64 GetPosition() override { return cursor; }
-        void SetPosition(INT64 value) override { cursor=std::clamp<INT64>(value,0,GetLength()); }
-        int ReadSamples(ReaSample* output,int length) override {
-          const auto count=static_cast<int>(std::min<INT64>(length,GetLength()-cursor));
-          std::fill_n(output,count,ReaSample(.375)); cursor+=count; return count;
-        }
-      };
-      static ReaWeb_NativeDecoderFactory factory{+[](void*) -> void* {return new(std::nothrow) Decoder;},nullptr};
-      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-      const auto create=reinterpret_cast<PCM_source*(*)(ISimpleMediaDecoder*,const char*)>(sdkFunction("PCM_Source_CreateFromSimple"));
-      const auto release=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
-      const auto normalize=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
-      if (!publish || !create || !release || !normalize) return true;
-      const bool expose=target.rfind("probe-published-decoder revoke ",0)!=0;
-      if (!publish(REAWEB_NATIVE_DECODER_FACTORY,"sdk-audit-decoder",&factory,expose)) return true;
-      if (!expose) {modeProbeResult="revoked"; return true;}
-      std::unique_ptr<ISimpleMediaDecoder> decoder(static_cast<ISimpleMediaDecoder*>(factory.create(nullptr)));
-      if (!decoder) return true;
-      const auto path=request.substr(0,request.find_last_of('/'))+"/source.wav";
-      const bool named=target.rfind("probe-published-decoder named ",0)==0;
-      std::unique_ptr<PCM_source,decltype(release)> source(create(decoder.get(),named ? path.c_str() : nullptr),release);
-      if (!source) return true;
-      decoder.release();
-      std::ostringstream out;
-      out.precision(17);
-      out << source->GetLength() << ' ' << normalize(source.get(),2,-6,0,0);
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-published-comparator ",0)==0) {
-      auto sort=reinterpret_cast<void(*)(void*,size_t,size_t,int(*)(const void*,const void*),void*)>(sdkFunction("__mergesort"));
-      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
-      static ReaWeb_NativeComparator comparator{+[](const void* a,const void* b) {
-        return int(*static_cast<const unsigned char*>(b))-int(*static_cast<const unsigned char*>(a));
-      }};
-      if (!sort || !publish) return true;
-      const bool expose=target.rfind("probe-published-comparator register ",0)==0;
-      if (!publish(REAWEB_NATIVE_COMPARATOR,"sdk-audit-descending",&comparator,expose)) return true;
-      if (!expose) {modeProbeResult="revoked"; return true;}
-      unsigned char values[]{2,7,1,9,2,8,0,3};
-      sort(values,4,2,comparator.compare,nullptr);
-      std::ostringstream out;
-      for (const auto v:values) out << +v << ' ';
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-mergesort-ranges ",0)==0) {
-      auto sort=reinterpret_cast<void(*)(void*,size_t,size_t,int(*)(const void*,const void*),void*)>(
-          sdkFunction("__mergesort"));
-      if (!sort) return true;
-      const auto compare=+[](const void* lhs,const void* rhs) {
-        return int(*static_cast<const unsigned char*>(lhs))-int(*static_cast<const unsigned char*>(rhs));
-      };
-      std::array<unsigned char,26> bytes{{99,98,4,1,9,2,4,3,0,4,1,5,97,96,
-          85,85,85,85,85,85,85,85,85,85,95,94}};
-      auto automatic=bytes;
-      sort(bytes.data()+2,5,2,compare,bytes.data()+14);
-      sort(automatic.data()+2,5,2,compare,nullptr);
-      constexpr size_t count=36, width=32768;
-      std::vector<unsigned char> large(count*width);
-      for (size_t i=0;i<count;++i) {
-        large[i*width]=static_cast<unsigned char>((count-1-i)/2);
-        large[(i+1)*width-1]=static_cast<unsigned char>(i+64);
-      }
-      sort(large.data(),count,width,compare,nullptr);
-      std::ostringstream out;
-      out << "[[";
-      for (size_t i=0;i<bytes.size();++i) out << (i ? "," : "") << int(bytes[i]);
-      out << "],[";
-      for (size_t i=0;i<automatic.size();++i) out << (i ? "," : "") << int(automatic[i]);
-      out << "],[";
-      for (size_t i=0;i<count;++i) out << (i ? "," : "") << int(large[i*width]) << ',' << int(large[(i+1)*width-1]);
-      out << "]]";
-      modeProbeResult=out.str();
       return true;
     }
 #ifdef _WIN32
@@ -11249,56 +8556,7 @@ private:
         std::to_string(other)+" other hits)";
       return true;
     }
-    if (target.rfind("probe-item-edit-active ",0)==0) {
-      auto read=reinterpret_cast<double(*)(PCM_source**,int*)>(sdkFunction("GetItemEditingTime2"));
-      auto validate=reinterpret_cast<bool(*)(ReaProject*,void*,const char*)>(sdkFunction("ValidatePtr2"));
-      if (!read || !validate) return true;
-      PCM_source* source=nullptr;
-      int flags=0;
-      const auto time=read(&source,&flags);
-      std::ostringstream result;
-      result.precision(17);
-      result << std::boolalpha << '[' << time << ',' << flags << ',' << (source!=nullptr) << ','
-             << (source && validate(nullptr,source,"PCM_source*")) << ',' << (GetCapture()!=nullptr);
-      if (target.rfind("probe-item-edit-active body ",0)==0) {
-        POINT current{};
-        const bool moved=GetCursorPos(&current) && current.x==itemEditScreenEnd.x && current.y==itemEditScreenEnd.y;
-        result << ',' << moved << ',' << bool(GetAsyncKeyState(VK_LBUTTON)&0x8000);
-      }
-      if (target.rfind("probe-item-edit-active external-",0)==0) {
-        PCM_source* sourceOnly=nullptr;
-        int flagsOnly=0;
-        const auto noFlags=read(&sourceOnly,nullptr);
-        const auto noSource=read(nullptr,&flagsOnly);
-        const auto neither=read(nullptr,nullptr);
-        result << ",[" << noFlags << ',' << (sourceOnly==source) << ',' << noSource << ',' << flagsOnly
-               << ',' << neither << ']';
-      }
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
 #endif
-    if (target.rfind("probe-lice-clip-representable ",0)==0) {
-      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
-      if (!clip) return true;
-      const std::array<std::array<int,8>,3> cases{{
-        {5,8,6,20,0,0,-2000000000,100},
-        {1000001,20,-1000001,21,0,0,-100000000,100},
-        {-2147483647,-9,0,-9,0,0,32,10},
-      }};
-      std::ostringstream result;
-      result << '[' << std::boolalpha;
-      for (size_t i=0;i<cases.size();++i) {
-        if (i) result << ',';
-        auto [x1,y1,x2,y2,left,top,right,bottom]=cases[i];
-        const bool visible=clip(&x1,&y1,&x2,&y2,left,top,right,bottom);
-        result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
-      }
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
     if (target.rfind("probe-lice-blit-wide ",0)==0) {
       auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -11327,55 +8585,6 @@ private:
              << get(dst,8,2) << ',' << get(dst,8,3) << ',' << get(dst,0,3);
       blit(src,src,1,1,0,1,500000,1,1,0);
       result << ',' << get(src,1,1) << ',' << get(src,4,1) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-lice-blur-clipped ",0)==0) {
-      auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      auto get=reinterpret_cast<unsigned int(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
-      auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,unsigned int,float,int)>(sdkFunction("LICE_PutPixel"));
-      auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,unsigned int,unsigned int)>(sdkFunction("LICE_ClearRect"));
-      auto blur=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,int,int)>(sdkFunction("LICE_Blur"));
-      if (!create || !destroy || !get || !put || !clear || !blur) return true;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> source(create(1,12,5),destroy), dest(create(0,12,5),destroy);
-      if (!source || !dest) return true;
-      auto src=source.get();
-      auto dst=dest.get();
-      clear(src,0,0,12,5,0,0xff080808);
-      clear(dst,0,0,12,5,0,0xff010203);
-      put(src,3,1,0xffa0b0c0,1,0);
-      put(src,8,3,0xffe04080,1,0);
-      blur(dst,src,-2,0,-2000000,0,2000010,5);
-      blur(dst,nullptr,0,0,0,0,12,5);
-      blur(nullptr,src,0,0,0,0,12,5);
-      blur(dst,src,0,0,0,0,0,5);
-      std::ostringstream result;
-      result << '[' << get(dst,0,0) << ',' << get(dst,1,1) << ',' << get(dst,2,1) << ',' << get(dst,6,3)
-             << ',' << get(dst,8,3);
-      blur(src,src,1,-1,-800000,0,800012,5);
-      result << ',' << get(src,1,0) << ',' << get(src,4,0) << ',' << get(src,8,2) << ',' << get(src,11,4) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-lice-clip-degenerate ",0)==0) {
-      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
-      if (!clip) return true;
-      const std::array<std::array<int,8>,4> tests{{
-        {799980,800015,800110,800015,800000,800000,800000,800060},
-        {-900010,-900020,-899900,-899895,-900000,-900000,-899930,-900000},
-        {999980,-749990,1000110,-749988,1000000,-750000,999970,-749940},
-        {1999999990,1999999985,2000000020,2000000025,2000000000,2000000000,1999999985,1999999990},
-      }};
-      std::ostringstream result;
-      result << '[' << std::boolalpha;
-      for (size_t i=0;i<tests.size();++i) {
-        if (i) result << ',';
-        auto [x1,y1,x2,y2,left,top,right,bottom]=tests[i];
-        const bool visible=clip(&x1,&y1,&x2,&y2,left,top,right,bottom);
-        result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
-      }
-      result << ']';
       modeProbeResult=result.str();
       return true;
     }
@@ -11413,130 +8622,6 @@ private:
       modeProbeResult=result.str();
       return true;
     }
-    if (target.rfind("probe-audit-lice-raster ",0)==0) {
-      char operation[24]{};
-      int system=0,scale=0,variant=0,source_scale=-1,geometry=0;
-      if (std::sscanf(target.c_str(),"probe-audit-lice-raster %23s %d %d %d %d %d",operation,&system,&scale,&variant,&source_scale,&geometry)<4 ||
-          system<0 || system>1 || (scale && (!system || (scale!=384 && scale!=128))) || variant<0 || variant>9) return true;
-      if (source_scale<0) source_scale=scale;
-      if (source_scale && (!system || (source_scale!=384 && source_scale!=128))) return true;
-      const std::string_view op=operation;
-      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      const auto dispose=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_pixel)>(sdkFunction("LICE_Clear"));
-      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,LICE_pixel,float,int)>(sdkFunction("LICE_PutPixel"));
-      if (!create || !dispose || !clear || !put) return true;
-      const std::unique_ptr<LICE_IBitmap,decltype(dispose)> owned(create(system,24,24),dispose), input(create(system,12,12),dispose);
-      if (!owned || !input) return true;
-      auto* bm=owned.get();
-      auto* src=input.get();
-      const int extent=scale ? 24*scale/256 : 24;
-      if (scale && !bm->Extended(LICE_EXT_SET_SCALING,&scale)) return true;
-      if (source_scale && !src->Extended(LICE_EXT_SET_SCALING,&source_scale)) return true;
-      constexpr LICE_pixel bg=0xff486078u, color=0x804020f0u;
-      constexpr int modes[]{0,1,2,3,4,5,0x100,0x10001,0x20000,0x30100};
-      constexpr int channels[]{0xf0,0xf3,0xf8,0xff,0x200f3,0x200ff};
-      if (geometry==2 && variant>=std::size(channels)) return true;
-      const int mode=geometry==2 ? channels[variant] : modes[variant];
-      const float alpha=variant==9 ? 0.0f : variant==8 ? 1.0f : .5f;
-      const bool aa=variant%2!=0;
-      const int x=variant==1 ? -2 : (variant==8 && scale && op=="PutPixel") ? 30 : 2;
-      const int text_y=scale==128 && bm->isFlipped() ? 15 : 3;
-      const float curve_y=scale==128 ? (bm->isFlipped() ? 17.f : op=="RoundRect" ? 3.f : 5.f) : 10.f;
-      const float radius=variant==3 ? 0.0f : 5.5f;
-      const double tol=variant==4 ? 0.1 : variant==5 ? 16.0 : 0.75;
-      clear(bm,bg);
-      if (op=="Blit" || op=="RotatedBlit") {
-        clear(src,color);
-        const int src_extent=source_scale ? 12*source_scale/256 : 12;
-        for (int y=0;y<src_extent;++y) for (int col=0;col<src_extent;++col)
-          put(src,col,y,0x80200000u | (col*10)<<8 | y*10,1.0f,LICE_BLIT_IGNORE_SCALING);
-      }
-      auto glyph=std::array<LICE_pixel_chan,6>{0,90,255,230,10,128};
-      const auto draw=[&](auto... args) {
-        const auto name="LICE_"+std::string(op);
-        const auto fn=reinterpret_cast<void(*)(LICE_IBitmap*,decltype(args)...)>(sdkFunction(name.c_str()));
-        if (fn) fn(bm,args...);
-        return fn!=nullptr;
-      };
-      bool invoked=false;
-      if (geometry==3) {
-        const float clipped_x=variant==3 ? 36.f : variant==1 ? 10.f : 19.f;
-        const int clipped_mode=variant==1 ? LICE_BLIT_IGNORE_SCALING : 0;
-        if (op=="Arc") invoked=draw(clipped_x,16.f,6.f,variant==2?-1.f:0.f,variant==2?7.f:3.5f,
-          color,1.f,clipped_mode,variant!=0);
-        if (op=="RoundRect") invoked=draw(clipped_x,12.f,7.f,12.f,3,color,1.f,clipped_mode,variant!=0);
-      } else if (op=="Arc") invoked=draw(float(x+5),curve_y,scale==128 && variant!=3 ? 2.f : radius,
-        aa?-1.0f:0.0f,aa?2.5f:6.0f,color,alpha,mode,aa);
-      else if (op=="Blit") invoked=scale>0 && scale<256 ? draw(src,x,3,1,2,8,6,alpha,mode)
-        : draw(src,x,3,1,scale?1:2,8,scale?5:7,alpha,mode);
-      else if (op=="BorderedRect") invoked=draw(x,3,variant==3?1:11,8,color,0xff903010u,alpha,mode);
-      else if (op=="Circle" || op=="FillCircle") invoked=draw(float(x+5),10.0f,radius,color,alpha,mode,aa);
-      else if (op=="DrawCBezier") invoked=draw(double(x),3.,8.,1.,12.,17.,20.,8.,color,alpha,mode,aa,tol);
-      else if (op=="FillCBezier") invoked=draw(double(x),3.,8.,1.,12.,17.,20.,8.,variant==3?3:18,color,alpha,mode,aa,tol);
-      else if (op=="DrawChar") invoked=draw(x,text_y,variant==3?' ':'A',color,alpha,mode);
-      else if (op=="DrawGlyph") invoked=draw(x,3,color,glyph.data(),3,2,alpha,mode);
-      else if (op=="DrawRect" || op=="FillRect") invoked=draw(x,3,variant==3?1:11,8,color,alpha,mode);
-      else if (op=="DrawText") invoked=draw(x,text_y,variant==3?"":scale==128?"A":variant==5?"A\tB\nC":"AB",color,alpha,mode);
-      else if (op=="FillTrapezoid") invoked=draw(x,11,3,6,18,variant==3?3:14,color,alpha,mode);
-      else if (op=="FillTriangle") invoked=draw(x,3,11,4,variant==3?11:17,variant==3?4:12,color,alpha,mode);
-      else if (op=="GradRect") invoked=draw(x,text_y,scale==128?6:11,scale==128?6:8,.2f,.4f,.8f,variant==3?0.0f:.3f,
-        .0125f,-.025f,0.0f,.025f,-.01f,.02f,.0125f,-.015f,mode);
-      else if (op=="Line") invoked=draw(float(x)-.25f,3.5f,variant==3?float(x)-.25f:20.25f,variant==3?3.5f:12.5f,color,alpha,mode,aa);
-      else if (op=="LineInt") invoked=draw(x,3,variant==3?x:20,variant==3?3:12,color,alpha,mode,aa);
-      else if (op=="PutPixel") invoked=draw(x,3,color,alpha,mode);
-      else if (op=="RotatedBlit") invoked=geometry==1
-        ? draw(src,12,11,variant%2?-9:9,variant%3?-7:7,variant==4?9.25f:1.25f,variant==6?9.0f:2.0f,
-               variant==4?-8.0f:8.0f,variant==6?-7.0f:7.0f,aa?-.4f:.7f,aa,alpha,mode,-.5f,1.0f)
-        : draw(src,x,3,11,8,1.25f,2.0f,8.0f,7.0f,aa?-.4f:.7f,aa,alpha,mode,-.5f,1.0f);
-      else if (op=="RoundRect") invoked=scale==128
-        ? draw(float(x),curve_y,5.f,5.f,variant==3?0:2,color,alpha,mode,aa)
-        : draw(float(x),3.5f,11.0f,8.0f,variant==3?0:3,color,alpha,mode,aa);
-      if (!invoked || !bm->getBits() || bm->getRowSpan()<extent) return true;
-      uint32_t hash=2166136261u;
-      int changed=0;
-      for (int y=0;y<extent;++y) {
-        const auto pixels=bm->getBits()+(bm->isFlipped()?extent-1-y:y)*bm->getRowSpan();
-        for (int col=0;col<extent;++col) {
-          hash=(hash^pixels[col])*16777619u;
-          if (pixels[col]!=bg) ++changed;
-        }
-      }
-      modeProbeResult=std::to_string(hash)+" "+std::to_string(changed);
-      return true;
-    }
-
-    if (target.rfind("probe-audit-lice-mix ",0)==0) {
-      char kind[16]{};
-      int system=0;
-      if (std::sscanf(target.c_str(),"probe-audit-lice-mix %15s %d",kind,&system)!=2 || system<0 || system>1)
-        return true;
-      const bool on_bitmap=std::string_view(kind)=="put";
-      const auto combine=reinterpret_cast<LICE_pixel(*)(LICE_pixel,LICE_pixel,float,int)>(sdkFunction("LICE_CombinePixels"));
-      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      const auto dispose=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_pixel)>(sdkFunction("LICE_Clear"));
-      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,LICE_pixel,float,int)>(sdkFunction("LICE_PutPixel"));
-      const auto get=reinterpret_cast<LICE_pixel(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
-      if (!combine || !create || !dispose || !clear || !put || !get) return true;
-      const std::unique_ptr<LICE_IBitmap,decltype(dispose)> bitmap(on_bitmap ? create(system,4,4) : nullptr,dispose);
-      if (on_bitmap && !bitmap) return true;
-      constexpr LICE_pixel background=0xff486078u,foreground=0x804020f0u;
-      std::ostringstream result;
-      const auto append=[&](int mode,float alpha) {
-        if (on_bitmap) {
-          clear(bitmap.get(),background);
-          put(bitmap.get(),1,1,foreground,alpha,mode);
-          result << get(bitmap.get(),1,1) << ' ';
-        } else result << combine(background,foreground,alpha,mode) << ' ';
-      };
-      for (const int flags:{0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100})
-        for (int mode=0;mode<6;++mode) append(mode|flags,.5f);
-      for (const float alpha:{0.0f,1.0f})
-        for (int mode=0;mode<6;++mode) append(mode,alpha);
-      modeProbeResult=result.str();
-      return true;
-    }
     if (target.rfind("probe-lice-additive-alpha ",0)==0) {
       auto combine=reinterpret_cast<unsigned int(*)(unsigned int,unsigned int,float,int)>(sdkFunction("LICE_CombinePixels"));
       if (!combine) return true;
@@ -11547,42 +8632,6 @@ private:
              << combine(background,0x80102030,-1.75f,0x10001) << ','
              << combine(background,0x80102030,2.5f,0x10001) << ','
              << combine(background,0x01000000,50000.0f,0x10001) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-routing-name-status ",0)==0) {
-      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
-      auto track_name=reinterpret_cast<bool(*)(MediaTrack*,char*,int)>(sdkFunction("GetTrackName"));
-      auto send_name=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int)>(sdkFunction("GetTrackSendName"));
-      auto receive_name=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int)>(sdkFunction("GetTrackReceiveName"));
-      if (!track_at || !master || !track_name || !send_name || !receive_name) return true;
-      auto track=track_at(nullptr,0);
-      auto target_track=track_at(nullptr,1);
-      auto main_track=master(nullptr);
-      if (!track || !target_track || !main_track) return true;
-      std::ostringstream result;
-      result << std::boolalpha << '[';
-      const auto read=[&](auto getter,auto... args) {
-        char buffer[256]{};
-        const bool full=getter(args...,buffer,sizeof buffer);
-        const bool no_buffer=getter(args...,nullptr,0);
-        result << '[' << full << ',' << no_buffer << ",\"" << buffer << "\"]";
-      };
-      read(track_name,track);
-      result << ',';
-      read(track_name,main_track);
-      result << ',';
-      read(send_name,track,0);
-      result << ',';
-      read(send_name,track,0x10000000);
-      result << ',';
-      read(receive_name,target_track,0);
-      result << ',';
-      read(send_name,track,30000);
-      result << ',';
-      read(receive_name,target_track,30000);
-      result << ']';
       modeProbeResult=result.str();
       return true;
     }
@@ -11617,42 +8666,6 @@ private:
         result << ']';
       }
       result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-transport-sample-rate ",0)==0) {
-      auto advance=reinterpret_cast<int(*)(ReaProject*,double,double*,INT64*,double,int*,int*)>(
-        sdkFunction("AdvancePlaybackPosition"));
-      auto loop_count=reinterpret_cast<INT64(*)(ReaProject*,INT64*)>(sdkFunction("GetPlayLoopCnt"));
-      if (!advance || !loop_count) return true;
-      const INT64 initial_count=loop_count(nullptr,nullptr);
-      std::ostringstream result;
-      result.precision(17);
-      result << "[\"" << initial_count << "\"";
-      const auto sample=[&](double start, double rate, int frames) {
-        double next=start+frames/rate;
-        int flags=0;
-        INT64 loops=initial_count;
-        const int status=advance(nullptr,start,&next,&loops,rate,&frames,&flags);
-        result << ",[" << status << ',' << next << ",\"" << loops << "\"," << frames << ',' << flags << ']';
-      };
-      if (target.rfind("probe-transport-sample-rate loop ",0)==0) {
-        sample(2.9,1000000.25,200000);
-      } else {
-        for (const double rate : {1000000.25,.5,2.0e8}) sample(1.0,rate,rate<1 ? 1 : 256);
-      }
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-armed-id-only ",0)==0) {
-      auto get=reinterpret_cast<int(*)(char*,int)>(sdkFunction("GetArmedCommand"));
-      if (!get) return true;
-      char section[128]{};
-      const int full=get(section,sizeof section);
-      const int id=get(nullptr,0);
-      std::ostringstream result;
-      result << '[' << full << ',' << id << ",\"" << section << "\"]";
       modeProbeResult=result.str();
       return true;
     }
@@ -11716,232 +8729,6 @@ private:
       modeProbeResult=result.dump();
       return true;
     }
-    if (target.rfind("probe-audit-needbig-contract ",0)==0) {
-      const auto add=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
-      const auto resize=reinterpret_cast<bool(*)(char**,int*,int)>(sdkFunction("realloc_cmd_ptr"));
-      const auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
-      if (!add || !resize || !clear) return true;
-      char initial[16]{};
-      initial[0]=23;
-      char* first=initial;
-      char* later=nullptr;
-      int initial_size=sizeof(initial),later_size=0;
-      const int token=add(&first,&initial_size);
-      if (token<0) return true;
-      const int later_token=add(&later,&later_size);
-      const bool grown=resize(&first,&initial_size,64);
-      const bool kept_external=grown && first==initial;
-      if (grown && first && initial_size>=64) { first[0]=46; first[7]=77; first[63]=109; }
-      const int grown_size=initial_size;
-      const bool shrink=resize(&first,&initial_size,8);
-      const int shrink_size=initial_size;
-      const int front=first && initial_size>=8 ? first[0] : -1;
-      const int last=first && initial_size>=8 ? first[7] : -1;
-      const bool zero=resize(&first,&initial_size,0);
-      const int zero_size=initial_size;
-      clear(token);
-      char* next=nullptr;
-      int next_size=0;
-      const int next_token=add(&next,&next_size);
-      if (next_token>=0) clear(next_token);
-      std::ostringstream out;
-      out << grown << ' ' << grown_size << ' ' << kept_external << ' ' << shrink << ' ' << shrink_size << ' ' << front << ' ' << last
-          << ' ' << zero << ' ' << zero_size << ' ' << (later_token>token && next_token==token);
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-peak-source-copy ",0)==0) {
-      using Open=PCM_source*(*)(const char*);
-      using Build=REAPER_PeakBuild_Interface*(*)(PCM_source*,const char*,int,int);
-      using BuildEx=REAPER_PeakBuild_Interface*(*)(PCM_source*,const char*,int,int,int);
-      const auto open=reinterpret_cast<Open>(sdkFunction("PCM_Source_CreateFromFile"));
-      const auto create=reinterpret_cast<Build>(sdkFunction("PeakBuild_Create"));
-      const auto createEx=reinterpret_cast<BuildEx>(sdkFunction("PeakBuild_CreateEx"));
-      if (!open || !create || !createEx) return true;
-      const auto base=request.substr(0,request.find_last_of('/'));
-      const bool extended=target.find("extended ")!=std::string::npos;
-      const auto filename=base+(extended?"/sdk-peak-direct-ex.wav":"/sdk-peak-direct.wav");
-      std::unique_ptr<PCM_source> original(open(filename.c_str()));
-      if (!original) return true;
-      auto copy=original->Duplicate();
-      if (!copy || copy==original.get()) return true;
-      std::unique_ptr<PCM_source> decoder(copy);
-      std::unique_ptr<REAPER_PeakBuild_Interface> builder(extended ? createEx(copy,filename.c_str(),48000,1,1)
-        : create(copy,filename.c_str(),48000,1));
-      if (!builder) return true;
-      decoder.release();
-      for (int i=0;i<32 && builder->Run();++i) {}
-      double max[4]{},min[4]{};
-      PCM_source_peaktransfer_t transfer{};
-      transfer.nchpeaks=1;
-      transfer.numpeak_points=4;
-      transfer.peakrate=10;
-      transfer.peaks=max;
-      transfer.peaks_minvals=min;
-      builder->GetPeakInfo(&transfer);
-      std::ostringstream out;
-      out.precision(17);
-      out << '[' << original->GetLength() << ',' << transfer.peaks_out << ",[";
-      for (int i=0;i<transfer.peaks_out && i<4;++i) out << (i?",":"") << max[i];
-      out << "]]";
-      modeProbeResult=out.str();
-      return true;
-    }
-    if (target.rfind("probe-midi-lyrics-buffer ",0)==0) {
-      auto get_track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto read=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int*)>(sdkFunction("GetTrackMIDILyrics"));
-      auto register_buffer=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
-      auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
-      if (!get_track || !read || !register_buffer || !clear) return true;
-      auto track=get_track(nullptr,0);
-      if (!track) return true;
-      if (target.rfind("probe-midi-lyrics-buffer seed-wide ",0)==0) {
-        const auto write=reinterpret_cast<bool(*)(MediaTrack*,int,const char*)>(sdkFunction("SetTrackMIDILyrics"));
-        if (!write) return true;
-        std::string lyrics;
-        for (int i=0;i<8;++i) {
-          lyrics+="1."+std::to_string(i%4+1)+"."+std::to_string(i/4+1)+'\t';
-          lyrics.append(34000,static_cast<char>('A'+i));
-          lyrics+='\t';
-        }
-        if (!write(track,2,lyrics.c_str())) return true;
-      }
-      char fixed[4096]{};
-      int fixed_capacity=sizeof fixed;
-      const bool fixed_ok=read(track,2,fixed,&fixed_capacity);
-      char initial[8]{};
-      const bool empty=target.find(" zero ")!=std::string::npos;
-      char* growing=empty ? nullptr : initial;
-      int capacity=empty ? 0 : sizeof initial;
-      const int token=register_buffer(&growing,&capacity);
-      if (token<0) return true;
-      const bool grown_ok=read(track,2,growing,&capacity);
-      const auto length=[](const char* data,int size) {
-        return static_cast<int>(std::find(data,data+size,char(0))-data);
-      };
-      const auto hash=[](const char* data,int size) {
-        uint32_t result=2166136261u;
-        for (int i=0;i<size;++i) result=(result^static_cast<unsigned char>(data[i]))*16777619u;
-        return result;
-      };
-      const int fixed_length=length(fixed,sizeof fixed);
-      const int grown_length=growing ? length(growing,capacity) : 0;
-      std::ostringstream result;
-      result << std::boolalpha << '[' << fixed_ok << ',' << fixed_length << ',' << hash(fixed,fixed_length)
-             << ',' << grown_ok << ',' << grown_length << ',' << hash(growing,grown_length)
-             << ',' << (growing!=initial) << ',' << capacity << ']';
-      clear(token);
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-item-edit-output ",0)==0) {
-      auto read=reinterpret_cast<double(*)(PCM_source**,int*)>(sdkFunction("GetItemEditingTime2"));
-      if (!read) return true;
-      PCM_source* source=nullptr;
-      int flags=0, flags_only=0;
-      const double both=read(&source,&flags);
-      const double flags_omitted=read(&source,nullptr);
-      const double source_omitted=read(nullptr,&flags_only);
-      const double all_omitted=read(nullptr,nullptr);
-      std::ostringstream result;
-      result << std::boolalpha << '[' << both << ',' << flags_omitted << ',' << source_omitted << ','
-             << all_omitted << ',' << flags << ',' << flags_only << ',' << (source!=nullptr) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-lice-multiply-coefficients ",0)==0) {
-      auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
-      auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
-      auto pixel=reinterpret_cast<unsigned int(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
-      auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,unsigned int,unsigned int)>(sdkFunction("LICE_ClearRect"));
-      auto multiply=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,float,float,float,float,float,float,float,float)>(
-        sdkFunction("LICE_MultiplyAddRect"));
-      if (!create || !destroy || !pixel || !clear || !multiply) return true;
-      const bool system=target.rfind("probe-lice-multiply-coefficients system ",0)==0;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(create(system ? 1 : 0,3,system ? 2 : 1),destroy);
-      if (!bitmap) return true;
-      auto bm=bitmap.get();
-      clear(bm,0,0,3,1,0,0xffffffffu);
-      if (system) {
-        clear(bm,0,1,3,1,0,0xffffffffu);
-        clear(bm,0,0,1,1,0,0xff027fdcu);
-        multiply(bm,-100,0,101,1,65536,1,1,1,0,0,0,0);
-        std::ostringstream result;
-        result << '[' << pixel(bm,0,0) << ',' << pixel(bm,0,1) << ']';
-        modeProbeResult=result.str();
-        return true;
-      }
-      clear(bm,0,0,1,1,0,0xff027fdcu);
-      multiply(bm,0,0,1,1,2048,0,-1500,1,-4086,70000,330047,0);
-      multiply(bm,1,0,1,1,32768,32768,32768,1,32767,32767,32767,0);
-      multiply(bm,2,0,1,1,-32768,-32768,-32768,1,-32768,-32768,-32768,0);
-      std::ostringstream result;
-      result << '[' << pixel(bm,0,0) << ',' << pixel(bm,1,0) << ',' << pixel(bm,2,0);
-      multiply(bm,-100,0,101,1,65536,1,1,1,0,0,0,0);
-      result << ',' << pixel(bm,0,0) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-numeric-property-writes ",0)==0) {
-      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      auto get_take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      auto get_item_value=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
-      auto set_item_value=reinterpret_cast<bool(*)(MediaItem*,const char*,double)>(sdkFunction("SetMediaItemInfo_Value"));
-      auto get_take_value=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
-      auto set_take_value=reinterpret_cast<bool(*)(MediaItem_Take*,const char*,double)>(sdkFunction("SetMediaItemTakeInfo_Value"));
-      auto get_track_value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
-      auto set_track_value=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
-      auto get_send_value=reinterpret_cast<double(*)(MediaTrack*,int,int,const char*)>(sdkFunction("GetTrackSendInfo_Value"));
-      auto set_send_value=reinterpret_cast<bool(*)(MediaTrack*,int,int,const char*,double)>(sdkFunction("SetTrackSendInfo_Value"));
-      if (!track_at || !item_at || !get_take || !get_item_value || !set_item_value || !get_take_value ||
-          !set_take_value || !get_track_value || !set_track_value || !get_send_value || !set_send_value) return true;
-      auto track=track_at(nullptr,0);
-      auto item=track ? item_at(track,0) : nullptr;
-      auto take=item ? get_take(item) : nullptr;
-      if (!take) return true;
-      std::ostringstream result;
-      result << std::boolalpha << '[';
-      const auto sample=[&](auto get,auto set,const char* key,double value,auto... args) {
-        const double original=get(args...,key);
-        const bool changed=set(args...,key,value);
-        const double readback=get(args...,key);
-        const bool restored=set(args...,key,original) && get(args...,key)==original;
-        result << '[' << changed << ',' << readback << ',' << restored << ']';
-      };
-      sample(get_item_value,set_item_value,"D_SNAPOFFSET",.125,item);
-      result << ',';
-      sample(get_take_value,set_take_value,"F_STRETCHFADESIZE",.015625,take);
-      result << ',';
-      sample(get_track_value,set_track_value,"I_SPACER",1,track);
-      result << ',';
-      sample(get_send_value,set_send_value,"I_MIDIFLAGS",36,track,0,0);
-      result << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-take-marker-name-omission ",0)==0) {
-      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      auto read=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
-      if (!track_at || !item_at || !active || !read) return true;
-      auto track=track_at(nullptr,0);
-      auto item=track ? item_at(track,0) : nullptr;
-      auto take=item ? active(item) : nullptr;
-      if (!take) return true;
-      char name[64]{};
-      int full_color=0, omitted_color=0;
-      const double full=read(take,0,name,sizeof name,&full_color);
-      const double color_only=read(take,0,nullptr,0,&omitted_color);
-      const double position_only=read(take,0,nullptr,0,nullptr);
-      const double missing=read(take,1000,nullptr,0,nullptr);
-      std::ostringstream result;
-      result << '[' << full << ',' << color_only << ',' << position_only << ',' << missing << ','
-             << full_color << ',' << omitted_color << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
     if (target.rfind("probe-large-lice-fill ",0)==0) {
       auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -11998,72 +8785,6 @@ private:
       modeProbeResult=result.str();
       return true;
     }
-    if (target.rfind("probe-numeric-pointer-properties ",0)==0) {
-      auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
-      auto get_track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto get_item=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      auto get_take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      auto get_source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-      auto track_value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
-      auto item_value=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
-      auto take_value=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
-      auto send_value=reinterpret_cast<double(*)(MediaTrack*,int,int,const char*)>(sdkFunction("GetTrackSendInfo_Value"));
-      auto send_info=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
-      auto envelope_at=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int)>(sdkFunction("GetTrackEnvelope"));
-      auto envelope_info=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
-        sdkFunction("GetSetEnvelopeInfo_String"));
-      if (!enumerate || !get_track || !get_item || !get_take || !get_source ||
-          !track_value || !item_value || !take_value || !send_value || !send_info || !envelope_at || !envelope_info) return true;
-      auto project=enumerate(-1,nullptr,0);
-      auto track=get_track(project,0);
-      auto target_track=get_track(project,1);
-      auto item=track ? get_item(track,0) : nullptr;
-      auto take=item ? get_take(item) : nullptr;
-      auto source=take ? get_source(take) : nullptr;
-      auto envelope=track ? envelope_at(track,0) : nullptr;
-      char envelope_key[80]="P_ENV:";
-      if (!project || !track || !target_track || !take || !source || !envelope ||
-          !envelope_info(envelope,"GUID",envelope_key+6,false)) return true;
-      const char* send_envelope_key="P_ENV:<VOLENV";
-      const char* absent_envelope_key="P_ENV:<REAWEB_MISSING_ENV";
-      auto send_envelope=send_info(track,0,0,send_envelope_key,nullptr);
-      const auto kind=[](double value,const void* address) {
-        const auto pointer=reinterpret_cast<uintptr_t>(address);
-        uint64_t bits=0;
-        std::memcpy(&bits,&value,sizeof value);
-        if (value==0.0) return "zero";
-        if (value==static_cast<double>(pointer)) return "numeric";
-        if (bits==pointer) return "bits";
-        return "other";
-      };
-      std::ostringstream result;
-      result << "[\"" << kind(track_value(track,"P_PROJECT"),project) << "\",\""
-             << kind(item_value(item,"P_TRACK"),track) << "\",\""
-             << kind(take_value(take,"P_TRACK"),track) << "\",\""
-             << kind(take_value(take,"P_ITEM"),item) << "\",\""
-             << kind(take_value(take,"P_SOURCE"),source) << "\",\""
-             << kind(send_value(track,0,0,"P_DESTTRACK"),target_track) << "\",\""
-             << kind(send_value(target_track,-1,0,"P_SRCTRACK"),track) << "\",\""
-             << kind(track_value(target_track,"P_PARTRACK"),track) << "\",\""
-             << kind(track_value(track,envelope_key),envelope) << "\",\""
-             << kind(send_value(track,0,0,send_envelope_key),send_envelope) << "\",\""
-             << kind(send_value(track,0,0,absent_envelope_key),nullptr) << "\"]";
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-lice-clip-wide ",0)==0) {
-      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
-      if (!clip) return true;
-      const auto variant=target[sizeof("probe-lice-clip-wide ")-1];
-      const int origin=variant=='n' ? INT32_MIN+1000 : 800000;
-      int x1=origin-20, y1=origin+15, x2=origin+110, y2=y1;
-      if (variant=='o') { y1=origin-12; y2=y1; }
-      const bool visible=clip(&x1,&y1,&x2,&y2,origin,origin,origin+100,origin+60);
-      std::ostringstream result;
-      result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
     if (target.rfind("probe-media-section-range ",0)==0) {
       const auto variant=target[sizeof("probe-media-section-range ")-1];
       const std::string directory=request.substr(0,request.find_last_of("/\\"));
@@ -12093,55 +8814,6 @@ private:
       result << ']';
       if (item) remove(track,item);
       modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-render-section-range ",0)==0) {
-      std::istringstream command(target.substr(sizeof("probe-render-section-range ")-1));
-      char variant=0;
-      unsigned sequence=0;
-      if (!(command>>variant>>sequence)) return true;
-      const std::string directory=request.substr(0,request.find_last_of("/\\"));
-      const auto file=directory+(variant=='i' ? "/sdk-03103-missing.wav" : "/source.wav");
-      const auto name=std::string("sdk-284-reference-")+variant+"-"+std::to_string(sequence)+".wav";
-      const auto output=directory+(variant=='o' ? "/sdk-03103-missing-dir/" : "/")+name;
-      const double first=variant=='a' ? -.25 : variant=='c' ? -.5 : variant=='h' ? 0 : .25;
-      const double last=variant=='a' ? .25 : variant=='b' ? 1.25 : variant=='d' ? 1.5 : variant=='h' ? .0008 : .75;
-      const double rate=variant=='f' ? 256 : variant=='g' ? 512 : variant=='h' ? .00125 : 1;
-      auto render=reinterpret_cast<bool(*)(const char*,const char*,double,double,double)>(sdkFunction("RenderFileSection"));
-      auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
-      auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
-      if (!render || !open || !destroy) return true;
-      const bool status=render(file.c_str(),output.c_str(),first,last,rate);
-      std::unique_ptr<PCM_source,decltype(destroy)> source(status ? open(output.c_str()) : nullptr,destroy);
-      std::ostringstream result;
-      result.precision(17);
-      result << '[' << status << ',' << (source ? source->GetLength() : 0.) << ',' << std::quoted(name) << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-disk-write-counts ",0)==0) {
-      auto mode_of=reinterpret_cast<void(*)(int*,int*,int*)>(sdkFunction("GetPreferredDiskWriteMode"));
-      if (!mode_of) return true;
-      int mode=0, size=0;
-      int counts[2]{-101,-103};
-      mode_of(&mode,counts,&size);
-      std::ostringstream result;
-      result << '[' << mode << ',' << counts[0] << ',' << counts[1] << ',' << size << ']';
-      modeProbeResult=result.str();
-      return true;
-    }
-    if (target.rfind("probe-docker-reset ",0)==0) {
-      auto write=reinterpret_cast<void(*)(const char*,int)>(sdkFunction("Dock_UpdateDockID"));
-      auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
-      if (!write || !read) return true;
-      constexpr char key[]="reaweb_sdk_285_direct_dock";
-      const int start=read(key);
-      write(key,15);
-      const int assigned=read(key);
-      write(key,-1);
-      const int cleared=read(key);
-      if (start!=-1) write(key,start);
-      modeProbeResult="["+std::to_string(start)+","+std::to_string(assigned)+","+std::to_string(cleared)+"]";
       return true;
     }
     if (target.rfind("probe-lice-put-coordinates ",0)==0) {
@@ -13366,27 +10038,6 @@ private:
         source.release();
       }
       modeProbeResult=std::to_string(started)+" "+std::to_string(faded)+" "+std::to_string(stopped);
-    } else if (target.rfind("probe-accessor-hash ",0)==0 || target.rfind("probe-track-hash ",0)==0) {
-      const bool trackHash=target.rfind("probe-track-hash ",0)==0;
-      const auto destroy=reinterpret_cast<void(*)(AudioAccessor*)>(sdkFunction("DestroyAudioAccessor"));
-      const auto samples=reinterpret_cast<int(*)(AudioAccessor*,int,int,double,int,double*)>(sdkFunction("GetAudioAccessorSamples"));
-      const auto getHash=reinterpret_cast<void(*)(AudioAccessor*,char*)>(sdkFunction("GetAudioAccessorHash"));
-      if (!destroy || !samples || !getHash) return;
-      std::unique_ptr<AudioAccessor,decltype(destroy)> accessor(nullptr,destroy);
-      if (trackHash) {
-        const auto create=reinterpret_cast<AudioAccessor*(*)(MediaTrack*)>(sdkFunction("CreateTrackAudioAccessor"));
-        if (auto track=fixtureTrack(1); create && track) accessor.reset(create(track));
-      } else {
-        const auto create=reinterpret_cast<AudioAccessor*(*)(MediaItem_Take*)>(sdkFunction("CreateTakeAudioAccessor"));
-        if (auto take=fixtureTake(1); create && take) accessor.reset(create(take));
-      }
-      if (!accessor) return;
-      double pcm[16]{};
-      const auto decoded=samples(accessor.get(),48000,1,trackHash ? 1.125 : .125,16,pcm);
-      char hash[128]{};
-      getHash(accessor.get(),hash);
-      const auto* end=static_cast<const char*>(std::memchr(hash,0,sizeof(hash)));
-      modeProbeResult=std::to_string(decoded)+" "+std::to_string(end ? end-hash : sizeof(hash));
     } else if (target.rfind("probe-lice-signed-char ",0)==0) {
       auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
       auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
@@ -13415,15 +10066,6 @@ private:
       mark(nullptr,nullptr);
       modeProbeResult="["+std::to_string(before_dirty)+","+std::to_string(dirty(nullptr))+","+
         std::to_string(revision(nullptr)-before_revision)+"]";
-    } else if (target.rfind("probe-command-output ",0)==0) {
-      auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
-      auto run=reinterpret_cast<bool(*)(KbdSectionInfo*,const int*,const int*,const int*,const int*,HWND)>(
-        sdkFunction("kbd_RunCommandThroughHooks"));
-      if (!section || !run || fixture_command<=0) return;
-      int command=fixture_command;
-      const int value=66, hardware=27, relative=2;
-      const bool consumed=run(section(0),&command,&value,&hardware,&relative,nullptr);
-      modeProbeResult="["+std::to_string(consumed)+","+std::to_string(command)+"]";
     } else if (target.rfind("probe-config-kinds ",0)==0) {
       auto get=reinterpret_cast<bool(*)(const char*,char*,int)>(sdkFunction("get_config_var_string"));
       auto set=reinterpret_cast<int(*)(const char*,const char*,int)>(sdkFunction("set_config_var_string"));
@@ -13454,26 +10096,6 @@ private:
       if (!WideCharToMultiByte(CP_UTF8,0,value,-1,result,sizeof(result),nullptr,nullptr)) return;
       modeProbeResult=result;
 #endif
-    } else if (target.rfind("probe-format-level ",0)==0) {
-      auto volume=reinterpret_cast<void(*)(char*,double)>(sdkFunction("mkvolstr"));
-      auto pan=reinterpret_cast<void(*)(char*,double)>(sdkFunction("mkpanstr"));
-      auto combined=reinterpret_cast<void(*)(char*,double,double)>(sdkFunction("mkvolpanstr"));
-      if (!volume || !pan || !combined) return;
-      char vol_text[64]{}, pan_text[64]{}, combined_text[64]{};
-      const char variant=target[sizeof("probe-format-level ")-1];
-      const double level=variant=='a' ? .5 : variant=='b' ? 1. : 0.;
-      const double position=variant=='a' ? -.25 : variant=='b' ? .75 : 0.;
-      volume(vol_text,level);
-      pan(pan_text,position);
-      combined(combined_text,level,position);
-      std::ostringstream result;
-      result << '[' << std::quoted(vol_text) << ',' << std::quoted(pan_text) << ',' << std::quoted(combined_text) << ']';
-      modeProbeResult=result.str();
-    } else if (target.rfind("probe-directory-reserved ",0)==0) {
-      auto create=reinterpret_cast<int(*)(const char*,size_t)>(sdkFunction("RecursiveCreateDirectory"));
-      if (!create) return;
-      const auto path=request.substr(0,request.find_last_of("/\\"))+"/sdk-295-native/nested";
-      modeProbeResult=std::to_string(create(path.c_str(),SIZE_MAX));
     } else if (target.rfind("probe-lice-sdk-pixel ",0)==0 || target.rfind("probe-lice-sdk-flip ",0)==0) {
       using Pixel=unsigned int;
       auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
@@ -13505,115 +10127,6 @@ private:
                << get(dest.get(),0,1) << ',' << get(dest.get(),1,1) << ']';
       }
       modeProbeResult=result.str();
-    } else if (target.rfind("probe-midi-document-buffer ",0)==0) {
-      std::istringstream command(target.substr(sizeof("probe-midi-document-buffer ")-1));
-      std::string kind;
-      int index=0, capacity=0;
-      if (!(command>>kind>>index>>capacity) || capacity<1 || capacity>2*1024*1024) return;
-      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      if (!track_at || !item_at || !active) return;
-      auto track=track_at(nullptr,0);
-      auto item=track ? item_at(track,0) : nullptr;
-      auto take=item ? active(item) : nullptr;
-      if (!take) return;
-      std::vector<char> bytes(capacity);
-      int length=capacity, type=0;
-      double position=0;
-      bool selected=false, muted=false, ok=false;
-      if (kind=="stream") {
-        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,char*,int*)>(sdkFunction("MIDI_GetAllEvts"));
-        if (!read) return;
-        ok=read(take,bytes.data(),&length);
-      } else if (kind=="event") {
-        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,char*,int*)>(sdkFunction("MIDI_GetEvt"));
-        if (!read) return;
-        ok=read(take,index,&selected,&muted,&position,bytes.data(),&length);
-      } else if (kind=="text") {
-        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,int*,char*,int*)>(sdkFunction("MIDI_GetTextSysexEvt"));
-        if (!read) return;
-        ok=read(take,index,&selected,&muted,&position,&type,bytes.data(),&length);
-      } else if (kind=="recent") {
-        auto read=reinterpret_cast<int(*)(int,char*,int*,int*,int*,double*,int*)>(sdkFunction("MIDI_GetRecentInputEvent"));
-        if (!read) return;
-        int timestamp=0, device=0, loop=0;
-        ok=read(index,bytes.data(),&length,&timestamp,&device,&position,&loop)!=0;
-      } else return;
-      uint32_t hash=2166136261u;
-      if (ok && length>=0 && length<=capacity)
-        for (int i=0;i<length;++i) hash=(hash^static_cast<unsigned char>(bytes[i]))*16777619u;
-      std::ostringstream result;
-      result << '[' << ok << ',' << length << ',' << hash << ',' << position << ',' << type << ']';
-      modeProbeResult=result.str();
-    } else if (target.rfind("probe-midi-text-query ",0)==0) {
-      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
-      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
-      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,int*,char*,int*)>(sdkFunction("MIDI_GetTextSysexEvt"));
-      if (!track_at || !item_at || !active || !read) return;
-      auto track=track_at(nullptr,0);
-      auto item=track ? item_at(track,0) : nullptr;
-      auto take=item ? active(item) : nullptr;
-      if (!take) return;
-      const int index=std::atoi(target.c_str()+sizeof("probe-midi-text-query ")-1);
-      int type=-999, length=0, unsized_type=-999;
-      double position=-1, unsized_position=-1;
-      const auto sized=read(take,index,nullptr,nullptr,&position,&type,nullptr,&length);
-      const auto unsized=read(take,index,nullptr,nullptr,&unsized_position,&unsized_type,nullptr,nullptr);
-      std::ostringstream result;
-      result << '[' << sized << ',' << position << ',' << type << ',' << length << ','
-             << unsized << ',' << unsized_position << ',' << unsized_type << ']';
-      modeProbeResult=result.str();
-    } else if (target.rfind("probe-subproject ",0)==0) {
-      auto item_at=reinterpret_cast<MediaItem*(*)(ReaProject*,int)>(sdkFunction("GetMediaItem"));
-      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
-      auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
-      auto project=reinterpret_cast<ReaProject*(*)(PCM_source*)>(sdkFunction("GetSubProjectFromSource"));
-      auto name=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectName"));
-      if (!item_at || !active || !source || !project || !name) return;
-      const int index=std::atoi(target.c_str()+sizeof("probe-subproject ")-1);
-      auto item=item_at(nullptr,index);
-      auto take=item ? active(item) : nullptr;
-      auto pcm=take ? source(take) : nullptr;
-      auto child=pcm ? project(pcm) : nullptr;
-      char filename[256]{};
-      if (child) name(child,filename,sizeof(filename));
-      modeProbeResult=child ? filename : "null";
-    } else if (target.rfind("probe-osc-optional ",0)==0) {
-      constexpr char address[]="/reaweb-sdk/test-action";
-      const float value=1;
-      if (target.rfind("probe-osc-optional version1 ",0)==0) {
-        const auto send=reinterpret_cast<void(*)(const char*,const float*)>(sdkFunction("CSurf_OnOscControlMessage"));
-        if (!send) return;
-        send(address,nullptr);
-      } else {
-        const auto send=reinterpret_cast<void(*)(const char*,const float*,const char*)>(sdkFunction("CSurf_OnOscControlMessage2"));
-        if (!send) return;
-        const bool string_only=target.rfind("probe-osc-optional string ",0)==0;
-        send(address,string_only ? nullptr : &value,string_only ? "1" : nullptr);
-      }
-      modeProbeResult="called";
-    } else if (target.rfind("probe-osc-pattern ",0)==0) {
-      constexpr char address[]="/track/1/mute";
-      const float value=1;
-      if (target.rfind("probe-osc-pattern local",0)==0) {
-        const auto send=reinterpret_cast<void(*)(const char*,const double*)>(sdkFunction("OscLocalMessageToHost"));
-        if (!send) return;
-        const bool toggle=target.rfind("probe-osc-pattern local-toggle ",0)==0;
-        const bool unmatched=target.rfind("probe-osc-pattern local-unmatched ",0)==0;
-        const double value=target.rfind("probe-osc-pattern local-zero ",0)==0 ? 0.0 : 1.0;
-        send(toggle ? "/track/1/mute/toggle" : unmatched ? "/sdk-03103/unmatched" : address,toggle ? nullptr : &value);
-      } else if (target.rfind("probe-osc-pattern version2 ",0)==0) {
-        const auto send=reinterpret_cast<void(*)(const char*,const float*,const char*)>(sdkFunction("CSurf_OnOscControlMessage2"));
-        if (!send) return;
-        send(address,&value,"");
-      } else {
-        const auto send=reinterpret_cast<void(*)(const char*,const float*)>(sdkFunction("CSurf_OnOscControlMessage"));
-        if (!send) return;
-        send(address,&value);
-      }
-      modeProbeResult="called";
     } else if (target.rfind("probe-pitch-products-storage ",0)==0) {
       const auto create=reinterpret_cast<IReaperPitchShift*(*)(int)>(sdkFunction("ReaperGetPitchShiftAPI"));
       if (!create) return;
@@ -13719,10 +10232,118 @@ private:
 #endif
 
 #ifndef _WIN32
+  bool probeSwellLiceFont(std::string_view action) {
+    const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+    if (!publish) return true;
+    const auto id="sdk-swell-lice-font";
+    if (action=="withdraw") {
+      if (!swellLiceFont) { modeProbeResult="absent"; return true; }
+      if (!publish(REAWEB_NATIVE_FONT,id,swellLiceFont,0)) { modeProbeResult="busy"; return true; }
+      DeleteObject(std::exchange(swellLiceFont,nullptr));
+      modeProbeResult="released";
+      return true;
+    }
+    LOGFONT spec{};
+    spec.lfHeight=-22;
+    spec.lfWeight=700;
+    spec.lfItalic=1;
+    std::memcpy(spec.lfFaceName,"Arial",6);
+    if (action=="offer" || action=="publish" || action=="cancel") {
+      if (swellLiceFont) return true;
+      auto handle=CreateFontIndirect(&spec);
+      if (!handle) return true;
+      const bool owned=action!="publish";
+      const int kind=owned ? REAWEB_NATIVE_OWNED_FONT : REAWEB_NATIVE_FONT;
+      if (!publish(kind,id,handle,1)) { DeleteObject(handle); return true; }
+      if (!owned) swellLiceFont=handle;
+      if (action=="cancel") {
+        modeProbeResult=publish(kind,id,handle,0) ? "cancelled" : "failed";
+      } else {
+        const int other=owned ? REAWEB_NATIVE_FONT : REAWEB_NATIVE_OWNED_FONT;
+        modeProbeResult=publish(other,id,handle,1) ? "conflict" : "published";
+      }
+      return true;
+    }
+    if (action=="non-font") {
+      auto pen=CreatePen(0,1,0);
+      if (!pen) return true;
+      const bool accepted=publish(REAWEB_NATIVE_FONT,id,pen,1);
+      if (accepted) publish(REAWEB_NATIVE_FONT,id,pen,0);
+      DeleteObject(pen);
+      modeProbeResult=accepted ? "accepted" : "rejected";
+      return true;
+    }
+    const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+    const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+    const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+    const auto createFont=reinterpret_cast<LICE_IFont*(*)()>(sdkFunction("LICE_CreateFont"));
+    const auto destroyFont=reinterpret_cast<void(*)(LICE_IFont*)>(sdkFunction("LICE__DestroyFont"));
+    const auto set=reinterpret_cast<void(*)(LICE_IFont*,HFONT,int)>(sdkFunction("LICE__SetFromHFont"));
+    const auto color=reinterpret_cast<uint32_t(*)(LICE_IFont*,uint32_t)>(sdkFunction("LICE__SetTextColor"));
+    const auto draw=reinterpret_cast<int(*)(LICE_IFont*,LICE_IBitmap*,const char*,int,RECT*,UINT)>(sdkFunction("LICE__DrawText"));
+    if (!make || !destroy || !clear || !createFont || !destroyFont || !set || !color || !draw) return true;
+    std::unique_ptr<LICE_IBitmap,decltype(destroy)> bmp(make(0,128,48),destroy);
+    std::unique_ptr<LICE_IFont,decltype(destroyFont)> font(createFont(),destroyFont);
+    if (!bmp || !font) return true;
+    if (action.rfind("text ",0)==0) {
+      const auto bg=reinterpret_cast<decltype(validation_LICE__SetBkColor)>(sdkFunction("LICE__SetBkColor"));
+      const auto combine=reinterpret_cast<decltype(validation_LICE__SetTextCombineMode)>(sdkFunction("LICE__SetTextCombineMode"));
+      int mode=0,count=0,flags=0;
+      float alpha=0;
+      if (!bg || !combine || !swellLiceFont || std::sscanf(std::string(action).c_str(),"text %d %f %d %d",&mode,&alpha,&count,&flags)!=4) return true;
+      set(font.get(),swellLiceFont,0);
+      clear(bmp.get(),0xff102030);
+      color(font.get(),0xff123456);
+      bg(font.get(),0xff102030);
+      auto previous=color(font.get(),0xfff0a060);
+      auto background=bg(font.get(),0xff203080);
+      combine(font.get(),mode,alpha);
+      RECT rect{2,2,126,46};
+      const int status=draw(font.get(),flags&1024?nullptr:bmp.get(),"SDK text wrap example",count,&rect,flags);
+      const auto* bits=bmp->getBits();
+      if (!bits || bmp->getRowSpan()<128) return true;
+      uint32_t hash=2166136261u;
+      for (int y=0;y<48;++y) for (int x=0;x<128;++x)
+        hash=(hash^bits[(bmp->isFlipped()?47-y:y)*bmp->getRowSpan()+x])*16777619u;
+      modeProbeResult=reaweb::Json::array({previous,background,status,hash}).dump();
+      return true;
+    }
+    HFONT handle=CreateFontIndirect(&spec);
+    if (!handle) return true;
+    if (action=="copy") {
+      auto clone=SWELL_CloneGDIObject ? SWELL_CloneGDIObject(handle) : nullptr;
+      DeleteObject(handle);
+      if (!clone) return true;
+      handle=clone;
+    }
+    const bool own=action=="take";
+    set(font.get(),handle,own?512:(action=="precalc"?4:0));
+    color(font.get(),0xffffffff);
+    clear(bmp.get(),0xff102030);
+    RECT rect{2,2,126,46};
+    const int status=draw(font.get(),bmp.get(),"SDK140",6,&rect,0);
+    font.reset();
+    if (!own) DeleteObject(handle);
+    const auto* bits=bmp->getBits();
+    if (!bits || bmp->getRowSpan()<128) return true;
+    uint32_t digest=2166136261u;
+    int changed=0;
+    for (int y=0;y<48;++y) for (int x=0;x<128;++x) {
+      const auto pixel=bits[(bmp->isFlipped()?47-y:y)*bmp->getRowSpan()+x];
+      digest=(digest^pixel)*16777619u;
+      changed+=pixel!=0xff102030;
+    }
+    modeProbeResult=reaweb::Json::array({status,changed,digest}).dump();
+    return true;
+  }
+
   bool stopPortableAuditPreview() {
     if (!portableAuditPreview) return true;
     const auto stop=reinterpret_cast<int(*)(ReaProject*,preview_register_t*)>(sdkFunction("StopTrackPreview2"));
-    if (!stop || !stop(portablePreviewProject,portableAuditPreview)) return false;
+    if (portablePreviewStop) {
+      if (!portablePreviewStop(portableAuditPreview)) return false;
+      portablePreviewStop=nullptr;
+    } else if (!stop || !stop(portablePreviewProject,portableAuditPreview)) return false;
     delete portableAuditPreview->src;
     pthread_mutex_destroy(&portableAuditPreview->mutex);
     delete std::exchange(portableAuditPreview,nullptr);
@@ -13733,6 +10354,79 @@ private:
     portablePreviewTransportStop=nullptr;
     portablePreviewSelect=nullptr;
     return true;
+  }
+
+  void probePortableSliceClock() {
+    if (target.rfind("probe-slice-clock stop ",0)==0) {
+      modeProbeResult=portableAuditPreview && stopPortableAuditPreview() ? "1" : "0";
+      return;
+    }
+    if (target.rfind("probe-slice-clock tempo ",0)==0 && portableAuditPreview) {
+      double bpm=0,preview=0;
+      int signature=0;
+      auto* src=portableAuditPreview->src;
+      const int status=src->Extended(PCM_SOURCE_EXT_GETSOURCETEMPO,&bpm,&signature,&preview);
+      modeProbeResult=reaweb::Json::array({status,bpm,preview,src->GetLength()}).dump();
+      return;
+    }
+    if (target.rfind("probe-slice-clock read ",0)==0 && !portableAuditPreview && fixtureSliceClock) {
+      const auto& clock=*fixtureSliceClock;
+      const auto count=std::min<std::size_t>(clock.samples.size(),clock.blocks.load());
+      auto rows=reaweb::Json::array();
+      for (size_t i=0;i<count;i+=std::max<size_t>(1,count/6)) {
+        const auto& sample=clock.samples[i];
+        rows.push_back({sample.time,sample.absolute,sample.bpm});
+      }
+      modeProbeResult=reaweb::Json{{"blocks",clock.blocks.load()},{"samples",rows}}.dump();
+      return;
+    }
+    int real=0,running=0;
+    double bpm=0,position=0;
+    if (portableAuditPreview || std::sscanf(target.c_str(),"probe-slice-clock start %d %lf %lf %d",
+        &real,&bpm,&position,&running)!=4) return;
+    const auto create=reinterpret_cast<decltype(validation_PCM_Source_CreateFromFileEx)>(sdkFunction("PCM_Source_CreateFromFileEx"));
+    const auto play=reinterpret_cast<decltype(validation_PlayTrackPreview2Ex)>(sdkFunction("PlayTrackPreview2Ex"));
+    const auto start=reinterpret_cast<decltype(validation_OnPlayButtonEx)>(sdkFunction("OnPlayButtonEx"));
+    const auto stop=reinterpret_cast<decltype(validation_OnStopButtonEx)>(sdkFunction("OnStopButtonEx"));
+    const auto cursor=reinterpret_cast<decltype(validation_SetEditCurPos2)>(sdkFunction("SetEditCurPos2"));
+    auto* track=fixtureTrack(1);
+    if (!create || !track || !play || !start || !stop || !cursor) return;
+    std::unique_ptr<PCM_source> source;
+    if (real) {
+      const auto path=std::filesystem::u8path(request).parent_path()/"sdk-clock.rx2";
+      source.reset(create(path.u8string().c_str(),false));
+    } else {
+      fixtureSliceClock=std::make_shared<SliceClockEvidence>();
+      source=std::make_unique<FixtureClockSlices>(fixtureSliceClock);
+    }
+    if (!source || !source->IsAvailable() || (real && std::strcmp(source->GetType(),"REX"))) {
+      modeProbeResult=reaweb::Json{{"available",false},{"type",source ? source->GetType() : ""}}.dump();
+      return;
+    }
+    auto preview=std::make_unique<preview_register_t>();
+    if (pthread_mutex_init(&preview->mutex,nullptr)) return;
+    preview->src=source.get();
+    preview->m_out_chan=-1;
+    preview->preview_track=track;
+    preview->volume=1;
+    preview->loop=true;
+    double sliceBpm=0;
+    int index=0;
+    const int slices=source->Extended(PCM_SOURCE_EXT_ENUMSLICES,&index,nullptr,&sliceBpm);
+    const int status=source->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr);
+    cursor(nullptr,position,false,false);
+    if (running) start(nullptr);
+    const int result=play(nullptr,preview.get(),0,0);
+    if (result>0) {
+      portableAuditPreview=preview.release();
+      source.release();
+      if (running) portablePreviewTransportStop=stop;
+    } else {
+      if (running) stop(nullptr);
+      pthread_mutex_destroy(&preview->mutex);
+    }
+    modeProbeResult=reaweb::Json{{"available",true},{"slices",slices},{"sliceBpm",sliceBpm},
+      {"tempoStatus",status},{"started",result}}.dump();
   }
 
   void probePortableMidiPreview() {
@@ -13799,7 +10493,16 @@ private:
     select(project);
     positionAt(project,position,false,false);
     if (transport) transportPlay(project);
-    const int tempoStatus=source->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,nullptr,nullptr);
+    const bool paired=target.find(" via-bridge ")!=std::string::npos;
+    int tempoStatus=0;
+    try {tempoStatus=probePreviewExtended(source.get(),project,PCM_SOURCE_EXT_SETPREVIEWTEMPO,&bpm,paired);}
+    catch (const std::exception& e) {
+      if (transport) transportStop(project);
+      pthread_mutex_destroy(&preview->mutex);
+      select(previous);
+      modeProbeResult=e.what();
+      return;
+    }
     const int started=play(project,preview.get(),0,0);
     if (started>0) {
       portableAuditPreview=preview.release();
@@ -13814,8 +10517,208 @@ private:
       select(previous);
     }
     modeProbeResult=std::to_string(started)+" "+std::to_string(tempoStatus)+" "+std::to_string(bpmOf(project,position));
+    if (paired) modeProbeResult+=" bridge";
   }
 #endif
+
+  bool probeBackgroundTransport(std::string_view action) {
+    if (action!="background-play" && action!="background-stop") return false;
+    const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+    const auto track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+    const auto play=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("OnPlayButtonEx"));
+    const auto stop=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("OnStopButtonEx"));
+    const auto state=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("GetPlayStateEx"));
+    const auto item=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
+    const auto set=reinterpret_cast<bool(*)(MediaItem*,const char*,double)>(sdkFunction("SetMediaItemInfo_Value"));
+    const auto locate=reinterpret_cast<void(*)(ReaProject*,double,bool,bool)>(sdkFunction("SetEditCurPos2"));
+    if (!list || !track || !play || !stop || !state || !item || !set || !locate) return true;
+    const auto other=list(1,nullptr,0);
+    if (!other) return true;
+    if (action=="background-play") {
+      if (auto* owner=track(other,0)) {
+        if (auto* extent=item(owner)) set(extent,"D_LENGTH",12);
+      }
+      locate(other,0,false,false);
+      play(other);
+    } else stop(other);
+    modeProbeResult=std::to_string(state(other));
+    return true;
+  }
+
+  bool probeUndoAndDisk() {
+#ifndef _WIN32
+    const auto command=std::string_view(target).substr(0,target.rfind(' '));
+    if (command.rfind("probe-audit-undo-preferences ",0)==0) {
+      const auto stage=command.substr(sizeof("probe-audit-undo-preferences ")-1);
+      if (stage=="open") {
+        const auto prefs=reinterpret_cast<void(*)(int,const char*)>(sdkFunction("ViewPrefs"));
+        if (prefs) {prefs(0,"Undo");modeProbeResult="opened";}
+        return true;
+      }
+      HWND dialog=nullptr;
+      EnumWindows([](HWND wnd,LPARAM result)->BOOL {
+        if (!IsWindowVisible(wnd)) return TRUE;
+        char title[128]{};
+        GetWindowText(wnd,title,sizeof(title));
+        if (!std::strstr(title,"Preferences")) return TRUE;
+        *reinterpret_cast<HWND*>(result)=wnd;
+        return FALSE;
+      },reinterpret_cast<LPARAM>(&dialog));
+      if (!dialog) {modeProbeResult="no-preferences";return true;}
+      if (stage=="page") {
+        HWND tree=nullptr;
+        EnumChildWindows(dialog,[](HWND child,LPARAM data)->BOOL {
+          char cls[96]{};
+          GetClassName(child,cls,sizeof(cls));
+          if (!std::strstr(cls,"TreeView") && !std::strstr(cls,"Tree")) return TRUE;
+          *reinterpret_cast<HWND*>(data)=child;
+          return FALSE;
+        },reinterpret_cast<LPARAM>(&tree));
+        if (!tree) {modeProbeResult="no-tree";return true;}
+        std::vector<HTREEITEM> candidates{TreeView_GetRoot(tree)};
+        while (!candidates.empty()) {
+          const auto item=candidates.back(); candidates.pop_back();
+          if (!item) continue;
+          char text[128]{};
+          TVITEM entry{};
+          entry.mask=TVIF_HANDLE|TVIF_TEXT;entry.hItem=item;entry.pszText=text;entry.cchTextMax=sizeof(text);
+          if (TreeView_GetItem(tree,&entry) && !std::strcmp(text,"Undo")) {
+            TreeView_SelectItem(tree,item);
+            modeProbeResult="selected";
+            return true;
+          }
+          candidates.push_back(TreeView_GetNextSibling(tree,item));
+          candidates.push_back(TreeView_GetChild(tree,item));
+        }
+        modeProbeResult="no-undo-page";
+        return true;
+      }
+      HWND toggle=nullptr;
+      EnumChildWindows(dialog,[](HWND child,LPARAM result)->BOOL {
+        if (!IsWindowVisible(child)) return TRUE;
+        char title[192]{};
+        GetWindowText(child,title,sizeof(title));
+        if (!std::strstr(title,"multiple redo paths") && !std::strstr(title,"multiple undo")) return TRUE;
+        *reinterpret_cast<HWND*>(result)=child;
+        return FALSE;
+      },reinterpret_cast<LPARAM>(&toggle));
+      if (!toggle) {
+        modeProbeResult="no-branch-toggle";
+        PostMessage(dialog,WM_CLOSE,0,0);
+        return true;
+      }
+      const int id=GetWindowLong(toggle,GWL_ID);
+      const auto parent=GetParent(toggle);
+      CheckDlgButton(parent,id,BST_CHECKED);
+      if (IsDlgButtonChecked(parent,id)!=BST_CHECKED) {modeProbeResult="not-checked";return true;}
+      SendMessage(parent,WM_COMMAND,id,reinterpret_cast<LPARAM>(toggle));
+      PostMessage(dialog,WM_COMMAND,IDOK,0);
+      modeProbeResult="enabled";
+      return true;
+    }
+#endif
+    if (target.rfind("probe-audit-disk-error ",0)==0) {
+      int sentinel=0;
+      if (std::sscanf(target.c_str(),"probe-audit-disk-error %d",&sentinel)!=1 ||
+          (sentinel!=-101010110 && sentinel!=-101010111)) return true;
+      const auto update=reinterpret_cast<void(*)(int,int)>(sdkFunction("update_disk_counters"));
+      const auto state=reinterpret_cast<int(*)()>(sdkFunction("GetPlayState"));
+      if (!update || !state || !(state()&4)) {modeProbeResult="inactive";return true;}
+      update(0,sentinel);
+      modeProbeResult="reported";
+      return true;
+    }
+    if (target.rfind("probe-audit-raw-undo-fork ",0)==0) {
+      const auto begin=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("Undo_BeginBlock2"));
+      const auto end=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Undo_EndBlock2"));
+      const auto undo=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_DoUndo2"));
+      const auto go=reinterpret_cast<void(*)(ReaProject*,int,int)>(sdkFunction("Undo_SetCurPos"));
+      const auto entry=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetCurEntry"));
+      const auto count=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetNumEntries"));
+      const auto alt=reinterpret_cast<int(*)(ReaProject*,int)>(sdkFunction("Undo_IsEntryAltTree"));
+      const auto label=reinterpret_cast<const char*(*)(ReaProject*,int)>(sdkFunction("Undo_GetEntryDesc"));
+      const auto redo=reinterpret_cast<const char*(*)(ReaProject*)>(sdkFunction("Undo_CanRedo2"));
+      const auto set=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
+      const auto get=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
+      if (!begin || !end || !undo || !go || !entry || !count || !alt || !label || !redo || !set || !get) return true;
+      const auto change=[&](const char* title,double volume) {
+        const auto track=fixtureTrack(1);
+        if (!track) return false;
+        begin(nullptr);
+        const bool changed=set(track,"D_VOL",volume);
+        end(nullptr,title,-1);
+        return changed;
+      };
+      if (!change("SDK41 branch start",.25)) return true;
+      const int fork=entry(nullptr);
+      const bool two_steps=target.rfind("probe-audit-raw-undo-fork two-steps ",0)==0;
+      const bool history=two_steps || target.rfind("probe-audit-raw-undo-fork history ",0)==0;
+      for (const auto& [title,volume] : std::initializer_list<std::pair<const char*,double>>{
+           {"SDK41 branch A",.5},{"SDK41 branch B",.625},{"SDK41 branch C",.75}}) {
+        if (!change(title,volume)) return true;
+        if (two_steps) {
+          const auto step=std::string(title)+" finish";
+          if (!change(step.c_str(),volume-.0625) || entry(nullptr)<fork+2) {
+            modeProbeResult="second-edit-not-recorded";
+            return true;
+          }
+        }
+        bool moved=true;
+        if (history) go(nullptr,fork,0);
+        else moved=undo(nullptr)>0;
+        if (!moved || entry(nullptr)!=fork) {
+          modeProbeResult="not-at-fork";
+          return true;
+        }
+      }
+      const auto current=fixtureTrack(1);
+      if (!current) return true;
+      std::ostringstream out;
+      const auto next=redo(nullptr);
+      out << '[' << fork << ',' << get(current,"D_VOL") << ',' << std::quoted(next?next:"") << ", [";
+      for (int i=0,n=count(nullptr);i<n;++i) {
+        if (i) out << ',';
+        const auto title=label(nullptr,i);
+        out << '[' << i << ',' << alt(nullptr,i) << ',' << std::quoted(title?title:"") << ']';
+      }
+      out << "]]";
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-undo-branch ",0)==0) {
+      const auto set=reinterpret_cast<void(*)(ReaProject*,int,int)>(sdkFunction("Undo_SetCurPos"));
+      const auto redo=reinterpret_cast<const char*(*)(ReaProject*)>(sdkFunction("Undo_CanRedo2"));
+      const auto cur=reinterpret_cast<int(*)(ReaProject*)>(sdkFunction("Undo_GetCurEntry"));
+      int index=0,direction=0;
+      if (!set || !redo || !cur || std::sscanf(target.c_str(),"probe-audit-undo-branch %d %d",&index,&direction)!=2)
+        return true;
+      set(nullptr,index,direction);
+      const auto label=redo(nullptr);
+      std::ostringstream out;
+      out << '[' << cur(nullptr) << ',' << std::quoted(label ? label : "") << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+
+    return false;
+  }
+
+  bool probeSinkDiagnostic(std::string_view command) {
+    if (command.rfind("probe-audit-sink-diagnostic ",0)==0) {
+      const auto phase=command.substr(sizeof("probe-audit-sink-diagnostic ")-1);
+      if (auditDiagnosticDirectory.empty() || !fixtureEncoderRegistered ||
+          (phase!="direct-call" && phase!="direct-run" && phase!="bridge-call" && phase!="bridge-run")) return true;
+      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
+      if (!create) return true;
+      const auto gate=auditDiagnosticDirectory+"sdk-audit-render-sink-"+std::string(phase);
+      if (scheduleAuditContext([create,gate] {
+        const std::unique_ptr<PCM_sink> sink(create((gate+".rwfixture").c_str(),sinkTag,4,2,48000,false));
+        std::ofstream(gate+"-factory.txt",std::ios::trunc) << (sink ? "opened" : "failed");
+      })) modeProbeResult="scheduled";
+      return true;
+    }
+    return false;
+  }
 
   bool probeSdkReads(std::string_view command) try {
     if (command.rfind("probe-sdk-read ",0)!=0) return false;
@@ -13856,6 +10759,837 @@ private:
       J v=nullptr;
       const int mask=row.size()>2 && row.back().is_number_integer()?row.back().get<int>():-1;
       auto field=[&](int bit,auto x)->J {return mask&bit?J(x):J(nullptr);};
+      bool handled=true;
+      // The same observer reads state after a C++ mutation and after the bridge mutation.
+      if (row.size()==4 && row.at(2).is_array() && row.at(3).is_boolean() && api.substr(0,5)=="Test:") {
+        const auto op=api.substr(5);
+        const auto& q=row.at(2);
+        const bool apply=row.at(3);
+        auto text=[&](int index) { return q.at(index).get_ref<const std::string&>().c_str(); };
+        J ret=nullptr,state=nullptr;
+        auto tracks=[&](const char* attr) {
+          J values=J::array();
+          for (int n=0;n<3;++n) if (auto* t=GetTrack(proj,n)) values.push_back(GetMediaTrackInfo_Value(t,attr));
+          return values;
+        };
+        if (op=="SetOnlyTrackSelected" || op=="SetTrackSelected" || op=="SoloAllTracks") {
+          READ_FN(SetOnlyTrackSelected); READ_FN(SetTrackSelected); READ_FN(SoloAllTracks);
+          if (!tr) return true;
+          if (apply) {
+            if (op=="SetOnlyTrackSelected") SetOnlyTrackSelected(tr);
+            else if (op=="SetTrackSelected") SetTrackSelected(tr,q.at(0));
+            else SoloAllTracks(q.at(0));
+          }
+          state=tracks(op=="SoloAllTracks"?"I_SOLO":"I_SELECTED");
+        } else if (op=="SetProjectGrid") {
+          READ_FN(SetProjectGrid); READ_FN(GetSetProjectGrid);
+          if (apply) SetProjectGrid(proj,q.at(0));
+          GetSetProjectGrid(proj,false,&a,&i,&b);
+          state={a,i,b};
+        } else if (op.substr(0,16)=="SetProjectMarker" || op=="SetRegionOrMarkerInfo_Value") {
+          READ_FN(EnumProjectMarkers3); READ_FN(GetRegionOrMarker); READ_FN(GetRegionOrMarkerInfo_Value);
+          READ_FN(SetProjectMarker); READ_FN(SetProjectMarker2); READ_FN(SetProjectMarker3);
+          READ_FN(SetProjectMarker4); READ_FN(SetProjectMarkerByIndex); READ_FN(SetProjectMarkerByIndex2);
+          if (op=="SetRegionOrMarkerInfo_Value") {
+            auto* entry=GetRegionOrMarker(proj,q.at(0),nullptr);
+            using Set786=bool(*)(ReaProject*,ProjectMarker*,const char*,double);
+            const auto set=reinterpret_cast<Set786>(sdkFunction("SetRegionOrMarkerInfo_Value"));
+            if (!entry || !set) return true;
+            if (apply) ret=int(set(proj,entry,text(1),q.at(2)));
+            state=GetRegionOrMarkerInfo_Value(proj,entry,text(1));
+          } else {
+            const int id=q.at(0),color=q.at(5),flags=q.at(6),number=q.at(7);
+            const bool region=q.at(1);
+            const double start=q.at(2),end=q.at(3);
+            if (apply) {
+              if (op=="SetProjectMarker") ret=SetProjectMarker(id,region,start,end,text(4));
+              else if (op=="SetProjectMarker2") ret=SetProjectMarker2(proj,id,region,start,end,text(4));
+              else if (op=="SetProjectMarker3") ret=SetProjectMarker3(proj,id,region,start,end,text(4),color);
+              else if (op=="SetProjectMarker4") ret=SetProjectMarker4(proj,id,region,start,end,text(4),color,flags);
+              else if (op=="SetProjectMarkerByIndex") ret=SetProjectMarkerByIndex(proj,id,region,start,end,number,text(4),color);
+              else if (op=="SetProjectMarkerByIndex2") ret=SetProjectMarkerByIndex2(proj,id,region,start,end,number,text(4),color,flags);
+              else return true;
+            }
+            state=J::array();
+            const char* name=nullptr;
+            for(int n=0;n<20 && EnumProjectMarkers3(proj,n,&flag,&a,&b,&name,&i,&j);++n)
+              state.push_back({flag,a,flag?b:0,str(name),i,j});
+          }
+        } else if (op=="SetProjExtState") {
+          READ_FN(SetProjExtState); READ_FN(GetProjExtState);
+          if (apply) ret=SetProjExtState(proj,"audit17",text(0),text(1));
+          char buf[300]{};
+          const int count=GetProjExtState(proj,"audit17","test",buf,sizeof(buf));
+          state={count,buf};
+        } else if (op=="SetRegionRenderMatrix") {
+          READ_FN(SetRegionRenderMatrix); READ_FN(EnumRegionRenderMatrix);
+          if (!tr) return true;
+          if (apply) SetRegionRenderMatrix(proj,q.at(0),tr,q.at(1));
+          state=J::array();
+          for(int n=0;n<16;++n) {
+            auto* t=EnumRegionRenderMatrix(proj,q.at(0),n);
+            if (!t) break;
+            state.push_back(GetMediaTrackInfo_Value(t,"IP_TRACKNUMBER"));
+          }
+        } else if (op=="SetTakeMarkerInfo" && take) {
+          READ_FN(SetTakeMarkerInfo); READ_FN(GetTakeMarkerInfo);
+          if (apply) ret=SetTakeMarkerInfo(take,q.at(0),text(1),q.at(2));
+          state=GetTakeMarkerInfo(take,0,"LENGTH");
+        } else if (op=="SetTakeStretchMarkerSlope" && take) {
+          READ_FN(SetTakeStretchMarkerSlope); READ_FN(GetTakeStretchMarkerSlope);
+          if (apply) ret=SetTakeStretchMarkerSlope(take,q.at(0),q.at(1));
+          state=GetTakeStretchMarkerSlope(take,0);
+        } else if (op=="SetTempoTimeSigMarker") {
+          READ_FN(SetTempoTimeSigMarker); READ_FN(GetTempoTimeSigMarker);
+          if (apply) ret=SetTempoTimeSigMarker(proj,q.at(0),q.at(1),q.at(2),q.at(3),q.at(4),q.at(5),q.at(6),q.at(7));
+          state=J::array();
+          for (int n=0;n<12 && GetTempoTimeSigMarker(proj,n,&a,&i,&b,&c,&j,&k,&flag);++n)
+            state.push_back({a,i,b,c,j,k,flag});
+        } else if (op=="SetThemeColor") {
+          READ_FN(SetThemeColor); READ_FN(GetThemeColor);
+          if (apply) ret=SetThemeColor(text(0),q.at(1),q.at(2));
+          state=GetThemeColor(text(0),1);
+        } else if (op=="SetToggleCommandState") {
+          READ_FN(SetToggleCommandState); READ_FN(GetToggleCommandStateEx);
+          if (apply) ret=SetToggleCommandState(q.at(0),q.at(1),q.at(2));
+          state=GetToggleCommandStateEx(q.at(0),q.at(1));
+        } else if (op=="SetTrackAutomationMode" && tr) {
+          READ_FN(SetTrackAutomationMode); READ_FN(GetTrackAutomationMode);
+          if (apply) SetTrackAutomationMode(tr,q.at(0));
+          state=GetTrackAutomationMode(tr);
+        } else if (op=="SetTrackColor" && tr) {
+          READ_FN(SetTrackColor); READ_FN(GetTrackColor);
+          if (apply) SetTrackColor(tr,q.at(0));
+          state=GetTrackColor(tr);
+        } else if (op=="SetTrackMIDILyrics" && tr) {
+          READ_FN(SetTrackMIDILyrics); READ_FN(GetTrackMIDILyrics);
+          if (apply) ret=SetTrackMIDILyrics(tr,q.at(0),text(1));
+          char buf[16384]{};
+          int size=sizeof(buf);
+          const bool found=GetTrackMIDILyrics(tr,q.at(0),buf,&size);
+          state={found,buf};
+        } else if ((op=="SetTrackMIDINoteName" || op=="SetTrackMIDINoteNameEx") && tr) {
+          READ_FN(SetTrackMIDINoteName); READ_FN(SetTrackMIDINoteNameEx); READ_FN(GetTrackMIDINoteNameEx);
+          if (apply) ret=op=="SetTrackMIDINoteName"?SetTrackMIDINoteName(owner,q.at(0),q.at(1),text(2)):
+            SetTrackMIDINoteNameEx(proj,tr,q.at(0),q.at(1),text(2));
+          state={str(GetTrackMIDINoteNameEx(proj,tr,q.at(0),0)),str(GetTrackMIDINoteNameEx(proj,tr,q.at(0),15))};
+        } else if (op=="SetTrackSendInfo_Value" && tr) {
+          READ_FN(SetTrackSendInfo_Value); READ_FN(GetTrackSendInfo_Value);
+          if (apply) ret=SetTrackSendInfo_Value(tr,q.at(0),q.at(1),text(2),q.at(3));
+          state=GetTrackSendInfo_Value(tr,q.at(0),q.at(1),text(2));
+        } else if ((op=="SetTrackSendUIPan" || op=="SetTrackSendUIVol") && tr) {
+          READ_FN(SetTrackSendUIPan); READ_FN(SetTrackSendUIVol);
+          READ_FN(GetTrackSendUIVolPan); READ_FN(GetTrackReceiveUIVolPan);
+          const int index=q.at(0);
+          if (apply) ret=op=="SetTrackSendUIPan"?SetTrackSendUIPan(tr,index,q.at(1),q.at(2)):SetTrackSendUIVol(tr,index,q.at(1),q.at(2));
+          const bool valid=index<0?GetTrackReceiveUIVolPan(tr,-index-1,&a,&b):GetTrackSendUIVolPan(tr,index,&a,&b);
+          state={valid,a,b};
+        } else if (op=="SetTrackStateChunk" && tr) {
+          READ_FN(SetTrackStateChunk); READ_FN(GetTrackStateChunk);
+          std::vector<char> buf(262144);
+          if (apply) {
+            if (!GetTrackStateChunk(tr,buf.data(),static_cast<int>(buf.size()),false)) return true;
+            std::string chunk(buf.data());
+            const auto pos=chunk.find("\nNAME ");
+            if (pos==std::string::npos) return true;
+            chunk.replace(pos+1,chunk.find('\n',pos+1)-pos-1,std::string("NAME ")+text(0));
+            ret=SetTrackStateChunk(tr,chunk.c_str(),q.at(1));
+          }
+          READ_FN(GetSetMediaTrackInfo_String);
+          if (!GetSetMediaTrackInfo_String(tr,"P_NAME",buf.data(),false)) return true;
+          state=buf.data();
+        } else if (op.substr(0,10)=="SetTrackUI" && tr) {
+          READ_FN(SetTrackUIInputMonitor); READ_FN(SetTrackUIMute); READ_FN(SetTrackUIPolarity);
+          READ_FN(SetTrackUIRecArm); READ_FN(SetTrackUISolo);
+          const int n=q.at(0),mask=q.at(1);
+          if (apply) {
+            if (op=="SetTrackUIInputMonitor") ret=SetTrackUIInputMonitor(tr,n,mask);
+            else if (op=="SetTrackUIMute") ret=SetTrackUIMute(tr,n,mask);
+            else if (op=="SetTrackUIPolarity") ret=SetTrackUIPolarity(tr,n,mask);
+            else if (op=="SetTrackUIRecArm") ret=SetTrackUIRecArm(tr,n,mask);
+            else if (op=="SetTrackUISolo") ret=SetTrackUISolo(tr,n,mask);
+            else return true;
+          }
+          state=tracks(text(2));
+        } else if (op=="SplitMediaItem" && item) {
+          READ_FN(SplitMediaItem); READ_FN(CountTrackMediaItems); READ_FN(GetMediaItemInfo_Value);
+          if (apply) ret=SplitMediaItem(item,q.at(0))!=nullptr;
+          state=J::array();
+          for (int n=0;n<CountTrackMediaItems(tr);++n) {
+            auto* clip=GetTrackMediaItem(tr,n);
+            state.push_back({GetMediaItemInfo_Value(clip,"D_POSITION"),GetMediaItemInfo_Value(clip,"D_LENGTH")});
+          }
+        } else if (op.substr(0,7)=="TakeFX_" && take) {
+          READ_FN(TakeFX_GetCount); READ_FN(TakeFX_GetFXName); READ_FN(TakeFX_GetParamNormalized);
+          READ_FN(TakeFX_GetPresetIndex); READ_FN(TakeFX_GetPreset);
+          char buf[2048]{};
+          const int fx=q.at(0);
+          if (op=="TakeFX_AddByName" || op=="TakeFX_Delete") {
+            READ_FN(TakeFX_AddByName); READ_FN(TakeFX_Delete);
+            if (apply) {
+              if (op=="TakeFX_AddByName") ret=TakeFX_AddByName(take,text(1),q.at(2));
+              else ret=TakeFX_Delete(take,fx);
+            }
+            state=J::array();
+            for (int n=0;n<TakeFX_GetCount(take);++n)
+              if(TakeFX_GetFXName(take,n,buf,sizeof(buf))) state.push_back(buf);
+          } else if (op=="TakeFX_CopyToTake" || op=="TakeFX_CopyToTrack") {
+            READ_FN(TakeFX_CopyToTake); READ_FN(TakeFX_CopyToTrack);
+            READ_FN(TrackFX_GetCount); READ_FN(TrackFX_GetFXName);
+            const bool toTake=op=="TakeFX_CopyToTake";
+            auto* dst=GetTrack(proj,1);
+            auto* clip=dst?GetTrackMediaItem(dst,0):nullptr;
+            auto* dest=clip?GetActiveTake(clip):nullptr;
+            if (!dst || (toTake && !dest)) return true;
+            if (apply) {
+              if (toTake) TakeFX_CopyToTake(take,fx,dest,q.at(1),q.at(2));
+              else TakeFX_CopyToTrack(take,fx,dst,q.at(1),q.at(2));
+            }
+            const int count=toTake?TakeFX_GetCount(dest):TrackFX_GetCount(dst);
+            const bool name=toTake?TakeFX_GetFXName(dest,0,buf,sizeof(buf)):TrackFX_GetFXName(dst,0,buf,sizeof(buf));
+            state={TakeFX_GetCount(take),count,name,buf};
+          } else if (op=="TakeFX_SetParam" || op=="TakeFX_SetParamNormalized" || op=="TakeFX_EndParamEdit") {
+            READ_FN(TakeFX_SetParam); READ_FN(TakeFX_SetParamNormalized); READ_FN(TakeFX_EndParamEdit); READ_FN(TakeFX_GetParam);
+            if (apply) {
+              if (op=="TakeFX_SetParam") ret=TakeFX_SetParam(take,fx,q.at(1),q.at(2));
+              else if (op=="TakeFX_SetParamNormalized") ret=TakeFX_SetParamNormalized(take,fx,q.at(1),q.at(2));
+              else ret=TakeFX_EndParamEdit(take,fx,q.at(1));
+            }
+            state={TakeFX_GetParam(take,fx,q.at(1),&a,&b),TakeFX_GetParamNormalized(take,fx,q.at(1))};
+          } else if (op=="TakeFX_SetNamedConfigParm") {
+            READ_FN(TakeFX_SetNamedConfigParm); READ_FN(TakeFX_GetNamedConfigParm);
+            if (apply) ret=TakeFX_SetNamedConfigParm(take,fx,text(1),text(2));
+            const bool ok=TakeFX_GetNamedConfigParm(take,fx,text(1),buf,sizeof(buf));
+            state={ok,buf};
+          } else if (op=="TakeFX_SetPinMappings") {
+            READ_FN(TakeFX_SetPinMappings); READ_FN(TakeFX_GetPinMappings);
+            if (apply) ret=TakeFX_SetPinMappings(take,fx,q.at(1),q.at(2),q.at(3),q.at(4));
+            const int low=TakeFX_GetPinMappings(take,fx,q.at(1),q.at(2),&i);
+            state={low,i};
+          } else if (op=="TakeFX_GetEnvelope") {
+            READ_FN(TakeFX_GetEnvelope);
+            if (apply) ret=TakeFX_GetEnvelope(take,fx,q.at(1),q.at(2))!=nullptr;
+            state=TakeFX_GetEnvelope(take,fx,q.at(1),false)!=nullptr;
+          } else if (op=="TakeFX_SetEnabled" || op=="TakeFX_SetOffline") {
+            READ_FN(TakeFX_SetEnabled); READ_FN(TakeFX_GetEnabled); READ_FN(TakeFX_SetOffline); READ_FN(TakeFX_GetOffline);
+            if (apply) {
+              if (op=="TakeFX_SetEnabled") TakeFX_SetEnabled(take,fx,q.at(1));
+              else TakeFX_SetOffline(take,fx,q.at(1));
+            }
+            state={TakeFX_GetEnabled(take,fx),TakeFX_GetOffline(take,fx)};
+          } else if (op=="TakeFX_SetOpen" || op=="TakeFX_Show") {
+            READ_FN(TakeFX_SetOpen); READ_FN(TakeFX_Show); READ_FN(TakeFX_GetFloatingWindow);
+            READ_FN(TakeFX_GetOpen); READ_FN(TakeFX_GetChainVisible);
+            if (apply) {
+              if (op=="TakeFX_SetOpen") TakeFX_SetOpen(take,fx,q.at(1));
+              else TakeFX_Show(take,fx,q.at(1));
+            }
+            state={TakeFX_GetOpen(take,fx),TakeFX_GetChainVisible(take),TakeFX_GetFloatingWindow(take,fx)!=nullptr};
+          } else if (op=="TakeFX_SetPreset" || op=="TakeFX_SetPresetByIndex" || op=="TakeFX_NavigatePresets") {
+            READ_FN(TakeFX_SetPreset); READ_FN(TakeFX_SetPresetByIndex); READ_FN(TakeFX_NavigatePresets);
+            if (apply) {
+              if (op=="TakeFX_SetPreset") ret=TakeFX_SetPreset(take,fx,text(1));
+              else if (op=="TakeFX_SetPresetByIndex") ret=TakeFX_SetPresetByIndex(take,fx,q.at(1));
+              else ret=TakeFX_NavigatePresets(take,fx,q.at(1));
+            }
+            const int idx=TakeFX_GetPresetIndex(take,fx,&i);
+            const bool ok=TakeFX_GetPreset(take,fx,buf,sizeof(buf));
+            state={idx,i,ok,buf};
+          } else return true;
+        } else if (op=="ThemeLayout_GetParameter") {
+          READ_FN(ThemeLayout_GetParameter);
+          const char* desc=nullptr;
+          const auto* key=ThemeLayout_GetParameter(q.at(0),&desc,&i,&j,&k,&l);
+          ret={str(key),str(desc),i,j,k,l};
+        } else if (op=="ThemeLayout_SetLayout") {
+          READ_FN(ThemeLayout_GetLayout); READ_FN(ThemeLayout_SetLayout);
+          if (apply) ret=ThemeLayout_SetLayout(text(0),text(1));
+          char buf[512]{};
+          const bool ok=ThemeLayout_GetLayout(text(0),-1,buf,sizeof(buf));
+          state={ok,buf};
+        } else if (op=="ShowMessageBox") {
+          READ_FN(ShowMessageBox);
+          if (apply) ret=ShowMessageBox(text(0),text(1),q.at(2));
+        } else if (op=="ShowPopupMenu") {
+          READ_FN(ShowPopupMenu); READ_FN(GetMainHwnd);
+          if (apply) ShowPopupMenu(text(0),q.at(1),q.at(2),q.at(3)?GetMainHwnd():nullptr,
+                                  q.at(4)?tr:nullptr,q.at(5),q.at(6));
+        } else if (op=="ShowConsoleMsg") {
+          READ_FN(ShowConsoleMsg);
+          if (apply) ShowConsoleMsg(text(0));
+        } else if (op=="ShowActionList") {
+          READ_FN(ShowActionList); READ_FN(SectionFromUniqueID); READ_FN(GetMainHwnd);
+          if (apply) ShowActionList(SectionFromUniqueID(q.at(0)),q.at(1)?GetMainHwnd():nullptr);
+        } else if (op=="ToggleTrackSendUIMute" && tr) {
+          READ_FN(ToggleTrackSendUIMute); READ_FN(GetTrackSendInfo_Value);
+          if (apply) ret=ToggleTrackSendUIMute(tr,q.at(0));
+          state=GetTrackSendInfo_Value(tr,q.at(1),q.at(2),"B_MUTE");
+        } else if (op.substr(0,8)=="TrackFX_" && tr) {
+          READ_FN(TrackFX_GetCount); READ_FN(TrackFX_GetRecCount); READ_FN(TrackFX_GetFXName);
+          const int slot=q.at(0);
+          char name[512]{};
+          if (op=="TrackFX_AddByName" || op=="TrackFX_GetByName" || op=="TrackFX_GetEQ" || op=="TrackFX_Delete") {
+            READ_FN(TrackFX_AddByName); READ_FN(TrackFX_Delete); READ_FN(TrackFX_GetByName); READ_FN(TrackFX_GetEQ);
+            if (apply) {
+              if (op=="TrackFX_Delete") ret=TrackFX_Delete(tr,slot);
+              else if (op=="TrackFX_GetEQ") ret=TrackFX_GetEQ(tr,q.at(1));
+              else if (op=="TrackFX_GetByName") ret=TrackFX_GetByName(tr,text(1),q.at(2));
+              else ret=TrackFX_AddByName(tr,text(1),q.at(2),q.at(3));
+            }
+            state=J::array();
+            for (int bank : {0,0x1000000}) {
+              const int count=bank ? TrackFX_GetRecCount(tr) : TrackFX_GetCount(tr);
+              for (int n=0;n<count;++n)
+                if (TrackFX_GetFXName(tr,bank+n,name,sizeof(name))) state.push_back({bank+n,name});
+            }
+          } else if (op=="TrackFX_CopyToTake" || op=="TrackFX_CopyToTrack") {
+            READ_FN(TrackFX_CopyToTake); READ_FN(TrackFX_CopyToTrack);
+            READ_FN(TakeFX_GetCount); READ_FN(TakeFX_GetFXName);
+            const bool toTake=op=="TrackFX_CopyToTake";
+            auto* dst=GetTrack(proj,1);
+            if (!dst || (toTake && !take)) return true;
+            const int dest=q.at(1);
+            if (apply) {
+              if (toTake) TrackFX_CopyToTake(tr,slot,take,dest,q.at(2));
+              else TrackFX_CopyToTrack(tr,slot,dst,dest,q.at(2));
+            }
+            const bool named=toTake?TakeFX_GetFXName(take,dest,name,sizeof(name)):TrackFX_GetFXName(dst,dest,name,sizeof(name));
+            state={TrackFX_GetCount(tr),TrackFX_GetRecCount(tr),toTake?TakeFX_GetCount(take):TrackFX_GetCount(dst),TrackFX_GetRecCount(dst),named,name};
+          } else if (op=="TrackFX_SetEQBandEnabled" || op=="TrackFX_SetEQParam") {
+            READ_FN(TrackFX_GetEQBandEnabled); READ_FN(TrackFX_SetEQBandEnabled);
+            READ_FN(TrackFX_GetEQParam); READ_FN(TrackFX_SetEQParam); READ_FN(TrackFX_GetNumParams);
+            if (apply) {
+              if (op=="TrackFX_SetEQBandEnabled") ret=TrackFX_SetEQBandEnabled(tr,slot,q.at(1),q.at(2),q.at(3));
+              else ret=TrackFX_SetEQParam(tr,slot,q.at(1),q.at(2),q.at(3),q.at(4),q.at(5));
+            }
+            state=J::array({TrackFX_GetEQBandEnabled(tr,slot,q.at(1),q.at(2))});
+            for(int n=0;n<TrackFX_GetNumParams(tr,slot);++n)
+              if (TrackFX_GetEQParam(tr,slot,n,&i,&j,&k,&a) && i==q.at(1) && j==q.at(2)) state.push_back({k,a});
+          } else if (op=="TrackFX_EndParamEdit" || op=="TrackFX_SetParam" || op=="TrackFX_SetParamNormalized") {
+            READ_FN(TrackFX_EndParamEdit); READ_FN(TrackFX_SetParam); READ_FN(TrackFX_SetParamNormalized);
+            READ_FN(TrackFX_GetParam); READ_FN(TrackFX_GetParamNormalized);
+            if (apply) {
+              if (op=="TrackFX_EndParamEdit") ret=TrackFX_EndParamEdit(tr,slot,q.at(1));
+              else if (op=="TrackFX_SetParam") ret=TrackFX_SetParam(tr,slot,q.at(1),q.at(2));
+              else ret=TrackFX_SetParamNormalized(tr,slot,q.at(1),q.at(2));
+            }
+            state={TrackFX_GetParam(tr,slot,q.at(1),&a,&b),TrackFX_GetParamNormalized(tr,slot,q.at(1))};
+          } else if (op=="TrackFX_SetNamedConfigParm") {
+            READ_FN(TrackFX_SetNamedConfigParm); READ_FN(TrackFX_GetNamedConfigParm);
+            if (apply) ret=TrackFX_SetNamedConfigParm(tr,slot,text(1),text(2));
+            const bool found=TrackFX_GetNamedConfigParm(tr,slot,text(1),name,sizeof(name));
+            state={found,name};
+          } else if (op=="TrackFX_SetPinMappings") {
+            READ_FN(TrackFX_SetPinMappings); READ_FN(TrackFX_GetPinMappings);
+            if (apply) ret=TrackFX_SetPinMappings(tr,slot,q.at(1),q.at(2),q.at(3),q.at(4));
+            const int low=TrackFX_GetPinMappings(tr,slot,q.at(1),q.at(2),&i);
+            state={low,i};
+          } else if (op=="TrackFX_SetEnabled" || op=="TrackFX_SetOffline") {
+            READ_FN(TrackFX_SetEnabled); READ_FN(TrackFX_GetEnabled); READ_FN(TrackFX_SetOffline); READ_FN(TrackFX_GetOffline);
+            if (apply) {
+              if (op=="TrackFX_SetEnabled") TrackFX_SetEnabled(tr,slot,q.at(1));
+              else TrackFX_SetOffline(tr,slot,q.at(1));
+            }
+            state={TrackFX_GetEnabled(tr,slot),TrackFX_GetOffline(tr,slot)};
+          } else if (op=="TrackFX_SetOpen" || op=="TrackFX_Show") {
+            READ_FN(TrackFX_SetOpen); READ_FN(TrackFX_Show); READ_FN(TrackFX_GetFloatingWindow);
+            READ_FN(TrackFX_GetOpen); READ_FN(TrackFX_GetChainVisible); READ_FN(TrackFX_GetRecChainVisible);
+            if (apply) {
+              if (op=="TrackFX_SetOpen") TrackFX_SetOpen(tr,slot,q.at(1));
+              else TrackFX_Show(tr,slot,q.at(1));
+            }
+            state={TrackFX_GetOpen(tr,slot),TrackFX_GetChainVisible(tr),TrackFX_GetRecChainVisible(tr),TrackFX_GetFloatingWindow(tr,slot)!=nullptr};
+          } else if (op=="TrackFX_SetPreset" || op=="TrackFX_SetPresetByIndex" || op=="TrackFX_NavigatePresets") {
+            READ_FN(TrackFX_SetPreset); READ_FN(TrackFX_SetPresetByIndex); READ_FN(TrackFX_NavigatePresets);
+            READ_FN(TrackFX_GetPresetIndex); READ_FN(TrackFX_GetPreset);
+            if (apply) {
+              if (op=="TrackFX_SetPreset") ret=TrackFX_SetPreset(tr,slot,text(1));
+              else if (op=="TrackFX_SetPresetByIndex") ret=TrackFX_SetPresetByIndex(tr,slot,q.at(1));
+              else ret=TrackFX_NavigatePresets(tr,slot,q.at(1));
+            }
+            const int index=TrackFX_GetPresetIndex(tr,slot,&i);
+            const bool found=TrackFX_GetPreset(tr,slot,name,sizeof(name));
+            state={index,i,found,name};
+          } else return true;
+        } else if (op=="ViewPrefs") {
+          READ_FN(ViewPrefs);
+          if(apply) ViewPrefs(q.at(0),q.at(1).is_null()?nullptr:text(1));
+        } else if (op=="UpdateItemLanes" && tr) {
+          READ_FN(UpdateItemLanes); READ_FN(GetMediaItemInfo_Value);
+          if (apply) ret=UpdateItemLanes(proj);
+          state={GetMediaTrackInfo_Value(tr,"I_FREEMODE"),GetMediaTrackInfo_Value(tr,"I_NUMFIXEDLANES"),
+                 item ? GetMediaItemInfo_Value(item,"I_FIXEDLANE"):-1.};
+        } else if (op=="Splash_GetWnd") {
+          READ_FN(Splash_GetWnd);
+          if (apply) ret=Splash_GetWnd()!=nullptr;
+        } else if (op=="stringToGuid") {
+          READ_FN(stringToGuid); READ_FN(guidToString);
+          GUID guid{};
+          char buf[64]{};
+          stringToGuid(text(0),&guid);
+          guidToString(&guid,buf);
+          ret=buf;
+        } else return true;
+        result.push_back({ret,state});
+        continue;
+      }
+      if (api=="GetTrack") {
+        auto* value=GetTrack(proj,row.at(2));
+        if (value) v=GetMediaTrackInfo_Value(value,"IP_TRACKNUMBER");
+      } else if (api=="GetTrackMediaItem" && tr) {
+        READ_FN(GetSetMediaItemInfo_String);
+        if (auto* obj=GetTrackMediaItem(tr,row.at(2))) {
+          char guid[64]{};
+          if (!GetSetMediaItemInfo_String(obj,"GUID",guid,false)) return true;
+          v=guid;
+        }
+      } else if ((api=="GetTrackGUID" || api=="guidToString") && tr) {
+        READ_FN(GetTrackGUID);
+        READ_FN(guidToString);
+        char guid[64]{};
+        guidToString(GetTrackGUID(tr),guid);
+        v=guid;
+      } else if (api=="GetTrackInfo" && tr) {
+        READ_FN(GetTrackInfo);
+        const auto name=GetTrackInfo(row.at(2).get<bool>() ? reinterpret_cast<INT_PTR>(tr) : owner,mask?&i:nullptr);
+        v={str(name),field(1,i)};
+      } else if (api=="GetTakeEnvelope" || api=="GetTakeEnvelopeByName" || api=="GetTrackEnvelope" ||
+                 api=="GetTrackEnvelopeByChunkName" || api=="GetTrackEnvelopeByName") {
+        READ_FN(GetTakeEnvelope);
+        READ_FN(GetTakeEnvelopeByName);
+        READ_FN(GetTrackEnvelope);
+        READ_FN(GetTrackEnvelopeByName);
+        READ_FN(GetSetEnvelopeInfo_String);
+        if (!tr || (!take && api.substr(0,7)=="GetTake")) return true;
+        const char* key=row.at(2).is_string()?row.at(2).get_ref<const std::string&>().c_str():nullptr;
+        auto* env=api=="GetTakeEnvelope"?GetTakeEnvelope(take,row.at(2)):
+                  api=="GetTakeEnvelopeByName"?GetTakeEnvelopeByName(take,key):
+                  api=="GetTrackEnvelope"?GetTrackEnvelope(tr,row.at(2)):
+                  api=="GetTrackEnvelopeByName"?GetTrackEnvelopeByName(tr,key):
+                  GetTrackEnvelopeByChunkName(tr,key);
+        if (env) {
+          char guid[64]{};
+          if (!GetSetEnvelopeInfo_String(env,"GUID",guid,false)) return true;
+          v=guid;
+        }
+      } else if (api=="GetTakeMarkerInfo" && take) {
+        READ_FN(GetTakeMarkerInfo);
+        v=GetTakeMarkerInfo(take,row.at(2),row.at(3).get_ref<const std::string&>().c_str());
+      } else if (api=="GetTakeStretchMarker" && take) {
+        READ_FN(GetTakeStretchMarker);
+        a=row.at(3); b=row.at(4);
+        i=GetTakeStretchMarker(take,row.at(2),&a,mask?&b:nullptr);
+        v={i,a,field(1,b)};
+      } else if (api=="GetTakeStretchMarkerSlope" && take) {
+        READ_FN(GetTakeStretchMarkerSlope);
+        v=GetTakeStretchMarkerSlope(take,row.at(2));
+      } else if (api=="GetTempoMatchPlayRate" && src) {
+        READ_FN(GetTempoMatchPlayRate);
+        flag=GetTempoMatchPlayRate(src,row.at(2),row.at(3),row.at(4),&a,&b);
+        v={flag,a,b};
+      } else if (api=="GetTrackSendInfo_Value" && tr) {
+        READ_FN(GetTrackSendInfo_Value);
+        const auto key=row.at(4).get<std::string>();
+        a=GetTrackSendInfo_Value(tr,row.at(2),row.at(3),key.c_str());
+        if (key=="P_DESTTRACK" || key=="P_SRCTRACK") {
+          auto* endpoint=reinterpret_cast<MediaTrack*>(static_cast<uintptr_t>(a));
+          if (endpoint && ValidatePtr2(proj,endpoint,"MediaTrack*")) v=GetMediaTrackInfo_Value(endpoint,"IP_TRACKNUMBER");
+        } else if (key.substr(0,6)=="P_ENV:") {
+          READ_FN(GetSetEnvelopeInfo_String);
+          auto* env=reinterpret_cast<TrackEnvelope*>(static_cast<uintptr_t>(a));
+          char guid[64]{};
+          if (env && ValidatePtr2(proj,env,"TrackEnvelope*") && GetSetEnvelopeInfo_String(env,"GUID",guid,false)) v=guid;
+        } else v=a;
+      } else if (api=="IsItemTakeActiveForPlayback" && item) {
+        READ_FN(GetTake);
+        READ_FN(IsItemTakeActiveForPlayback);
+        auto* tk=GetTake(item,row.at(2));
+        if (!tk) return true;
+        v=IsItemTakeActiveForPlayback(item,tk);
+      } else if (api=="GetToggleCommandState2" || api=="GetToggleCommandStateThroughHooks" ||
+                 api=="kbd_getTextFromCmd" || api=="kbd_enumerateActions") {
+        READ_FN(SectionFromUniqueID);
+        READ_FN(GetToggleCommandState2);
+        READ_FN(GetToggleCommandStateThroughHooks);
+        READ_FN(kbd_getTextFromCmd);
+        READ_FN(kbd_enumerateActions);
+        auto* section=SectionFromUniqueID(row.at(2));
+        if (!section) return true;
+        if (api=="GetToggleCommandState2") v=GetToggleCommandState2(section,row.at(3));
+        else if (api=="GetToggleCommandStateThroughHooks") v=GetToggleCommandStateThroughHooks(section,row.at(3));
+        else if (api=="kbd_getTextFromCmd") v=str(kbd_getTextFromCmd(row.at(3),section));
+        else {
+          const char* label=nullptr;
+          i=kbd_enumerateActions(section,row.at(3),&label);
+          v={i,str(label)};
+        }
+      } else if (api=="GetTooltipWindow") {
+        READ_FN(GetTooltipWindow);
+        v=GetTooltipWindow()!=nullptr;
+      } else if (api=="GetUnderrunTime") {
+        READ_FN(GetUnderrunTime);
+        unsigned audio=0,media=0,now=0;
+        GetUnderrunTime(&audio,&media,&now);
+        v={audio,media,now};
+      } else if (api=="GSC_mainwnd") {
+        READ_FN(GSC_mainwnd);
+        v=GSC_mainwnd(row.at(2));
+      } else if (api=="GetTouchedOrFocusedFX") {
+        READ_FN(GetTouchedOrFocusedFX);
+        int param=0;
+        flag=GetTouchedOrFocusedFX(row.at(2),&i,&j,&k,&l,&param);
+        v={flag,i,j,k,l,param};
+      } else if (api=="GetThingFromPoint" || api=="GetTrackFromPoint") {
+        READ_FN(GetThingFromPoint);
+        READ_FN(GetTrackFromPoint);
+        char info[256]{};
+        auto* obj=api=="GetThingFromPoint"?GetThingFromPoint(row.at(2),row.at(3),info,std::clamp(mask,1,256)):
+            GetTrackFromPoint(row.at(2),row.at(3),mask?&i:nullptr);
+        v={obj?J(GetMediaTrackInfo_Value(obj,"IP_TRACKNUMBER")):J(nullptr),
+           api=="GetThingFromPoint"?J(info):field(1,i)};
+      } else if (api=="IsWindowTextField") {
+        READ_FN(GetMainHwnd);
+        READ_FN(IsWindowTextField);
+        v=IsWindowTextField(GetMainHwnd());
+      } else if (api=="InsertTrackInProject") {
+        READ_FN(InsertTrackInProject);
+        READ_FN(CountTracks);
+        READ_FN(CountTrackEnvelopes);
+        READ_FN(TrackFX_GetCount);
+        InsertTrackInProject(proj,row.at(2),row.at(3));
+        const int total=CountTracks(proj);
+        auto* added=GetTrack(proj,std::clamp(row.at(2).get<int>(),0,total-1));
+        if (!added) return true;
+        v={total,CountTrackEnvelopes(added),TrackFX_GetCount(added)};
+      } else if (api=="InsertAutomationItem" && tr) {
+        READ_FN(InsertAutomationItem);
+        READ_FN(GetSetAutomationItemInfo);
+        auto* env=GetFXEnvelope(tr,0,0,true);
+        if (!env) return true;
+        i=InsertAutomationItem(env,row.at(2),row.at(3),row.at(4));
+        if (i<0) return true;
+        v={GetSetAutomationItemInfo(env,i,"D_POSITION",0,false),GetSetAutomationItemInfo(env,i,"D_LENGTH",0,false),
+           GetSetAutomationItemInfo(env,i,"D_POOL_ID",0,false)};
+      } else if (api=="BitmapPatch") {
+        READ_FN(LICE_CreateBitmap);
+        READ_FN(LICE__Destroy);
+        READ_FN(LICE_Clear);
+        READ_FN(LICE_ClearRect);
+        READ_FN(LICE_Copy);
+        READ_FN(LICE_FillConvexPolygon);
+        READ_FN(LICE_GetPixel);
+        READ_FN(LICE_SimpleFill);
+        const auto surface=[&](int w,int h) {
+          return std::unique_ptr<LICE_IBitmap,decltype(LICE__Destroy)>(LICE_CreateBitmap(row.at(2),w,h),LICE__Destroy);
+        };
+        auto bmp=surface(11,7),dst=surface(2,3);
+        if (!bmp || !dst) return true;
+        const auto digest=[&](LICE_IBitmap* bm) {
+          uint32_t h=2166136261u;
+          for (int y=0;y<bm->getHeight();++y) for (int x=0;x<bm->getWidth();++x)
+            h=(h^LICE_GetPixel(bm,x,y))*16777619u;
+          return h;
+        };
+        auto bmap=bmp.get();
+        LICE_Clear(bmap,0x7f102030);
+        v=J::array({digest(bmap)});
+        LICE_ClearRect(bmap,-2,1,7,9,0xff00ffff,0x00550000);
+        v.push_back(digest(bmap));
+        LICE_SimpleFill(bmap,1,3,0xffaabbcc,0xffffffff,0xff000000);
+        v.push_back(digest(bmap));
+        for (int mode:{0,1,2,3,4,5,256}) {
+          int x[]{-3,4,12,7},y[]{3,-2,1,8};
+          LICE_FillConvexPolygon(bmap,x,y,4,0x905522aau,.75f,mode);
+          v.push_back(digest(bmap));
+        }
+        LICE_Copy(dst.get(),bmap);
+        v.push_back(J::array({dst->getWidth(),dst->getHeight(),digest(dst.get())}));
+        for (int x:{-1,0,5,10,11}) v.push_back(LICE_GetPixel(dst.get(),x,4));
+      } else if (api=="LICE_MeasureText") {
+        READ_FN(LICE_MeasureText);
+        const auto text=row.at(2).get<std::string>();
+        LICE_MeasureText(text.c_str(),&i,&j);
+        v={nullptr,i,j};
+      } else if (api=="LICE_CreateFont") {
+        READ_FN(LICE_CreateFont);
+        READ_FN(LICE__DestroyFont);
+        auto obj=LICE_CreateFont();
+        v=obj!=nullptr;
+        if (obj) LICE__DestroyFont(obj);
+      } else if (api=="PngSnapshot") {
+        READ_FN(LICE_LoadPNG);
+        READ_FN(LICE_LoadPNGFromResource);
+        READ_FN(LICE_CreateBitmap);
+        READ_FN(LICE_GetPixel);
+        READ_FN(LICE__Destroy);
+        const bool reuse=row.at(2),resource=row.at(3),missing=row.at(4);
+        const auto path=request.substr(0,request.find_last_of("/\\")+1)+"sdk-332/"+(missing?"missing.png":"probe.png");
+        std::unique_ptr<LICE_IBitmap,decltype(LICE__Destroy)> dst(reuse?LICE_CreateBitmap(0,2,3):nullptr,LICE__Destroy);
+        if (reuse && !dst) return true;
+        auto bmp=resource ? LICE_LoadPNGFromResource(nullptr,"SDK_UNKNOWN_RESOURCE",dst.get()) : LICE_LoadPNG(path.c_str(),dst.get());
+        if (bmp) {
+          v={bmp==dst.get(),bmp->getWidth(),bmp->getHeight(),LICE_GetPixel(bmp,0,0)};
+          if (dst.get()!=bmp) LICE__Destroy(bmp);
+        }
+      } else if ((api=="MIDI_GetEvt" || api=="MIDI_GetTextSysexEvt") && take) {
+        READ_FN(MIDI_GetEvt);
+        READ_FN(MIDI_GetTextSysexEvt);
+        const bool text=api=="MIDI_GetTextSysexEvt";
+        bool sel=false,mute=false;
+        std::array<char,256> bytes{};
+        const int size=row.at(3);
+        if (size<1 || size>static_cast<int>(bytes.size())) return true;
+        int written=size;
+        flag=text ? MIDI_GetTextSysexEvt(take,row.at(2),mask&1?&sel:nullptr,mask&2?&mute:nullptr,
+                        mask&4?&a:nullptr,mask&8?&i:nullptr,bytes.data(),&written)
+                  : MIDI_GetEvt(take,row.at(2),&sel,&mute,&a,bytes.data(),&written);
+        v={flag,field(1,sel),field(2,mute),field(4,a)};
+        if (text) v.push_back(field(8,i));
+        J values=J::array();
+        if (flag) for (int off=0;off<std::min(written,size);++off)
+          values.push_back(static_cast<unsigned char>(bytes[off]));
+        v.push_back(values);
+        v.push_back(written);
+      } else if (api=="MIDI_GetGrid" && take) {
+        READ_FN(MIDI_GetGrid);
+        const auto grid=MIDI_GetGrid(take,mask&1?&a:nullptr,mask&2?&b:nullptr);
+        v={grid,field(1,a),field(2,b)};
+      } else if (api=="EventList") {
+        READ_FN(MIDI_eventlist_Create);
+        READ_FN(MIDI_eventlist_Destroy);
+        std::unique_ptr<MIDI_eventlist,decltype(MIDI_eventlist_Destroy)> list(MIDI_eventlist_Create(), MIDI_eventlist_Destroy);
+        if (!list) return true;
+        v=J::array({list->GetSize()});
+        MIDI_event_t ev{};
+        ev.frame_offset=16; ev.size=3;
+        ev.midi_message[0]=144; ev.midi_message[1]=60; ev.midi_message[2]=100;
+        list->AddItem(&ev);
+        v.push_back(list->GetSize());
+      } else if (api=="EditorOwner") {
+        READ_FN(MIDIEditor_GetActive);
+        READ_FN(MIDIEditor_GetTake);
+        READ_FN(MIDIEditor_GetMode);
+        auto edit=MIDIEditor_GetActive();
+        v={edit!=nullptr,edit && MIDIEditor_GetTake(edit)==take,edit?MIDIEditor_GetMode(edit):-1};
+      } else if (api=="MIDI_SetItemExtents" && take) {
+        READ_FN(MIDI_SetItemExtents);
+        READ_FN(GetMediaItemInfo_Value);
+        flag=MIDI_SetItemExtents(item,row.at(2),row.at(3));
+        v={flag,GetMediaItemInfo_Value(item,"D_POSITION"),GetMediaItemInfo_Value(item,"D_LENGTH")};
+      } else if (api=="MidiEdit" && take) {
+        READ_FN(MIDI_GetAllEvts);
+        const std::string op=row.at(2);
+        const int n=row.at(3);
+        J ok=nullptr;
+        if (op=="read") {
+          ok=nullptr;
+        } else if (op=="MIDI_DeleteCC" || op=="MIDI_DeleteEvt" || op=="MIDI_DeleteNote" || op=="MIDI_DeleteTextSysexEvt") {
+          const auto del=reinterpret_cast<decltype(validation_MIDI_DeleteEvt)>(sdkFunction(op.c_str()));
+          if (!del) return true;
+          ok=del(take,n);
+        } else if (op=="MIDI_SelectAll") {
+          READ_FN(MIDI_SelectAll);
+          MIDI_SelectAll(take,n!=0);
+        } else if (op=="MIDI_InsertCC") {
+          READ_FN(MIDI_InsertCC);
+          ok=MIDI_InsertCC(take,n%2,n&2,480.25,row.at(4),n*5,67,77);
+        } else if (op=="MIDI_InsertEvt" || op=="MIDI_InsertTextSysexEvt") {
+          READ_FN(MIDI_InsertEvt);
+          READ_FN(MIDI_InsertTextSysexEvt);
+          auto msg=row.at(4).get<std::vector<unsigned char>>();
+          auto packet=reinterpret_cast<const char*>(msg.data());
+          if (op=="MIDI_InsertEvt") ok=MIDI_InsertEvt(take,n%2,n&2,168,packet,static_cast<int>(msg.size()));
+          else ok=MIDI_InsertTextSysexEvt(take,n%2,n&2,168,row.at(5),packet,static_cast<int>(msg.size()));
+        } else if (op=="MIDI_SetEvt" || op=="MIDI_SetTextSysexEvt") {
+          READ_FN(MIDI_SetEvt);
+          READ_FN(MIDI_SetTextSysexEvt);
+          const bool on=true,off=false,sort=row.at(4)==1;
+          const bool* deferred=row.at(4)==-1?nullptr:&sort;
+          const double pos=180;
+          const int type=1;
+          const char msg[]{char(0xb0),10,42};
+          const int index=row.at(5);
+          if (op=="MIDI_SetEvt")
+            ok=MIDI_SetEvt(take,index,n&1?&on:nullptr,n&2?&off:nullptr,n&4?&pos:nullptr,n&8?msg:nullptr,n&8?3:0,deferred);
+          else ok=MIDI_SetTextSysexEvt(take,index,n&1?&on:nullptr,n&2?&off:nullptr,n&4?&pos:nullptr,
+              n&16?&type:nullptr,n&8?"words":nullptr,n&8?5:0,deferred);
+        } else if (op=="sort") {
+          READ_FN(MIDI_DisableSort);
+          READ_FN(MIDI_InsertCC);
+          READ_FN(MIDI_Sort);
+          MIDI_DisableSort(take);
+          for (auto tick:{384,96}) if (!MIDI_InsertCC(take,false,false,tick,176,1,10,64)) return true;
+          MIDI_Sort(take);
+        } else return true;
+        std::array<char,16384> data{};
+        int size=static_cast<int>(data.size());
+        if (!MIDI_GetAllEvts(take,data.data(),&size) || size<0 || size>static_cast<int>(data.size())) return true;
+        uint32_t hash=2166136261u;
+        for (int off=0;off<size;++off) hash=(hash^static_cast<unsigned char>(data[off]))*16777619u;
+        v={ok,size,hash};
+      } else if (api=="Loop_OnArrow" || api=="Main_UpdateLoopInfo") {
+        READ_FN(GetSet_LoopTimeRange2);
+        READ_FN(Loop_OnArrow);
+        READ_FN(Main_UpdateLoopInfo);
+        auto project=tab<0?nullptr:proj;
+        if (api=="Loop_OnArrow") v=Loop_OnArrow(project,row.at(2));
+        else Main_UpdateLoopInfo(row.at(2));
+        GetSet_LoopTimeRange2(project,false,true,&a,&b,false);
+        v=J::array({v,a,b});
+      } else if (api=="Main_OnCommand" || api=="Main_OnCommandEx") {
+        READ_FN(Main_OnCommand);
+        READ_FN(Main_OnCommandEx);
+        READ_FN(CountSelectedTracks);
+        if (api=="Main_OnCommand") Main_OnCommand(row.at(2),row.at(3));
+        else Main_OnCommandEx(row.at(2),row.at(3),tab<0?nullptr:proj);
+        v=CountSelectedTracks(proj);
+      } else if (api=="MarkProjectDirty") {
+        READ_FN(MarkProjectDirty);
+        READ_FN(IsProjectDirty);
+        MarkProjectDirty(tab<0?nullptr:proj);
+        v=IsProjectDirty(proj);
+      } else if (api=="MarkTrackItemsDirty") {
+        READ_FN(MarkTrackItemsDirty);
+        READ_FN(IsProjectDirty);
+        READ_FN(GetProjectStateChangeCount);
+        const auto state=GetProjectStateChangeCount(proj);
+        MarkTrackItemsDirty(mask&1?tr:nullptr,mask&2?item:nullptr);
+        v={IsProjectDirty(proj),GetProjectStateChangeCount(proj)-state};
+      } else if (api=="Main_SaveProject") {
+        READ_FN(Main_SaveProject);
+        READ_FN(IsProjectDirty);
+        char path[4096]{};
+        EnumProjects(tab,path,sizeof(path));
+        if (!*path) return true;
+        Main_SaveProject(tab<0?nullptr:proj,row.at(2));
+        v=IsProjectDirty(proj);
+      } else if (api=="Main_openProject") {
+        READ_FN(Main_openProject);
+        READ_FN(GetTrackName);
+        READ_FN(TrackFX_GetOffline);
+        const std::string prefix=row.at(2);
+        if (prefix!="" && prefix!="noprompt:" && prefix!="template:" && prefix!="fxoffline:") return true;
+        const auto path=request.substr(0,request.find_last_of("/\\")+1)+"sdk-open-control.rpp";
+        Main_openProject((prefix+path).c_str());
+        const auto first=GetTrack(nullptr,0);
+        char name[256]{};
+        if (!first || !GetTrackName(first,name,sizeof(name))) return true;
+        v=J::array({name,TrackFX_GetOffline(first,0)});
+      } else if (api=="MB") {
+        READ_FN(MB);
+        const int type=row.at(2);
+        v=MB("SDK observer","SDK message reference",type);
+      } else if (api=="midi_init") {
+        READ_FN(midi_init);
+        READ_FN(GetNumMIDIInputs);
+        READ_FN(GetNumMIDIOutputs);
+        READ_FN(GetMIDIInputName);
+        READ_FN(GetMIDIOutputName);
+        midi_init(row.at(2),row.at(3));
+        char in[256]{},out[256]{};
+        GetMIDIInputName(0,in,sizeof(in));
+        GetMIDIOutputName(0,out,sizeof(out));
+        v=J::array({GetNumMIDIInputs(),GetNumMIDIOutputs(),in,out});
+      } else if (api=="MIDI_GetRecentInputEvent") {
+        READ_FN(MIDI_GetRecentInputEvent);
+        char msg[64]{};
+        i=row.at(3);
+        if (i<1 || i>64) return true;
+        const int seq=MIDI_GetRecentInputEvent(row.at(2),msg,&i,&j,&k,&a,&l);
+        v=J::array({seq,i,k,a,l});
+        if (seq) for (int pos=0;pos<i && pos<row.at(3).get<int>();++pos)
+          v.push_back(static_cast<unsigned char>(msg[pos]));
+      } else if (api=="LICE_Arc" || api=="BitmapGeometry") {
+        READ_FN(LICE_CreateBitmap);
+        READ_FN(LICE__Destroy);
+        READ_FN(LICE__resize);
+        READ_FN(LICE__GetHeight);
+        READ_FN(LICE__GetWidth);
+        READ_FN(LICE__GetRowSpan);
+        READ_FN(LICE__IsFlipped);
+        READ_FN(LICE__GetBits);
+        READ_FN(LICE_Clear);
+        READ_FN(LICE_Arc);
+        std::unique_ptr<LICE_IBitmap,decltype(LICE__Destroy)> bm(LICE_CreateBitmap(row.at(2),17,11),LICE__Destroy);
+        if (!bm) return true;
+        auto* obj=bm.get();
+        if (api=="BitmapGeometry") {
+          v=J::array();
+          for (auto dims:std::array<std::pair<int,int>,4>{{{17,11},{7,3},{0,4},{19,13}}}) {
+            flag=LICE__resize(obj,dims.first,dims.second);
+            v.push_back({flag,LICE__GetWidth(obj),LICE__GetHeight(obj),LICE__GetRowSpan(obj),LICE__IsFlipped(obj)});
+          }
+        } else {
+          LICE_Clear(obj,0xff102030);
+          LICE_Arc(obj,row.at(3),row.at(4),row.at(5),row.at(6),row.at(7),0xffc08030,row.at(8),row.at(9),row.at(10));
+          const auto* pixels=static_cast<const uint32_t*>(LICE__GetBits(obj));
+          const int stride=LICE__GetRowSpan(obj);
+          if (!pixels || stride<17) return true;
+          uint32_t hash=2166136261u;
+          for (int y=0;y<11;++y) for (int x=0;x<17;++x)
+            hash=(hash^pixels[(LICE__IsFlipped(obj)?10-y:y)*stride+x])*16777619u;
+          v=hash;
+        }
+      } else if (api=="KBD_OnMainActionEx") {
+        READ_FN(GetMainHwnd);
+        READ_FN(KBD_OnMainActionEx);
+        v=KBD_OnMainActionEx(40297,row.at(2),row.at(3),row.at(4),row.at(5).get<bool>()?GetMainHwnd():nullptr,tab<0?nullptr:proj);
+      } else if (api=="kbd_OnMidiEvent" || api=="kbd_OnMidiList" || api=="kbd_processMidiEventActionEx") {
+        READ_FN(kbd_OnMidiEvent);
+        READ_FN(kbd_OnMidiList);
+        READ_FN(kbd_processMidiEventActionEx);
+        READ_FN(MIDI_eventlist_Create);
+        READ_FN(MIDI_eventlist_Destroy);
+        READ_FN(SectionFromUniqueID);
+        READ_FN(GetMainHwnd);
+        MIDI_event_t event{};
+        event.size=3; event.midi_message[0]=144; event.midi_message[1]=row.at(2).get<int>(); event.midi_message[2]=100;
+        if (api=="kbd_OnMidiList") {
+          auto* list=MIDI_eventlist_Create();
+          if (!list) return true;
+          if (mask>=0) {
+            auto extra=event;
+            extra.midi_message[1]=95;
+            list->AddItem(&extra);
+          }
+          list->AddItem(&event);
+          kbd_OnMidiList(list,mask);
+          MIDI_eventlist_Destroy(list);
+        } else if (api=="kbd_OnMidiEvent") kbd_OnMidiEvent(&event,mask);
+        else v=kbd_processMidiEventActionEx(&event,SectionFromUniqueID(0),mask?GetMainHwnd():nullptr);
+      } else if (api=="GetUserFileName" || api=="GetUserFileNameForRead") {
+        READ_FN(GetUserFileName);
+        READ_FN(GetUserFileNameForRead);
+        const std::string title="SDK C++ choose "+std::to_string(mask);
+        auto dir=std::filesystem::path(request).parent_path();
+        std::array<char,4096> path{};
+        if (api=="GetUserFileNameForRead") {
+          std::snprintf(path.data(),path.size(),"%s",(dir/"select.txt").string().c_str());
+          flag=GetUserFileNameForRead(path.data(),title.c_str(),".txt");
+        } else {
+          flag=GetUserFileName(mask,title.c_str(),dir.string().c_str(),"Text files|*.txt",path.data(),256);
+        }
+        v={flag,path.data()};
+      } else if (api=="GetUserInputs") {
+        READ_FN(GetUserInputs);
+        std::vector<char> values(300000);
+        std::string names,initial;
+        for (int n=1;n<=16;++n) {
+          names+="Field "+std::to_string(n)+",";
+          initial+=(n==1?"":"|")+std::to_string(n);
+        }
+        std::copy(initial.begin(),initial.end(),values.begin());
+        names+="separator=|";
+        flag=GetUserInputs("SDK C++ input fields",16,names.c_str(),values.data(),static_cast<int>(values.size()));
+        v={flag,values.data()};
+      } else if (api=="GR_SelectColor") {
+        READ_FN(GR_SelectColor);
+        READ_FN(GetMainHwnd);
+        i=GR_SelectColor(mask?GetMainHwnd():nullptr,&j);
+        v={i,j};
+      } else handled=false;
+      if (handled) { result.push_back(v); continue; }
+      handled=true;
       if (api.substr(0,7)=="TakeFX_" || api.substr(0,8)=="TrackFX_") {
         const bool tk=api[1]=='a';
         if (!tr || (tk && !take)) return true;
@@ -13913,9 +11647,9 @@ private:
           READ_FN(TrackFX_GetEQParam);
           const bool r=TrackFX_GetEQParam(tr,fx,param,mask&1?&i:nullptr,mask&2?&j:nullptr,mask&4?&k:nullptr,mask&8?&a:nullptr);
           v={r,field(1,i),field(2,j),field(4,k),field(8,a)};
-        } else if (op=="GetChainVisible") { READ_FN(TrackFX_GetChainVisible); v=TrackFX_GetChainVisible(tr); }
+        } else if (op=="GetChainVisible") { PAIR(GetChainVisible); v=tk?TakeFX_GetChainVisible(take):TrackFX_GetChainVisible(tr); }
         else if (op=="GetRecChainVisible") { READ_FN(TrackFX_GetRecChainVisible); v=TrackFX_GetRecChainVisible(tr); }
-        else if (op=="GetCount") { READ_FN(TrackFX_GetCount); v=TrackFX_GetCount(tr); }
+        else if (op=="GetCount") { PAIR(GetCount); v=tk?TakeFX_GetCount(take):TrackFX_GetCount(tr); }
         else if (op=="GetRecCount") { READ_FN(TrackFX_GetRecCount); v=TrackFX_GetRecCount(tr); }
         else if (op=="GetInstrument") { READ_FN(TrackFX_GetInstrument); v=TrackFX_GetInstrument(tr); }
         else return true;
@@ -13929,6 +11663,76 @@ private:
         if (api=="ThemeLayout_SetParameter") flag=ThemeLayout_SetParameter(row.at(2),row.at(3),row.at(4));
         const auto* key=ThemeLayout_GetParameter(row.at(2),nullptr,&i,&j,&k,&l);
         v={flag,str(key),i,j,k,l};
+      } else if (api=="TestUndo") {
+        READ_FN(Undo_BeginBlock2); READ_FN(Undo_EndBlock); READ_FN(Undo_EndBlock2);
+        READ_FN(Undo_DoUndo2); READ_FN(Undo_DoRedo2); READ_FN(Undo_CanUndo2);
+        READ_FN(Undo_OnStateChange); READ_FN(Undo_OnStateChange2); READ_FN(Undo_OnStateChange_Item);
+        READ_FN(Undo_OnStateChangeEx); READ_FN(Undo_OnStateChangeEx2);
+        READ_FN(SetMediaTrackInfo_Value); READ_FN(SetMediaItemInfo_Value); READ_FN(GetMediaItemInfo_Value);
+        const auto op=row.at(2).get<std::string>();
+        auto* p=tab<0?nullptr:proj;
+        if (!tr) return true;
+        if (op=="state") {
+          v=J::array({str(Undo_CanUndo2(p)),GetMediaTrackInfo_Value(tr,"D_VOL"),
+            item?J(GetMediaItemInfo_Value(item,"D_POSITION")):J(nullptr)});
+        } else if (op=="Undo_DoUndo2") v=Undo_DoUndo2(p);
+        else if (op=="Undo_DoRedo2") v=Undo_DoRedo2(p);
+        else {
+          const auto label=row.at(3).get<std::string>();
+          const int flags=row.at(4),track=row.at(5);
+          const char* desc=label.c_str();
+          if (op=="block" || op=="Undo_EndBlock") Undo_BeginBlock2(p);
+          if (op=="Undo_OnStateChange_Item" || op=="Undo_OnStateChange" || op=="Undo_OnStateChange2") {
+            if (!item || !SetMediaItemInfo_Value(item,"D_POSITION",.125)) return true;
+            if (op=="Undo_OnStateChange") Undo_OnStateChange(desc);
+            else if (op=="Undo_OnStateChange2") Undo_OnStateChange2(p,desc);
+            else Undo_OnStateChange_Item(p,desc,item);
+          } else {
+            if (!SetMediaTrackInfo_Value(tr,"D_VOL",.5)) return true;
+            if (op=="block") Undo_EndBlock2(p,desc,flags);
+            else if (op=="Undo_EndBlock") Undo_EndBlock(desc,flags);
+            else if (op=="Undo_OnStateChangeEx") Undo_OnStateChangeEx(desc,flags,track);
+            else if (op=="Undo_OnStateChangeEx2") Undo_OnStateChangeEx2(p,desc,flags,track);
+            else return true;
+          }
+        }
+      } else if (api=="TimeMap2_beatsToTime") {
+        READ_FN(TimeMap2_beatsToTime);
+        if (!row.at(3).is_null()) i=row.at(3);
+        v=TimeMap2_beatsToTime(proj,row.at(2),row.at(3).is_null()?nullptr:&i);
+      } else if (api=="TimeMap2_timeToBeats") {
+        READ_FN(TimeMap2_timeToBeats);
+        const double r=TimeMap2_timeToBeats(proj,row.at(2),mask&1?&i:nullptr,mask&2?&j:nullptr,mask&4?&a:nullptr,mask&8?&k:nullptr);
+        v={r,field(1,i),field(2,j),field(4,a),field(8,k)};
+      } else if (api=="TimeMap_QNToMeasures") {
+        READ_FN(TimeMap_QNToMeasures);
+        const int r=TimeMap_QNToMeasures(proj,row.at(2),mask&1?&a:nullptr,mask&2?&b:nullptr);
+        v={r,field(1,a),field(2,b)};
+      } else if (api=="TimeMap_GetMetronomePattern") {
+        READ_FN(TimeMap_GetMetronomePattern);
+        char buf[256]{};
+        const int size=row.at(4);
+        const auto input=row.at(3).get<std::string>();
+        if (size<=0 || size>255 || input.size()>=static_cast<size_t>(size)) return true;
+        std::memcpy(buf,input.c_str(),input.size());
+        const int den=TimeMap_GetMetronomePattern(proj,row.at(2),buf,size);
+        v={den,buf};
+      } else if (api=="Track_GetPeakInfo" || api=="Track_GetPeakHoldDB") {
+        if(!tr) return true;
+        READ_FN(Track_GetPeakInfo); READ_FN(Track_GetPeakHoldDB);
+        v=api=="Track_GetPeakInfo"?Track_GetPeakInfo(tr,row.at(2)):Track_GetPeakHoldDB(tr,row.at(2),row.at(3));
+      } else if (api=="ValidatePtr" || api=="ValidatePtr2") {
+        READ_FN(ValidatePtr);
+        void* ptr=nullptr;
+        const auto kind=row.at(2).get<std::string>();
+        if (kind=="MediaTrack*") ptr=tr;
+        if (kind=="MediaItem*") ptr=item;
+        if (kind=="MediaItem_Take*") ptr=take;
+        if (kind=="PCM_source*") ptr=src;
+        if (kind=="ReaProject*") ptr=proj;
+        if (!ptr && kind!="null") return true;
+        const auto type=row.at(3).get<std::string>();
+        v=api=="ValidatePtr"?ValidatePtr(ptr,type.c_str()):ValidatePtr2(row.at(4)==1?EnumProjects(1,nullptr,0):proj,ptr,type.c_str());
       } else if (api=="TimeMap_curFrameRate") {
         READ_FN(TimeMap_curFrameRate);
         a=TimeMap_curFrameRate(proj,mask&1?&flag:nullptr);
@@ -13964,7 +11768,6 @@ private:
         READ_FN(TrackList_AdjustWindows);
         if (api=="TrackList_AdjustWindows") TrackList_AdjustWindows(row.at(2));
         v={GetMediaTrackInfo_Value(tr,"I_TCPH"),GetMediaTrackInfo_Value(tr,"I_WNDH")};
-#ifdef _WIN32
       } else if (api=="TrackCtl_SetToolTip" || api=="ReadTooltip") {
         READ_FN(TrackCtl_SetToolTip);
         READ_FN(GetTooltipWindow);
@@ -13975,8 +11778,12 @@ private:
         HWND tip=GetTooltipWindow();
         char txt[256]{};
         RECT rect{};
+#ifdef _WIN32
         if (tip) { GetWindowRect(tip,&rect); GetWindowTextA(tip,txt,sizeof(txt)); }
         v={tip && IsWindowVisible(tip),txt,rect.left,rect.top,tip && (GetWindowLongPtr(tip,GWL_EXSTYLE)&WS_EX_TOPMOST)};
+#else
+        if (tip) { GetWindowRect(tip,&rect); GetWindowText(tip,txt,sizeof(txt)); }
+        v={tip && IsWindowVisible(tip),txt,rect.left,rect.top,nullptr};
 #endif
       } else if (api=="Undo_CanRedo2") { READ_FN(Undo_CanRedo2); v=str(Undo_CanRedo2(proj)); }
       else if (api=="Undo_CanUndo2") { READ_FN(Undo_CanUndo2); v=str(Undo_CanUndo2(proj)); }
@@ -14005,23 +11812,24 @@ private:
         READ_FN(HasTrackMIDIProgramsEx);
         v=str(HasTrackMIDIProgramsEx(proj,tr));
       } else if (api=="Help_Set" || api=="ReadHelp") {
-#ifdef _WIN32
         READ_FN(Help_Set);
         READ_FN(GetMainHwnd);
         if (api=="Help_Set") Help_Set(row.at(2).get_ref<const std::string&>().c_str(),row.at(3));
         std::string text;
         EnumChildWindows(GetMainHwnd(),[](HWND hwnd,LPARAM out)->BOOL {
-          char cls[80]{},label[128]{};
+          char label[128]{};
+#ifdef _WIN32
+          char cls[80]{};
           GetClassNameA(hwnd,cls,sizeof(cls));
           if ((!strcmp(cls,"Static") || !strcmp(cls,"msctls_statusbar32")) &&
               GetWindowTextA(hwnd,label,sizeof(label)) && !strncmp(label,"SDK native help",15))
+#else
+          if (GetWindowText(hwnd,label,sizeof(label)) && !strncmp(label,"SDK native help",15))
+#endif
             *reinterpret_cast<std::string*>(out)=label;
           return TRUE;
         },reinterpret_cast<LPARAM>(&text));
         v=text;
-#else
-        return true;
-#endif
       } else if (api=="InsertTrackAtIndex") {
         READ_FN(InsertTrackAtIndex);
         // Identify the inserted track by its new handle in the shared readback.
@@ -14094,6 +11902,235 @@ private:
               api!="MIDI_GetProjQNFromPPQPos" && api!="MIDI_GetProjTimeFromPPQPos")) return true;
           v=fn(take,row.at(2));
         }
+      } else if (api=="MIDIEditorFlagsForTrack" && tr) {
+        READ_FN(MIDIEditorFlagsForTrack);
+        i=row.at(2); j=row.at(3);
+        MIDIEditorFlagsForTrack(tr,&i,&j,row.at(4));
+        MIDIEditorFlagsForTrack(tr,&i,&j,false);
+        v={i,j};
+      } else if (api=="NamedCommandLookup") {
+        READ_FN(NamedCommandLookup);
+        v=NamedCommandLookup(row.at(2).get_ref<const std::string&>().c_str());
+      } else if (api=="ReverseNamedCommandLookup") {
+        READ_FN(ReverseNamedCommandLookup);
+        v=str(ReverseNamedCommandLookup(row.at(2)));
+      } else if (api=="SectionFromUniqueID") {
+        READ_FN(SectionFromUniqueID);
+        const auto* section=SectionFromUniqueID(row.at(2));
+        if (section) v=section->uniqueID;
+      } else if (api=="PCM_Sink_Enum") {
+        READ_FN(PCM_Sink_Enum);
+        const char* description=nullptr;
+        const auto code=PCM_Sink_Enum(row.at(2),&description);
+        v={code,str(description)};
+      } else if (api=="Resample_EnumModes") {
+        READ_FN(Resample_EnumModes);
+        v=str(Resample_EnumModes(row.at(2)));
+      } else if (api=="projectconfig_var_getoffs") {
+        READ_FN(projectconfig_var_getoffs);
+        const int offset=projectconfig_var_getoffs(row.at(2).get_ref<const std::string&>().c_str(),&i);
+        v={offset,i};
+      } else if (api=="ResolveWildcards") {
+        READ_FN(ResolveWildcards);
+        std::vector<char> buf(row.at(4).get<int>());
+        ResolveWildcards(tab<0 ? nullptr : proj,row.at(2),row.at(3).get_ref<const std::string&>().c_str(),
+                         buf.data(),static_cast<int>(buf.size()));
+        v=std::string(buf.begin(),std::find(buf.begin(),buf.end(),'\0'));
+      } else if (api=="SetGlobalAutomationOverride") {
+        READ_FN(SetGlobalAutomationOverride);
+        READ_FN(GetGlobalAutomationOverride);
+        SetGlobalAutomationOverride(row.at(2));
+        v=GetGlobalAutomationOverride();
+      } else if (api=="SetMasterTrackVisibility") {
+        READ_FN(SetMasterTrackVisibility);
+        READ_FN(GetMasterTrackVisibility);
+        const int old=SetMasterTrackVisibility(row.at(2));
+        v={old,GetMasterTrackVisibility()};
+      } else if (api=="SetCursorContext") {
+        READ_FN(SetCursorContext);
+        READ_FN(GetCursorContext);
+        READ_FN(GetSelectedEnvelope);
+        const auto env=row.at(3).get<bool>()?GetFXEnvelope(tr,0,0,false):nullptr;
+        SetCursorContext(row.at(2),env);
+        v={GetCursorContext(),GetSelectedEnvelope(proj)==env};
+      } else if (api=="SetExtState") {
+        READ_FN(SetExtState);
+        READ_FN(GetExtState);
+        const auto& value=row.at(2).get_ref<const std::string&>();
+        SetExtState("SDKTest","mode",value.c_str(),row.at(3));
+        v=str(GetExtState("SDKTest","mode"));
+      } else if (api=="set_config_var_string") {
+        READ_FN(set_config_var_string);
+        READ_FN(get_config_var_string);
+        const auto& value=row.at(2).get_ref<const std::string&>();
+        const char* key=row.size()==4?"reaweb_sdk_probe":row.at(4)==1?"maxrecent":"projmeasoffs";
+        const int status=set_config_var_string(key,value.c_str(),row.at(3));
+        char buf[128]{};
+        const bool found=get_config_var_string(key,buf,sizeof(buf));
+        v={status,found,buf};
+      } else if (api=="SetMediaItemLength" || api=="SetMediaItemPosition" || api=="SetMediaItemSelected") {
+        READ_FN(SetMediaItemLength);
+        READ_FN(SetMediaItemPosition);
+        READ_FN(SetMediaItemSelected);
+        READ_FN(GetMediaItemInfo_Value);
+        if (!item) return true;
+        if (api=="SetMediaItemSelected") {
+          SetMediaItemSelected(item,row.at(2));
+          v=GetMediaItemInfo_Value(item,"B_UISEL")!=0;
+        } else {
+          const bool length=api=="SetMediaItemLength";
+          const bool ok=(length?SetMediaItemLength:SetMediaItemPosition)(item,row.at(2),row.at(3));
+          v={ok,GetMediaItemInfo_Value(item,length?"D_LENGTH":"D_POSITION")};
+        }
+      } else if (api=="SelectAllMediaItems") {
+        READ_FN(SelectAllMediaItems);
+        READ_FN(CountSelectedMediaItems);
+        SelectAllMediaItems(tab<0?nullptr:proj,row.at(2));
+        v=CountSelectedMediaItems(proj);
+      } else if (api=="SetActiveTake" && item) {
+        READ_FN(GetTake);
+        READ_FN(SetActiveTake);
+        READ_FN(GetMediaItemInfo_Value);
+        const auto other=GetTake(item,row.at(2));
+        if (!other) return true;
+        SetActiveTake(other);
+        v=GetMediaItemInfo_Value(item,"I_CURTAKE");
+      } else if (api=="MoveMediaItemToTrack" && item) {
+        READ_FN(MoveMediaItemToTrack);
+        READ_FN(GetMediaItem_Track);
+        const auto dst=GetTrack(proj,row.at(2));
+        if (!dst) return true;
+        const bool ok=MoveMediaItemToTrack(item,dst);
+        v={ok,GetMediaTrackInfo_Value(GetMediaItem_Track(item),"IP_TRACKNUMBER")};
+      } else if (api=="SetMixerScroll" && tr) {
+        READ_FN(SetMixerScroll);
+        READ_FN(GetMixerScroll);
+        auto number=[&](MediaTrack* track)->J {return track ? J(GetMediaTrackInfo_Value(track,"IP_TRACKNUMBER")) : J(nullptr);};
+        const auto left=SetMixerScroll(tr);
+        v={number(left),number(GetMixerScroll())};
+      } else if (api=="SetMIDIEditorGrid" && take) {
+        READ_FN(SetMIDIEditorGrid);
+        READ_FN(MIDI_GetGrid);
+        SetMIDIEditorGrid(tab<0?nullptr:proj,row.at(2));
+        v=MIDI_GetGrid(take,nullptr,nullptr);
+      } else if (api=="SelectProjectInstance") {
+        READ_FN(SelectProjectInstance);
+        SelectProjectInstance(proj);
+        v=EnumProjects(-1,nullptr,0)==proj;
+      } else if (api=="OpenColorThemeFile") {
+        READ_FN(OpenColorThemeFile);
+        READ_FN(GetLastColorThemeFile);
+        const auto base=request.substr(0,request.find_last_of("/\\")+1);
+        const bool ok=OpenColorThemeFile((base+row.at(2).get<std::string>()).c_str());
+        const auto file=GetLastColorThemeFile();
+        const std::string current=file?file:"";
+        v={ok,current.substr(current.find_last_of("/\\")+1)};
+      } else if (api=="RefreshToolbar" || api=="RefreshToolbar2") {
+        READ_FN(RefreshToolbar);
+        READ_FN(RefreshToolbar2);
+        if (api=="RefreshToolbar") RefreshToolbar(fixture_command);
+        else RefreshToolbar2(row.at(2),fixture_command);
+        v=fixture_command;
+      } else if (api=="OnPlayButton" || api=="OnStopButton" || api=="OnPauseButtonEx" ||
+                 api=="OnPlayButtonEx" || api=="OnStopButtonEx") {
+        READ_FN(OnPlayButton);
+        READ_FN(OnStopButton);
+        READ_FN(OnPlayButtonEx);
+        READ_FN(OnPauseButtonEx);
+        READ_FN(OnStopButtonEx);
+        READ_FN(GetPlayStateEx);
+        auto* project=tab<0?nullptr:proj;
+        if (api=="OnPlayButton") OnPlayButton();
+        else if (api=="OnStopButton") OnStopButton();
+        else if (api=="OnPlayButtonEx") OnPlayButtonEx(project);
+        else if (api=="OnPauseButtonEx") OnPauseButtonEx(project);
+        else OnStopButtonEx(project);
+        v=GetPlayStateEx(proj)&3;
+      } else if (api=="PCM_Sink_GetExtension") {
+        READ_FN(PCM_Sink_GetExtension);
+        char invalid[4]{};
+        v=str(PCM_Sink_GetExtension(invalid,4));
+      } else if (api=="PCM_Source_CreateFromFile" || api=="PCM_Source_CreateFromFileEx" ||
+                 api=="PCM_Source_CreateFromType" || api=="PCM_Source_Destroy") {
+        READ_FN(PCM_Source_CreateFromFile);
+        READ_FN(PCM_Source_CreateFromFileEx);
+        READ_FN(PCM_Source_CreateFromType);
+        READ_FN(PCM_Source_Destroy);
+        const auto& name=row.at(2).get_ref<const std::string&>();
+        const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
+        auto* source=api=="PCM_Source_CreateFromType" ? PCM_Source_CreateFromType(name.c_str()) :
+                     api=="PCM_Source_CreateFromFileEx" ? PCM_Source_CreateFromFileEx(path.c_str(),row.at(3)) :
+                     PCM_Source_CreateFromFile(path.c_str());
+        if (source) {
+          v={str(source->GetType()),source->GetNumChannels(),source->GetSampleRate()};
+          PCM_Source_Destroy(source);
+        }
+      } else if (api=="PCM_Source_GetSectionInfo" && src) {
+        READ_FN(PCM_Source_GetSectionInfo);
+        const bool ok=PCM_Source_GetSectionInfo(src,&a,&b,&flag);
+        v={ok,a,b,flag};
+      } else if (api=="PCM_Source_GetPeaks" && src) {
+        READ_FN(PCM_Source_GetPeaks);
+        const int channels=row.at(4),count=row.at(5),extra=row.at(6);
+        if (count<1 || count>128 || channels<1 || channels>2) return true;
+        std::vector<double> buffer(channels*count*(extra?3:2));
+        const auto res=PCM_Source_GetPeaks(src,row.at(2),row.at(3),channels,count,extra,buffer.data());
+        v={res,buffer};
+      } else if (api=="PromptForAction") {
+        READ_FN(PromptForAction);
+        v=PromptForAction(row.at(2),row.at(3),row.at(4));
+      } else if (api=="PluginWantsAlwaysRunFx") {
+        READ_FN(PluginWantsAlwaysRunFx);
+        PluginWantsAlwaysRunFx(row.at(2));
+        v=true;
+      } else if (api=="reduce_open_files") {
+        READ_FN(reduce_open_files);
+        v=reduce_open_files(row.at(2));
+      } else if (api=="RemoveTrackSend" && tr) {
+        READ_FN(RemoveTrackSend);
+        READ_FN(GetTrackNumSends);
+        const int category=row.at(2);
+        const auto count=GetTrackNumSends(tr,category);
+        const bool removed=RemoveTrackSend(tr,category,row.at(3));
+        v={removed,GetTrackNumSends(tr,category)-count};
+      } else if (api=="ReorderSelectedTracks") {
+        READ_FN(ReorderSelectedTracks);
+        READ_FN(GetSelectedTrack);
+        const bool ok=ReorderSelectedTracks(row.at(2),row.at(3));
+        const auto selected=GetSelectedTrack(proj,0);
+        v={ok,selected?GetMediaTrackInfo_Value(selected,"IP_TRACKNUMBER"):0};
+      } else if ((api=="SetEnvelopeStateChunk" || api=="SetItemStateChunk") && item) {
+        READ_FN(GetEnvelopeStateChunk);
+        READ_FN(SetEnvelopeStateChunk);
+        READ_FN(GetItemStateChunk);
+        READ_FN(SetItemStateChunk);
+        READ_FN(GetEnvelopePoint);
+        READ_FN(GetMediaItemInfo_Value);
+        std::vector<char> buf(262144);
+        const bool env=api=="SetEnvelopeStateChunk", undo=row.at(2);
+        const auto line=env?"\nPT ":"\nPOSITION ";
+        auto* envelope=env?GetFXEnvelope(tr,0,0,false):nullptr;
+        if (env ? !envelope || !GetEnvelopeStateChunk(envelope,buf.data(),buf.size(),false)
+                : !GetItemStateChunk(item,buf.data(),buf.size(),false)) return true;
+        std::string state(buf.data());
+        auto from=state.find(line);
+        if (from==std::string::npos) return true;
+        from+=std::strlen(line);
+        state.replace(from,state.find_first_of(" \r\n",from)-from,row.at(3).get<std::string>());
+        const bool ok=env ? SetEnvelopeStateChunk(envelope,state.c_str(),undo) : SetItemStateChunk(item,state.c_str(),undo);
+        if (env) {
+          if (!GetEnvelopePoint(envelope,0,&a,&b,&i,&c,&flag)) return true;
+        } else a=GetMediaItemInfo_Value(item,"D_POSITION");
+        v={ok,a};
+      } else if (api=="PitchShiftSubModeMenu") {
+        READ_FN(PitchShiftSubModeMenu); READ_FN(GetMainHwnd);
+        v=PitchShiftSubModeMenu(GetMainHwnd(),row.at(2),row.at(3),row.at(4),row.at(5));
+      } else if (api=="MIDIEditor_OnCommand") {
+        READ_FN(MIDIEditor_GetActive);
+        READ_FN(MIDIEditor_OnCommand);
+        auto* editor=MIDIEditor_GetActive();
+        if (!editor) return true;
+        v=MIDIEditor_OnCommand(editor,row.at(2));
       } else if (api=="MIDIEditor_LastFocused_OnCommand") {
         READ_FN(MIDIEditor_LastFocused_OnCommand);
         v=MIDIEditor_LastFocused_OnCommand(row.at(2),row.at(3));
@@ -14155,18 +12192,11 @@ private:
       } else if (api=="SLIDER2DB") {
         READ_FN(SLIDER2DB);
         v=SLIDER2DB(row.at(2));
-      } else if (api=="SnapToGrid") {
+      } else handled=false;
+      if (handled) { result.push_back(v); continue; }
+      if (api=="SnapToGrid") {
         READ_FN(SnapToGrid);
         v=SnapToGrid(proj,row.at(2));
-      } else if (api=="TakeFX_GetChainVisible" && take) {
-        READ_FN(TakeFX_GetChainVisible);
-        v=TakeFX_GetChainVisible(take);
-      } else if (api=="TakeFX_GetCount" && take) {
-        READ_FN(TakeFX_GetCount);
-        v=TakeFX_GetCount(take);
-      } else if (api=="TakeFX_GetEnabled" && take) {
-        READ_FN(TakeFX_GetEnabled);
-        v=TakeFX_GetEnabled(take,row.at(2));
       } else if (api=="FindTempoTimeSigMarker") {
         READ_FN(FindTempoTimeSigMarker);
         v=FindTempoTimeSigMarker(proj,row.at(2));
@@ -14192,6 +12222,102 @@ private:
       } else if (api=="GetProjectLength") {
         READ_FN(GetProjectLength);
         v=GetProjectLength(proj);
+      } else if (api=="GetProjectStateChangeCount") {
+        READ_FN(GetProjectStateChangeCount);
+        v=GetProjectStateChangeCount(proj);
+      } else if (api=="GetRegionOrMarker" || api=="GetRegionOrMarkerInfo_Value") {
+        READ_FN(GetRegionOrMarker);
+        READ_FN(GetRegionOrMarkerInfo_Value);
+        READ_FN(GetSetRegionOrMarkerInfo_String);
+        const bool lookup=api=="GetRegionOrMarker";
+        auto* marker=GetRegionOrMarker(proj,row.at(2),lookup && row.at(3).is_string()?row.at(3).get_ref<const std::string&>().c_str():nullptr);
+        if (marker && lookup) {
+          char guid[64]{};
+          if (!GetSetRegionOrMarkerInfo_String(proj,marker,"GUID",guid,false)) return true;
+          v=guid;
+        } else if (marker) v=GetRegionOrMarkerInfo_Value(proj,marker,row.at(3).get<std::string>().c_str());
+      } else if (api=="GetSelectedEnvelope" || api=="GetSelectedTrackEnvelope") {
+        READ_FN(GetSelectedEnvelope);
+        READ_FN(GetSelectedTrackEnvelope);
+        READ_FN(GetSetEnvelopeInfo_String);
+        auto* selected=api=="GetSelectedEnvelope"?GetSelectedEnvelope(proj):GetSelectedTrackEnvelope(proj);
+        if (selected) {
+          char guid[64]{};
+          if (!GetSetEnvelopeInfo_String(selected,"GUID",guid,false)) return true;
+          v=guid;
+        }
+      } else if (api=="GetSelectedMediaItem" || api=="GetTake") {
+        READ_FN(GetSelectedMediaItem);
+        READ_FN(GetTake);
+        READ_FN(GetSetMediaItemInfo_String);
+        READ_FN(GetSetMediaItemTakeInfo_String);
+        char guid[64]{};
+        if (api=="GetTake") {
+          if (!item) return true;
+          if (auto* tk=GetTake(item,row.at(2))) {
+            if (!GetSetMediaItemTakeInfo_String(tk,"GUID",guid,false)) return true;
+            v=guid;
+          }
+        } else if (auto* selected=GetSelectedMediaItem(proj,row.at(2))) {
+          if (!GetSetMediaItemInfo_String(selected,"GUID",guid,false)) return true;
+          v=guid;
+        }
+      } else if (api=="GetSelectedTrack") {
+        READ_FN(GetSelectedTrack);
+        if (auto* selected=GetSelectedTrack(proj,row.at(2))) v=GetMediaTrackInfo_Value(selected,"IP_TRACKNUMBER");
+      } else if (api=="GetSet_ArrangeView2") {
+        READ_FN(GetSet_ArrangeView2);
+        a=row.at(5); b=row.at(6);
+        GetSet_ArrangeView2(proj,row.at(2),row.at(3),row.at(4),&a,&b);
+        v={nullptr,a,b};
+      } else if (api=="GetSetMediaItemTakeInfo") {
+        READ_FN(GetSetMediaItemTakeInfo);
+        if (!take) return true;
+        const auto key=row.at(2).get<std::string>();
+        int channels=0;
+        if (row.size()>3) {
+          if (key!="I_TAKEFX_NCH") return true;
+          channels=row.at(3);
+        }
+        void* value=GetSetMediaItemTakeInfo(take,key.c_str(),row.size()>3?&channels:nullptr);
+        if (key=="P_TRACK") v=value==tr;
+        else if (key=="P_ITEM") v=value==item;
+        else if (key=="P_SOURCE") v=value==src && src;
+        else if (value) {
+          if (key=="F_STRETCHFADESIZE") v=*static_cast<float*>(value);
+          else if (key=="B_PPITCH") v=*static_cast<bool*>(value);
+          else if (key.rfind("D_",0)==0) v=*static_cast<double*>(value);
+          else if (key.rfind("I_",0)==0) v=*static_cast<int*>(value);
+          else if (key=="P_NAME" || key.rfind("P_EXT:",0)==0) v=static_cast<char*>(value);
+          else return true;
+        }
+      } else if (api=="GetSetAutomationItemInfo") {
+        READ_FN(GetSetAutomationItemInfo);
+        auto* env=tr?GetFXEnvelope(tr,0,0,false):nullptr;
+        if (!env) return true;
+        v=GetSetAutomationItemInfo(env,row.at(2),row.at(3).get<std::string>().c_str(),row.at(4),row.at(5));
+      } else if (api=="GetSetProjectInfo") {
+        READ_FN(GetSetProjectInfo);
+        v=GetSetProjectInfo(proj,row.at(2).get<std::string>().c_str(),row.at(3),row.at(4));
+      } else if (api=="GetSetRepeatEx") {
+        READ_FN(GetSetRepeatEx);
+        v=GetSetRepeatEx(proj,row.at(2));
+      } else if (api=="GetSetTempoTimeSigMarkerBasis") {
+        READ_FN(GetSetTempoTimeSigMarkerBasis);
+        v=GetSetTempoTimeSigMarkerBasis(proj,row.at(2),row.at(3),row.at(4));
+      } else if (api=="GetSetTempoTimeSigMarkerFlag") {
+        READ_FN(GetSetTempoTimeSigMarkerFlag);
+        v=GetSetTempoTimeSigMarkerFlag(proj,row.at(2),row.at(3),row.at(4));
+      } else if (api=="GetSetTrackGroupMembership" || api=="GetSetTrackGroupMembershipHigh" ||
+                 api=="GetSetTrackGroupMembershipEx") {
+        READ_FN(GetSetTrackGroupMembership);
+        READ_FN(GetSetTrackGroupMembershipHigh);
+        READ_FN(GetSetTrackGroupMembershipEx);
+        if (!tr) return true;
+        const auto group=row.at(2).get<std::string>();
+        if (api=="GetSetTrackGroupMembershipEx") v=GetSetTrackGroupMembershipEx(tr,group.c_str(),row.at(3),row.at(4),row.at(5));
+        else if (api=="GetSetTrackGroupMembershipHigh") v=GetSetTrackGroupMembershipHigh(tr,group.c_str(),row.at(3),row.at(4));
+        else v=GetSetTrackGroupMembership(tr,group.c_str(),row.at(3),row.at(4));
       } else if (api=="GetProjectTimeOffset") {
         READ_FN(GetProjectTimeOffset);
         v=GetProjectTimeOffset(proj,row.at(2));
@@ -14400,7 +12526,674 @@ private:
     VALIDATION_FN(GetTrack);
     auto* project=EnumProjects(tab,nullptr,0);
     if (!project) return true;
-    if (api=="adjustZoom") {
+    if (api=="GetFreeDiskSpaceForRecordPath") {
+      VALIDATION_FN(GetFreeDiskSpaceForRecordPath);
+      out<<GetFreeDiskSpaceForRecordPath(project,slot);
+    } else if (api=="GetInputActivityLevel") {
+      VALIDATION_FN(GetInputActivityLevel);
+      out<<GetInputActivityLevel(slot);
+    } else if (api=="GetInputChannelName" || api=="GetOutputChannelName") {
+      VALIDATION_FN(GetInputChannelName);
+      VALIDATION_FN(GetOutputChannelName);
+      const char* name=(api=="GetInputChannelName"?GetInputChannelName:GetOutputChannelName)(slot);
+      out<<(name?reaweb::Json(name):reaweb::Json(nullptr)).dump();
+    } else if (api=="GetInputOutputLatency" || api=="GetOutputLatency") {
+      VALIDATION_FN(GetInputOutputLatency);
+      VALIDATION_FN(GetOutputLatency);
+      int input=0,output=0;
+      GetInputOutputLatency(&input,&output);
+      out<<reaweb::Json::array({input,output,GetOutputLatency()}).dump();
+    } else if (api=="GetLastTouchedFX") {
+      VALIDATION_FN(GetLastTouchedFX);
+      int tr=0,fx=0,param=0;
+      const bool ok=GetLastTouchedFX(&tr,&fx,&param);
+      out<<reaweb::Json::array({ok,tr,fx,param}).dump();
+    } else if (api=="GetMainHwnd") {
+      VALIDATION_FN(GetMainHwnd);
+      const auto window=GetMainHwnd();
+      out<<(window && IsWindow(window) && window==GetMainHwnd());
+    } else if (api=="GetMousePosition") {
+      VALIDATION_FN(GetMousePosition);
+      int x=0,y=0;
+      GetMousePosition(&x,&y);
+      out<<reaweb::Json::array({x,y}).dump();
+    } else if (api=="GetItemFromPoint") {
+      VALIDATION_FN(GetItemFromPoint);
+      VALIDATION_FN(GetMediaItemTake_Item);
+      auto* take=fixtureTake(0);
+      if (!take) return true;
+      auto* item=GetMediaItemTake_Item(take);
+      if (slot<0) {
+        VALIDATION_FN(GetMainHwnd);
+        RECT r{};
+        if (!GetWindowRect(GetMainHwnd(),&r)) return true;
+        auto point=reaweb::Json(nullptr);
+        for (int y=std::min(r.top,r.bottom);y<std::max(r.top,r.bottom) && point.is_null();y+=11)
+          for (int x=r.left;x<r.right;x+=27)
+            if (GetItemFromPoint(x,y,true,nullptr)==item) { point=reaweb::Json::array({x,y}); break; }
+        out<<point.dump();
+      } else {
+        int x=0,y=0;
+        if (!(args>>x>>y)) return true;
+        MediaItem_Take* foundTake=nullptr;
+        auto* hit=GetItemFromPoint(x,y,slot!=0,index?&foundTake:nullptr);
+        out<<reaweb::Json::array({!hit?-1:hit==item?0:1,!foundTake?-1:foundTake==take?0:1}).dump();
+      }
+    } else if (api=="GetFXEnvelope") {
+      VALIDATION_FN(GetFXEnvelope);
+      VALIDATION_FN(GetTrackEnvelope);
+      VALIDATION_FN(CountTrackEnvelopes);
+      auto* track=GetTrack(project,0);
+      if (!track) return true;
+      const int before=CountTrackEnvelopes(track);
+      auto* env=GetFXEnvelope(track,0,index,slot!=0);
+      int id=-1;
+      const int count=CountTrackEnvelopes(track);
+      for(int i=0;env && i<count;++i) if (GetTrackEnvelope(track,i)==env) id=i;
+      out<<reaweb::Json::array({env!=nullptr,id,count-before}).dump();
+    } else if (api=="GetMasterTrack" || api=="GetParentTrack") {
+      VALIDATION_FN(GetMasterTrack);
+      VALIDATION_FN(GetParentTrack);
+      VALIDATION_FN(GetMediaTrackInfo_Value);
+      VALIDATION_FN(CountTracks);
+      auto* t=GetMasterTrack(project);
+      if (api=="GetParentTrack") {
+        auto* child=GetTrack(project,slot);
+        if (!child) return true;
+        t=GetParentTrack(child);
+      }
+      int id=-1;
+      if (t==GetMasterTrack(project)) id=0;
+      else for (int i=0;t && i<CountTracks(project);++i) if (GetTrack(project,i)==t) id=i+1;
+      out<<reaweb::Json::array({id,t && GetMediaTrackInfo_Value(t,"P_PROJECT")==double(reinterpret_cast<uintptr_t>(project))}).dump();
+    } else if (api=="GetMediaItem" || api=="GetMediaItemTake" || api=="GetMediaItemTakeByGUID" ||
+               api=="GetMediaItemTake_Item" || api=="GetMediaItemTake_Track") {
+      VALIDATION_FN(GetMediaItem);
+      VALIDATION_FN(GetMediaItemTake);
+      VALIDATION_FN(GetMediaItemTakeByGUID);
+      VALIDATION_FN(GetMediaItemTake_Item);
+      VALIDATION_FN(GetMediaItemTake_Track);
+      VALIDATION_FN(GetSetMediaItemTakeInfo);
+      VALIDATION_FN(GetTrackMediaItem);
+      const auto current=EnumProjects(-1,nullptr,0);
+      auto* track=GetTrack(current,0);
+      auto* item=track?GetTrackMediaItem(track,0):nullptr;
+      if (!item) return true;
+      auto* take=GetMediaItemTake(item,slot);
+      if(api=="GetMediaItem") {
+        auto* found=GetMediaItem(project,index);
+        out<<(!found?-1:found==item?0:1);
+      } else if (api=="GetMediaItemTake") {
+        auto* found=GetMediaItemTake(item,index);
+        out<<(!found?-1:found==take?0:1);
+      } else if (!take) return true;
+      else if (api=="GetMediaItemTake_Item") out<<(GetMediaItemTake_Item(take)==item);
+      else if (api=="GetMediaItemTake_Track") out<<(GetMediaItemTake_Track(take)==track);
+      else {
+        const auto* key=static_cast<GUID*>(GetSetMediaItemTakeInfo(take,"GUID",nullptr));
+        if (!key) return true;
+        GUID guid=*key;
+        if (index) guid.Data1^=1;
+        auto* found=GetMediaItemTakeByGUID(project,&guid);
+        out<<(!found?-1:found==take?0:1);
+      }
+    } else if (api=="GetMediaTrackInfo_Value" || api=="GetMediaItemInfo_Value" || api=="GetMediaItemTakeInfo_Value") {
+      VALIDATION_FN(GetMediaTrackInfo_Value);
+      VALIDATION_FN(GetMediaItemInfo_Value);
+      VALIDATION_FN(GetMediaItemTakeInfo_Value);
+      VALIDATION_FN(GetTrackMediaItem);
+      auto* track=GetTrack(project,0);
+      auto* item=track?GetTrackMediaItem(track,0):nullptr;
+      auto* take=fixtureTake(0);
+      if (!track || !item || !take) return true;
+      std::string key;
+      auto results=reaweb::Json::array();
+      while (args>>key) {
+        if (key.size()<3 || key[0]=='P' || key[1]!='_') return true;
+        const double v=api=="GetMediaTrackInfo_Value"?GetMediaTrackInfo_Value(track,key.c_str()):
+          api=="GetMediaItemInfo_Value"?GetMediaItemInfo_Value(item,key.c_str()):GetMediaItemTakeInfo_Value(take,key.c_str());
+        results.push_back(v);
+      }
+      out<<results.dump();
+    } else if (api=="GetPlayLoopCnt") {
+      VALIDATION_FN(GetPlayLoopCnt);
+      INT64 skip=0;
+      const auto value=GetPlayLoopCnt(project,slot?&skip:nullptr);
+      out<<reaweb::Json::array({std::to_string(value),std::to_string(skip)}).dump();
+    } else if (api=="GetPlayState" || api=="GetPlayStateEx") {
+      VALIDATION_FN(GetPlayState);
+      VALIDATION_FN(GetPlayStateEx);
+      out<<(api=="GetPlayState"?GetPlayState():GetPlayStateEx(project));
+    } else if (api=="GetPlayPositionEx" || api=="GetPlayPosition2Ex") {
+      VALIDATION_FN(GetPlayPositionEx);
+      VALIDATION_FN(GetPlayPosition2Ex);
+      out<<(api=="GetPlayPositionEx"?GetPlayPositionEx:GetPlayPosition2Ex)(project);
+    } else if (api=="EnumerateFiles" || api=="EnumerateSubdirectories" || api=="file_exists") {
+      const std::string dir=request.substr(0,request.find_last_of("/\\")+1)+"sdk-332";
+      if (api=="file_exists") {
+        VALIDATION_FN(file_exists);
+        out<<file_exists((dir+(slot?"/does-not-exist":"/entry.txt")).c_str());
+      } else {
+        VALIDATION_FN(EnumerateFiles);
+        VALIDATION_FN(EnumerateSubdirectories);
+        const auto read=api=="EnumerateFiles"?EnumerateFiles:EnumerateSubdirectories;
+        read(dir.c_str(),-1);
+        std::vector<std::string> entries;
+        for(int i=0;i<32;++i) {
+          const char* s=read(dir.c_str(),i);
+          if (!s) break;
+          entries.emplace_back(s);
+        }
+        std::sort(entries.begin(),entries.end());
+        out<<reaweb::Json(entries).dump();
+      }
+    } else if (api=="EnumInstalledFX" || api=="EnumThemeColors") {
+      VALIDATION_FN(EnumInstalledFX);
+      VALIDATION_FN(EnumThemeColors);
+      const bool fx=api=="EnumInstalledFX";
+      if (index==-1) {
+        int count=0;
+        const char *label=nullptr,*id=nullptr;
+        while (count<65536 && (fx ? EnumInstalledFX(count,&label,&id) : EnumThemeColors(count,nullptr,nullptr)!=nullptr))
+          ++count;
+        out<<count;
+      } else {
+        const char *name=nullptr,*ident=nullptr;
+        int type=0;
+        auto value=[](const char* p){ return p?reaweb::Json(p):reaweb::Json(nullptr); };
+        if (fx) {
+          const bool ok=EnumInstalledFX(index,&name,&ident);
+          out<<reaweb::Json::array({ok,value(name),value(ident)}).dump();
+        } else {
+          const auto key=EnumThemeColors(index,(slot&1)?&type:nullptr,(slot&2)?&name:nullptr);
+          out<<reaweb::Json::array({value(key),(slot&1)?reaweb::Json(type):reaweb::Json(nullptr),value(name)}).dump();
+        }
+      }
+    } else if (api=="EnumRegionRenderMatrix") {
+      VALIDATION_FN(EnumRegionRenderMatrix);
+      VALIDATION_FN(GetMasterTrack);
+      auto* t=EnumRegionRenderMatrix(project,slot,index);
+      out<<(!t?-1:t==GetMasterTrack(project)?0:t==GetTrack(project,0)?1:t==GetTrack(project,1)?2:3);
+    } else if (api=="GetActiveTake") {
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(GetTake);
+      auto* item=GetTrackMediaItem(GetTrack(project,slot),index);
+      if(!item) return true;
+      auto* take=GetActiveTake(item);
+      out<<(!take?-1:take==GetTake(item,0)?0:take==GetTake(item,1)?1:2);
+    } else if (api=="GetAudioAccessorStartTime" || api=="GetAudioAccessorEndTime") {
+      VALIDATION_FN(CreateTakeAudioAccessor);
+      VALIDATION_FN(CreateTrackAudioAccessor);
+      VALIDATION_FN(GetAudioAccessorStartTime);
+      VALIDATION_FN(GetAudioAccessorEndTime);
+      VALIDATION_FN(DestroyAudioAccessor);
+      auto* a=slot?CreateTrackAudioAccessor(fixtureTrack(1)):CreateTakeAudioAccessor(fixtureTake(1));
+      if (!a) return true;
+      out<<(api=="GetAudioAccessorStartTime"?GetAudioAccessorStartTime(a):GetAudioAccessorEndTime(a));
+      DestroyAudioAccessor(a);
+    } else if (api=="GetAllProjectPlayStates") {
+      VALIDATION_FN(GetAllProjectPlayStates);
+      out<<GetAllProjectPlayStates(slot?project:nullptr);
+    } else if (api=="EditTempoTimeSigMarker") {
+      VALIDATION_FN(EditTempoTimeSigMarker);
+      out<<EditTempoTimeSigMarker(project,index);
+    } else if (api=="GetCursorContext") {
+      VALIDATION_FN(GetCursorContext);
+      out<<GetCursorContext();
+    } else if (api=="EnumProjExtState") {
+      VALIDATION_FN(EnumProjExtState);
+      char key[64]{},value[64]{};
+      const int capacity=slot&4?5:64;
+      const bool found=EnumProjExtState(project,"SDK_EVIDENCE_KEYS",index,
+          slot&1?key:nullptr,slot&1?capacity:0,slot&2?value:nullptr,slot&2?capacity:0);
+      out<<reaweb::Json::array({found,key,value}).dump();
+    } else if (api=="GetFocusedFX" || api=="GetFocusedFX2") {
+#ifdef __APPLE__
+      if (slot==1) {
+        VALIDATION_FN(TakeFX_GetFloatingWindow);
+        auto* active=fixtureTake(0);
+        if (auto hwnd=active?TakeFX_GetFloatingWindow(active,0):nullptr) focus_sdk_window(hwnd);
+      }
+#endif
+      VALIDATION_FN(GetFocusedFX);
+      int tr=0,item=0,fx=0;
+      VALIDATION_FN(GetFocusedFX2);
+      const int state=(api=="GetFocusedFX"?GetFocusedFX:GetFocusedFX2)(&tr,&item,&fx);
+      out<<reaweb::Json::array({state,tr,item,fx}).dump();
+    } else if (api=="GetCurrentProjectInLoadSave") {
+      VALIDATION_FN(GetCurrentProjectInLoadSave);
+      out<<(GetCurrentProjectInLoadSave()!=nullptr);
+    } else if (api=="genGuid") {
+      VALIDATION_FN(genGuid);
+      VALIDATION_FN(guidToString);
+      GUID g{};
+      char id[64]{};
+      genGuid(&g);
+      guidToString(&g,id);
+      out<<reaweb::Json(id).dump();
+    } else if (api=="Envelope_SortPoints" || api=="Envelope_SortPointsEx") {
+      VALIDATION_FN(GetFXEnvelope);
+      VALIDATION_FN(Envelope_SortPoints);
+      VALIDATION_FN(Envelope_SortPointsEx);
+      auto* env=GetFXEnvelope(GetTrack(project,0),0,0,true);
+      if (!env) return true;
+      out<<(api=="Envelope_SortPoints"?Envelope_SortPoints(env):Envelope_SortPointsEx(env,slot));
+    } else if (api=="GetExtState") {
+      VALIDATION_FN(GetExtState);
+      const char* s=GetExtState("SDK_Evidence_17","suite");
+      out<<(s?reaweb::Json(s):reaweb::Json(nullptr)).dump();
+    } else if (api=="EnumTrackMIDIProgramNames" || api=="EnumTrackMIDIProgramNamesEx") {
+      VALIDATION_FN(EnumTrackMIDIProgramNames);
+      VALIDATION_FN(EnumTrackMIDIProgramNamesEx);
+      char text[256]{};
+      if (slot<2 || slot>256) return true;
+      const bool ok=api=="EnumTrackMIDIProgramNames"?EnumTrackMIDIProgramNames(1,index,text,slot)
+        :EnumTrackMIDIProgramNamesEx(project,GetTrack(project,1),index,text,slot);
+      if (!std::memchr(text,0,slot)) return true;
+      out<<reaweb::Json::array({ok,text}).dump();
+    } else if (api=="AddMediaItemToTrack" || api=="AddTakeToMediaItem" || api=="CreateNewMIDIItemInProj") {
+      VALIDATION_FN(AddMediaItemToTrack);
+      VALIDATION_FN(AddTakeToMediaItem);
+      VALIDATION_FN(CreateNewMIDIItemInProj);
+      VALIDATION_FN(GetMediaItemTrack);
+      VALIDATION_FN(GetMediaItemTake_Item);
+      VALIDATION_FN(GetMediaItemInfo_Value);
+      VALIDATION_FN(CountTakes);
+      VALIDATION_FN(DeleteTrackMediaItem);
+      auto* track=GetTrack(project,slot);
+      if (!track) return true;
+      const bool qn=index==1;
+      auto* item=api=="CreateNewMIDIItemInProj" ? CreateNewMIDIItemInProj(track,2,3,&qn) : AddMediaItemToTrack(track);
+      if (!item) return true;
+      if (api=="AddTakeToMediaItem") {
+        for (int i=0;i<=index;++i) {
+          auto* take=AddTakeToMediaItem(item);
+          if (!take || GetMediaItemTake_Item(take)!=item) { DeleteTrackMediaItem(track,item); return true; }
+        }
+      }
+      out<<'['<<(GetMediaItemTrack(item)==track)<<','<<CountTakes(item)<<','
+         <<GetMediaItemInfo_Value(item,"D_POSITION")<<','<<GetMediaItemInfo_Value(item,"D_LENGTH")<<']';
+      if (!DeleteTrackMediaItem(track,item)) return true;
+    } else if (api=="AddProjectMarker" || api=="AddProjectMarker2" || api=="AddRegionOrMarker") {
+      VALIDATION_FN(AddProjectMarker);
+      VALIDATION_FN(AddProjectMarker2);
+      VALIDATION_FN(AddRegionOrMarker);
+      VALIDATION_FN(GetRegionOrMarkerInfo_Value);
+      VALIDATION_FN(DeleteProjectMarker);
+      VALIDATION_FN(EnumProjectMarkers3);
+      int color=0;
+      if (!(args>>color)) return true;
+      const char* name=slot ? "A Ω" : "";
+      int number=-1;
+      if (api=="AddRegionOrMarker") {
+        auto* entry=AddRegionOrMarker(project,slot!=0,12.5,14,name,index,color);
+        if (!entry) return true;
+        number=static_cast<int>(GetRegionOrMarkerInfo_Value(project,entry,"I_NUMBER"));
+      } else if (api=="AddProjectMarker") number=AddProjectMarker(project,slot!=0,12.5,14,name,index);
+      else number=AddProjectMarker2(project,slot!=0,12.5,14,name,index,color);
+      bool region=false;
+      double pos=0,end=0;
+      int id=0,value=0;
+      const char* text=nullptr;
+      for (int n=0;;++n) {
+        end=0;
+        value=0;
+        text=nullptr;
+        if (!EnumProjectMarkers3(project,n,&region,&pos,&end,&text,&id,&value)) break;
+        if (region!=(slot!=0) || id!=number || pos!=12.5) continue;
+        out<<'['<<number<<','<<region<<','<<pos<<','<<end<<','<<std::quoted(text?text:"")<<','<<value<<']';
+        break;
+      }
+      if (!out.tellp() || !DeleteProjectMarker(project,number,slot!=0)) return true;
+    } else if (api=="AddTempoTimeSigMarker") {
+      VALIDATION_FN(AddTempoTimeSigMarker);
+      VALIDATION_FN(CountTempoTimeSigMarkers);
+      VALIDATION_FN(GetTempoTimeSigMarker);
+      VALIDATION_FN(DeleteTempoTimeSigMarker);
+      const int count=CountTempoTimeSigMarkers(project);
+      const bool added=AddTempoTimeSigMarker(project,8,123.5,slot?7:0,slot?8:0,index!=0);
+      const int n=CountTempoTimeSigMarkers(project);
+      double time=0,bpm=0;
+      bool linear=false;
+      int num=0,den=0;
+      if (n<=count || !GetTempoTimeSigMarker(project,n-1,&time,nullptr,nullptr,&bpm,&num,&den,&linear)) return true;
+      out<<'['<<added<<','<<time<<','<<bpm<<','<<num<<','<<den<<','<<linear<<']';
+      for(int i=n-1;i>=count;--i) if (!DeleteTempoTimeSigMarker(project,i)) return true;
+    } else if (api=="ColorToNative") {
+      VALIDATION_FN(ColorToNative);
+      int b;
+      if (!(args>>b)) return true;
+      out<<ColorToNative(slot,index,b);
+    } else if (api=="ColorFromNative") {
+      VALIDATION_FN(ColorFromNative);
+      int r=0,g=0,b=0;
+      ColorFromNative(slot,&r,&g,&b);
+      out<<'['<<r<<','<<g<<','<<b<<']';
+    } else if (api=="CountActionShortcuts") {
+      VALIDATION_FN(SectionFromUniqueID);
+      VALIDATION_FN(CountActionShortcuts);
+      auto* section=SectionFromUniqueID(slot);
+      if (!section) return true;
+      out<<CountActionShortcuts(section,index);
+    } else if (api=="CountTracks") {
+      VALIDATION_FN(CountTracks);
+      out<<CountTracks(tab<0 ? nullptr : project);
+    } else if (api=="CreateTrackSend") {
+      VALIDATION_FN(CreateTrackSend);
+      VALIDATION_FN(RemoveTrackSend);
+      VALIDATION_FN(GetTrackNumSends);
+      auto* from=GetTrack(project,0);
+      auto* dest=GetTrack(project,1);
+      if (!from || !dest) return true;
+      const int send=CreateTrackSend(from,slot?nullptr:dest);
+      out<<'['<<send<<','<<GetTrackNumSends(from,slot)<<','<<GetTrackNumSends(dest,-1)<<']';
+      if (send>=0 && !RemoveTrackSend(from,slot,send)) return true;
+    } else if (api=="CreateMIDIOutput") {
+      VALIDATION_FN(CreateMIDIOutput);
+      VALIDATION_FN(GetNumMIDIOutputs);
+      static midi_Output* active=nullptr;
+      static int pendingKey=0;
+      static bool pendingStream=false;
+      if (slot==-3 && active && pendingKey) {
+        if (pendingStream) active->BeginBlock();
+        active->Send(0xbe,static_cast<unsigned char>(pendingKey),67,pendingStream ? 128 : -1);
+        if (pendingStream) active->EndBlock(512,48000,120);
+        pendingKey=0;
+        modeProbeResult="null";
+        return true;
+      }
+      if (slot==-2) {
+        if (active) active->Destroy();
+        active=nullptr;
+        modeProbeResult="null";
+        return true;
+      }
+      if (active) return true;
+      int key=0;
+      if (slot!=-1 && slot!=GetNumMIDIOutputs()) {
+        VALIDATION_FN(GetMIDIOutputName);
+        char port[256]{};
+        if (!(args>>key) || key<1 || key>127 || !GetMIDIOutputName(slot,port,sizeof(port))) return true;
+        const std::string_view label(port);
+        bool isolated=label=="ReaWeb SDK Loopback" || label=="ReaWeb SDK Loopback:fixture_in";
+#ifdef __linux__
+        const auto* server=std::getenv("JACK_DEFAULT_SERVER");
+        isolated=server && std::string_view(server).rfind("reaweb-sdk-parity-",0)==0 &&
+                 (isolated || (slot==0 && label=="MIDI Output 1"));
+#endif
+        if (!isolated) return true;
+      }
+      static int delay=125;
+      const bool stream=(index&1)!=0;
+      auto* device=CreateMIDIOutput(slot,stream,(index&2)?&delay:nullptr);
+      out<<(device!=nullptr);
+      if (device) {
+        if (key) {
+          pendingKey=key;
+          pendingStream=stream;
+          active=device;
+        } else device->Destroy();
+      }
+    } else if (api=="ArmCommand") {
+      VALIDATION_FN(ArmCommand);
+      VALIDATION_FN(GetArmedCommand);
+      ArmCommand(slot,index?"MIDI Editor":"");
+      char name[256]{};
+      const int id=GetArmedCommand(name,sizeof(name));
+      out<<'['<<id<<','<<std::quoted(name)<<']';
+    } else if (api=="Audio_IsPreBuffer") {
+      VALIDATION_FN(Audio_IsPreBuffer);
+      out<<Audio_IsPreBuffer();
+    } else if (api=="BypassFxAllTracks") {
+      VALIDATION_FN(BypassFxAllTracks);
+      BypassFxAllTracks(slot);
+      out<<"null";
+    } else if (api=="CSurf_SetPlayState" || api=="CSurf_SetRepeatState" || api=="CSurf_SetAutoMode") {
+      VALIDATION_FN(CSurf_SetPlayState);
+      VALIDATION_FN(CSurf_SetRepeatState);
+      VALIDATION_FN(CSurf_SetAutoMode);
+      if (api=="CSurf_SetPlayState") CSurf_SetPlayState((slot&1)!=0,(slot&2)!=0,(slot&4)!=0,nullptr);
+      else if (api=="CSurf_SetRepeatState") CSurf_SetRepeatState(slot!=0,nullptr);
+      else CSurf_SetAutoMode(slot,nullptr);
+      out<<"null";
+    } else if (api=="CSurf_SetSurfaceVolume" || api=="CSurf_SetSurfacePan") {
+      const auto fn=reinterpret_cast<decltype(validation_CSurf_SetSurfaceVolume)>(sdkFunction(api.c_str()));
+      auto* track=GetTrack(project,0);
+      double value;
+      if (!track || !fn || !(args>>value)) return true;
+      fn(track,value,nullptr);
+      out<<"null";
+    } else if (api=="CSurf_SetSurfaceRecArm" || api=="CSurf_SetSurfaceSelected" ||
+               api=="CSurf_SetSurfaceSolo" || api=="CSurf_SetSurfaceMute") {
+      const auto fn=reinterpret_cast<decltype(validation_CSurf_SetSurfaceMute)>(sdkFunction(api.c_str()));
+      auto* track=GetTrack(project,0);
+      if (!track || !fn) return true;
+      fn(track,slot!=0,nullptr);
+      out<<"null";
+    } else if (api=="CSurf_OnVolumeChange" || api=="CSurf_OnVolumeChangeEx") {
+      VALIDATION_FN(CSurf_OnVolumeChange);
+      VALIDATION_FN(CSurf_OnVolumeChangeEx);
+      auto* track=GetTrack(project,0);
+      double value;
+      if (!track || !(args>>value)) return true;
+      out<<(api=="CSurf_OnVolumeChange" ? CSurf_OnVolumeChange(track,value,slot!=0) :
+            CSurf_OnVolumeChangeEx(track,value,slot!=0,index!=0));
+    } else if (api=="CSurf_OnSelectedChange" || api=="CSurf_OnSoloChange" || api=="CSurf_OnSoloChangeEx") {
+      VALIDATION_FN(CSurf_OnSoloChange);
+      VALIDATION_FN(CSurf_OnSoloChangeEx);
+      VALIDATION_FN(CSurf_OnSelectedChange);
+      auto* track=GetTrack(project,0);
+      if (!track) return true;
+      if (api=="CSurf_OnSelectedChange") out<<CSurf_OnSelectedChange(track,slot);
+      else if (api=="CSurf_OnSoloChange") out<<CSurf_OnSoloChange(track,slot);
+      else out<<CSurf_OnSoloChangeEx(track,slot,index!=0);
+    } else if (api=="CSurf_OnTrackSelection") {
+      VALIDATION_FN(CSurf_OnTrackSelection);
+      auto* track=GetTrack(project,slot);
+      if (!track) return true;
+      CSurf_OnTrackSelection(track);
+      out<<"null";
+    } else if (api=="CSurf_OnTempoChange" || api=="CSurf_ScrubAmt") {
+      VALIDATION_FN(CSurf_OnTempoChange);
+      VALIDATION_FN(CSurf_ScrubAmt);
+      double value;
+      if (!(args>>value)) return true;
+      if (api=="CSurf_OnTempoChange") CSurf_OnTempoChange(value);
+      else CSurf_ScrubAmt(value);
+      out<<"null";
+    } else if (api=="CSurf_OnRew" || api=="CSurf_OnRewFwd" || api=="CSurf_OnScroll" || api=="CSurf_OnZoom") {
+      VALIDATION_FN(CSurf_OnRew);
+      VALIDATION_FN(CSurf_OnRewFwd);
+      VALIDATION_FN(CSurf_OnScroll);
+      VALIDATION_FN(CSurf_OnZoom);
+      if (api=="CSurf_OnRew") CSurf_OnRew(slot);
+      else if (api=="CSurf_OnRewFwd") CSurf_OnRewFwd(slot,index);
+      else if (api=="CSurf_OnScroll") CSurf_OnScroll(slot,index);
+      else CSurf_OnZoom(slot,index);
+      out<<"null";
+    } else if (api=="DeleteEnvelopePointEx" || api=="DeleteEnvelopePointRange" || api=="DeleteEnvelopePointRangeEx") {
+      VALIDATION_FN(GetFXEnvelope);
+      VALIDATION_FN(DeleteEnvelopePointEx);
+      VALIDATION_FN(DeleteEnvelopePointRange);
+      VALIDATION_FN(DeleteEnvelopePointRangeEx);
+      auto* track=GetTrack(project,0);
+      auto* env=track?GetFXEnvelope(track,0,0,false):nullptr;
+      if (!env) return true;
+      if (api=="DeleteEnvelopePointEx") out<<DeleteEnvelopePointEx(env,slot,index);
+      else {
+        double begin,end;
+        if (!(args>>begin>>end)) return true;
+        out<<(api=="DeleteEnvelopePointRange" ? DeleteEnvelopePointRange(env,begin,end) :
+              DeleteEnvelopePointRangeEx(env,slot,begin,end));
+      }
+    } else if (api=="DeleteProjectMarker" || api=="DeleteProjectMarkerByIndex" || api=="DeleteTempoTimeSigMarker") {
+      VALIDATION_FN(DeleteProjectMarker);
+      VALIDATION_FN(DeleteProjectMarkerByIndex);
+      VALIDATION_FN(DeleteTempoTimeSigMarker);
+      if (api=="DeleteProjectMarker") out<<DeleteProjectMarker(project,slot,index!=0);
+      else if (api=="DeleteProjectMarkerByIndex") out<<DeleteProjectMarkerByIndex(project,slot);
+      else out<<DeleteTempoTimeSigMarker(project,slot);
+    } else if (api=="DeleteTakeMarker") {
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(DeleteTakeMarker);
+      auto* track=GetTrack(project,1);
+      auto* item=track?GetTrackMediaItem(track,0):nullptr;
+      auto* take=item?GetActiveTake(item):nullptr;
+      if (!take) return true;
+      out<<DeleteTakeMarker(take,slot);
+    } else if (api=="DeleteTrack" || api=="DeleteTrackMediaItem") {
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(DeleteTrack);
+      VALIDATION_FN(DeleteTrackMediaItem);
+      VALIDATION_FN(CountTracks);
+      VALIDATION_FN(CountTrackMediaItems);
+      VALIDATION_FN(ValidatePtr2);
+      auto* tr=GetTrack(project,slot);
+      if (!tr) return true;
+      if (api=="DeleteTrack") {
+        if (slot!=3 || CountTracks(project)!=4) return true;
+        DeleteTrack(tr);
+        out<<'['<<CountTracks(project)<<','<<ValidatePtr2(project,tr,"MediaTrack*")<<']';
+      } else {
+        auto* item=GetTrackMediaItem(tr,index);
+        if (!item || slot!=1) return true;
+        const auto result=DeleteTrackMediaItem(tr,item);
+        out<<'['<<result<<','<<CountTrackMediaItems(tr)<<','<<ValidatePtr2(project,item,"MediaItem*")<<']';
+      }
+    } else if (api=="DestroyAudioAccessor") {
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(CreateTakeAudioAccessor);
+      VALIDATION_FN(CreateTrackAudioAccessor);
+      VALIDATION_FN(DestroyAudioAccessor);
+      VALIDATION_FN(GetAudioAccessorSamples);
+      auto* tr=GetTrack(project,1);
+      auto* item=tr?GetTrackMediaItem(tr,0):nullptr;
+      auto* take=item?GetActiveTake(item):nullptr;
+      if (!take) return true;
+      auto* first=slot?CreateTrackAudioAccessor(tr):CreateTakeAudioAccessor(take);
+      if (!first) return true;
+      auto* other=slot?CreateTakeAudioAccessor(take):CreateTrackAudioAccessor(tr);
+      DestroyAudioAccessor(first);
+      if (!other) return true;
+      double pcm[16]{};
+      const int status=GetAudioAccessorSamples(other,48000,1,slot?.125:1.125,16,pcm);
+      DestroyAudioAccessor(other);
+      out<<'['<<status<<','<<pcm[0]<<','<<pcm[15]<<']';
+    } else if (api=="DockIsChildOfDock" || api=="DockWindowActivate") {
+      VALIDATION_FN(GetMainHwnd);
+      VALIDATION_FN(MIDIEditor_GetActive);
+      VALIDATION_FN(DockIsChildOfDock);
+      VALIDATION_FN(DockWindowActivate);
+      auto window=slot?MIDIEditor_GetActive():GetMainHwnd();
+      if (!window) return true;
+      if (api=="DockWindowActivate") {
+        DockWindowActivate(window);
+        out<<"null";
+      } else {
+        bool floating=false;
+        int docker=DockIsChildOfDock(window,&floating);
+        out<<'['<<docker<<','<<floating<<']';
+      }
+    } else if (api=="DockGetPosition") {
+      VALIDATION_FN(DockGetPosition);
+      out<<DockGetPosition(slot);
+    } else if (api=="DoActionShortcutDialog" || api=="DeleteActionShortcut") {
+      VALIDATION_FN(SectionFromUniqueID);
+      VALIDATION_FN(DoActionShortcutDialog);
+      VALIDATION_FN(GetMainHwnd);
+      VALIDATION_FN(DeleteActionShortcut);
+      auto* section=SectionFromUniqueID(0);
+      if (!section) return true;
+      if (api=="DoActionShortcutDialog") out<<DoActionShortcutDialog(GetMainHwnd(),section,slot,index);
+      else out<<DeleteActionShortcut(section,slot,index);
+    } else if (api=="CSurf_OnFwd") {
+      VALIDATION_FN(CSurf_OnFwd);
+      CSurf_OnFwd(slot);
+      out<<"null";
+    } else if (api=="CSurf_OnPlayRateChange") {
+      VALIDATION_FN(CSurf_OnPlayRateChange);
+      double rate;
+      if (!(args>>rate)) return true;
+      CSurf_OnPlayRateChange(rate);
+      out<<"null";
+    } else if (api=="CSurf_GetTouchState") {
+      VALIDATION_FN(CSurf_GetTouchState);
+      auto* track=GetTrack(project,index);
+      if (!track) return true;
+      out<<CSurf_GetTouchState(track,slot);
+    } else if (api=="CSurf_OnPanChange" || api=="CSurf_OnPanChangeEx") {
+      VALIDATION_FN(CSurf_OnPanChange);
+      VALIDATION_FN(CSurf_OnPanChangeEx);
+      auto* track=GetTrack(project,0);
+      double pan;
+      if (!track || !(args>>pan)) return true;
+      out<<(api=="CSurf_OnPanChange" ? CSurf_OnPanChange(track,pan,slot!=0) :
+            CSurf_OnPanChangeEx(track,pan,slot!=0,index!=0));
+    } else if (api=="CSurf_OnMuteChange" || api=="CSurf_OnMuteChangeEx" || api=="CSurf_OnFXChange" ||
+               api=="CSurf_OnInputMonitorChange" || api=="CSurf_OnRecArmChange") {
+      auto* track=GetTrack(project,0);
+      if (!track) return true;
+      VALIDATION_FN(CSurf_OnMuteChange);
+      VALIDATION_FN(CSurf_OnMuteChangeEx);
+      VALIDATION_FN(CSurf_OnFXChange);
+      VALIDATION_FN(CSurf_OnInputMonitorChange);
+      VALIDATION_FN(CSurf_OnRecArmChange);
+      if (api=="CSurf_OnMuteChange") out<<CSurf_OnMuteChange(track,slot);
+      else if (api=="CSurf_OnMuteChangeEx") out<<CSurf_OnMuteChangeEx(track,slot,index!=0);
+      else if (api=="CSurf_OnFXChange") out<<CSurf_OnFXChange(track,slot);
+      else if (api=="CSurf_OnInputMonitorChange") out<<CSurf_OnInputMonitorChange(track,slot);
+      else out<<CSurf_OnRecArmChange(track,slot);
+    } else if (api=="CreateTakeAudioAccessor" || api=="CreateTrackAudioAccessor" ||
+               api=="AudioAccessorStateChanged" || api=="AudioAccessorUpdate" || api=="AudioAccessorValidateState") {
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(CreateTakeAudioAccessor);
+      VALIDATION_FN(CreateTrackAudioAccessor);
+      VALIDATION_FN(GetAudioAccessorStartTime);
+      VALIDATION_FN(GetAudioAccessorEndTime);
+      VALIDATION_FN(GetAudioAccessorSamples);
+      VALIDATION_FN(AudioAccessorStateChanged);
+      VALIDATION_FN(AudioAccessorUpdate);
+      VALIDATION_FN(AudioAccessorValidateState);
+      VALIDATION_FN(DestroyAudioAccessor);
+      VALIDATION_FN(SetMediaItemLength);
+      auto* tr=GetTrack(project,1);
+      auto* item=tr?GetTrackMediaItem(tr,0):nullptr;
+      auto* take=item?GetActiveTake(item):nullptr;
+      if (!take) return true;
+      auto* src=slot ? CreateTrackAudioAccessor(tr) : CreateTakeAudioAccessor(take);
+      if (!src) return true;
+      const auto start=GetAudioAccessorStartTime(src);
+      double data[16]{};
+      const int status=GetAudioAccessorSamples(src,48000,1,slot?1.125:.125,16,data);
+      out<<'['<<start<<','<<GetAudioAccessorEndTime(src)<<','<<status<<','<<data[0]<<','<<data[15]
+         <<','<<AudioAccessorStateChanged(src)<<','<<AudioAccessorValidateState(src);
+      SetMediaItemLength(item,.3125,false);
+      out<<','<<AudioAccessorStateChanged(src);
+      if (index) AudioAccessorUpdate(src);
+      else out<<','<<AudioAccessorValidateState(src);
+      out<<','<<GetAudioAccessorEndTime(src)<<','<<AudioAccessorStateChanged(src)<<']';
+      DestroyAudioAccessor(src);
+      SetMediaItemLength(item,.5,false);
+    } else if (api=="CalcMediaSrcLoudness") {
+      VALIDATION_FN(CalcMediaSrcLoudness);
+      VALIDATION_FN(GetTrackMediaItem);
+      VALIDATION_FN(GetActiveTake);
+      VALIDATION_FN(GetMediaItemTake_Source);
+      auto* tr=GetTrack(project,1);
+      auto* item=tr?GetTrackMediaItem(tr,0):nullptr;
+      auto* take=item?GetActiveTake(item):nullptr;
+      auto* src=take?GetMediaItemTake_Source(take):nullptr;
+      if (!src) return true;
+      out<<CalcMediaSrcLoudness(src);
+    } else if (api=="CrossfadeEditor_OnCommand") {
+      VALIDATION_FN(CrossfadeEditor_OnCommand);
+      CrossfadeEditor_OnCommand(slot);
+      out<<"null";
+    } else if (api=="adjustZoom") {
       VALIDATION_FN(adjustZoom);
       VALIDATION_FN(GetHZoomLevel);
       double amount;
@@ -14657,9 +13450,3931 @@ private:
     return true;
   }
 
+  void stopAuditPreviewMeter() {
+    if (!auditPreviewMeterActive) return;
+    using Register=int(*)(bool,audio_hook_register_t*);
+    if (const auto reg=reinterpret_cast<Register>(sdkFunction("Audio_RegHardwareHook")))
+      reg(false,&auditPreviewMeter);
+    auditPreviewMeterActive=false;
+  }
+  bool probePreviewMeter(std::string_view action,preview_register_t* preview,ReaProject* project) {
+    if (action=="meter-start" && !auditPreviewMeterActive) {
+      using Register=int(*)(bool,audio_hook_register_t*);
+      if (const auto reg=reinterpret_cast<Register>(sdkFunction("Audio_RegHardwareHook"))) {
+        auditPreviewFrames=0;
+        auditPreviewPeak=0;
+        auditPreviewMaximum=0;
+        auditPreviewBuffered=0;
+        auditPreviewChannels=0;
+        const auto outputs=reinterpret_cast<int(*)()>(sdkFunction("GetNumAudioOutputs"));
+        auditPreviewOutputs=outputs ? outputs() : 0;
+        auditPreviewMeter={};
+        auditPreviewMeter.userdata1=this;
+        auditPreviewMeter.OnAudioBuffer=[](bool post,int frames,double,audio_hook_register_t* hook) {
+          if (!post) return;
+          auto& self=*static_cast<WindowObserver*>(hook->userdata1);
+          self.auditPreviewChannels.store(hook->output_nch,std::memory_order_relaxed);
+          const int channels=hook->output_nch>0 ? hook->output_nch : self.auditPreviewOutputs;
+          const auto* output=hook->GetBuffer && channels>0 ? hook->GetBuffer(true,0) : nullptr;
+          if (output) self.auditPreviewBuffered.fetch_add(frames,std::memory_order_relaxed);
+          double peak=0;
+          if (output) for (int i=0;i<frames;++i) peak=std::max(peak,std::abs(static_cast<double>(output[i])));
+          self.auditPreviewPeak.store(peak,std::memory_order_relaxed);
+          if (peak>self.auditPreviewMaximum.load(std::memory_order_relaxed))
+            self.auditPreviewMaximum.store(peak,std::memory_order_relaxed);
+          self.auditPreviewFrames.fetch_add(frames,std::memory_order_release);
+        };
+        const auto accepted=reg(true,&auditPreviewMeter);
+        auditPreviewMeterActive=accepted>0;
+        modeProbeResult=auditPreviewMeterActive ? "registered" : std::to_string(accepted);
+      }
+    } else if (action=="meter-maximum" && auditPreviewMeterActive) {
+      modeProbeResult=reaweb::Json{{"frames",auditPreviewFrames.load(std::memory_order_acquire)},
+        {"peak",auditPreviewMaximum.load(std::memory_order_relaxed)},
+        {"buffered",auditPreviewBuffered.load(std::memory_order_relaxed)},
+        {"hookChannels",auditPreviewChannels.load(std::memory_order_relaxed)},
+        {"deviceChannels",auditPreviewOutputs}}.dump();
+    } else if (action=="meter-read" && auditPreviewMeterActive) {
+      modeProbeResult=std::to_string(auditPreviewFrames.load(std::memory_order_acquire))+" "+
+        std::to_string(auditPreviewPeak.load(std::memory_order_relaxed));
+    } else if (action=="meter-stop") {
+      stopAuditPreviewMeter();
+      modeProbeResult="stopped";
+    } else if (action=="route") {
+      const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      const auto guid=reinterpret_cast<GUID*(*)(MediaTrack*)>(sdkFunction("GetTrackGUID"));
+      const auto format=reinterpret_cast<void(*)(const GUID*,char*)>(sdkFunction("guidToString"));
+      const auto meter=reinterpret_cast<double(*)(MediaTrack*,int)>(sdkFunction("Track_GetPeakInfo"));
+      const auto track=fixtureTrack(1);
+      if (!list || !track || !guid || !format || !meter || !guid(track)) return true;
+      char id[64]{};
+      format(guid(track),id);
+      modeProbeResult=reaweb::Json{{"primary",list(-1,nullptr,0)==list(0,nullptr,0)},{"track",id},
+        {"sameTarget",!preview || (project==list(-1,nullptr,0) && preview->preview_track==track)},
+        {"peak",meter(track,0)}}.dump();
+    } else return false;
+    return true;
+  }
+
+#ifndef _WIN32
+  HWND testDockWindow=nullptr;
+
+  void releaseTestDock() {
+    if (!testDockWindow) return;
+    const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+    if (publish) publish(REAWEB_NATIVE_DOCK_WINDOW,"sdk-test-swell-window",testDockWindow,0);
+    if (const auto remove=reinterpret_cast<decltype(validation_DockWindowRemove)>(sdkFunction("DockWindowRemove")))
+      remove(testDockWindow);
+    DestroyWindow(std::exchange(testDockWindow,nullptr));
+  }
+
+  bool testSwellDock(std::string_view command) {
+    if (command.rfind("probe-swell-dock ",0)!=0) return false;
+    const auto op=command.substr(sizeof("probe-swell-dock ")-1);
+    constexpr char key[]="sdk-test-swell-window";
+    constexpr char title[]="SDK native tab";
+    if (op=="close") {
+      releaseTestDock();
+      modeProbeResult="closed";
+      return true;
+    }
+    if (op=="create") {
+      static SWELL_DialogRegHelper dialog(&SWELL_curmodule_dialogresource_head,
+        [](HWND,int){},413,SWELL_DLG_WS_RESIZABLE,"SDK native tab",240,120,1.0,1.0);
+      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+      if (!publish || testDockWindow) return true;
+      testDockWindow=CreateDialogParam(nullptr,MAKEINTRESOURCE(413),nullptr,
+        [](HWND,UINT msg,WPARAM,LPARAM)->INT_PTR {return msg==WM_INITDIALOG;},0);
+      if (testDockWindow && publish(REAWEB_NATIVE_DOCK_WINDOW,key,testDockWindow,1))
+        modeProbeResult="ready";
+      else releaseTestDock();
+      return true;
+    }
+    if (!testDockWindow || !getDock) return true;
+    if (op=="parent") {
+      modeProbeResult=GetParent(testDockWindow)?"child":"top";
+      return true;
+    }
+    if (op=="remove") {
+      const auto remove=reinterpret_cast<decltype(validation_DockWindowRemove)>(sdkFunction("DockWindowRemove"));
+      if (!remove) return true;
+      remove(testDockWindow);
+    } else if (op=="simple" || op=="simple-show") {
+      if (!addDock) return true;
+      addDock(testDockWindow,title,2,op=="simple-show");
+    } else if (op=="named" || op=="named-show") {
+      const auto add=reinterpret_cast<decltype(validation_DockWindowAddEx)>(sdkFunction("DockWindowAddEx"));
+      if (!add) return true;
+      add(testDockWindow,title,key,op=="named-show");
+    }
+    bool floating=false;
+    const int dock=getDock(testDockWindow,&floating);
+    modeProbeResult=reaweb::Json::array({dock,floating,!!IsWindowVisible(testDockWindow)}).dump();
+    return true;
+  }
+#endif
+
+  bool probeSdkDrawingAndMedia(std::string_view command) {
+    if (target.rfind("probe-audit-editor-takes ",0)==0) {
+      const auto active=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
+      const auto list=reinterpret_cast<MediaItem_Take*(*)(HWND,int,bool)>(sdkFunction("MIDIEditor_EnumTakes"));
+      const auto guid=reinterpret_cast<bool(*)(MediaItem_Take*,const char*,char*,bool)>(sdkFunction("GetSetMediaItemTakeInfo_String"));
+      int index=0, editable=0;
+      if (!active || !list || !guid || std::sscanf(target.c_str(),"probe-audit-editor-takes %d %d",&index,&editable)!=2)
+        return true;
+      const auto editor=active();
+      if (!editor) return true;
+      const auto take=list(editor,index,editable!=0);
+      char value[64]{};
+      if (take) guid(take,"GUID",value,false);
+      modeProbeResult=take ? value : "null";
+      return true;
+    }
+    if (target.rfind("probe-midi-document-buffer ",0)==0) {
+      std::istringstream command(target.substr(sizeof("probe-midi-document-buffer ")-1));
+      std::string kind;
+      int index=0, capacity=0;
+      if (!(command>>kind>>index>>capacity) || capacity<1 || capacity>2*1024*1024) return true;
+      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      if (!track_at || !item_at || !active) return true;
+      auto track=track_at(nullptr,0);
+      auto item=track ? item_at(track,0) : nullptr;
+      auto take=item ? active(item) : nullptr;
+      if (!take) return true;
+      std::vector<char> bytes(capacity);
+      int length=capacity, type=0;
+      double position=0;
+      bool selected=false, muted=false, ok=false;
+      if (kind=="stream") {
+        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,char*,int*)>(sdkFunction("MIDI_GetAllEvts"));
+        if (!read) return true;
+        ok=read(take,bytes.data(),&length);
+      } else if (kind=="event") {
+        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,char*,int*)>(sdkFunction("MIDI_GetEvt"));
+        if (!read) return true;
+        ok=read(take,index,&selected,&muted,&position,bytes.data(),&length);
+      } else if (kind=="text") {
+        auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,int*,char*,int*)>(sdkFunction("MIDI_GetTextSysexEvt"));
+        if (!read) return true;
+        ok=read(take,index,&selected,&muted,&position,&type,bytes.data(),&length);
+      } else if (kind=="recent") {
+        auto read=reinterpret_cast<int(*)(int,char*,int*,int*,int*,double*,int*)>(sdkFunction("MIDI_GetRecentInputEvent"));
+        if (!read) return true;
+        int timestamp=0, device=0, loop=0;
+        ok=read(index,bytes.data(),&length,&timestamp,&device,&position,&loop)!=0;
+      } else return true;
+      uint32_t hash=2166136261u;
+      if (ok && length>=0 && length<=capacity)
+        for (int i=0;i<length;++i) hash=(hash^static_cast<unsigned char>(bytes[i]))*16777619u;
+      std::ostringstream result;
+      result << '[' << ok << ',' << length << ',' << hash << ',' << position << ',' << type << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-midi-text-query ",0)==0) {
+      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int,bool*,bool*,double*,int*,char*,int*)>(sdkFunction("MIDI_GetTextSysexEvt"));
+      if (!track_at || !item_at || !active || !read) return true;
+      auto track=track_at(nullptr,0);
+      auto item=track ? item_at(track,0) : nullptr;
+      auto take=item ? active(item) : nullptr;
+      if (!take) return true;
+      const int index=std::atoi(target.c_str()+sizeof("probe-midi-text-query ")-1);
+      int type=-999, length=0, unsized_type=-999;
+      double position=-1, unsized_position=-1;
+      const auto sized=read(take,index,nullptr,nullptr,&position,&type,nullptr,&length);
+      const auto unsized=read(take,index,nullptr,nullptr,&unsized_position,&unsized_type,nullptr,nullptr);
+      std::ostringstream result;
+      result << '[' << sized << ',' << position << ',' << type << ',' << length << ','
+             << unsized << ',' << unsized_position << ',' << unsized_type << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-localize ",0)==0) {
+      const auto localize=reinterpret_cast<const char*(*)(const char*,const char*,int)>(sdkFunction("LocalizeString"));
+      char kind[16]{};
+      int flags=0;
+      const std::string args(command.substr(sizeof("probe-audit-localize ")-1));
+      if (!localize || std::sscanf(args.c_str(),"%15s %d",kind,&flags)!=2) return true;
+      const std::string_view mode=kind;
+      const char* source=mode=="bad" ? "SDK number %d" : mode=="missing" ? "SDK missing" : "SDK name %s";
+      const auto value=localize(source,mode=="other" ? "reaweb_sdk_audit_missing" : "reaweb_sdk_audit",flags);
+      if (value) modeProbeResult=value;
+      return true;
+    }
+    if (command=="probe-audit-midi-editor-absent") {
+      const auto mode=reinterpret_cast<int(*)(HWND)>(sdkFunction("MIDIEditor_GetMode"));
+      const auto take=reinterpret_cast<MediaItem_Take*(*)(HWND)>(sdkFunction("MIDIEditor_GetTake"));
+      const auto invoke=reinterpret_cast<bool(*)(HWND,int)>(sdkFunction("MIDIEditor_OnCommand"));
+      if (mode && take && invoke)
+        modeProbeResult=std::to_string(mode(nullptr))+" "+std::to_string(take(nullptr)!=nullptr)+" "+
+          std::to_string(invoke(nullptr,0));
+      return true;
+    }
+    if (command.rfind("probe-audit-midi-optionals ",0)==0) {
+      char operation[16]{};
+      int mask=0,sort=-1;
+      const std::string input(command.substr(sizeof("probe-audit-midi-optionals ")-1));
+      if (std::sscanf(input.c_str(),"%15s %d %d",operation,&mask,&sort)!=3 ||
+          mask<0 || mask>127 || sort < -1 || sort > 1) return true;
+      const auto take=fixtureTake(0);
+      const auto read=reinterpret_cast<bool(*)(MediaItem_Take*,char*,int*)>(sdkFunction("MIDI_GetAllEvts"));
+      if (!take || !read) return true;
+      const std::string_view mode=operation;
+      const bool defer=sort==1;
+      const auto no_sort=sort<0 ? nullptr : &defer;
+      const bool flag=true;
+      const int channel=3,pitch=66,velocity=101,status=0xe0,key=11,value=96;
+      const double start=180,end=275,position=270;
+      const auto select=[mask](int bit,const auto& value) {return mask&bit ? &value : nullptr;};
+      int result=-1;
+      if (mode=="note") {
+        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,const bool*,const bool*,const double*,const double*,
+          const int*,const int*,const int*,const bool*)>(sdkFunction("MIDI_SetNote"));
+        if (!edit) return true;
+        result=edit(take,0,select(1,flag),select(2,flag),select(4,start),select(8,end),select(16,channel),
+                    select(32,pitch),select(64,velocity),no_sort);
+      } else if (mode=="cc") {
+        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,const bool*,const bool*,const double*,const int*,
+          const int*,const int*,const int*,const bool*)>(sdkFunction("MIDI_SetCC"));
+        if (!edit) return true;
+        result=edit(take,0,select(1,flag),select(2,flag),select(4,position),select(8,status),select(16,channel),
+                    select(32,key),select(64,value),no_sort);
+      } else if (mode=="shape") {
+        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,int,int,double,const bool*)>(sdkFunction("MIDI_SetCCShape"));
+        if (!edit || mask>5) return true;
+        result=edit(take,0,mask,.375,no_sort);
+      } else if (mode=="insert") {
+        const auto edit=reinterpret_cast<bool(*)(MediaItem_Take*,bool,bool,double,double,int,int,int,const bool*)>(
+          sdkFunction("MIDI_InsertNote"));
+        if (!edit) return true;
+        result=edit(take,true,true,330,400,3,66,101,no_sort);
+        result=edit(take,false,false,180,225,3,67,88,no_sort) && result;
+      } else if (mode!="read") return true;
+      std::array<char,16384> data{};
+      int size=static_cast<int>(data.size());
+      if (!read(take,data.data(),&size) || size<0 || size>static_cast<int>(data.size())) return true;
+      uint32_t hash=2166136261u;
+      for (int i=0;i<size;++i) hash=(hash^static_cast<unsigned char>(data[i]))*16777619u;
+      modeProbeResult=std::to_string(result)+" "+std::to_string(size)+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-midi-scale ",0)==0) {
+      char mode[16]{};
+      int cap=0;
+      if (std::sscanf(target.c_str(),"probe-audit-midi-scale %15s %d",mode,&cap)!=2 || cap<1 || cap>4096)
+        return true;
+      if (std::strcmp(mode,"toggle")==0 || std::strcmp(mode,"list")==0) {
+        const auto get=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+        const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
+        const auto section=get ? get(32060) : nullptr;
+        if (!section || !enumerate) return true;
+        modeProbeResult="none";
+        for (int index=0;index<6000;++index) {
+          const char* action=nullptr;
+          const int command=enumerate(section,index,&action);
+          if (command<=0) break;
+          if (!action) continue;
+          std::string label=action;
+          std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){ return std::tolower(c); });
+          const bool isToggle=(label.find("key snap")!=label.npos || label.find("snap to key")!=label.npos ||
+                               label.find("snap to scale")!=label.npos) && label.find("toggle")!=label.npos;
+          const bool isList=label=="mode: event list" || label=="view: event list";
+          if ((std::strcmp(mode,"toggle")==0 && isToggle) || (std::strcmp(mode,"list")==0 && isList)) {
+            modeProbeResult=std::to_string(command);
+            break;
+          }
+        }
+        return true;
+      }
+#ifdef _WIN32
+      if (std::strcmp(mode,"click")==0) {
+        const auto get=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
+        const auto editor=get ? get() : nullptr;
+        if (!editor) return true;
+        struct Controls { HWND toggle=nullptr; std::string labels; } controls;
+        EnumChildWindows(editor,[](HWND window,LPARAM data)->BOOL {
+          auto& found=*reinterpret_cast<Controls*>(data);
+          char text[128]{},type[64]{};
+          if (!GetWindowTextA(window,text,sizeof(text)) || !GetClassNameA(window,type,sizeof(type))) return TRUE;
+          std::string label;
+          for (const unsigned char ch:std::string_view(text))
+            if (ch!='&' && ch!='\n' && ch!='\r') label+=static_cast<char>(std::tolower(ch));
+          if (found.labels.size()<512) found.labels+=std::string(type)+":"+label+" | ";
+          if (std::strcmp(type,"Button")==0 && (label=="key snap" || label=="scale")) {
+            found.toggle=window;
+            return FALSE;
+          }
+          return TRUE;
+        },reinterpret_cast<LPARAM>(&controls));
+        if (controls.toggle) {
+          PostMessageA(controls.toggle,BM_CLICK,0,0);
+          modeProbeResult="clicked";
+        } else modeProbeResult="no key-snap control "+controls.labels;
+        return true;
+      }
+#endif
+      const auto take=fixtureTake(0);
+      const auto read=reinterpret_cast<bool(*)(MediaItem_Take*,int*,int*,char*,int)>(sdkFunction("MIDI_GetScale"));
+      if (!take || !read) return true;
+      std::array<char,4096> output{};
+      int root=0,mask=0;
+      const bool active=read(take,&root,&mask,output.data(),cap);
+      const auto end=std::find(output.begin(),output.begin()+cap,'\0');
+      if (end==output.begin()+cap) { modeProbeResult="unterminated"; return true; }
+      uint32_t digest=2166136261u;
+      for (auto i=output.begin();i!=end;++i) digest=(digest^static_cast<unsigned char>(*i))*16777619u;
+      modeProbeResult=std::to_string(active)+" "+std::to_string(root)+" "+std::to_string(mask)+" "+
+                      std::to_string(end-output.begin())+" "+std::to_string(digest);
+      return true;
+    }
+    if (target.rfind("probe-audit-save-options ",0)==0) {
+      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+      const auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      int flags=0;
+      if (!save || !enumerate || std::sscanf(target.c_str(),"probe-audit-save-options %d",&flags)!=1 ||
+          flags<0 || flags>15) return true;
+      char original[4096]{}, after[4096]{};
+      const auto project=enumerate(-1,original,sizeof(original));
+      if (!project || !*original) return true;
+      const auto name="sdk-03103-direct-save-"+std::to_string(flags)+(flags&1 ? ".RTrackTemplate" : ".rpp");
+      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
+      save(project,path.c_str(),flags);
+      enumerate(-1,after,sizeof(after));
+      const bool retargeted=std::strcmp(original,after)!=0;
+      if (retargeted) save(project,original,8);
+      std::ostringstream output;
+      output << '[' << std::quoted(name) << ',' << retargeted << ']';
+      modeProbeResult=output.str();
+      return true;
+    }
+
+    if (target.rfind("probe-audit-track-template ",0)==0) {
+      int flags=0;
+      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+      if (!save || std::sscanf(target.c_str(),"probe-audit-track-template %d",&flags)!=1 ||
+          flags<1 || flags>7 || !(flags&1)) return true;
+      const auto name="sdk120-direct-"+std::to_string(flags)+".RTrackTemplate";
+      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
+      save(nullptr,path.c_str(),flags);
+      modeProbeResult=name;
+      return true;
+    }
+    if (target.rfind("probe-audit-explorer-outputs ",0)==0) {
+      unsigned mask=0;
+      int capacity=0;
+      if (std::sscanf(target.c_str(),"probe-audit-explorer-outputs %u %d",&mask,&capacity)!=2 ||
+          mask>511 || capacity<1 || capacity>1024) return true;
+      const auto read=reinterpret_cast<bool(*)(char*,int,int*,double*,double*,double*,double*,double*,double*,char*,int)>(
+        sdkFunction("MediaExplorerGetLastPlayedFileInfo"));
+      if (!read) return true;
+      char filename[1024]{},extra[1024]{};
+      int mode=0;
+      std::array<double,6> values{};
+      const auto output=[&](unsigned index,auto* ptr) { return mask&(1u<<index) ? nullptr : ptr; };
+      const bool status=read(output(0,filename),mask&1 ? 0 : capacity,output(1,&mode),
+        output(2,&values[0]),output(3,&values[1]),output(4,&values[2]),output(5,&values[3]),
+        output(6,&values[4]),output(7,&values[5]),output(8,extra),mask&256 ? 0 : capacity);
+      std::ostringstream result;
+      result.precision(17);
+      result << '[' << status;
+      if (!(mask&1)) result << ',' << std::quoted(filename);
+      if (!(mask&2)) result << ',' << mode;
+      for (unsigned i=0;i<values.size();++i) if (!(mask&(4u<<i))) result << ',' << values[i];
+      if (!(mask&256)) result << ',' << std::quoted(extra);
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-lice-clip-representable ",0)==0) {
+      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
+      if (!clip) return true;
+      const std::array<std::array<int,8>,3> cases{{
+        {5,8,6,20,0,0,-2000000000,100},
+        {1000001,20,-1000001,21,0,0,-100000000,100},
+        {-2147483647,-9,0,-9,0,0,32,10},
+      }};
+      std::ostringstream result;
+      result << '[' << std::boolalpha;
+      for (size_t i=0;i<cases.size();++i) {
+        if (i) result << ',';
+        auto [x1,y1,x2,y2,left,top,right,bottom]=cases[i];
+        const bool visible=clip(&x1,&y1,&x2,&y2,left,top,right,bottom);
+        result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-lice-blur-clipped ",0)==0) {
+      auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      auto get=reinterpret_cast<unsigned int(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,unsigned int,float,int)>(sdkFunction("LICE_PutPixel"));
+      auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,unsigned int,unsigned int)>(sdkFunction("LICE_ClearRect"));
+      auto blur=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_IBitmap*,int,int,int,int,int,int)>(sdkFunction("LICE_Blur"));
+      if (!create || !destroy || !get || !put || !clear || !blur) return true;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> source(create(1,12,5),destroy), dest(create(0,12,5),destroy);
+      if (!source || !dest) return true;
+      auto src=source.get();
+      auto dst=dest.get();
+      clear(src,0,0,12,5,0,0xff080808);
+      clear(dst,0,0,12,5,0,0xff010203);
+      put(src,3,1,0xffa0b0c0,1,0);
+      put(src,8,3,0xffe04080,1,0);
+      blur(dst,src,-2,0,-2000000,0,2000010,5);
+      blur(dst,nullptr,0,0,0,0,12,5);
+      blur(nullptr,src,0,0,0,0,12,5);
+      blur(dst,src,0,0,0,0,0,5);
+      std::ostringstream result;
+      result << '[' << get(dst,0,0) << ',' << get(dst,1,1) << ',' << get(dst,2,1) << ',' << get(dst,6,3)
+             << ',' << get(dst,8,3);
+      blur(src,src,1,-1,-800000,0,800012,5);
+      result << ',' << get(src,1,0) << ',' << get(src,4,0) << ',' << get(src,8,2) << ',' << get(src,11,4) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-lice-clip-degenerate ",0)==0) {
+      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
+      if (!clip) return true;
+      const std::array<std::array<int,8>,4> tests{{
+        {799980,800015,800110,800015,800000,800000,800000,800060},
+        {-900010,-900020,-899900,-899895,-900000,-900000,-899930,-900000},
+        {999980,-749990,1000110,-749988,1000000,-750000,999970,-749940},
+        {1999999990,1999999985,2000000020,2000000025,2000000000,2000000000,1999999985,1999999990},
+      }};
+      std::ostringstream result;
+      result << '[' << std::boolalpha;
+      for (size_t i=0;i<tests.size();++i) {
+        if (i) result << ',';
+        auto [x1,y1,x2,y2,left,top,right,bottom]=tests[i];
+        const bool visible=clip(&x1,&y1,&x2,&y2,left,top,right,bottom);
+        result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-lice-raster ",0)==0) {
+      char operation[24]{};
+      int system=0,scale=0,variant=0,source_scale=-1,geometry=0;
+      if (std::sscanf(target.c_str(),"probe-audit-lice-raster %23s %d %d %d %d %d",operation,&system,&scale,&variant,&source_scale,&geometry)<4 ||
+          system<0 || system>1 || (scale && (!system || (scale!=384 && scale!=128))) || variant<0 || variant>9) return true;
+      if (source_scale<0) source_scale=scale;
+      if (source_scale && (!system || (source_scale!=384 && source_scale!=128))) return true;
+      const std::string_view op=operation;
+      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto dispose=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_pixel)>(sdkFunction("LICE_Clear"));
+      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,LICE_pixel,float,int)>(sdkFunction("LICE_PutPixel"));
+      if (!create || !dispose || !clear || !put) return true;
+      const std::unique_ptr<LICE_IBitmap,decltype(dispose)> owned(create(system,24,24),dispose), input(create(system,12,12),dispose);
+      if (!owned || !input) return true;
+      auto* bm=owned.get();
+      auto* src=input.get();
+      const int extent=scale ? 24*scale/256 : 24;
+      if (scale && !bm->Extended(LICE_EXT_SET_SCALING,&scale)) return true;
+      if (source_scale && !src->Extended(LICE_EXT_SET_SCALING,&source_scale)) return true;
+      constexpr LICE_pixel bg=0xff486078u, color=0x804020f0u;
+      constexpr int modes[]{0,1,2,3,4,5,0x100,0x10001,0x20000,0x30100};
+      constexpr int channels[]{0xf0,0xf3,0xf8,0xff,0x200f3,0x200ff};
+      if (geometry==2 && variant>=std::size(channels)) return true;
+      const int mode=geometry==2 ? channels[variant] : modes[variant];
+      const float alpha=variant==9 ? 0.0f : variant==8 ? 1.0f : .5f;
+      const bool aa=variant%2!=0;
+      const int x=variant==1 ? -2 : (variant==8 && scale && op=="PutPixel") ? 30 : 2;
+      const int text_y=scale==128 && bm->isFlipped() ? 15 : 3;
+      const float curve_y=scale==128 ? (bm->isFlipped() ? 17.f : op=="RoundRect" ? 3.f : 5.f) : 10.f;
+      const float radius=variant==3 ? 0.0f : 5.5f;
+      const double tol=variant==4 ? 0.1 : variant==5 ? 16.0 : 0.75;
+      clear(bm,bg);
+      if (op=="Blit" || op=="RotatedBlit") {
+        clear(src,color);
+        const int src_extent=source_scale ? 12*source_scale/256 : 12;
+        for (int y=0;y<src_extent;++y) for (int col=0;col<src_extent;++col)
+          put(src,col,y,0x80200000u | (col*10)<<8 | y*10,1.0f,LICE_BLIT_IGNORE_SCALING);
+      }
+      auto glyph=std::array<LICE_pixel_chan,6>{0,90,255,230,10,128};
+      const auto draw=[&](auto... args) {
+        const auto name="LICE_"+std::string(op);
+        const auto fn=reinterpret_cast<void(*)(LICE_IBitmap*,decltype(args)...)>(sdkFunction(name.c_str()));
+        if (fn) fn(bm,args...);
+        return fn!=nullptr;
+      };
+      bool invoked=false;
+      if (geometry==3) {
+        const float clipped_x=variant==3 ? 36.f : variant==1 ? 10.f : 19.f;
+        const int clipped_mode=variant==1 ? LICE_BLIT_IGNORE_SCALING : 0;
+        if (op=="Arc") invoked=draw(clipped_x,16.f,6.f,variant==2?-1.f:0.f,variant==2?7.f:3.5f,
+          color,1.f,clipped_mode,variant!=0);
+        if (op=="RoundRect") invoked=draw(clipped_x,12.f,7.f,12.f,3,color,1.f,clipped_mode,variant!=0);
+      } else if (op=="Arc") invoked=draw(float(x+5),curve_y,scale==128 && variant!=3 ? 2.f : radius,
+        aa?-1.0f:0.0f,aa?2.5f:6.0f,color,alpha,mode,aa);
+      else if (op=="Blit") invoked=scale>0 && scale<256 ? draw(src,x,3,1,2,8,6,alpha,mode)
+        : draw(src,x,3,1,scale?1:2,8,scale?5:7,alpha,mode);
+      else if (op=="BorderedRect") invoked=draw(x,3,variant==3?1:11,8,color,0xff903010u,alpha,mode);
+      else if (op=="Circle" || op=="FillCircle") invoked=draw(float(x+5),10.0f,radius,color,alpha,mode,aa);
+      else if (op=="DrawCBezier") invoked=draw(double(x),3.,8.,1.,12.,17.,20.,8.,color,alpha,mode,aa,tol);
+      else if (op=="FillCBezier") invoked=draw(double(x),3.,8.,1.,12.,17.,20.,8.,variant==3?3:18,color,alpha,mode,aa,tol);
+      else if (op=="DrawChar") invoked=draw(x,text_y,variant==3?' ':'A',color,alpha,mode);
+      else if (op=="DrawGlyph") invoked=draw(x,3,color,glyph.data(),3,2,alpha,mode);
+      else if (op=="DrawRect" || op=="FillRect") invoked=draw(x,3,variant==3?1:11,8,color,alpha,mode);
+      else if (op=="DrawText") invoked=draw(x,text_y,variant==3?"":scale==128?"A":variant==5?"A\tB\nC":"AB",color,alpha,mode);
+      else if (op=="FillTrapezoid") invoked=draw(x,11,3,6,18,variant==3?3:14,color,alpha,mode);
+      else if (op=="FillTriangle") invoked=draw(x,3,11,4,variant==3?11:17,variant==3?4:12,color,alpha,mode);
+      else if (op=="GradRect") invoked=draw(x,text_y,scale==128?6:11,scale==128?6:8,.2f,.4f,.8f,variant==3?0.0f:.3f,
+        .0125f,-.025f,0.0f,.025f,-.01f,.02f,.0125f,-.015f,mode);
+      else if (op=="Line") invoked=draw(float(x)-.25f,3.5f,variant==3?float(x)-.25f:20.25f,variant==3?3.5f:12.5f,color,alpha,mode,aa);
+      else if (op=="LineInt") invoked=draw(x,3,variant==3?x:20,variant==3?3:12,color,alpha,mode,aa);
+      else if (op=="PutPixel") invoked=draw(x,3,color,alpha,mode);
+      else if (op=="RotatedBlit") invoked=geometry==1
+        ? draw(src,12,11,variant%2?-9:9,variant%3?-7:7,variant==4?9.25f:1.25f,variant==6?9.0f:2.0f,
+               variant==4?-8.0f:8.0f,variant==6?-7.0f:7.0f,aa?-.4f:.7f,aa,alpha,mode,-.5f,1.0f)
+        : draw(src,x,3,11,8,1.25f,2.0f,8.0f,7.0f,aa?-.4f:.7f,aa,alpha,mode,-.5f,1.0f);
+      else if (op=="RoundRect") invoked=scale==128
+        ? draw(float(x),curve_y,5.f,5.f,variant==3?0:2,color,alpha,mode,aa)
+        : draw(float(x),3.5f,11.0f,8.0f,variant==3?0:3,color,alpha,mode,aa);
+      if (!invoked || !bm->getBits() || bm->getRowSpan()<extent) return true;
+      uint32_t hash=2166136261u;
+      int changed=0;
+      for (int y=0;y<extent;++y) {
+        const auto pixels=bm->getBits()+(bm->isFlipped()?extent-1-y:y)*bm->getRowSpan();
+        for (int col=0;col<extent;++col) {
+          hash=(hash^pixels[col])*16777619u;
+          if (pixels[col]!=bg) ++changed;
+        }
+      }
+      modeProbeResult=std::to_string(hash)+" "+std::to_string(changed);
+      return true;
+    }
+
+    if (target.rfind("probe-audit-lice-mix ",0)==0) {
+      char kind[16]{};
+      int system=0;
+      if (std::sscanf(target.c_str(),"probe-audit-lice-mix %15s %d",kind,&system)!=2 || system<0 || system>1)
+        return true;
+      const bool on_bitmap=std::string_view(kind)=="put";
+      const auto combine=reinterpret_cast<LICE_pixel(*)(LICE_pixel,LICE_pixel,float,int)>(sdkFunction("LICE_CombinePixels"));
+      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto dispose=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,LICE_pixel)>(sdkFunction("LICE_Clear"));
+      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,LICE_pixel,float,int)>(sdkFunction("LICE_PutPixel"));
+      const auto get=reinterpret_cast<LICE_pixel(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      if (!combine || !create || !dispose || !clear || !put || !get) return true;
+      const std::unique_ptr<LICE_IBitmap,decltype(dispose)> bitmap(on_bitmap ? create(system,4,4) : nullptr,dispose);
+      if (on_bitmap && !bitmap) return true;
+      constexpr LICE_pixel background=0xff486078u,foreground=0x804020f0u;
+      std::ostringstream result;
+      const auto append=[&](int mode,float alpha) {
+        if (on_bitmap) {
+          clear(bitmap.get(),background);
+          put(bitmap.get(),1,1,foreground,alpha,mode);
+          result << get(bitmap.get(),1,1) << ' ';
+        } else result << combine(background,foreground,alpha,mode) << ' ';
+      };
+      for (const int flags:{0,0x100,0x10000,0x10100,0x20000,0x20100,0x30000,0x30100})
+        for (int mode=0;mode<6;++mode) append(mode|flags,.5f);
+      for (const float alpha:{0.0f,1.0f})
+        for (int mode=0;mode<6;++mode) append(mode,alpha);
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-lice-multiply-coefficients ",0)==0) {
+      auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      auto pixel=reinterpret_cast<unsigned int(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE_GetPixel"));
+      auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,unsigned int,unsigned int)>(sdkFunction("LICE_ClearRect"));
+      auto multiply=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,int,int,float,float,float,float,float,float,float,float)>(
+        sdkFunction("LICE_MultiplyAddRect"));
+      if (!create || !destroy || !pixel || !clear || !multiply) return true;
+      const bool system=target.rfind("probe-lice-multiply-coefficients system ",0)==0;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(create(system ? 1 : 0,3,system ? 2 : 1),destroy);
+      if (!bitmap) return true;
+      auto bm=bitmap.get();
+      clear(bm,0,0,3,1,0,0xffffffffu);
+      if (system) {
+        clear(bm,0,1,3,1,0,0xffffffffu);
+        clear(bm,0,0,1,1,0,0xff027fdcu);
+        multiply(bm,-100,0,101,1,65536,1,1,1,0,0,0,0);
+        std::ostringstream result;
+        result << '[' << pixel(bm,0,0) << ',' << pixel(bm,0,1) << ']';
+        modeProbeResult=result.str();
+        return true;
+      }
+      clear(bm,0,0,1,1,0,0xff027fdcu);
+      multiply(bm,0,0,1,1,2048,0,-1500,1,-4086,70000,330047,0);
+      multiply(bm,1,0,1,1,32768,32768,32768,1,32767,32767,32767,0);
+      multiply(bm,2,0,1,1,-32768,-32768,-32768,1,-32768,-32768,-32768,0);
+      std::ostringstream result;
+      result << '[' << pixel(bm,0,0) << ',' << pixel(bm,1,0) << ',' << pixel(bm,2,0);
+      multiply(bm,-100,0,101,1,65536,1,1,1,0,0,0,0);
+      result << ',' << pixel(bm,0,0) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-lice-clip-wide ",0)==0) {
+      auto clip=reinterpret_cast<bool(*)(int*,int*,int*,int*,int,int,int,int)>(sdkFunction("LICE_ClipLine"));
+      if (!clip) return true;
+      const auto variant=target[sizeof("probe-lice-clip-wide ")-1];
+      const int origin=variant=='n' ? INT32_MIN+1000 : 800000;
+      int x1=origin-20, y1=origin+15, x2=origin+110, y2=y1;
+      if (variant=='o') { y1=origin-12; y2=y1; }
+      const bool visible=clip(&x1,&y1,&x2,&y2,origin,origin,origin+100,origin+60);
+      std::ostringstream result;
+      result << '[' << visible << ',' << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    return false;
+  }
+
+  bool probeSdkOutputModes(std::string_view command) {
+    if (target.rfind("probe-published-decoder ",0)==0) {
+      struct Decoder final : ISimpleMediaDecoder {
+        INT64 cursor=0;
+        std::array<char,4096> filename{};
+        bool opened=true;
+        ISimpleMediaDecoder* Duplicate() override { return new Decoder(*this); }
+        void Open(const char* file,int,int,int) override { if (file) std::snprintf(filename.data(),filename.size(),"%s",file); opened=true; }
+        void Close(bool) override { opened=false; }
+        const char* GetFileName() override { return filename[0] ? filename.data() : nullptr; }
+        const char* GetType() override { return "RWA_NATIVE_FIXTURE"; }
+        void GetInfoString(char*,int,char*,int) override {}
+        bool IsOpen() override { return opened; }
+        int GetNumChannels() override { return 1; }
+        int GetBitsPerSample() override { return 64; }
+        double GetSampleRate() override { return 48000; }
+        INT64 GetLength() override { return 48000; }
+        INT64 GetPosition() override { return cursor; }
+        void SetPosition(INT64 value) override { cursor=std::clamp<INT64>(value,0,GetLength()); }
+        int ReadSamples(ReaSample* output,int length) override {
+          const auto count=static_cast<int>(std::min<INT64>(length,GetLength()-cursor));
+          std::fill_n(output,count,ReaSample(.375)); cursor+=count; return count;
+        }
+      };
+      static ReaWeb_NativeDecoderFactory factory{+[](void*) -> void* {return new(std::nothrow) Decoder;},nullptr};
+      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+      const auto create=reinterpret_cast<PCM_source*(*)(ISimpleMediaDecoder*,const char*)>(sdkFunction("PCM_Source_CreateFromSimple"));
+      const auto release=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+      const auto normalize=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
+      if (!publish || !create || !release || !normalize) return true;
+      const bool expose=target.rfind("probe-published-decoder revoke ",0)!=0;
+      if (!publish(REAWEB_NATIVE_DECODER_FACTORY,"sdk-audit-decoder",&factory,expose)) return true;
+      if (!expose) {modeProbeResult="revoked"; return true;}
+      std::unique_ptr<ISimpleMediaDecoder> decoder(static_cast<ISimpleMediaDecoder*>(factory.create(nullptr)));
+      if (!decoder) return true;
+      const auto path=request.substr(0,request.find_last_of('/'))+"/source.wav";
+      const bool named=target.rfind("probe-published-decoder named ",0)==0;
+      std::unique_ptr<PCM_source,decltype(release)> source(create(decoder.get(),named ? path.c_str() : nullptr),release);
+      if (!source) return true;
+      decoder.release();
+      std::ostringstream out;
+      out.precision(17);
+      out << source->GetLength() << ' ' << normalize(source.get(),2,-6,0,0);
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-sink-extension ",0)==0) {
+      const auto tag=command.substr(sizeof("probe-audit-sink-extension ")-1);
+      const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
+      if (extension && tag.size()==4) {
+        const auto result=extension(tag.data(),static_cast<int>(tag.size()));
+        modeProbeResult=result ? result : "none";
+      }
+      return true;
+    }
+    if (command=="probe-audit-refresh-large" || command=="probe-audit-refresh-signed-range") {
+      const auto refresh=reinterpret_cast<void(*)(int)>(sdkFunction("PreventUIRefresh"));
+      const auto value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
+      const auto set=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
+      const auto layout=reinterpret_cast<void(*)(bool)>(sdkFunction("TrackList_AdjustWindows"));
+      const auto track=fixtureTrack(1);
+      if (!refresh || !value || !set || !layout || !track) return true;
+      const auto saved=value(track,"I_HEIGHTOVERRIDE");
+      const auto original=value(track,"I_TCPH");
+      const int requested=original==180 ? 160 : 180;
+      const int large=command=="probe-audit-refresh-signed-range" ? 4194304 : 4096;
+      refresh(large);
+      refresh(17);
+      set(track,"I_HEIGHTOVERRIDE",requested);
+      layout(false);
+      const auto suppressed=value(track,"I_TCPH");
+      refresh(-large);
+      layout(false);
+      const auto nested=value(track,"I_TCPH");
+      refresh(-17);
+      layout(false);
+      const auto after=value(track,"I_TCPH");
+      set(track,"I_HEIGHTOVERRIDE",saved);
+      layout(false);
+      modeProbeResult=std::to_string(static_cast<int>(original))+" "+std::to_string(requested)+" "+
+        std::to_string(static_cast<int>(suppressed))+" "+std::to_string(static_cast<int>(nested))+" "+
+        std::to_string(static_cast<int>(after));
+      return true;
+    }
+    if (command=="probe-audit-plugin-filters all" || command=="probe-audit-plugin-filters projects") {
+      const auto api=command=="probe-audit-plugin-filters all" ? "plugin_getFilterList" : "plugin_getImportableProjectFilterList";
+      const auto read=reinterpret_cast<const char*(*)()>(sdkFunction(api));
+      const auto filters=read ? read() : nullptr;
+      if (!filters) return true;
+      size_t count=0;
+      uint32_t digest=2166136261u;
+      for (size_t i=0; i<65536;) {
+        if (!filters[i]) {
+          modeProbeResult=std::to_string(count)+" "+std::to_string(digest);
+          break;
+        }
+        ++count;
+        while (i<65536 && filters[i]) digest=(digest^static_cast<unsigned char>(filters[i++]))*16777619u;
+        if (i==65536) break;
+        digest*=16777619u;
+        ++i;
+      }
+      return true;
+    }
+    if (command.rfind("probe-audit-screenset ",0)==0) {
+      const auto action=command.substr(sizeof("probe-audit-screenset ")-1);
+      if (action=="publish" || action=="withdraw") {
+        static ReaWeb_NativeScreenset descriptor{
+          +[](int event,const char* id,void* user,void* data,int size)->intptr_t {
+            return AuditScreenset::callback(event,id,user,data,size);
+          },&auditScreenset};
+        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+        if (!publish) return true;
+        if (action=="publish" && !auditScreensetInstalled) auditScreenset={};
+        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_SCREENSET,"sdk-audit-screenset",&descriptor,action=="publish"));
+        return true;
+      }
+      if (action=="install" && !auditScreensetInstalled) {
+        const auto install=reinterpret_cast<void(*)(char*,screensetNewCallbackFunc,void*)>(sdkFunction("screenset_registerNew"));
+        if (!install) return true;
+        auditScreenset={};
+        install(auditScreenset.id,AuditScreenset::callback,&auditScreenset);
+        auditScreensetInstalled=true;
+      } else if (action=="change") auditScreenset.value=99;
+      else if (action=="remove" && auditScreensetInstalled) removeAuditScreenset();
+      modeProbeResult=std::to_string(auditScreenset.value)+" "+std::to_string(auditScreenset.saves)+" "+
+          std::to_string(auditScreenset.loads)+" "+std::to_string(auditScreensetInstalled);
+      return true;
+    }
+    if (target.rfind("probe-audit-render-pattern ",0)==0) {
+      int capacity=0,withPath=0;
+      if (std::sscanf(target.c_str(),"probe-audit-render-pattern %d %d",&capacity,&withPath)!=2 ||
+          capacity<0 || capacity>8192) return true;
+      const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("ResolveRenderPattern"));
+      if (!read) return true;
+      const auto path=request.substr(0,request.find_last_of("/\\"));
+      std::vector<char> output(capacity);
+      const int needed=read(nullptr,withPath ? path.c_str() : nullptr,"probe-$project",capacity ? output.data() : nullptr,capacity);
+      const auto end=std::adjacent_find(output.begin(),output.end(),[](char left,char right){return !left && !right;});
+      if (!output.empty() && end==output.end()) { modeProbeResult="unterminated"; return true; }
+      uint32_t digest=2166136261u;
+      if (!output.empty()) for (auto it=output.begin();it!=end+1;++it)
+        digest=(digest^static_cast<unsigned char>(*it))*16777619u;
+      modeProbeResult=std::to_string(needed)+" "+std::to_string(digest);
+      return true;
+    }
+    if (target.rfind("probe-audit-mouse-reset-scope",0)==0) {
+      const auto write=reinterpret_cast<void(*)(const char*,int,const char*)>(sdkFunction("SetMouseModifier"));
+      const auto read=reinterpret_cast<void(*)(const char*,int,char*,int)>(sdkFunction("GetMouseModifier"));
+      if (!write || !read) return true;
+      const auto digest=[&](const char* context,int flag) {
+        char value[256]{};
+        read(context,flag,value,sizeof(value));
+        uint32_t hash=2166136261u;
+        for (const unsigned char ch:std::string_view(value)) hash=(hash^ch)*16777619u;
+        return "1 "+std::to_string(std::strlen(value))+" "+std::to_string(hash);
+      };
+      const char* drag="MM_CTX_ITEM";
+      const char* click="MM_CTX_ITEM_CLK";
+      std::ostringstream result;
+      const auto snapshot=[&] {
+        result << '[' << std::quoted(digest(drag,0)) << ',' << std::quoted(digest(drag,1))
+               << ',' << std::quoted(digest(click,0)) << ']';
+      };
+      write("-1",-1,"-1");
+      write(drag,0,"1 m");
+      result << '[' << std::quoted(digest(drag,0));
+      write("Media item left drag",0,"Move item");
+      result << ',' << std::quoted(digest(drag,0));
+      write(drag,1,"1 m");
+      write(click,0,"_REAWEBSDKFIXTUREACTION");
+      result << ',';
+      snapshot();
+      write(drag,-1,"-1");
+      result << ',';
+      snapshot();
+      write("-1",-1,"-1");
+      result << ',';
+      snapshot();
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-resampler-modes ",0)==0) {
+      const auto make=reinterpret_cast<REAPER_Resample_Interface*(*)()>(sdkFunction("Resampler_Create"));
+      const auto modes=reinterpret_cast<const char*(*)(int)>(sdkFunction("Resample_EnumModes"));
+      int mode=0;
+      if (!make || !modes || std::sscanf(target.c_str(),"probe-audit-resampler-modes %d",&mode)!=1 || !modes(mode))
+        return true;
+      std::unique_ptr<REAPER_Resample_Interface> dsp(make());
+      if (!dsp) return true;
+      dsp->SetRates(48000,32000);
+      const int selected=dsp->Extended(RESAMPLE_EXT_SETRSMODE,reinterpret_cast<void*>(static_cast<intptr_t>(mode)),nullptr,nullptr);
+      std::ostringstream result;
+      result << '[' << selected;
+      for (int block=0;block<2;++block) {
+        ReaSample* buffer=nullptr;
+        const int frames=dsp->ResamplePrepare(96,2,&buffer);
+        if (!buffer || frames<1 || frames>8192) return true;
+        for (int i=0;i<frames*2;++i) buffer[i]=((i+(i&1)*17+block*381)%127-63)/128.0;
+        std::array<ReaSample,192> output{};
+        const int read=dsp->ResampleOut(output.data(),frames,96,2);
+        if (read<0 || read>96) return true;
+        uint32_t digest=2166136261u;
+        for (int i=0;i<read*2;++i)
+          digest=(digest^static_cast<uint32_t>(std::llround(output[i]*1e8)))*16777619u;
+        result << ",[" << frames << ',' << read << ',' << digest << ']';
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-encoder-extension-edge ",0)==0) {
+      const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
+      if (!extension) return true;
+      const auto kind=command.substr(sizeof("probe-audit-encoder-extension-edge ")-1);
+      const char zero[4]{};
+      const char* output=kind=="empty" ? extension(nullptr,0) : kind=="short" ? extension(zero,3) :
+        kind=="zero" ? extension(zero,4) : kind=="unknown" ? extension("zzzz",4) :
+        extension(kind.data(),static_cast<int>(kind.size()));
+      std::ostringstream result;
+      if (output) result << std::quoted(output); else result << "null";
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-peak-file ",0)==0) {
+      char name[32]{};
+      int rate=0,channels=0;
+      if (std::sscanf(target.c_str(),"probe-audit-peak-file %31s %d %d",name,&rate,&channels)!=3 ||
+          channels<1 || channels>2 || rate<8000 || rate>192000) return true;
+      const auto open=reinterpret_cast<REAPER_PeakGet_Interface*(*)(const char*,int,int)>(sdkFunction("PeakGet_Create"));
+      if (!open) return true;
+      const auto path=request.substr(0,request.find_last_of("/\\")+1)+name;
+      const std::unique_ptr<REAPER_PeakGet_Interface> reader(open(path.c_str(),rate,channels));
+      if (!reader) { modeProbeResult="null"; return true; }
+      PCM_source_peaktransfer_t block{};
+      ReaSample highs[8]{},lows[8]{};
+      block.peaks=highs;
+      block.peaks_minvals=lows;
+      block.nchpeaks=channels;
+      block.samplerate=rate;
+      block.peakrate=20;
+      block.numpeak_points=4;
+      reader->GetPeakInfo(&block);
+      if (block.peaks_out<0 || block.peaks_out>4) return true;
+      std::ostringstream out;
+      out.precision(17);
+      out << '[' << reader->GetMaxPeakRes() << ',' << block.peaks_out;
+      for (int i=0;i<block.peaks_out*channels;++i) out << ',' << highs[i];
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-null-take-source ",0)==0) {
+      const auto addItem=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
+      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
+      const auto addTake=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("AddTakeToMediaItem"));
+      const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+      const auto set=reinterpret_cast<bool(*)(MediaItem_Take*,PCM_source*)>(sdkFunction("SetMediaItemTake_Source"));
+      const auto track=fixtureTrack(1);
+      if (!addItem || !remove || !addTake || !get || !set || !track) return true;
+      auto item=addItem(track);
+      auto take=item ? addTake(item) : nullptr;
+      if (!take) {if (item) remove(track,item); return true;}
+      const auto previous=get(take);
+      const bool status=set(take,nullptr);
+      const auto next=get(take);
+      modeProbeResult="["+std::to_string(status)+","+std::to_string(previous==next)+","+std::to_string(next!=nullptr)+"]";
+      remove(track,item);
+      return true;
+    }
+    if (target.rfind("probe-audit-midi-export-config ",0)==0) {
+      char mode[12]{},selected[5]{};
+      if (std::sscanf(target.c_str(),"probe-audit-midi-export-config %11s %4s",mode,selected)<1 ||
+          (std::strcmp(mode,"call") && std::strcmp(mode,"run"))) return true;
+      const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
+      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,double,int)>(sdkFunction("PCM_Sink_CreateMIDIFile"));
+      const auto createEx=reinterpret_cast<PCM_sink*(*)(ReaProject*,const char*,const char*,int,double,int)>(sdkFunction("PCM_Sink_CreateMIDIFileEx"));
+      const auto newEvents=reinterpret_cast<MIDI_eventlist*(*)()>(sdkFunction("MIDI_eventlist_Create"));
+      const auto freeEvents=reinterpret_cast<void(*)(MIDI_eventlist*)>(sdkFunction("MIDI_eventlist_Destroy"));
+      const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      if (!enumerate || !create || !createEx || !newEvents || !freeEvents || !project) return true;
+      unsigned int tag=0;
+      for (int i=0;i<128;++i) {
+        const char* description=nullptr;
+        const auto type=enumerate(i,&description);
+        if (!type) break;
+        if (description && std::strstr(description,"MIDI")) {tag=type;break;}
+      }
+      if (std::strlen(selected)==4) std::memcpy(&tag,selected,4);
+      if (!tag) {modeProbeResult="no-midi-tag";return true;}
+      unsigned char config[4]{};
+      std::memcpy(config,&tag,sizeof(config));
+      const auto directory=request.substr(0,request.find_last_of("/\\")+1);
+      std::unique_ptr<MIDI_eventlist,decltype(freeEvents)> events(newEvents(),freeEvents);
+      if (!events) return true;
+      MIDI_event_t on{4800,3,{0x92,71,106}},off{12000,3,{0x82,71,7}};
+      events->AddItem(&on);
+      events->AddItem(&off);
+      const auto other=project(1,nullptr,0);
+      std::ostringstream out;
+      out << "[[" << int(config[0]) << ',' << int(config[1]) << ',' << int(config[2]) << ',' << int(config[3]) << ']';
+      for (int variant:{0,1,2}) {
+        const auto name=std::string("sdk-039-native-midi-")+mode+"-"+selected+"-"+std::to_string(variant)+".mid";
+        const auto file=directory+name;
+        const auto data=reinterpret_cast<const char*>(config);
+        const auto owner=variant==2 ? other : project(-1,nullptr,0);
+        const std::unique_ptr<PCM_sink> sink(variant==0 ? create(file.c_str(),data,4,111.,672) :
+          owner ? createEx(owner,file.c_str(),data,4,111.,672) : nullptr);
+        if (sink) sink->WriteMIDI(events.get(),24000,48000);
+        out << ",[" << (sink ? 1 : 0) << ',' << std::quoted(name) << ']';
+      }
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-sink-factory ",0)==0) {
+      char codec[12]{};
+      int build=0;
+      if (std::sscanf(target.c_str(),"probe-audit-sink-factory %11s %d",codec,&build)!=2 ||
+          (build!=0 && build!=1)) return true;
+      const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const char*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
+      if (!create) return true;
+      const std::string_view format(codec);
+      const char* tag=format=="default" ? nullptr : format=="flac" ? "calf" : format=="mp3" ? "l3pm" : "evaw";
+      const char* extension=format=="default" ? "wav" : codec;
+      const auto name=std::string("sdk-039-direct-")+codec+"-"+std::to_string(build)+"."+extension;
+      const auto file=request.substr(0,request.find_last_of("/\\")+1)+name;
+      int channels=0;
+      {
+        std::unique_ptr<PCM_sink> sink(create(file.c_str(),tag,tag ? 4 : 0,2,48000,build!=0));
+        if (!sink) {modeProbeResult="null";return true;}
+        channels=sink->GetNumChannels();
+        std::array<ReaSample,2048> left{},right{};
+        for (size_t i=0;i<left.size();++i) {
+          left[i]=(int(i%64)-32)/64.;
+          right[i]=0.125;
+        }
+        ReaSample* buffers[]={left.data(),right.data()};
+        for (int i=0;i<8;++i) sink->WriteDoubles(buffers,static_cast<int>(left.size()),2,0,1);
+      }
+      std::ostringstream out;
+      out << '[' << std::quoted(name) << ',' << channels << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-needbig-contract ",0)==0) {
+      const auto add=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
+      const auto resize=reinterpret_cast<bool(*)(char**,int*,int)>(sdkFunction("realloc_cmd_ptr"));
+      const auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
+      if (!add || !resize || !clear) return true;
+      char initial[16]{};
+      initial[0]=23;
+      char* first=initial;
+      char* later=nullptr;
+      int initial_size=sizeof(initial),later_size=0;
+      const int token=add(&first,&initial_size);
+      if (token<0) return true;
+      const int later_token=add(&later,&later_size);
+      const bool grown=resize(&first,&initial_size,64);
+      const bool kept_external=grown && first==initial;
+      if (grown && first && initial_size>=64) { first[0]=46; first[7]=77; first[63]=109; }
+      const int grown_size=initial_size;
+      const bool shrink=resize(&first,&initial_size,8);
+      const int shrink_size=initial_size;
+      const int front=first && initial_size>=8 ? first[0] : -1;
+      const int last=first && initial_size>=8 ? first[7] : -1;
+      const bool zero=resize(&first,&initial_size,0);
+      const int zero_size=initial_size;
+      clear(token);
+      char* next=nullptr;
+      int next_size=0;
+      const int next_token=add(&next,&next_size);
+      if (next_token>=0) clear(next_token);
+      std::ostringstream out;
+      out << grown << ' ' << grown_size << ' ' << kept_external << ' ' << shrink << ' ' << shrink_size << ' ' << front << ' ' << last
+          << ' ' << zero << ' ' << zero_size << ' ' << (later_token>token && next_token==token);
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-peak-source-copy ",0)==0) {
+      using Open=PCM_source*(*)(const char*);
+      using Build=REAPER_PeakBuild_Interface*(*)(PCM_source*,const char*,int,int);
+      using BuildEx=REAPER_PeakBuild_Interface*(*)(PCM_source*,const char*,int,int,int);
+      const auto open=reinterpret_cast<Open>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto create=reinterpret_cast<Build>(sdkFunction("PeakBuild_Create"));
+      const auto createEx=reinterpret_cast<BuildEx>(sdkFunction("PeakBuild_CreateEx"));
+      if (!open || !create || !createEx) return true;
+      const auto base=request.substr(0,request.find_last_of('/'));
+      const bool integer=target.find("integer ")!=std::string::npos;
+      const bool extended=integer || target.find("extended ")!=std::string::npos;
+      const auto filename=base+(extended?"/sdk-peak-direct-ex.wav":"/sdk-peak-direct.wav");
+      std::unique_ptr<PCM_source> original(open(filename.c_str()));
+      if (!original) return true;
+      auto copy=original->Duplicate();
+      if (!copy || copy==original.get()) return true;
+      std::unique_ptr<PCM_source> decoder(copy);
+      std::unique_ptr<REAPER_PeakBuild_Interface> builder(extended ? createEx(copy,filename.c_str(),48000,1,integer?0:1)
+        : create(copy,filename.c_str(),48000,1));
+      if (!builder) return true;
+      decoder.release();
+      for (int i=0;i<32 && builder->Run();++i) {}
+      double max[4]{},min[4]{};
+      PCM_source_peaktransfer_t transfer{};
+      transfer.nchpeaks=1;
+      transfer.numpeak_points=4;
+      transfer.peakrate=10;
+      transfer.peaks=max;
+      transfer.peaks_minvals=min;
+      builder->GetPeakInfo(&transfer);
+      std::ostringstream out;
+      out.precision(17);
+      out << '[' << original->GetLength() << ',' << transfer.peaks_out << ",[";
+      for (int i=0;i<transfer.peaks_out && i<4;++i) out << (i?",":"") << max[i];
+      out << "]]";
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-numeric-property-writes ",0)==0) {
+      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      auto get_take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      auto get_item_value=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
+      auto set_item_value=reinterpret_cast<bool(*)(MediaItem*,const char*,double)>(sdkFunction("SetMediaItemInfo_Value"));
+      auto get_take_value=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
+      auto set_take_value=reinterpret_cast<bool(*)(MediaItem_Take*,const char*,double)>(sdkFunction("SetMediaItemTakeInfo_Value"));
+      auto get_track_value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
+      auto set_track_value=reinterpret_cast<bool(*)(MediaTrack*,const char*,double)>(sdkFunction("SetMediaTrackInfo_Value"));
+      auto get_send_value=reinterpret_cast<double(*)(MediaTrack*,int,int,const char*)>(sdkFunction("GetTrackSendInfo_Value"));
+      auto set_send_value=reinterpret_cast<bool(*)(MediaTrack*,int,int,const char*,double)>(sdkFunction("SetTrackSendInfo_Value"));
+      if (!track_at || !item_at || !get_take || !get_item_value || !set_item_value || !get_take_value ||
+          !set_take_value || !get_track_value || !set_track_value || !get_send_value || !set_send_value) return true;
+      auto track=track_at(nullptr,0);
+      auto item=track ? item_at(track,0) : nullptr;
+      auto take=item ? get_take(item) : nullptr;
+      if (!take) return true;
+      std::ostringstream result;
+      result << std::boolalpha << '[';
+      const auto sample=[&](auto get,auto set,const char* key,double value,auto... args) {
+        const double original=get(args...,key);
+        const bool changed=set(args...,key,value);
+        const double readback=get(args...,key);
+        const bool restored=set(args...,key,original) && get(args...,key)==original;
+        result << '[' << changed << ',' << readback << ',' << restored << ']';
+      };
+      sample(get_item_value,set_item_value,"D_SNAPOFFSET",.125,item);
+      result << ',';
+      sample(get_take_value,set_take_value,"F_STRETCHFADESIZE",.015625,take);
+      result << ',';
+      sample(get_track_value,set_track_value,"I_SPACER",1,track);
+      result << ',';
+      sample(get_send_value,set_send_value,"I_MIDIFLAGS",36,track,0,0);
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-render-section-range ",0)==0) {
+      std::istringstream command(target.substr(sizeof("probe-render-section-range ")-1));
+      char variant=0;
+      unsigned sequence=0;
+      if (!(command>>variant>>sequence)) return true;
+      const std::string directory=request.substr(0,request.find_last_of("/\\"));
+      const auto file=directory+(variant=='i' ? "/sdk-03103-missing.wav" : "/source.wav");
+      const auto name=std::string("sdk-284-reference-")+variant+"-"+std::to_string(sequence)+".wav";
+      const auto output=directory+(variant=='o' ? "/sdk-03103-missing-dir/" : "/")+name;
+      const double first=variant=='a' ? -.25 : variant=='c' ? -.5 : variant=='h' ? 0 : .25;
+      const double last=variant=='a' ? .25 : variant=='b' ? 1.25 : variant=='d' ? 1.5 : variant=='h' ? .0008 : .75;
+      const double rate=variant=='f' ? 256 : variant=='g' ? 512 : variant=='h' ? .00125 : 1;
+      auto render=reinterpret_cast<bool(*)(const char*,const char*,double,double,double)>(sdkFunction("RenderFileSection"));
+      auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+      if (!render || !open || !destroy) return true;
+      const bool status=render(file.c_str(),output.c_str(),first,last,rate);
+      std::unique_ptr<PCM_source,decltype(destroy)> source(status ? open(output.c_str()) : nullptr,destroy);
+      std::ostringstream result;
+      result.precision(17);
+      result << '[' << status << ',' << (source ? source->GetLength() : 0.) << ',' << std::quoted(name) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-format-level ",0)==0) {
+      auto volume=reinterpret_cast<void(*)(char*,double)>(sdkFunction("mkvolstr"));
+      auto pan=reinterpret_cast<void(*)(char*,double)>(sdkFunction("mkpanstr"));
+      auto combined=reinterpret_cast<void(*)(char*,double,double)>(sdkFunction("mkvolpanstr"));
+      if (!volume || !pan || !combined) return true;
+      char vol_text[64]{}, pan_text[64]{}, combined_text[64]{};
+      const char variant=target[sizeof("probe-format-level ")-1];
+      const double level=variant=='a' ? .5 : variant=='b' ? 1. : 0.;
+      const double position=variant=='a' ? -.25 : variant=='b' ? .75 : 0.;
+      volume(vol_text,level);
+      pan(pan_text,position);
+      combined(combined_text,level,position);
+      std::ostringstream result;
+      result << '[' << std::quoted(vol_text) << ',' << std::quoted(pan_text) << ',' << std::quoted(combined_text) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-directory-reserved ",0)==0) {
+      auto create=reinterpret_cast<int(*)(const char*,size_t)>(sdkFunction("RecursiveCreateDirectory"));
+      if (!create) return true;
+      const auto path=request.substr(0,request.find_last_of("/\\"))+"/sdk-295-native/nested";
+      modeProbeResult=std::to_string(create(path.c_str(),SIZE_MAX));
+      return true;
+    }
+    if (target.rfind("probe-osc-pattern ",0)==0) {
+      constexpr char address[]="/track/1/mute";
+      const float value=1;
+      if (target.rfind("probe-osc-pattern local",0)==0) {
+        const auto send=reinterpret_cast<void(*)(const char*,const double*)>(sdkFunction("OscLocalMessageToHost"));
+        if (!send) return true;
+        const bool toggle=target.rfind("probe-osc-pattern local-toggle ",0)==0;
+        const bool unmatched=target.rfind("probe-osc-pattern local-unmatched ",0)==0;
+        const double value=target.rfind("probe-osc-pattern local-zero ",0)==0 ? 0.0 : 1.0;
+        send(toggle ? "/track/1/mute/toggle" : unmatched ? "/sdk-03103/unmatched" : address,toggle ? nullptr : &value);
+      } else if (target.rfind("probe-osc-pattern version2 ",0)==0) {
+        const auto send=reinterpret_cast<void(*)(const char*,const float*,const char*)>(sdkFunction("CSurf_OnOscControlMessage2"));
+        if (!send) return true;
+        send(address,&value,"");
+      } else {
+        const auto send=reinterpret_cast<void(*)(const char*,const float*)>(sdkFunction("CSurf_OnOscControlMessage"));
+        if (!send) return true;
+        send(address,&value);
+      }
+      modeProbeResult="called";
+      return true;
+    }
+    return false;
+  }
+
+  bool probeSdkResources(std::string_view command) {
+    if (probeSdkOutputModes(command)) return true;
+    if (probeSdkDrawingAndMedia(command)) return true;
+#ifndef _WIN32
+    if (testSwellDock(command)) return true;
+    if (command.rfind("probe-swell-shortcut ",0)==0) {
+      const auto op=command.substr(sizeof("probe-swell-shortcut ")-1);
+      auto section=actionSection?actionSection(0):nullptr;
+      auto root=contextMenu?contextMenu(0):nullptr;
+      if (!section || !root) return true;
+      static HMENU child=nullptr;
+      if (op=="prepare" || op=="clean") {
+        if (child) {
+          for (int n=0;n<GetMenuItemCount(root);++n) if (GetSubMenu(root,n)==child) {
+            DeleteMenu(root,n,MF_BYPOSITION);
+            break;
+          }
+          child=nullptr;
+        }
+        if (op=="clean") {modeProbeResult="clean";return true;}
+        child=CreatePopupMenu();
+        if (!child) return true;
+        if (!appendMenuCommand(child,40001,"SDK insert track\tOld binding")) {
+          DestroyMenu(child); child=nullptr; return true;
+        }
+        MENUITEMINFO info{};
+        info.cbSize=sizeof(info);
+        info.fMask=MIIM_TYPE|MIIM_SUBMENU;
+        info.fType=MFT_STRING;
+        info.dwTypeData=const_cast<char*>("SDK keyboard test");
+        info.hSubMenu=child;
+        const int at=GetMenuItemCount(root);
+        InsertMenuItem(root,at,TRUE,&info);
+        if (GetSubMenu(root,at)!=child) {DestroyMenu(child); child=nullptr; return true;}
+      }
+      if (!child) return true;
+      if (op=="direct" || op=="process") {
+        const auto update=reinterpret_cast<decltype(validation_kbd_reprocessMenu)>(
+          sdkFunction(op=="direct"?"kbd_reprocessMenu":"kbd_ProcessActionsMenu"));
+        if (!update) return true;
+        update(root,section);
+      }
+      MENUITEMINFO info{};
+      char label[256]{};
+      info.cbSize=sizeof(info);
+      info.fMask=MIIM_TYPE|MIIM_STATE;
+      info.dwTypeData=label;
+      info.cch=sizeof(label);
+      if (GetMenuItemInfo(child,0,TRUE,&info)) modeProbeResult=reaweb::Json::array({label,info.fState,GetMenuItemCount(root)}).dump();
+      return true;
+    }
+    if (command.rfind("probe-audit-menu-duplicate ",0)==0) {
+      const auto copy=reinterpret_cast<decltype(validation_DuplicateCustomizableMenu)>(sdkFunction("DuplicateCustomizableMenu"));
+      if (!copy || !contextMenu || fixture_command<=0) return true;
+      const auto source=contextMenu(0);
+      if (!source) return true;
+      static HMENU nested=nullptr;
+      if (command=="probe-audit-menu-duplicate id") {
+        modeProbeResult=std::to_string(fixture_command);
+      } else if (command=="probe-audit-menu-duplicate detach") {
+        if (!nested) return true;
+        for (int i=0;i<GetMenuItemCount(source);++i) if (GetSubMenu(source,i)==nested) {
+          if (DeleteMenu(source,i,MF_BYPOSITION)) {
+            nested=nullptr;
+            modeProbeResult="detached";
+          }
+          break;
+        }
+      } else if (!nested) {
+        auto child=CreatePopupMenu();
+        if (!child) return true;
+        if (!appendMenuCommand(child,fixture_command,"SDK nested action")) {DestroyMenu(child); return true;}
+        MENUITEMINFO info{};
+        info.cbSize=sizeof(info);
+        info.fMask=MIIM_TYPE|MIIM_SUBMENU;
+        info.fType=MFT_STRING;
+        info.dwTypeData=const_cast<char*>("SDK nested submenu");
+        info.hSubMenu=child;
+        const int at=GetMenuItemCount(source);
+        InsertMenuItem(source,at,TRUE,&info);
+        if (GetSubMenu(source,at)!=child) {DestroyMenu(child); return true;}
+        nested=child;
+        if (auto dest=CreatePopupMenu()) {
+          if (copy(source,dest)) {
+            for(int i=0;i<GetMenuItemCount(dest);++i) {
+              auto submenu=GetSubMenu(dest,i);
+              if (submenu && submenu!=nested && hasMenuCommand(submenu,fixture_command)) modeProbeResult="nested copy";
+            }
+          }
+          DestroyMenu(dest);
+        }
+      }
+      return true;
+    }
+#endif
+    if (command=="probe-audit-hires stereo") {
+      const auto create=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+      const auto hires=reinterpret_cast<void(*)(PCM_source*,PCM_source_peaktransfer_t*)>(sdkFunction("HiresPeaksFromSource"));
+      if (!create || !destroy || !hires) return true;
+      const auto file=request.substr(0,request.find_last_of("/\\")+1)+"sdk-hires-stereo.wav";
+      std::unique_ptr<PCM_source,decltype(destroy)> source(create(file.c_str()),destroy);
+      if (!source || source->GetNumChannels()!=2) return true;
+      std::array<ReaSample,16> high{},low{};
+      PCM_source_peaktransfer_t block{};
+      block.start_time=.005;
+      block.peakrate=1000;
+      block.samplerate=48000;
+      block.nchpeaks=2;
+      block.numpeak_points=8;
+      block.peaks=high.data();
+      block.peaks_minvals=low.data();
+      hires(source.get(),&block);
+      std::ostringstream result;
+      result.precision(17);
+      result << block.peaks_out << ' ' << block.output_mode << ' ' << block.peaks_minvals_used;
+      for (auto sample:high) result << ' ' << sample;
+      for (auto sample:low) result << ' ' << sample;
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-take-marker-name-omission ",0)==0) {
+      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto item_at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      auto read=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
+      if (!track_at || !item_at || !active || !read) return true;
+      auto track=track_at(nullptr,0);
+      auto item=track ? item_at(track,0) : nullptr;
+      auto take=item ? active(item) : nullptr;
+      if (!take) return true;
+      char name[64]{};
+      int full_color=0, omitted_color=0;
+      const double full=read(take,0,name,sizeof name,&full_color);
+      const double color_only=read(take,0,nullptr,0,&omitted_color);
+      const double position_only=read(take,0,nullptr,0,nullptr);
+      const double missing=read(take,1000,nullptr,0,nullptr);
+      std::ostringstream result;
+      result << '[' << full << ',' << color_only << ',' << position_only << ',' << missing << ','
+             << full_color << ',' << omitted_color << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-lice-handles ",0)==0) {
+      char kind[16]{};
+      int system=0,variant=0;
+      if (std::sscanf(target.c_str(),"probe-audit-lice-handles %15s %d %d",kind,&system,&variant)!=3 ||
+          system<0 || system>1 || variant<0 || variant>2) return true;
+      const std::string_view type=kind;
+      const auto create=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      const auto put=reinterpret_cast<void(*)(LICE_IBitmap*,int,int,uint32_t,float,int)>(sdkFunction("LICE_PutPixel"));
+      const auto bits=reinterpret_cast<void*(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetBits"));
+      const auto stride=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetRowSpan"));
+      const auto flip=reinterpret_cast<bool(*)(LICE_IBitmap*)>(sdkFunction("LICE__IsFlipped"));
+      if (!create || !destroy || !clear || !put || !bits || !stride || !flip) return true;
+      if (type=="empty") {
+        const auto resize=reinterpret_cast<bool(*)(LICE_IBitmap*,int,int)>(sdkFunction("LICE__resize"));
+        const auto width=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetWidth"));
+        const auto height=reinterpret_cast<int(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetHeight"));
+        std::unique_ptr<LICE_IBitmap,decltype(destroy)> bmp(create(system,7,5),destroy);
+        if (!resize || !width || !height || !bmp) return true;
+        resize(bmp.get(),variant==1 ? 7 : 0,variant==0 ? 5 : 0);
+        modeProbeResult=std::to_string(bits(bmp.get())!=nullptr)+" "+std::to_string(width(bmp.get()))+
+                        " "+std::to_string(height(bmp.get()));
+        return true;
+      }
+      const bool fontTest=type=="font", dcTest=type=="dc";
+      const int width=fontTest ? 96 : (variant==1 ? 128 : (variant==2 ? 129 : 7));
+      const int height=fontTest || variant!=0 ? 64 : 5;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bmp(create(system,width,height),destroy);
+      if (!bmp) return true;
+      int status=1;
+      clear(bmp.get(),0xff102030);
+      if (type=="bits") {
+        put(bmp.get(),1,0,0xff445566,1,0);
+        put(bmp.get(),width-1,height-1,0xffaabbcc,1,0);
+        put(bmp.get(),0,height-1,0xff778899,1,0);
+      } else if (dcTest) {
+        const auto get=reinterpret_cast<HDC(*)(LICE_IBitmap*)>(sdkFunction("LICE__GetDC"));
+        if (!get) return true;
+        status=get(bmp.get())!=nullptr;
+        if (status) put(bmp.get(),2,3,0xff6688aa,1,0);
+#ifdef _WIN32
+      } else if (fontTest) {
+        const auto createFont=reinterpret_cast<LICE_IFont*(*)()>(sdkFunction("LICE_CreateFont"));
+        const auto destroyFont=reinterpret_cast<void(*)(LICE_IFont*)>(sdkFunction("LICE__DestroyFont"));
+        const auto set=reinterpret_cast<void(*)(LICE_IFont*,HFONT,int)>(sdkFunction("LICE__SetFromHFont"));
+        const auto color=reinterpret_cast<uint32_t(*)(LICE_IFont*,uint32_t)>(sdkFunction("LICE__SetTextColor"));
+        const auto draw=reinterpret_cast<int(*)(LICE_IFont*,LICE_IBitmap*,const char*,int,RECT*,unsigned)>(sdkFunction("LICE__DrawText"));
+        if (!createFont || !destroyFont || !set || !color || !draw) return true;
+        std::unique_ptr<LICE_IFont,decltype(destroyFont)> font(createFont(),destroyFont);
+        if (!font) return true;
+        LOGFONTW spec{};
+        spec.lfHeight=variant==0 ? -14 : -22;
+        spec.lfWeight=variant==0 ? FW_NORMAL : FW_BOLD;
+        spec.lfItalic=variant!=0;
+        spec.lfUnderline=variant==2;
+        std::copy_n(L"Arial",6,spec.lfFaceName);
+        if (variant==2) {
+          const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+          closePublishedFont();
+          if (!publish) return true;
+          publishedFont=CreateFontIndirectW(&spec);
+          if (!publishedFont || !publish(REAWEB_NATIVE_FONT,"sdk-audit-native-font",publishedFont,1)) {
+            closePublishedFont();
+            return true;
+          }
+        }
+        const auto native=CreateFontIndirectW(&spec);
+        if (!native) return true;
+        set(font.get(),native,512|(variant==1 ? 4 : 0));
+        color(font.get(),0xffffffff);
+        RECT rect{2,2,94,62};
+        status=draw(font.get(),bmp.get(),"SDK140",6,&rect,0);
+#endif
+      } else return true;
+      const auto pixels=static_cast<const uint32_t*>(bits(bmp.get()));
+      const int pitch=stride(bmp.get());
+      const bool flipped=flip(bmp.get());
+      if (!pixels || pitch<width) return true;
+      uint32_t digest=2166136261u;
+      int changed=0;
+      for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+        const auto pixel=pixels[(flipped ? height-1-y : y)*pitch+x];
+        digest=(digest^pixel)*16777619u;
+        changed+=pixel!=0xff102030;
+      }
+      modeProbeResult=std::to_string(status)+" "+std::to_string(width)+" "+std::to_string(height)+" "+
+                      std::to_string(changed)+" "+std::to_string(digest);
+      return true;
+    }
+    if (target.rfind("probe-command-output ",0)==0) {
+      auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      auto run=reinterpret_cast<bool(*)(KbdSectionInfo*,const int*,const int*,const int*,const int*,HWND)>(
+        sdkFunction("kbd_RunCommandThroughHooks"));
+      if (!section || !run || fixture_command<=0) return true;
+      int command=fixture_command;
+      const int value=66, hardware=27, relative=2;
+      const bool consumed=run(section(0),&command,&value,&hardware,&relative,nullptr);
+      modeProbeResult="["+std::to_string(consumed)+","+std::to_string(command)+"]";
+      return true;
+    }
+#ifdef _WIN32
+    using AuditThemeFont=LOGFONTA;
+#else
+    using AuditThemeFont=LOGFONT;
+#endif
+    if (command=="probe-audit-color-tail-read") {
+      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!structure || !color) return true;
+      int bytes=0;
+      const auto* theme=static_cast<const char*>(structure(&bytes));
+      constexpr int first=4*sizeof(AuditThemeFont);
+      if (!theme || bytes<first+668*int(sizeof(int))) return true;
+      constexpr int ranges[][2]={
+        {244,244},{365,369},{371,427},{435,459},{466,467},{470,470},{591,592},{595,597},{600,601},{606,607},
+        {612,612},{614,614},{616,619},{621,621},{623,623},{625,626},{628,630},{633,633},{636,639},{641,646},
+        {648,648},{650,651},{655,656},{658,658},{660,660},{663,667},
+      };
+      auto expected=reaweb::Json::array();
+      for (int i=244;i<668;++i) {
+        const bool named=std::any_of(std::begin(ranges),std::end(ranges),
+            [&](const auto& r){return i>=r[0] && i<=r[1];});
+        if (!named) { expected.push_back(nullptr); continue; }
+        int slot=0;
+        std::memcpy(&slot,theme+first+i*sizeof(int),sizeof(slot));
+        if (color(i,-1)!=slot || slot==-1) return true;
+        expected.push_back(slot);
+      }
+      modeProbeResult=expected.dump();
+      return true;
+    }
+    if (command=="probe-audit-color-tail-map") {
+      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      const auto enumerate=reinterpret_cast<const char*(*)(int,int*,const char**)>(sdkFunction("EnumThemeColors"));
+      const auto get=reinterpret_cast<int(*)(const char*,int)>(sdkFunction("GetThemeColor"));
+      const auto set=reinterpret_cast<int(*)(const char*,int,int)>(sdkFunction("SetThemeColor"));
+      if (!structure || !color || !enumerate || !get || !set) return true;
+      int bytes=0;
+      constexpr int prefix=4*sizeof(AuditThemeFont);
+      constexpr int start=198+sizeof(AuditThemeFont)/sizeof(int)+31;
+      const auto* theme=static_cast<const char*>(structure(&bytes));
+      if (!theme || bytes<=prefix || bytes>65536) return true;
+      const int end=(bytes-prefix)/int(sizeof(int));
+      auto slots=reaweb::Json::array(),names=reaweb::Json::array();
+      int restored=0,failed=0;
+      for (int i=0;i<4096;++i) {
+        int type=-1;
+        const auto* key=enumerate(i,&type,nullptr);
+        if (!key) break;
+        if (!*key || (type&255)!=0) continue;
+        const std::string name(key);
+        const int value=get(name.c_str(),0);
+        if (value==-1) continue;
+        const int test=(value^0x123456)&0xffffff;
+        if (set(name.c_str(),test,1)==-1) continue;
+        int current=0,match=-1;
+        if (structure(&current)==theme && current==bytes && get(name.c_str(),0)==test) {
+          for (int j=start;j<end;++j) {
+            int sample=0;
+            std::memcpy(&sample,theme+prefix+j*sizeof(int),sizeof(sample));
+            if (sample!=test || color(j,-1)!=test) continue;
+            if (match>=0) { match=-1; break; }
+            match=j;
+          }
+        }
+        set(name.c_str(),value,1);
+        if (get(name.c_str(),0)!=value) { ++failed; continue; }
+        ++restored;
+        if (match>=0 && color(match,-1)==value && test!=value) {
+          slots.push_back(match);
+          names.push_back(name);
+        }
+      }
+      modeProbeResult=reaweb::Json{{"slots",slots},{"names",names},{"restored",restored},{"failed",failed}}.dump();
+      return true;
+    }
+    if (command=="probe-audit-color-layout") {
+      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!structure || !color) return true;
+      int bytes=0;
+      const auto* theme=static_cast<const char*>(structure(&bytes));
+      constexpr int prefix=4*sizeof(AuditThemeFont), after=198+sizeof(AuditThemeFont)/sizeof(int);
+      if (!theme || bytes<int(prefix+(after+31)*sizeof(int))) return true;
+      const bool anchored=color(-1,0)==reinterpret_cast<INT_PTR>(theme) &&
+                          color(-2,0)==reinterpret_cast<INT_PTR>(theme+sizeof(AuditThemeFont));
+      auto result=reaweb::Json{{"bytes",bytes},{"stride",sizeof(AuditThemeFont)},{"anchored",anchored}};
+      auto colors=reaweb::Json::array();
+      for (int i=0;i<after+31;++i) {
+        if (i>=198 && i<after) { colors.push_back(nullptr); continue; }
+        int slot=0;
+        std::memcpy(&slot,theme+prefix+i*sizeof(int),sizeof(slot));
+        const int fallback=slot==INT32_MIN ? INT32_MAX : INT32_MIN;
+        if (color(i,fallback)==slot) colors.push_back(slot);
+        else colors.push_back(nullptr);
+      }
+      result["indices"]=std::move(colors);
+      int tail=0;
+      for (int i=after+31;i<(bytes-prefix)/int(sizeof(int));++i)
+        if (color(i,INT32_MIN)==color(i,INT32_MAX)) ++tail;
+      result["tailIndices"]=tail;
+      modeProbeResult=result.dump();
+      return true;
+    }
+    if (target.rfind("probe-audit-indexed-colors",0)==0) {
+      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto query=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!load || !query) return true;
+      int size=0;
+      const auto base=static_cast<const char*>(load(&size));
+      constexpr int first=4*sizeof(AuditThemeFont);
+      const int indices[]={0,39,229,238,198,2048,39};
+      std::ostringstream out;
+      out << size;
+      for (const int index:indices) {
+        out << ' ';
+        if (!base || first+(index+1)*int(sizeof(int))>size || index==198) {out << "null";continue;}
+        int actual=0;
+        std::memcpy(&actual,base+first+index*sizeof(int),sizeof(actual));
+        if (query(index,actual==INT32_MIN ? INT32_MAX : INT32_MIN)==actual) out << actual;
+        else out << "null";
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-deprecated-colors",0)==0 || target.rfind("probe-audit-tail-colors",0)==0) {
+      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!load || !color) return true;
+      int size=0;
+      const auto theme=static_cast<const char*>(load(&size));
+      constexpr auto base=4*sizeof(AuditThemeFont);
+      const bool tail=target.rfind("probe-audit-tail-colors",0)==0;
+      if (!theme || size<static_cast<int>(base+(tail ? 198 : 100)*sizeof(int))) return true;
+      std::ostringstream out;
+      out << size;
+      const std::vector<int> indices=tail ?
+        std::vector<int>{32,33,34,39,65,93,94,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197} :
+        std::vector<int>{26,27,30,31,43,56,57,98,99};
+      for (const int index:indices) {
+        int value=0;
+        std::memcpy(&value,theme+base+index*sizeof(int),sizeof(int));
+        out << ' ' << value << ' ' << color(index,INT32_MIN);
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-transport-font",0)==0) {
+      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      if (!load) return true;
+      int size=0;
+      const auto theme=static_cast<const char*>(load(&size));
+      constexpr auto offset=4*sizeof(AuditThemeFont)+198*sizeof(int);
+      if (!theme || size<static_cast<int>(offset+sizeof(AuditThemeFont))) return true;
+      AuditThemeFont font{};
+      std::memcpy(&font,theme+offset,sizeof(font));
+      std::ostringstream out;
+      out << size << ' ' << font.lfHeight << ' ' << font.lfWidth << ' ' << font.lfEscapement
+          << ' ' << font.lfOrientation << ' ' << font.lfWeight << ' ' << int(font.lfItalic)
+          << ' ' << int(font.lfUnderline) << ' ' << int(font.lfStrikeOut) << ' ' << int(font.lfCharSet)
+          << ' ' << int(font.lfOutPrecision) << ' ' << int(font.lfClipPrecision)
+          << ' ' << int(font.lfQuality) << ' ' << int(font.lfPitchAndFamily);
+      for (const auto c:font.lfFaceName) {
+        if (!c) break;
+        out << ' ' << int(static_cast<unsigned char>(c));
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-color-transport",0)==0 || target.rfind("probe-audit-color-list",0)==0) {
+      const auto get=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto legacy=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!get || !legacy) return true;
+      int size=0;
+      const auto base=static_cast<const char*>(get(&size));
+      constexpr auto after_font=198+sizeof(AuditThemeFont)/sizeof(int);
+      constexpr auto prefix=4*sizeof(AuditThemeFont);
+      const bool list=target.rfind("probe-audit-color-list",0)==0;
+      const int stop=static_cast<int>(after_font)+(list ? 31 : 16);
+      if (!base || size<static_cast<int>(prefix+stop*sizeof(int))) return true;
+      std::ostringstream out;
+      out << size;
+      for (int i=static_cast<int>(after_font)+(list ? 16 : 0);i<stop;++i) {
+        if (list && i>static_cast<int>(after_font)+16 && i<static_cast<int>(after_font)+24) continue;
+        int value=0;
+        std::memcpy(&value,base+prefix+i*sizeof(int),sizeof(value));
+        out << ' ' << value << ' ' << legacy(i,INT32_MIN);
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-label-fonts ",0)==0) {
+      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!load || !color) return true;
+      int bytes=0;
+      const auto theme=static_cast<const AuditThemeFont*>(load(&bytes));
+      if (!theme || bytes<static_cast<int>(4*sizeof(AuditThemeFont)) ||
+          color(-1,0)!=reinterpret_cast<INT_PTR>(theme) || color(-2,0)!=reinterpret_cast<INT_PTR>(theme+1)) return true;
+      std::ostringstream out;
+      out << bytes;
+      for (int index:{2,3}) {
+        const auto& font=theme[index];
+        out << ' ' << font.lfHeight << ' ' << font.lfWidth << ' ' << font.lfEscapement << ' ' << font.lfOrientation
+            << ' ' << font.lfWeight << ' ' << int(font.lfItalic) << ' ' << int(font.lfUnderline)
+            << ' ' << int(font.lfStrikeOut) << ' ' << int(font.lfCharSet) << ' ' << int(font.lfQuality);
+      }
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-theme-prefix ",0)==0) {
+      const auto structure=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      const auto color=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!structure || !color) return true;
+      int bytes=0;
+      struct Prefix { AuditThemeFont fonts[4]; int values[198]; } snapshot{};
+      const auto theme=structure(&bytes);
+      if (!theme || bytes<static_cast<int>(sizeof(snapshot))) return true;
+      std::memcpy(&snapshot,theme,sizeof(snapshot));
+      const bool matches=snapshot.values[0]==color(0,0) && snapshot.values[1]==color(1,0) &&
+                         snapshot.values[2]==color(2,0) && snapshot.values[4]==color(4,0) &&
+                         snapshot.values[5]==color(5,0);
+      const bool arrays=target.find(" arrays ")!=std::string::npos;
+      const bool midi=target.find(" midi ")!=std::string::npos;
+      const bool indexed=target.find(" indexed ")!=std::string::npos;
+      const bool mixer=target.find(" mixer ")!=std::string::npos;
+      const bool group=target.find(" group ")!=std::string::npos;
+      const bool panel=target.find(" panel ")!=std::string::npos;
+      const bool ruler=target.find(" ruler ")!=std::string::npos;
+      const bool extended=target.find(" appearance ")!=std::string::npos;
+      const bool early=target.find(" early ")!=std::string::npos;
+      std::ostringstream out;
+      out << bytes << ' ' << matches;
+      if (arrays) {
+        for (const int i:{24,25,28,29,35,36,37}) out << ' ' << (snapshot.values[i]==color(i,0));
+      }
+      if (early) {
+        for (const int index:{32,33,34,39,50,55,58,62,65,93,94,97,41,42,59,60,95,96})
+          out << ' ' << (snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN))
+              << ' ' << snapshot.values[index];
+      } else if (ruler || extended) {
+        for (int index=ruler?140:153;index<(ruler?153:198);++index)
+          out << ' ' << (snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN))
+              << ' ' << snapshot.values[index];
+      } else if (panel) {
+        bool valid=true;
+        for (int index=82;index<108;++index)
+          valid=valid && snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN);
+        out << ' ' << valid;
+        for (const int index:{82,83,84,85,86,87,88,89,90,91,92,101,102,105,106,107})
+          out << ' ' << snapshot.values[index];
+      } else if (group) {
+        bool valid=true;
+        for (int index=108;index<140;++index)
+          valid=valid && snapshot.values[index]!=INT32_MIN && snapshot.values[index]==color(index,INT32_MIN);
+        out << ' ' << valid;
+        for (int index=108;index<140;++index) out << ' ' << snapshot.values[index];
+      } else if (mixer) {
+        out << ' ' << (snapshot.values[38]==color(38,0) && snapshot.values[40]==color(40,0) &&
+                       snapshot.values[61]==color(61,0));
+        for (const int index:{44,45,46,47,48,49,51,52,53,54,63,64}) out << ' ' << snapshot.values[index];
+      } else if (indexed) {
+        for (const int i:{38,40,61,81,100,103,104})
+          out << ' ' << (snapshot.values[i]==color(i,0)) << ' ' << snapshot.values[i];
+      } else if (midi) {
+        bool verified=true;
+        for (int i=66;i<=80;++i) verified=verified && snapshot.values[i]==color(i,0);
+        out << ' ' << verified;
+        for (int i=66;i<=80;++i) out << ' ' << snapshot.values[i];
+      } else for (int i=0;i<(arrays ? 38 : 8);++i) out << ' ' << snapshot.values[i];
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-window-message ",0)==0) {
+      const auto action=command.substr(sizeof("probe-audit-window-message ")-1);
+      const auto reg=reinterpret_cast<int(*)(const char*,void*)>(sdkFunction("plugin_register"));
+      const auto query=reinterpret_cast<bool(*)(HWND)>(sdkFunction("IsWindowTextField"));
+      const auto main=reinterpret_cast<HWND(*)()>(sdkFunction("GetMainHwnd"));
+      const auto translate=reinterpret_cast<int(*)(HWND,MSG*,KbdSectionInfo*)>(sdkFunction("kbd_translateAccelerator"));
+      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      if (!reg || !query || !main || !translate || !section || !main()) return true;
+      static HWND window=nullptr;
+      static int decision=0,empty=0,events=0;
+      static const auto callback=+[](HWND hwnd,INT_PTR type,const MSG* message) -> int {
+        if (hwnd!=window) return 0;
+        if (!message && type==0) { ++empty; return decision; }
+        if (message && message->message==WM_KEYDOWN && message->wParam==0x87) ++events;
+        return 0;
+      };
+      window=main();
+      if (action=="attach" || action=="detach") {
+        modeProbeResult=std::to_string(reg(action=="attach" ? "hwnd_info" : "-hwnd_info",
+                                          reinterpret_cast<void*>(callback)));
+      } else if (action=="sample") {
+        empty=events=0;
+        decision=1;
+        const bool promoted=query(window);
+        decision=-1;
+        const bool demoted=query(window);
+        decision=0;
+        MSG msg{};
+        msg.hwnd=window;
+        msg.message=WM_KEYDOWN;
+        msg.wParam=0x87;
+        msg.lParam=1;
+        if (auto* mainSection=section(0)) translate(window,&msg,mainSection);
+        modeProbeResult=reaweb::Json{{"on",promoted},{"off",demoted},{"empty",empty},{"events",events}}.dump();
+      }
+      window=nullptr;
+      return true;
+    }
+    if (command=="probe-audit-unbound-accelerator") {
+      const auto translate=reinterpret_cast<int(*)(HWND,MSG*,KbdSectionInfo*)>(sdkFunction("kbd_translateAccelerator"));
+      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      const auto main=reinterpret_cast<HWND(*)()>(sdkFunction("GetMainHwnd"));
+      if (!translate || !section || !main) return true;
+      MSG msg{};
+      msg.hwnd=main();
+      msg.message=WM_KEYDOWN;
+      msg.wParam=0x87;
+      msg.lParam=1;
+      modeProbeResult=std::to_string(translate(msg.hwnd,&msg,section(0)));
+      return true;
+    }
+    if (command.rfind("probe-audit-theme-flags ",0)==0) {
+      const auto color=reinterpret_cast<int(*)(const char*,int)>(sdkFunction("GetThemeColor"));
+      if (!color) return true;
+      const bool missing=command=="probe-audit-theme-flags missing";
+      const char* key=missing ? "reaw_sdk_no_such_color" : "col_tr1_bg";
+      modeProbeResult=std::to_string(color(key,0))+" "+std::to_string(color(key,1));
+      return true;
+    }
+    if (command.rfind("probe-audit-insert-envelope ",0)==0 ||
+        command.rfind("probe-audit-update-envelope ",0)==0) {
+      const bool updating=command.rfind("probe-audit-update-envelope ",0)==0;
+      const auto env_at=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
+      const auto insert=reinterpret_cast<bool(*)(TrackEnvelope*,double,double,int,double,bool,bool*)>(sdkFunction("InsertEnvelopePoint"));
+      const auto insert_ex=reinterpret_cast<bool(*)(TrackEnvelope*,int,double,double,int,double,bool,bool*)>(sdkFunction("InsertEnvelopePointEx"));
+      const auto count=reinterpret_cast<int(*)(TrackEnvelope*,int)>(sdkFunction("CountEnvelopePointsEx"));
+      const auto get=reinterpret_cast<bool(*)(TrackEnvelope*,int,int,double*,double*,int*,double*,bool*)>(sdkFunction("GetEnvelopePointEx"));
+      const auto track=fixtureTrack(0);
+      if (!track || !env_at || !insert || !insert_ex || !count || !get) return true;
+      const auto env=env_at(track,0,0,true);
+      if (!env) return true;
+      const std::string args(command.substr(sizeof("probe-audit-insert-envelope ")-1));
+      int extended=0,index=-1,mode=-1,mask=0;
+      if (std::sscanf(args.c_str(),"%d %d %d %d",&extended,&index,&mode,&mask)<(updating ? 4 : 3) ||
+          mask<0 || mask>31) return true;
+      std::ostringstream result;
+      result.precision(17);
+      if (mode>=0) {
+        bool deferred=mode==2;
+        auto* no_sort=mode==0 ? nullptr : &deferred;
+        if (updating) {
+          const auto set=reinterpret_cast<bool(*)(TrackEnvelope*,int,double*,double*,int*,double*,bool*,bool*)>(
+            sdkFunction("SetEnvelopePoint"));
+          const auto set_ex=reinterpret_cast<bool(*)(TrackEnvelope*,int,int,double*,double*,int*,double*,bool*,bool*)>(
+            sdkFunction("SetEnvelopePointEx"));
+          if (!set || !set_ex) return true;
+          double time=3.375,value=.625,tension=-.25;
+          int shape=5;
+          bool selected=true;
+          auto* t=mask&1 ? &time : nullptr;
+          auto* v=mask&2 ? &value : nullptr;
+          auto* sh=mask&4 ? &shape : nullptr;
+          auto* tn=mask&8 ? &tension : nullptr;
+          auto* sel=mask&16 ? &selected : nullptr;
+          result << int(extended ? set_ex(env,index,0,t,v,sh,tn,sel,no_sort) : set(env,0,t,v,sh,tn,sel,no_sort)) << ' ';
+        } else {
+          for (const double time:{3.25,2.75}) {
+            const bool selected=mask==0;
+            const bool added=extended ? insert_ex(env,index,time,.375,5,.25,selected,no_sort)
+                                      : insert(env,time,.375,5,.25,selected,no_sort);
+            result << int(added) << ' ';
+          }
+        }
+      }
+      for (int point=0,points=count(env,index); point<points; ++point) {
+        double time=0,value=0,tension=0;
+        int shape=0;
+        bool selected=false;
+        if (get(env,index,point,&time,&value,&shape,&tension,&selected) &&
+            (updating || index>=0 || (time>=2.5 && time<3.5)))
+          result << time << ' ' << value << ' ' << shape << ' ' << tension << ' ' << int(selected) << ' ';
+      }
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-insert-flags ",0)==0 || target.rfind("probe-audit-insert-whole ",0)==0) {
+      int mode=0;
+      double start=0,end=0,pitch=0;
+      if (std::sscanf(target.c_str()+sizeof("probe-audit-insert-flags ")-1,"%d %lf %lf %lf",&mode,&start,&end,&pitch)!=4)
+        return true;
+      const auto insert=reinterpret_cast<int(*)(const char*,int,double,double,double)>(sdkFunction("InsertMediaSection"));
+      const auto count=reinterpret_cast<int(*)(MediaTrack*)>(sdkFunction("CountTrackMediaItems"));
+      const auto at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      const auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      const auto getSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+      const auto itemValue=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
+      const auto takeValue=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
+      const auto drop=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
+      const auto dst=fixtureTrack(1);
+      if (!insert || !count || !at || !active || !getSource || !itemValue || !takeValue || !drop || !dst || count(dst)!=0)
+        return true;
+      const auto path=request.substr(0,request.find_last_of("/\\")+1)+"source.wav";
+      const auto whole=reinterpret_cast<decltype(validation_InsertMedia)>(sdkFunction("InsertMedia"));
+      if (!whole) return true;
+      const int status=target.rfind("probe-audit-insert-whole ",0)==0 ? whole(path.c_str(),mode) : insert(path.c_str(),mode,start,end,pitch);
+      std::ostringstream out;
+      out.precision(17);
+      const int items=count(dst);
+      out << '[' << status << ',' << items;
+      if (items==1) {
+        const auto item=at(dst,0);
+        const auto take=active(item);
+        const auto source=take ? getSource(take) : nullptr;
+        out << ',' << itemValue(item,"D_LENGTH") << ',' << itemValue(item,"B_LOOPSRC") <<
+               ',' << (take ? takeValue(take,"D_STARTOFFS") : 0.) <<
+               ',' << (take ? takeValue(take,"D_PITCH") : 0.) <<
+               ',' << std::quoted(source && source->GetType() ? source->GetType() : "");
+        drop(dst,item);
+      }
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-routing-name-status ",0)==0) {
+      auto track_at=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
+      auto track_name=reinterpret_cast<bool(*)(MediaTrack*,char*,int)>(sdkFunction("GetTrackName"));
+      auto send_name=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int)>(sdkFunction("GetTrackSendName"));
+      auto receive_name=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int)>(sdkFunction("GetTrackReceiveName"));
+      if (!track_at || !master || !track_name || !send_name || !receive_name) return true;
+      auto track=track_at(nullptr,0);
+      auto target_track=track_at(nullptr,1);
+      auto main_track=master(nullptr);
+      if (!track || !target_track || !main_track) return true;
+      std::ostringstream result;
+      result << std::boolalpha << '[';
+      const auto read=[&](auto getter,auto... args) {
+        char buffer[256]{};
+        const bool full=getter(args...,buffer,sizeof buffer);
+        const bool no_buffer=getter(args...,nullptr,0);
+        result << '[' << full << ',' << no_buffer << ",\"" << buffer << "\"]";
+      };
+      read(track_name,track);
+      result << ',';
+      read(track_name,main_track);
+      result << ',';
+      read(send_name,track,0);
+      result << ',';
+      read(send_name,track,0x10000000);
+      result << ',';
+      read(receive_name,target_track,0);
+      result << ',';
+      read(send_name,track,30000);
+      result << ',';
+      read(receive_name,target_track,30000);
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-midi-lyrics-buffer ",0)==0) {
+      auto get_track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto read=reinterpret_cast<bool(*)(MediaTrack*,int,char*,int*)>(sdkFunction("GetTrackMIDILyrics"));
+      auto register_buffer=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
+      auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
+      if (!get_track || !read || !register_buffer || !clear) return true;
+      auto track=get_track(nullptr,0);
+      if (!track) return true;
+      if (target.rfind("probe-midi-lyrics-buffer seed-wide ",0)==0) {
+        const auto write=reinterpret_cast<bool(*)(MediaTrack*,int,const char*)>(sdkFunction("SetTrackMIDILyrics"));
+        if (!write) return true;
+        std::string lyrics;
+        for (int i=0;i<8;++i) {
+          lyrics+="1."+std::to_string(i%4+1)+"."+std::to_string(i/4+1)+'\t';
+          lyrics.append(34000,static_cast<char>('A'+i));
+          lyrics+='\t';
+        }
+        if (!write(track,2,lyrics.c_str())) return true;
+      }
+      char fixed[4096]{};
+      int fixed_capacity=sizeof fixed;
+      const bool fixed_ok=read(track,2,fixed,&fixed_capacity);
+      char initial[8]{};
+      const bool empty=target.find(" zero ")!=std::string::npos;
+      char* growing=empty ? nullptr : initial;
+      int capacity=empty ? 0 : sizeof initial;
+      const int token=register_buffer(&growing,&capacity);
+      if (token<0) return true;
+      const bool grown_ok=read(track,2,growing,&capacity);
+      const auto length=[](const char* data,int size) {
+        return static_cast<int>(std::find(data,data+size,char(0))-data);
+      };
+      const auto hash=[](const char* data,int size) {
+        uint32_t result=2166136261u;
+        for (int i=0;i<size;++i) result=(result^static_cast<unsigned char>(data[i]))*16777619u;
+        return result;
+      };
+      const int fixed_length=length(fixed,sizeof fixed);
+      const int grown_length=growing ? length(growing,capacity) : 0;
+      std::ostringstream result;
+      result << std::boolalpha << '[' << fixed_ok << ',' << fixed_length << ',' << hash(fixed,fixed_length)
+             << ',' << grown_ok << ',' << grown_length << ',' << hash(growing,grown_length)
+             << ',' << (growing!=initial) << ',' << capacity << ']';
+      clear(token);
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-sdk-text ",0)==0) {
+      char kind[20]{};
+      int index=0,capacity=0;
+      if (std::sscanf(target.c_str(),"probe-audit-sdk-text %19s %d %d",kind,&index,&capacity)!=3 ||
+          capacity<2 || capacity>4096 || index<0 || index>4096) return true;
+      const std::string_view type=kind;
+      std::array<char,4096> output{};
+      int status=1;
+      if (type=="sourcefile" || type=="sourcetype" || type=="parenttype" || type=="parentfile") {
+        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+        const auto parent=reinterpret_cast<PCM_source*(*)(PCM_source*)>(sdkFunction("GetMediaSourceParent"));
+        const char* name=type=="sourcetype" || type=="parenttype" ? "GetMediaSourceType" : "GetMediaSourceFileName";
+        const auto read=reinterpret_cast<void(*)(PCM_source*,char*,int)>(sdkFunction(name));
+        const auto take=fixtureTake(index);
+        if (!take || !takeSource || !parent || !read) return true;
+        auto source=takeSource(take);
+        if (source && (type=="parenttype" || type=="parentfile")) source=parent(source);
+        status=source!=nullptr;
+        if (source) read(source,output.data(),capacity);
+      } else if (type=="peakname") {
+        const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction("GetPeakFileName"));
+        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+        const auto take=fixtureTake(index);
+        if (!read || !takeSource || !take) return true;
+        const auto source=takeSource(take);
+        const auto path=source ? source->GetFileName() : nullptr;
+        if (!path || !*path) return true;
+        read(path,output.data(),capacity);
+      } else if (type=="mouse" || type=="mousedrag") {
+        const auto read=reinterpret_cast<void(*)(const char*,int,char*,int)>(sdkFunction("GetMouseModifier"));
+        if (!read) return true;
+        read(type=="mouse" ? "MM_CTX_ITEM_CLK" : "MM_CTX_ITEM",index,output.data(),capacity);
+      } else {
+        const char* name=type=="midiin" ? "GetMIDIInputName" : type=="midiinraw" ? "GetMIDIInputNameNoAlias" :
+                         type=="midiout" ? "GetMIDIOutputName" : type=="midioutraw" ? "GetMIDIOutputNameNoAlias" : nullptr;
+        if (!name) return true;
+        const auto read=reinterpret_cast<bool(*)(int,char*,int)>(sdkFunction(name));
+        if (!read) return true;
+        status=read(index,output.data(),capacity);
+      }
+      const auto end=output.begin()+capacity;
+      const auto terminator=std::find(output.begin(),end,'\0');
+      if (terminator==end) { modeProbeResult="unterminated"; return true; }
+      uint32_t hash=2166136261u;
+      for (auto byte=output.begin();byte!=terminator;++byte)
+        hash=(hash^static_cast<unsigned char>(*byte))*16777619u;
+      modeProbeResult=std::to_string(status)+" "+std::to_string(terminator-output.begin())+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-take-peaks-wide ",0)==0) {
+      const auto take=fixtureTake(1);
+      const auto read=reinterpret_cast<int(*)(MediaItem_Take*,double,double,int,int,int,double*)>(sdkFunction("GetMediaItemTake_Peaks"));
+      if (!take || !read) return true;
+      constexpr int frames=70000;
+      std::vector<double> peaks(2*frames);
+      int result;
+      if (target.rfind("probe-audit-take-peaks-wide source ",0)==0) {
+        const auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+        const auto readSource=reinterpret_cast<int(*)(PCM_source*,double,double,int,int,int,double*)>(sdkFunction("PCM_Source_GetPeaks"));
+        if (!source || !readSource || !source(take)) return true;
+        result=readSource(source(take),48000,.125,1,frames,0,peaks.data());
+      } else result=read(take,48000,1.125,1,frames,0,peaks.data());
+      std::ostringstream out;
+      out.precision(17);
+      out << result << ' ' << peaks[0] << ' ' << peaks[1] << ' ' << peaks[frames] << ' ' << peaks[frames+1];
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-inactive-project ",0)==0) {
+      char action[20]{};
+      int cap=0;
+      if (std::sscanf(target.c_str(),"probe-audit-inactive-project %19s %d",action,&cap)!=2 ||
+          cap<1 || cap>1024) return true;
+      const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+      const auto info=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
+      const auto getName=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectName"));
+      const auto getPath=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectPathEx"));
+      const auto author=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectAuthor"));
+      const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("GetProjExtState"));
+      const auto write=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,const char*)>(sdkFunction("SetProjExtState"));
+      if (!projects || !save || !info || !getName || !getPath || !author || !read || !write) return true;
+      const auto foreground=projects(-1,nullptr,0), other=projects(1,nullptr,0);
+      if (!foreground || !other || foreground==other) return true;
+      constexpr char section[]="REA_WEB_SDK_038";
+      const std::string_view step(action);
+      if (step=="seed") {
+        const auto dir=request.substr(0,request.find_last_of("/\\")+1);
+        const auto file=dir+"sdk-03103-inactive-audit.rpp";
+        char recording[]="background-recording";
+        info(other,"RECORD_PATH",recording,true);
+        char owner[]="SDK inactive author";
+        author(other,true,owner,sizeof(owner));
+        write(other,section,nullptr,nullptr);
+        write(foreground,section,nullptr,nullptr);
+        write(foreground,section,"VALUE","foreground");
+        write(other,section,"VALUE","sdk background extension state");
+        save(other,file.c_str(),8);
+        modeProbeResult=projects(-1,nullptr,0)==foreground ? "1" : "0";
+        return true;
+      }
+      std::array<char,1024> output{};
+      int status=1;
+      if (step=="name") getName(other,output.data(),cap);
+      else if (step=="path") getPath(other,output.data(),cap);
+      else if (step=="author") author(other,false,output.data(),cap);
+      else if (step=="set-author") {
+        char value[]="SDK revised inactive author";
+        author(other,true,value,sizeof(value));
+        author(other,false,output.data(),cap);
+      } else if (step=="state" || step=="missing" || step=="foreground" || step=="other-key") {
+        status=read(step=="foreground"?foreground:other,section,step=="missing"?"MISSING":step=="other-key"?"EXTRA":"VALUE",
+          output.data(),cap);
+      } else if (step=="set-state") status=write(other,section,"VALUE","sdk revised background state");
+      else if (step=="delete-key") status=write(other,section,"VALUE",nullptr);
+      else if (step=="delete-section") status=write(other,section,nullptr,nullptr);
+      else return true;
+      std::ostringstream result;
+      result << '[' << status << ',' << std::quoted(output.data()) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+#ifndef _WIN32
+#ifdef __APPLE__
+    if (target.rfind("probe-native-drag ",0)==0) {
+      int up=0,x=0,y=0,end=0;
+      if (mainWindow && std::sscanf(target.c_str(),"probe-native-drag %d %d %d %d",&up,&x,&y,&end)==4 &&
+          drag_sdk_item(mainWindow(),x,y,end,up!=0)) modeProbeResult=up?"released":"held";
+      return true;
+    }
+#endif
+    if (target.rfind("probe-item-edit-gesture ",0)==0) {
+      if (command=="probe-item-edit-gesture release") { modeProbeResult="released"; return true; }
+      const auto selected=reinterpret_cast<decltype(validation_GetSelectedMediaItem)>(sdkFunction("GetSelectedMediaItem"));
+      const auto hit=reinterpret_cast<decltype(validation_GetItemFromPoint)>(sdkFunction("GetItemFromPoint"));
+      RECT bounds{};
+      auto* item=selected?selected(nullptr,0):nullptr;
+      if (!item || !hit || !mainWindow || !GetWindowRect(mainWindow(),&bounds)) return true;
+      const int top=std::min(bounds.top,bounds.bottom),bottom=std::max(bounds.top,bounds.bottom);
+      for(int y=top;y<bottom;y+=9) for(int x=bounds.left;x<bounds.right;x+=17) {
+        auto inside=[&](int px,int py){return hit(px,py,true,nullptr)==item;};
+        if (!inside(x,y) || !inside(x,y+15) || !inside(x,y-15)) continue;
+        int left=x,right=x,low=y,high=y;
+        while (left>bounds.left && inside(left-1,y)) --left;
+        while (right+1<bounds.right && inside(right+1,y)) ++right;
+        while (low>top && inside(x,low-1)) --low;
+        while (high+1<bottom && inside(x,high+1)) ++high;
+        const bool edge=command=="probe-item-edit-gesture external-edge";
+        const bool fade=command=="probe-item-edit-gesture external-fade";
+        const int from=edge?right:fade?right-19:(left+right)/2;
+#ifdef __APPLE__
+        const int row=fade?high-21:(low+high)/2;
+#else
+        const int row=fade?low+21:(low+high)/2;
+#endif
+        const int delta=command=="probe-item-edit-gesture external-move"?52:-44;
+        if(!inside(from,row) || from+delta<bounds.left || from+delta>=bounds.right) continue;
+        modeProbeResult=reaweb::Json::array({from,row,from+delta}).dump();
+        return true;
+      }
+      modeProbeResult="no visible selected item";
+      return true;
+    }
+#endif
+    if (target.rfind("probe-item-edit-active ",0)==0) {
+      auto read=reinterpret_cast<double(*)(PCM_source**,int*)>(sdkFunction("GetItemEditingTime2"));
+      auto validate=reinterpret_cast<bool(*)(ReaProject*,void*,const char*)>(sdkFunction("ValidatePtr2"));
+      if (!read || !validate) return true;
+      PCM_source* source=nullptr;
+      int flags=0;
+      const auto time=read(&source,&flags);
+      std::ostringstream result;
+      result.precision(17);
+      result << std::boolalpha << '[' << time << ',' << flags << ',' << (source!=nullptr) << ','
+             << (source && validate(nullptr,source,"PCM_source*")) << ',' << (GetCapture()!=nullptr);
+#ifdef _WIN32
+      if (target.rfind("probe-item-edit-active body ",0)==0) {
+        POINT current{};
+        const bool moved=GetCursorPos(&current) && current.x==itemEditScreenEnd.x && current.y==itemEditScreenEnd.y;
+        result << ',' << moved << ',' << bool(GetAsyncKeyState(VK_LBUTTON)&0x8000);
+      }
+#endif
+      if (target.rfind("probe-item-edit-active external-",0)==0) {
+        PCM_source* sourceOnly=nullptr;
+        int flagsOnly=0;
+        const auto noFlags=read(&sourceOnly,nullptr);
+        const auto noSource=read(nullptr,&flagsOnly);
+        const auto neither=read(nullptr,nullptr);
+        result << ",[" << noFlags << ',' << (sourceOnly==source) << ',' << noSource << ',' << flagsOnly
+               << ',' << neither << ']';
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-item-edit-output ",0)==0) {
+      auto read=reinterpret_cast<double(*)(PCM_source**,int*)>(sdkFunction("GetItemEditingTime2"));
+      if (!read) return true;
+      PCM_source* source=nullptr;
+      int flags=0, flags_only=0;
+      const double both=read(&source,&flags);
+      const double flags_omitted=read(&source,nullptr);
+      const double source_omitted=read(nullptr,&flags_only);
+      const double all_omitted=read(nullptr,nullptr);
+      std::ostringstream result;
+      result << std::boolalpha << '[' << both << ',' << flags_omitted << ',' << source_omitted << ','
+             << all_omitted << ',' << flags << ',' << flags_only << ',' << (source!=nullptr) << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-numeric-pointer-properties ",0)==0) {
+      auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      auto get_track=reinterpret_cast<MediaTrack*(*)(ReaProject*,int)>(sdkFunction("GetTrack"));
+      auto get_item=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      auto get_take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      auto get_source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+      auto track_value=reinterpret_cast<double(*)(MediaTrack*,const char*)>(sdkFunction("GetMediaTrackInfo_Value"));
+      auto item_value=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
+      auto take_value=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
+      auto send_value=reinterpret_cast<double(*)(MediaTrack*,int,int,const char*)>(sdkFunction("GetTrackSendInfo_Value"));
+      auto send_info=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
+      auto envelope_at=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int)>(sdkFunction("GetTrackEnvelope"));
+      auto envelope_info=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
+        sdkFunction("GetSetEnvelopeInfo_String"));
+      if (!enumerate || !get_track || !get_item || !get_take || !get_source ||
+          !track_value || !item_value || !take_value || !send_value || !send_info || !envelope_at || !envelope_info) return true;
+      auto project=enumerate(-1,nullptr,0);
+      auto track=get_track(project,0);
+      auto target_track=get_track(project,1);
+      auto item=track ? get_item(track,0) : nullptr;
+      auto take=item ? get_take(item) : nullptr;
+      auto source=take ? get_source(take) : nullptr;
+      auto envelope=track ? envelope_at(track,0) : nullptr;
+      char envelope_key[80]="P_ENV:";
+      if (!project || !track || !target_track || !take || !source || !envelope ||
+          !envelope_info(envelope,"GUID",envelope_key+6,false)) return true;
+      const char* send_envelope_key="P_ENV:<VOLENV";
+      const char* absent_envelope_key="P_ENV:<REAWEB_MISSING_ENV";
+      auto send_envelope=send_info(track,0,0,send_envelope_key,nullptr);
+      const auto kind=[](double value,const void* address) {
+        const auto pointer=reinterpret_cast<uintptr_t>(address);
+        uint64_t bits=0;
+        std::memcpy(&bits,&value,sizeof value);
+        if (value==0.0) return "zero";
+        if (value==static_cast<double>(pointer)) return "numeric";
+        if (bits==pointer) return "bits";
+        return "other";
+      };
+      std::ostringstream result;
+      result << "[\"" << kind(track_value(track,"P_PROJECT"),project) << "\",\""
+             << kind(item_value(item,"P_TRACK"),track) << "\",\""
+             << kind(take_value(take,"P_TRACK"),track) << "\",\""
+             << kind(take_value(take,"P_ITEM"),item) << "\",\""
+             << kind(take_value(take,"P_SOURCE"),source) << "\",\""
+             << kind(send_value(track,0,0,"P_DESTTRACK"),target_track) << "\",\""
+             << kind(send_value(target_track,-1,0,"P_SRCTRACK"),track) << "\",\""
+             << kind(track_value(target_track,"P_PARTRACK"),track) << "\",\""
+             << kind(track_value(track,envelope_key),envelope) << "\",\""
+             << kind(send_value(track,0,0,send_envelope_key),send_envelope) << "\",\""
+             << kind(send_value(track,0,0,absent_envelope_key),nullptr) << "\"]";
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-disk-write-counts ",0)==0) {
+      auto mode_of=reinterpret_cast<void(*)(int*,int*,int*)>(sdkFunction("GetPreferredDiskWriteMode"));
+      if (!mode_of) return true;
+      int mode=0, size=0;
+      int counts[2]{-101,-103};
+      mode_of(&mode,counts,&size);
+      std::ostringstream result;
+      result << '[' << mode << ',' << counts[0] << ',' << counts[1] << ',' << size << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (command=="probe-audit-track-razor-write") {
+      const auto property=reinterpret_cast<bool(*)(MediaTrack*,const char*,char*,bool)>(
+        sdkFunction("GetSetMediaTrackInfo_String"));
+      const auto track=fixtureTrack(0);
+      if (!property || !track) return true;
+      char input[]="1.25 1.75 \"\" 0.25 0.75";
+      std::array<char,1024> result{};
+      if (property(track,"P_RAZOREDITS_EXT",input,true) &&
+          property(track,"P_RAZOREDITS_EXT",result.data(),false))
+        modeProbeResult=result.data();
+      return true;
+    }
+    if (command.rfind("probe-audit-grid-optionals ",0)==0) {
+      const auto grid=reinterpret_cast<int(*)(ReaProject*,bool,double*,int*,double*)>(sdkFunction("GetSetProjectGrid"));
+      if (!grid) return true;
+      const std::string input(command.substr(sizeof("probe-audit-grid-optionals ")-1));
+      int set=0,mask=0,mode=0;
+      double division=0,amount=0;
+      if (std::sscanf(input.c_str(),"%d %d %lf %d %lf",&set,&mask,&division,&mode,&amount)!=5 ||
+          set<0 || set>1 || mask<0 || mask>7) return true;
+      const int flags=grid(nullptr,set!=0,mask&1 ? &division : nullptr,
+                           mask&2 ? &mode : nullptr,mask&4 ? &amount : nullptr);
+      std::ostringstream out;
+      out.precision(17);
+      out << flags << ' ' << division << ' ' << mode << ' ' << amount;
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command=="probe-audit-take-spectrum state") {
+      const auto take=fixtureTake(1);
+      const auto get=reinterpret_cast<double(*)(MediaItem_Take*,const char*)>(sdkFunction("GetMediaItemTakeInfo_Value"));
+      if (!take || !get) return true;
+      std::ostringstream result;
+      result.precision(17);
+      constexpr const char* keys[]={"IP_SPECEDIT:CNT","D_SPECEDIT:0:POSITION","D_SPECEDIT:0:LENGTH",
+        "F_SPECEDIT:0:GAIN","B_SPECEDIT:0:SELECTED","I_SPECEDIT:0:TOPFREQ_CNT"};
+      for (const auto key:keys) result << get(take,key) << ' ';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-take-spectrum-field ",0)==0) {
+      char key[96]{};
+      if (std::sscanf(target.c_str(),"probe-audit-take-spectrum-field %95s",key)!=1) return true;
+      const auto take=fixtureTake(1);
+      const auto read=reinterpret_cast<void*(*)(MediaItem_Take*,const char*,void*)>(sdkFunction("GetSetMediaItemTakeInfo"));
+      if (!take || !read) return true;
+      const auto value=read(take,key,nullptr);
+      if (!value) {modeProbeResult="0";return true;}
+      std::ostringstream out;
+      out.precision(17);
+      if (key[0]=='F') out << *static_cast<float*>(value);
+      else if (key[0]=='I') out << *static_cast<int*>(value);
+      else return true;
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-send-envelope ",0)==0) {
+      const auto owner=fixtureTrack(0);
+      const auto read=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
+      const auto named=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
+        sdkFunction("GetSetEnvelopeInfo_String"));
+      char key[64]{};
+      if (!owner || !read || !named || std::sscanf(target.c_str(),"probe-audit-send-envelope %63s",key)!=1) return true;
+      if (std::strcmp(key,"end")==0) {
+        modeProbeResult=read(owner,0,99,"I_DSTCHAN",nullptr) ? "present" : "null";
+        return true;
+      }
+      const auto envelope=static_cast<TrackEnvelope*>(read(owner,0,0,key,nullptr));
+      char guid[64]{};
+      if (envelope) named(envelope,"GUID",guid,false);
+      modeProbeResult=*guid ? guid : "null";
+      return true;
+    }
+
+    if (target.rfind("probe-audit-item-lane ",0)==0) {
+      const auto count=reinterpret_cast<int(*)(MediaTrack*)>(sdkFunction("CountTrackMediaItems"));
+      const auto at=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+      const auto read=reinterpret_cast<void*(*)(MediaItem*,const char*,void*)>(sdkFunction("GetSetMediaItemInfo"));
+      const auto owner=fixtureTrack(1);
+      const int size=count && owner ? count(owner) : 0;
+      if (!read || !at || size<1) return true;
+      const auto item=at(owner,size-1);
+      const auto value=[&](const char* key,auto fallback) {
+        const auto p=static_cast<decltype(fallback)*>(read(item,key,nullptr));
+        return p ? int(*p) : int(fallback);
+      };
+      std::ostringstream out;
+      out << '[' << value("I_FIXEDLANE",-999) << ',' << value("C_LANEPLAYS",static_cast<signed char>(-127)) <<
+             ',' << value("C_MUTE_SOLO",static_cast<signed char>(-127)) << ',' << value("B_MUTE_ACTUAL",false) <<
+             ',' << value("B_MUTE",false) << ',' << value("B_FIXEDLANE_HIDDEN",false) << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-track-field ",0)==0) {
+      char key[96]{};
+      if (std::sscanf(target.c_str(),"probe-audit-track-field %95s",key)!=1) return true;
+      const auto read=reinterpret_cast<void*(*)(MediaTrack*,const char*,void*)>(sdkFunction("GetSetMediaTrackInfo"));
+      const auto envelope=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(
+        sdkFunction("GetSetEnvelopeInfo_String"));
+      const auto track=fixtureTrack(0);
+      if (!track || !read || !envelope) return true;
+      auto* value=read(track,key,nullptr);
+      if (!value) {modeProbeResult="null";return true;}
+      const std::string_view field(key);
+      std::ostringstream out;
+      out.precision(17);
+      if (field.rfind("P_ENV:",0)==0) {
+        char guid[64]{};
+        if (!envelope(static_cast<TrackEnvelope*>(value),"GUID",guid,false)) return true;
+        out << std::quoted(guid);
+      } else if (key[0]=='P') out << std::quoted(static_cast<const char*>(value));
+      else if (key[0]=='D') out << *static_cast<double*>(value);
+      else if (key[0]=='F') out << *static_cast<float*>(value);
+      else if (key[0]=='I') out << *static_cast<int*>(value);
+      else if (key[0]=='C') out << static_cast<int>(*static_cast<signed char*>(value));
+      else if (key[0]=='B') out << int(*static_cast<bool*>(value));
+      else return true;
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-ruler-actions ",0)==0) {
+      const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+      const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
+      if (!section || !enumerate) return true;
+      const auto group=section(0);
+      if (!group) return true;
+      std::ostringstream out;
+      out << '[';
+      bool comma=false;
+      for (int i=0;;++i) {
+        const char* name=nullptr;
+        const auto action=enumerate(group,i,&name);
+        if (action<=0) break;
+        if (!name) continue;
+        std::string key(name);
+        std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+        if (key.find("lane")==key.npos || (key.find("add")==key.npos && key.find("insert")==key.npos) ||
+            (key.find("ruler")==key.npos && key.find("marker")==key.npos && key.find("region")==key.npos)) continue;
+        if (comma) out << ',';
+        out << '[' << action << ',' << std::quoted(name) << ']';
+        comma=true;
+      }
+      out << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+
+    if (target.rfind("probe-audit-project-string ",0)==0 || target.rfind("probe-audit-project-write ",0)==0) {
+      const bool write=target.rfind("probe-audit-project-write ",0)==0;
+      char key[120]{},input[120]{};
+      const auto fields=target.c_str()+(write ? sizeof("probe-audit-project-write ") : sizeof("probe-audit-project-string "))-1;
+      if (std::sscanf(fields,"%119s %119s",key,input)!=2) return true;
+      const auto read=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
+      if (!read) return true;
+      std::vector<char> value(262144);
+      if (std::strcmp(input,"-")) std::memcpy(value.data(),input,std::strlen(input));
+      const bool status=read(nullptr,key,value.data(),write);
+      const auto end=std::find(value.begin(),value.end(),'\0');
+      if (end==value.end()) return true;
+      const std::string_view result(value.data(),end-value.begin());
+      if (!write && std::strcmp(key,"RENDER_TARGETS")==0) {
+        const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+        const auto add=reinterpret_cast<int(*)(char**,int*)>(sdkFunction("realloc_cmd_register_buf"));
+        const auto clear=reinterpret_cast<void(*)(int)>(sdkFunction("realloc_cmd_clear"));
+        if (!project || !add || !clear) return true;
+        std::vector<char> initial(65536);
+        char* registered=initial.data();
+        int capacity=static_cast<int>(initial.size());
+        const int token=add(&registered,&capacity);
+        if (token<0) return true;
+        const bool registered_status=read(project(-1,nullptr,0),key,registered,false);
+        std::string contents;
+        if (registered && capacity>0 && capacity<=262144) contents.assign(registered,std::find(registered,registered+capacity,'\0'));
+        clear(token);
+        std::ostringstream out;
+        out << '[' << int(registered_status) << ',' << std::quoted(contents) << ',' << std::quoted(std::string(result)) << ']';
+        modeProbeResult=out.str();
+        return true;
+      }
+      uint32_t digest=2166136261u;
+      for (const unsigned char c:result) digest=(digest^c)*16777619u;
+      modeProbeResult=std::to_string(status)+" "+std::to_string(result.size())+" "+std::to_string(digest);
+      return true;
+    }
+    if (target.rfind("probe-subproject ",0)==0 || target.rfind("probe-subproject-owner ",0)==0) {
+      auto item_at=reinterpret_cast<MediaItem*(*)(ReaProject*,int)>(sdkFunction("GetMediaItem"));
+      auto active=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      auto source=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+      auto project=reinterpret_cast<ReaProject*(*)(PCM_source*)>(sdkFunction("GetSubProjectFromSource"));
+      auto name=reinterpret_cast<void(*)(ReaProject*,char*,int)>(sdkFunction("GetProjectName"));
+      if (!item_at || !active || !source || !project || !name) return true;
+      const auto enumerate=reinterpret_cast<decltype(validation_EnumProjects)>(sdkFunction("EnumProjects"));
+      const bool owners=target.rfind("probe-subproject-owner ",0)==0;
+      int index=0,tab=0;
+      if (owners && (!enumerate || std::sscanf(target.c_str(),"probe-subproject-owner %d %d",&index,&tab)!=2)) return true;
+      if (!owners) index=std::atoi(target.c_str()+sizeof("probe-subproject ")-1);
+      auto* parent=owners?enumerate(tab,nullptr,0):nullptr;
+      if (owners && !parent) return true;
+      auto item=item_at(parent,index);
+      auto take=item ? active(item) : nullptr;
+      auto pcm=take ? source(take) : nullptr;
+      auto child=pcm ? project(pcm) : nullptr;
+      char filename[256]{};
+      if (child) name(child,filename,sizeof(filename));
+      if (owners) {
+        auto* current=enumerate(-1,nullptr,0);
+        modeProbeResult=reaweb::Json::array({child && child!=parent,current==parent,current==child,filename}).dump();
+      } else modeProbeResult=child ? filename : "null";
+      return true;
+    }
+    if (target.rfind("probe-audit-sdk-values ",0)==0) {
+      char kind[32]{}, key[96]{};
+      int variant=0,capacity=0;
+      if (std::sscanf(target.c_str(),"probe-audit-sdk-values %31s %d %d %95s",kind,&variant,&capacity,key)!=4 ||
+          capacity<1 || capacity>2*1024*1024 || variant<0) return true;
+      const std::string_view type=kind;
+      if (variant>4 && type!="keyformat" && type!="editzoom") return false;
+      std::vector<char> output(capacity);
+      int status=1;
+      if (type=="themelayout") {
+        const auto get=reinterpret_cast<bool(*)(const char*,int,char*,int)>(sdkFunction("ThemeLayout_GetLayout"));
+        char section[48]{};
+        int index=0;
+        if (!get || std::sscanf(key,"%47[^:]:%d",section,&index)!=2) return true;
+        status=get(section,index,output.data(),capacity);
+      } else if (type=="takefx" || type=="trackfx") {
+        char method[32]{}, config[64]{};
+        int index=0,param=0;
+        if (std::sscanf(key,"%31[^:]:%d:%d:%63s",method,&index,&param,config)<3) return true;
+        const auto inspect=[&](auto* object,const char* prefix) {
+          using Owner=decltype(object);
+          if (!object) return false;
+          const std::string api=std::string(prefix)+method;
+          const auto address=sdkFunction(api.c_str());
+          if (!address) return false;
+          const std::string_view operation=method;
+          if (operation=="GetFloatingWindow") {
+            const auto window=reinterpret_cast<HWND(*)(Owner,int)>(address)(object,index);
+            modeProbeResult=window && IsWindow(window) ? "1" : "0";
+          } else if (operation=="FormatParamValue" || operation=="FormatParamValueNormalized") {
+            status=reinterpret_cast<bool(*)(Owner,int,int,double,char*,int)>(address)
+                (object,index,param,.375,output.data(),capacity);
+          } else if (operation=="GetNamedConfigParm") {
+            status=reinterpret_cast<bool(*)(Owner,int,const char*,char*,int)>(address)
+                (object,index,config,output.data(),capacity);
+          } else if (operation=="GetFXName" || operation=="GetPreset") {
+            status=reinterpret_cast<bool(*)(Owner,int,char*,int)>(address)(object,index,output.data(),capacity);
+          } else if (operation=="GetUserPresetFilename") {
+            reinterpret_cast<void(*)(Owner,int,char*,int)>(address)(object,index,output.data(),capacity);
+          } else if (operation=="GetParamSectionName") {
+            const auto section=reinterpret_cast<void(*)(Owner,int,int,char*,int)>(address);
+            if (param>=0) section(object,index,param,output.data(),capacity);
+            else {
+              const auto count=reinterpret_cast<int(*)(Owner,int)>(sdkFunction((std::string(prefix)+"GetNumParams").c_str()));
+              if (!count) return false;
+              status=0;
+              for (int item=0,size=std::min(count(object,index),1024); item<size; ++item) {
+                output.front()='\0';
+                section(object,index,item,output.data(),capacity);
+                if (!output.front()) continue;
+                status=item+1;
+                break;
+              }
+            }
+          } else if (operation=="GetFormattedParamValue" || operation=="GetParamIdent" || operation=="GetParamName") {
+            status=reinterpret_cast<bool(*)(Owner,int,int,char*,int)>(address)(object,index,param,output.data(),capacity);
+          } else return false;
+          return true;
+        };
+        const auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
+        if (!(type=="takefx" ? inspect(fixtureTake(0),"TakeFX_") :
+            inspect(variant==1 && master ? master(nullptr) : fixtureTrack(1),"TrackFX_"))) return true;
+        if (!modeProbeResult.empty() && std::string_view(method)=="GetFloatingWindow") return true;
+      } else if (type=="peakex" || type=="peakex2") {
+        const auto takeSource=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+        const auto take=fixtureTake(1);
+        auto source=takeSource && take ? takeSource(take) : nullptr;
+        const auto path=source ? source->GetFileName() : nullptr;
+        if (!path || !*path) return true;
+        if (type=="peakex") {
+          const auto read=reinterpret_cast<void(*)(const char*,char*,int,bool)>(sdkFunction("GetPeakFileNameEx"));
+          if (!read) return true;
+          read(path,output.data(),capacity,variant!=0);
+        } else {
+          const auto read=reinterpret_cast<void(*)(const char*,char*,int,bool,const char*)>(sdkFunction("GetPeakFileNameEx2"));
+          if (!read) return true;
+          read(path,output.data(),capacity,variant!=0,key);
+        }
+      } else if (type=="projectname" || type=="projectpath" || type=="projectpathex") {
+        const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+        if (!projects) return true;
+        const auto project=variant ? projects(-1,nullptr,0) : nullptr;
+        if (type=="projectpath") {
+          const auto read=reinterpret_cast<void(*)(char*,int)>(sdkFunction("GetProjectPath"));
+          if (!read) return true;
+          read(output.data(),capacity);
+        } else {
+          const auto read=reinterpret_cast<void(*)(ReaProject*,char*,int)>(
+              sdkFunction(type=="projectname" ? "GetProjectName" : "GetProjectPathEx"));
+          if (!read) return true;
+          read(project,output.data(),capacity);
+        }
+      } else if (type=="extstate") {
+        const auto read=reinterpret_cast<int(*)(ReaProject*,const char*,const char*,char*,int)>(sdkFunction("GetProjExtState"));
+        if (!read) return true;
+        status=read(nullptr,key,variant ? "MISSING" : "PAYLOAD",output.data(),capacity);
+      } else if (type=="author") {
+        const auto read=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectAuthor"));
+        const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+        if (!read || !projects) return true;
+        read(variant ? projects(-1,nullptr,0) : nullptr,false,output.data(),capacity);
+      } else if (type=="projectnotes" || type=="projectinfo" || type=="midisupport") {
+        if (type=="projectnotes") {
+          const auto read=reinterpret_cast<void(*)(ReaProject*,bool,char*,int)>(sdkFunction("GetSetProjectNotes"));
+          if (!read) return true;
+          if (variant==1) {
+            char fixture[]="SDK175 native control";
+            read(nullptr,true,fixture,0);
+          }
+          read(nullptr,false,output.data(),capacity);
+        } else if (type=="projectinfo") {
+          const auto read=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
+          if (!read) return true;
+          const bool metadata=std::strcmp(key,"METADATA_ALBUM")==0;
+          if (metadata) std::snprintf(output.data(),output.size(),"ID3:TALB");
+          status=read(nullptr,metadata ? "RENDER_METADATA" : key,output.data(),false);
+        } else {
+          const auto read=reinterpret_cast<const char*(*)(ReaProject*,MediaTrack*,int,const char*)>(
+              sdkFunction("GetSetTrackMIDISupportFile"));
+          const auto track=fixtureTrack(0);
+          if (!read || !track) return true;
+          const auto result=read(nullptr,track,variant,nullptr);
+          status=result!=nullptr;
+          if (result) std::snprintf(output.data(),output.size(),"%s",result);
+        }
+      } else if (type=="midihash" || type=="miditrackhash") {
+        const auto read=[&](auto* object,const char* name) {
+          const auto get=reinterpret_cast<bool(*)(decltype(object),bool,char*,int)>(sdkFunction(name));
+          return object && get && get(object,variant!=0,output.data(),capacity);
+        };
+        status=type=="midihash" ? read(fixtureTake(0),"MIDI_GetHash") : read(fixtureTrack(0),"MIDI_GetTrackHash");
+      } else if (type=="edittext" || type=="editstate") {
+        const auto get=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
+        const auto editor=get ? get() : nullptr;
+        if (!editor) return true;
+        if (type=="edittext") {
+          const auto read=reinterpret_cast<bool(*)(HWND,const char*,char*,int)>(sdkFunction("MIDIEditor_GetSetting_str"));
+          if (!read) return true;
+          status=read(editor,key,output.data(),capacity);
+        } else {
+          const auto mode=reinterpret_cast<int(*)(HWND)>(sdkFunction("MIDIEditor_GetMode"));
+          const auto setting=reinterpret_cast<int(*)(HWND,const char*)>(sdkFunction("MIDIEditor_GetSetting_int"));
+          if (!mode || !setting) return true;
+          modeProbeResult=std::to_string(mode(editor))+" "+std::to_string(setting(editor,key));
+          return true;
+        }
+      } else if (type=="menuhash") {
+        constexpr std::array<const char*,6> names{"Main file","Main edit","Track control panel context",
+          "Media item context","Main toolbar","ReaWeb SDK nonexistent menu"};
+        int index=0;
+        const auto read=reinterpret_cast<bool(*)(const char*,int,char*,int)>(sdkFunction("Menu_GetHash"));
+        if (!read || std::sscanf(key,"%d",&index)!=1 || index<0 || index>=static_cast<int>(names.size()) || variant>2)
+          return true;
+        status=read(names[index],variant,output.data(),capacity);
+      } else if (type=="imagepath") {
+        const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction("image_resolve_fn"));
+        if (!read) return true;
+        std::string path=request.substr(0,request.find_last_of("/\\")+1)+"sdk-332/"+key;
+        std::replace(path.begin(),path.end(),'\\','/');
+        read(path.c_str(),output.data(),capacity);
+      } else if (type=="editzoom") {
+        const auto active=reinterpret_cast<HWND(*)()>(sdkFunction("MIDIEditor_GetActive"));
+        const auto read=reinterpret_cast<int(*)(HWND,const char*)>(sdkFunction("MIDIEditor_GetSetting_int"));
+        const auto write=reinterpret_cast<bool(*)(HWND,const char*,int)>(sdkFunction("MIDIEditor_SetSetting_int"));
+        const auto editor=active ? active() : nullptr;
+        if (!editor || !read || !write || std::strcmp(key,"pixels_per_timebase_unit")!=0) return true;
+        const int original=read(editor,key);
+        const bool changed=write(editor,key,variant);
+        modeProbeResult=std::to_string(changed)+" "+std::to_string(read(editor,key));
+        write(editor,key,original);
+        return true;
+
+      } else if (type=="relativepath" || type=="resolvepath" || type=="resolvepath2") {
+        std::string path=variant==1 ? key : request.substr(0,request.find_last_of("/\\")+1)+key;
+        std::replace(path.begin(),path.end(),'\\','/');
+        if (type=="resolvepath2") {
+          const auto read=reinterpret_cast<void(*)(const char*,char*,int,const char*)>(sdkFunction("resolve_fn2"));
+          if (!read) return true;
+          read(path.c_str(),output.data(),capacity,variant==1 ? "App" : nullptr);
+        } else {
+          const auto read=reinterpret_cast<void(*)(const char*,char*,int)>(sdkFunction(type=="relativepath" ? "relative_fn" : "resolve_fn"));
+          if (!read) return true;
+          read(path.c_str(),output.data(),capacity);
+        }
+      } else if (type=="wildcards") {
+        const auto read=reinterpret_cast<void(*)(ReaProject*,double,const char*,char*,int)>(sdkFunction("ResolveWildcards"));
+        if (!read) return true;
+        read(nullptr,-1,"R:$region",output.data(),capacity);
+      } else if (type=="keyformat") {
+        const auto read=reinterpret_cast<void(*)(ACCEL*,char*)>(sdkFunction("kbd_formatKeyName"));
+        constexpr std::array<int,8> keys{0x20,0x4b,0x70,0x31,0x20,0x4b,0x70,0x31};
+        constexpr std::array<int,8> flags{1,9,17,5,0,3,13,29};
+        if (!read || variant>=static_cast<int>(keys.size()) || capacity<4096) return true;
+        ACCEL accelerator{};
+        accelerator.fVirt=static_cast<decltype(accelerator.fVirt)>(flags[variant]);
+        accelerator.key=static_cast<decltype(accelerator.key)>(keys[variant]);
+        read(&accelerator,output.data());
+      } else if (type=="commandname") {
+        const auto read=reinterpret_cast<void(*)(int,char*,KbdSectionInfo*)>(sdkFunction("kbd_getCommandName"));
+        const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+        int command=0;
+        if (!read || !section || capacity<4096 || std::sscanf(key,"%d",&command)!=1) return true;
+        const auto owner=section(variant ? 32060 : 0);
+        if (!owner) return true;
+        read(command,output.data(),owner);
+      } else if (type=="takemarker") {
+        const auto take=fixtureTake(0);
+        const auto read=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
+        if (!read || !take) return true;
+        int color=0;
+        const double position=read(take,0,output.data(),capacity,&color);
+        const auto end=std::find(output.begin(),output.end(),'\0');
+        if (end==output.end()) { modeProbeResult="unterminated"; return true; }
+        uint32_t hash=2166136261u;
+        for (auto i=output.begin();i!=end+1;++i) hash=(hash^static_cast<unsigned char>(*i))*16777619u;
+        modeProbeResult=std::to_string(position)+" "+std::to_string(color)+" "+
+                        std::to_string(end-output.begin())+" "+std::to_string(hash);
+        return true;
+      } else if (type=="trackstate" || type=="trackstate2" || type=="trackchunk") {
+        const auto track=fixtureTrack(0);
+        if (!track) return true;
+        if (type=="trackstate") {
+          const auto read=reinterpret_cast<bool(*)(MediaTrack*,char*,int)>(sdkFunction("GetSetTrackState"));
+          if (!read) return true;
+          status=read(track,output.data(),capacity);
+        } else {
+          const auto read=reinterpret_cast<bool(*)(MediaTrack*,char*,int,bool)>(
+              sdkFunction(type=="trackstate2" ? "GetSetTrackState2" : "GetTrackStateChunk"));
+          if (!read) return true;
+          status=read(track,output.data(),capacity,variant!=0);
+        }
+      } else if (type=="markerprop" || type=="markertext") {
+        const auto get=reinterpret_cast<ProjectMarker*(*)(ReaProject*,int,const char*)>(sdkFunction("GetRegionOrMarker"));
+        const auto marker=get ? get(nullptr,variant,nullptr) : nullptr;
+        if (!marker) return true;
+        if (type=="markertext") {
+          const auto read=reinterpret_cast<bool(*)(ReaProject*,ProjectMarker*,const char*,char*,bool)>(
+              sdkFunction("GetSetRegionOrMarkerInfo_String"));
+          if (!read) return true;
+          status=read(nullptr,marker,key,output.data(),false);
+        } else {
+          const auto read=reinterpret_cast<void*(*)(ReaProject*,ProjectMarker*,const char*,void*)>(
+              sdkFunction("GetSetRegionOrMarkerInfo"));
+          if (!read) return true;
+          const auto pointer=reinterpret_cast<uintptr_t>(read(nullptr,marker,key,nullptr));
+          if (key[0]=='D') {
+            double value{};
+            if (!readHost(pointer,value)) return true;
+            std::snprintf(output.data(),output.size(),"%g",value);
+          } else if (key[0]=='B') {
+            unsigned char value{};
+            if (!readHost(pointer,value)) return true;
+            std::snprintf(output.data(),output.size(),"%d",value!=0);
+          } else {
+            int value{};
+            if (!readHost(pointer,value)) return true;
+            std::snprintf(output.data(),output.size(),"%d",value);
+          }
+        }
+      } else if (type=="sendprop" || type=="sendtext") {
+        if (variant>3) return true;
+        const int category=std::array<int,4>{0,-1,0x10000000,1}[variant];
+        const auto track=fixtureTrack(variant==1 ? 1 : 0);
+        if (!track) return true;
+        if (type=="sendtext") {
+          const auto read=reinterpret_cast<bool(*)(MediaTrack*,int,int,const char*,char*,bool)>(
+              sdkFunction("GetSetTrackSendInfo_String"));
+          if (!read) return true;
+          status=read(track,category,0,key,output.data(),false);
+        } else {
+          const auto read=reinterpret_cast<void*(*)(MediaTrack*,int,int,const char*,void*)>(sdkFunction("GetSetTrackSendInfo"));
+          if (!read) return true;
+          if (std::strcmp(key,"SLOT_WRITE")==0) {
+            int hint=2;
+            read(track,category,0,"I_SLOT_HINT",&hint);
+            modeProbeResult="written";
+            return true;
+          }
+          const auto value=read(track,category,0,key,nullptr);
+          if (!value) status=0;
+          else if (key[0]=='D') std::snprintf(output.data(),output.size(),"%g",*static_cast<double*>(value));
+          else if (key[0]=='B') std::snprintf(output.data(),output.size(),"%d",*static_cast<bool*>(value));
+          else if (key[0]=='I') std::snprintf(output.data(),output.size(),"%d",*static_cast<int*>(value));
+          else if (std::strcmp(key,"P_DESTTRACK")==0 || std::strcmp(key,"P_SRCTRACK")==0)
+            std::snprintf(output.data(),output.size(),"%d",value==fixtureTrack(key[2]=='D' ? 1 : 0));
+          else std::snprintf(output.data(),output.size(),"%s",static_cast<const char*>(value));
+        }
+      } else if (type=="itemstate" || type=="itemstate2" || type=="itemtext" || type=="taketext" ||
+                 type=="tracktext" || type=="itemprop" || type=="trackprop" || type=="objectstate" ||
+                 type=="objectstate2") {
+        const auto track=fixtureTrack(0);
+        const auto take=fixtureTake(0);
+        const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+        const auto item=getItem && track ? getItem(track,0) : nullptr;
+        if (!track || !item || !take) return true;
+        if (type=="itemstate") {
+          const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int)>(sdkFunction("GetSetItemState"));
+          if (!read) return true;
+          status=read(item,output.data(),capacity);
+        } else if (type=="itemstate2") {
+          const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetSetItemState2"));
+          if (!read) return true;
+          status=read(item,output.data(),capacity,variant!=0);
+        } else if (type=="objectstate" || type=="objectstate2") {
+          void* object=nullptr;
+          if (std::strcmp(key,"track")==0) object=track;
+          else if (std::strcmp(key,"item")==0) object=item;
+          else if (std::strcmp(key,"envelope")==0) {
+            const auto env=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
+            if (env) object=env(track,0,0,false);
+          }
+          const auto release=reinterpret_cast<void(*)(void*)>(sdkFunction("FreeHeapPtr"));
+          if (!object || !release) return true;
+          char* text=nullptr;
+          if (type=="objectstate") {
+            const auto read=reinterpret_cast<char*(*)(void*,const char*)>(sdkFunction("GetSetObjectState"));
+            if (read) text=read(object,"");
+          } else {
+            const auto read=reinterpret_cast<char*(*)(void*,const char*,bool)>(sdkFunction("GetSetObjectState2"));
+            if (read) text=read(object,"",variant!=0);
+          }
+          if (!text) return true;
+          const std::unique_ptr<char,decltype(release)> owned(text,release);
+          const size_t bytes=std::strlen(text);
+          if (bytes>=output.size()) { modeProbeResult="unterminated"; return true; }
+          std::copy_n(text,bytes,output.data());
+        } else if (type=="itemprop" || type=="trackprop") {
+          const auto value=[&]() -> void* {
+            if (type=="itemprop") {
+              const auto get=reinterpret_cast<void*(*)(MediaItem*,const char*,void*)>(sdkFunction("GetSetMediaItemInfo"));
+              return get ? get(item,key,nullptr) : nullptr;
+            }
+            const auto get=reinterpret_cast<void*(*)(MediaTrack*,const char*,void*)>(sdkFunction("GetSetMediaTrackInfo"));
+            return get ? get(track,key,nullptr) : nullptr;
+          }();
+          const std::string_view field=key;
+          if (field=="IP_ITEMNUMBER" || field=="IP_TRACKNUMBER") {
+            std::snprintf(output.data(),output.size(),"%d",static_cast<int>(reinterpret_cast<intptr_t>(value)));
+          } else if (value) {
+            if (field=="P_TRACK") std::snprintf(output.data(),output.size(),"%d",value==track);
+            else if (field=="P_PROJECT") {
+              const auto projects=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+              if (!projects) return true;
+              std::snprintf(output.data(),output.size(),"%d",value==projects(-1,nullptr,0));
+            } else if (field=="D_VOL") std::snprintf(output.data(),output.size(),"%g",*static_cast<double*>(value));
+            else if (field=="F_FREEMODE_Y" || field=="F_MCP_FXSEND_SCALE")
+              std::snprintf(output.data(),output.size(),"%g",*static_cast<float*>(value));
+            else if (field=="B_MUTE_ACTUAL" || field=="B_PHASE" || field=="B_HEIGHTLOCK")
+              std::snprintf(output.data(),output.size(),"%d",*static_cast<bool*>(value));
+            else if (field=="C_LOCK" || field=="C_BEATATTACHMODE" || field.rfind("C_LANEPLAYS:",0)==0)
+              std::snprintf(output.data(),output.size(),"%d",*static_cast<signed char*>(value));
+            else if (field=="I_GROUPID" || field=="I_CUSTOMCOLOR")
+              std::snprintf(output.data(),output.size(),"%d",*static_cast<int*>(value));
+            else return true;
+          } else status=0;
+        } else {
+          const auto read=[&](auto* object,const char* name) {
+            const auto get=reinterpret_cast<bool(*)(decltype(object),const char*,char*,bool)>(sdkFunction(name));
+            return get && get(object,key,output.data(),false);
+          };
+          if (type=="itemtext") status=read(item,"GetSetMediaItemInfo_String");
+          else if (type=="taketext") status=read(take,"GetSetMediaItemTakeInfo_String");
+          else {
+            const auto master=reinterpret_cast<MediaTrack*(*)(ReaProject*)>(sdkFunction("GetMasterTrack"));
+            auto* owner=variant==1 && master ? master(nullptr) : track;
+            status=read(owner,"GetSetMediaTrackInfo_String");
+          }
+        }
+      } else if (type=="autoitem" || type=="envinfo" || type=="envstate" || type=="envstate2") {
+        const auto get=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
+        const auto track=fixtureTrack(0);
+        const auto env=get && track ? get(track,0,0,false) : nullptr;
+        if (!env) return true;
+        if (type=="autoitem") {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,int,const char*,char*,bool)>(
+              sdkFunction("GetSetAutomationItemInfo_String"));
+          if (!read) return true;
+          status=read(env,variant,key,output.data(),false);
+        } else if (type=="envinfo") {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,const char*,char*,bool)>(sdkFunction("GetSetEnvelopeInfo_String"));
+          if (!read) return true;
+          status=read(env,key,output.data(),false);
+        } else if (type=="envstate") {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int)>(sdkFunction("GetSetEnvelopeState"));
+          if (!read) return true;
+          status=read(env,output.data(),capacity);
+        } else if (type=="envstate2") {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int,bool)>(sdkFunction("GetSetEnvelopeState2"));
+          if (!read) return true;
+          status=read(env,output.data(),capacity,variant!=0);
+        } else return true;
+      } else return false;
+      const auto terminator=std::find(output.begin(),output.end(),'\0');
+      if (terminator==output.end()) { modeProbeResult="unterminated"; return true; }
+      uint32_t hash=2166136261u;
+      for (auto byte=output.begin();byte!=terminator;++byte)
+        hash=(hash^static_cast<unsigned char>(*byte))*16777619u;
+      modeProbeResult=std::to_string(status)+" "+std::to_string(terminator-output.begin())+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-menu-role ",0)==0) {
+      int role=-1;
+      if (!contextMenu || std::sscanf(target.c_str(),"probe-audit-menu-role %d",&role)!=1 || role<0 || role>3)
+        return true;
+      const auto menu=contextMenu(role);
+      modeProbeResult=std::to_string(menu!=nullptr)+" "+std::to_string(menu ? GetMenuItemCount(menu) : 0);
+      return true;
+    }
+    if (target.rfind("probe-audit-object-text ",0)==0) {
+      char kind[16]{};
+      int capacity=0,undo=0;
+      if (std::sscanf(target.c_str(),"probe-audit-object-text %15s %d %d",kind,&capacity,&undo)!=3 ||
+          capacity<2 || capacity>32768) return true;
+      const std::string_view type=kind;
+      std::vector<char> output(32768);
+      int status=0;
+      if (type=="envname" || type=="envchunk") {
+        const auto get=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
+        const auto track=fixtureTrack(0);
+        if (!get || !track) return true;
+        const auto env=get(track,0,0,true);
+        if (!env) return true;
+        if (type=="envname") {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int)>(sdkFunction("GetEnvelopeName"));
+          if (!read) return true;
+          status=read(env,output.data(),capacity);
+        } else {
+          const auto read=reinterpret_cast<bool(*)(TrackEnvelope*,char*,int,bool)>(sdkFunction("GetEnvelopeStateChunk"));
+          if (!read) return true;
+          status=read(env,output.data(),capacity,undo!=0);
+        }
+      } else if (type=="itemchunk") {
+        const auto get=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
+        const auto read=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetItemStateChunk"));
+        const auto track=fixtureTrack(0);
+        if (!get || !read || !track) return true;
+        const auto item=get(track,0);
+        if (!item) return true;
+        status=read(item,output.data(),capacity,undo!=0);
+      } else if (type=="metadata" || type=="metadatapic") {
+        const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+        const auto destroy=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+        const auto read=reinterpret_cast<int(*)(PCM_source*,const char*,char*,int)>(sdkFunction("GetMediaFileMetadata"));
+        const bool picture=type=="metadatapic";
+        static constexpr const char* keys[]={"","INFO:INAM","REAWEB:UNAVAILABLE"};
+        static constexpr const char* binary_keys[]={"","ID3:APIC","ID3:GEOB","ID3:PRIV","ID3:MCDI","ID3:UFID"};
+        if (!open || !destroy || !read || undo<0 || undo>=(picture ? 6 : 3)) return true;
+        const auto path=request.substr(0,request.find_last_of('/'))+(picture ? "/sdk-audit-cover.wav" : "/source.wav");
+        std::unique_ptr<PCM_source,decltype(destroy)> source(open(path.c_str()),destroy);
+        if (!source) return true;
+        status=read(source.get(),picture ? binary_keys[undo] : keys[undo],output.data(),capacity);
+      } else return true;
+      const auto end=std::find(output.begin(),output.end(),char(0));
+      if (end-output.begin()>=capacity) { modeProbeResult="overflow"; return true; }
+      uint32_t hash=2166136261u;
+      for (auto it=output.begin();it!=end;++it) hash=(hash^static_cast<unsigned char>(*it))*16777619u;
+      modeProbeResult=std::to_string(status)+" "+std::to_string(end-output.begin())+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-host-text ",0)==0) {
+      char kind[16]{}, key[64]{};
+      int capacity=0;
+      if (std::sscanf(target.c_str(),"probe-audit-host-text %15s %63s %d",kind,key,&capacity)!=3 ||
+          capacity<2 || capacity>512) return true;
+      char output[512]{};
+      bool found=false;
+      const std::string_view label=kind;
+      if (label=="device" || label=="ini") {
+        const auto read=reinterpret_cast<bool(*)(const char*,char*,int)>(
+            sdkFunction(label=="device" ? "GetAudioDeviceInfo" : "get_config_var_string"));
+        if (!read) return true;
+        found=read(key,output,capacity);
+      } else if (label=="shortcut") {
+        const auto read=reinterpret_cast<bool(*)(KbdSectionInfo*,int,int,char*,int)>(sdkFunction("GetActionShortcutDesc"));
+        const auto section=actionSection ? actionSection(0) : nullptr;
+        if (!read || !section) return true;
+        found=read(section,40029,std::atoi(key),output,capacity);
+      } else return true;
+      const auto end=std::find(output,output+sizeof(output),char(0));
+      if (end>=output+capacity) { modeProbeResult="overflow"; return true; }
+      const std::string_view text(output,end-output);
+      uint32_t hash=2166136261u;
+      for (unsigned char byte:text) hash=(hash^byte)*16777619u;
+      modeProbeResult=std::to_string(found)+" "+std::to_string(text.size())+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-owned-chunk ",0)==0) {
+      const auto release=reinterpret_cast<void(*)(void*)>(sdkFunction("FreeHeapPtr"));
+      const auto track=fixtureTrack(0);
+      const bool version2=target.rfind("probe-audit-owned-chunk second ",0)==0;
+      if (!release || !track) return true;
+      char* data=nullptr;
+      if (version2) {
+        const auto read=reinterpret_cast<char*(*)(void*,const char*,bool)>(sdkFunction("GetSetObjectState2"));
+        if (read) data=read(track,"",false);
+      } else {
+        const auto read=reinterpret_cast<char*(*)(void*,const char*)>(sdkFunction("GetSetObjectState"));
+        if (read) data=read(track,"");
+      }
+      if (!data) return true;
+      const std::string_view text=data;
+      uint32_t hash=2166136261u;
+      for (unsigned char byte:text) hash=(hash^byte)*16777619u;
+      modeProbeResult=std::to_string(text.size())+" "+std::to_string(hash);
+      release(data);
+      return true;
+    }
+    if (target.rfind("probe-audit-accessor-stereo ",0)==0) {
+      const auto take=fixtureTake(1);
+      const auto create=reinterpret_cast<AudioAccessor*(*)(MediaItem_Take*)>(sdkFunction("CreateTakeAudioAccessor"));
+      const auto destroy=reinterpret_cast<void(*)(AudioAccessor*)>(sdkFunction("DestroyAudioAccessor"));
+      const auto start=reinterpret_cast<double(*)(AudioAccessor*)>(sdkFunction("GetAudioAccessorStartTime"));
+      const auto read=reinterpret_cast<int(*)(AudioAccessor*,int,int,double,int,double*)>(sdkFunction("GetAudioAccessorSamples"));
+      if (!take || !create || !destroy || !start || !read) return true;
+      std::unique_ptr<AudioAccessor,decltype(destroy)> accessor(create(take),destroy);
+      if (!accessor) return true;
+      const auto time=start(accessor.get())+.125;
+      const int frames=target.rfind("probe-audit-accessor-stereo wide ",0)==0 ? 70000 : 8;
+      std::vector<double> samples(frames*2);
+      const auto result=read(accessor.get(),48000,2,time,frames,samples.data());
+      std::ostringstream out;
+      out.precision(17);
+      out << result << ' ' << time;
+      for (size_t i=0;i<16;++i) out << ' ' << samples[i];
+      if (frames>8) out << ' ' << samples[910] << ' ' << samples[911] << ' ' << samples[samples.size()-2] << ' ' << samples.back();
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-audit-text-format ",0)==0) {
+      char kind[16]{};
+      int mode=-1;
+      int capacity=0;
+      if (std::sscanf(target.c_str(),"probe-audit-text-format %15s %d %d",kind,&capacity,&mode)<2 || capacity<2 || capacity>128)
+        return true;
+      const std::string_view label=kind;
+      char buffer[256]{};
+      if (label=="envelope") {
+        const auto envelope=reinterpret_cast<TrackEnvelope*(*)(MediaTrack*,int,int,bool)>(sdkFunction("GetFXEnvelope"));
+        const auto format=reinterpret_cast<void(*)(TrackEnvelope*,double,char*,int)>(sdkFunction("Envelope_FormatValue"));
+        const auto track=fixtureTrack(0);
+        if (!envelope || !format || !track) return true;
+        const auto env=envelope(track,0,0,true);
+        if (!env) return true;
+        format(env,.375,buffer,capacity);
+      } else if (label=="time") {
+        const auto format=reinterpret_cast<void(*)(double,char*,int)>(sdkFunction("format_timestr"));
+        if (!format) return true;
+        format(3661.375,buffer,capacity);
+      } else if (label=="length") {
+        const auto format=reinterpret_cast<void(*)(double,char*,int,double,int)>(sdkFunction("format_timestr_len"));
+        if (!format || mode< -1 || mode>5) return true;
+        format(3.25,buffer,capacity,2.125,mode);
+      } else if (label=="position") {
+        const auto format=reinterpret_cast<void(*)(double,char*,int,int)>(sdkFunction("format_timestr_pos"));
+        if (!format || mode< -1 || mode>5) return true;
+        format(61.375,buffer,capacity,mode);
+      } else return true;
+      const auto terminator=std::find(buffer,buffer+sizeof(buffer),char(0));
+      modeProbeResult=terminator>=buffer+capacity ? "overflow" :
+        std::to_string(terminator-buffer)+" "+std::string(buffer,terminator);
+      return true;
+    }
+    if (target.rfind("probe-audit-project-name ",0)==0) {
+      const auto enumerate=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      int index=0,capacity=0;
+      if (!enumerate || std::sscanf(target.c_str(),"probe-audit-project-name %d %d",&index,&capacity)!=2 ||
+          capacity<0 || capacity>512) return true;
+      char buffer[512]{};
+      const auto current=enumerate(index,capacity ? buffer : nullptr,capacity);
+      const std::string_view path(buffer,std::find(buffer,buffer+sizeof(buffer),char(0))-buffer);
+      uint32_t hash=2166136261u;
+      for (unsigned char byte:path) hash=(hash^byte)*16777619u;
+      modeProbeResult=std::to_string(current!=nullptr)+" "+std::to_string(path.size())+" "+std::to_string(hash);
+      return true;
+    }
+    if (target.rfind("probe-audit-project-extstate ",0)==0) {
+      const auto enumerate=reinterpret_cast<bool(*)(ReaProject*,const char*,int,char*,int,char*,int)>(sdkFunction("EnumProjExtState"));
+      const auto project=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      char section[80]{};
+      int index=-1;
+      if (!enumerate || !project || std::sscanf(target.c_str(),"probe-audit-project-extstate %79s %d",section,&index)!=2 ||
+          std::strncmp(section,"SDK245_",7)) return true;
+      char key[128]{};
+      std::vector<char> storage(100000);
+      const bool ok=enumerate(project(-1,nullptr,0),section,index,key,sizeof(key),storage.data(),static_cast<int>(storage.size()));
+      const auto end=std::find(storage.begin(),storage.end(),char(0));
+      uint32_t hash=2166136261u;
+      for (auto it=storage.begin();it!=end;++it) hash=(hash^static_cast<unsigned char>(*it))*16777619u;
+      modeProbeResult=std::to_string(ok)+" "+std::to_string(end-storage.begin())+" "+std::to_string(hash)+" "+key;
+      return true;
+    }
+    if (target.rfind("probe-dock-fx-window ",0)==0) {
+      const auto open=reinterpret_cast<HWND(*)(MediaTrack*,int)>(sdkFunction("TrackFX_GetFloatingWindow"));
+      const auto track=fixtureTrack(0);
+      if (!track || !open) return true;
+      const auto window=open(track,0);
+      modeProbeResult=window && IsWindow(window) ? "open" : "closed";
+      return true;
+    }
+    if (target.rfind("probe-armed-id-only ",0)==0) {
+      auto get=reinterpret_cast<int(*)(char*,int)>(sdkFunction("GetArmedCommand"));
+      if (!get) return true;
+      char section[128]{};
+      const int full=get(section,sizeof section);
+      const int id=get(nullptr,0);
+      std::ostringstream result;
+      result << '[' << full << ',' << id << ",\"" << section << "\"]";
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-accessor-hash ",0)==0 || target.rfind("probe-track-hash ",0)==0) {
+      const bool trackHash=target.rfind("probe-track-hash ",0)==0;
+      const auto destroy=reinterpret_cast<void(*)(AudioAccessor*)>(sdkFunction("DestroyAudioAccessor"));
+      const auto samples=reinterpret_cast<int(*)(AudioAccessor*,int,int,double,int,double*)>(sdkFunction("GetAudioAccessorSamples"));
+      const auto getHash=reinterpret_cast<void(*)(AudioAccessor*,char*)>(sdkFunction("GetAudioAccessorHash"));
+      if (!destroy || !samples || !getHash) return true;
+      std::unique_ptr<AudioAccessor,decltype(destroy)> accessor(nullptr,destroy);
+      if (trackHash) {
+        const auto create=reinterpret_cast<AudioAccessor*(*)(MediaTrack*)>(sdkFunction("CreateTrackAudioAccessor"));
+        if (auto track=fixtureTrack(1); create && track) accessor.reset(create(track));
+      } else {
+        const auto create=reinterpret_cast<AudioAccessor*(*)(MediaItem_Take*)>(sdkFunction("CreateTakeAudioAccessor"));
+        if (auto take=fixtureTake(1); create && take) accessor.reset(create(take));
+      }
+      if (!accessor) return true;
+      double pcm[16]{};
+      const auto decoded=samples(accessor.get(),48000,1,trackHash ? 1.125 : .125,16,pcm);
+      char hash[128]{};
+      getHash(accessor.get(),hash);
+      const auto* end=static_cast<const char*>(std::memchr(hash,0,sizeof(hash)));
+      modeProbeResult=std::to_string(decoded)+" "+std::to_string(end ? end-hash : sizeof(hash));
+      return true;
+    }
+    if (command.rfind("probe-audit-load-gate ",0)==0) {
+      const auto open=reinterpret_cast<void(*)(const char*)>(sdkFunction("Main_openProject"));
+      if (!open || !saveTraceRegistered || !auditLoadGate.empty()) return true;
+      char mode[5]{};
+      int window=0;
+      if (std::sscanf(std::string(command).c_str(),"probe-audit-load-gate %4s %d",mode,&window)<1 ||
+          (std::strcmp(mode,"call") && std::strcmp(mode,"run")) || window<0) return true;
+      const auto gate=saveTraceDirectory+"sdk-audit-load-"+mode;
+      if (scheduleAuditContext([gate,open,window] {
+        auditLoadGate=gate;
+        auditLoadWindow=window;
+        open(("noprompt:"+gate+".rpp").c_str());
+        auditLoadWindow=0;
+        auditLoadGate.clear();
+        std::ofstream(gate+"-finished.txt",std::ios::trunc) << "finished";
+      },window ? 500 : 15)) modeProbeResult="scheduled";
+      return true;
+    }
+    if (command=="probe-audit-exec-edge timeout" || command=="probe-audit-exec-edge missing" ||
+        command=="probe-audit-exec-edge missing-zero") {
+      const bool slow=command=="probe-audit-exec-edge timeout";
+      const auto exec=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("ExecProcess"));
+      if (!exec) return true;
+      const auto path=request.substr(0,request.find_last_of('/'));
+      std::ifstream fixture(std::filesystem::u8path(path+
+        (slow ? "/sdk-audit-process-timeout.txt" : "/sdk-audit-process-missing.txt")));
+      std::string line;
+      if (!std::getline(fixture,line) || line.empty()) return true;
+      const auto start=std::chrono::steady_clock::now();
+#ifdef __linux__
+      const int missingTimeout=command=="probe-audit-exec-edge missing-zero" ? 0 : 250;
+#else
+      constexpr int missingTimeout=0;
+#endif
+      const auto result=exec(line.c_str(),slow ? 75 : missingTimeout);
+      const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+      modeProbeResult=std::to_string(ms)+"|"+(result ? "hex:" : "null");
+      constexpr char hex[]="0123456789abcdef";
+      if (result) for (const unsigned char byte:std::string_view(result)) {
+        modeProbeResult.push_back(hex[byte>>4]);
+        modeProbeResult.push_back(hex[byte&15]);
+      }
+      return true;
+    }
+    if (command=="probe-audit-save-gate call" || command=="probe-audit-save-gate run") {
+      using Save=void(*)(ReaProject*,const char*,int);
+      const auto save=reinterpret_cast<Save>(sdkFunction("Main_SaveProjectEx"));
+      if (!save || !saveTraceRegistered) return true;
+      const auto gate=saveTraceDirectory+"sdk-audit-save-"+(command=="probe-audit-save-gate call" ? "call" : "run");
+      if (scheduleAuditContext([gate,save] {
+        auditSaveGate=gate;
+        save(nullptr,(gate+".rpp").c_str(),8);
+        auditSaveGate.clear();
+        std::ofstream(gate+"-saved.txt",std::ios::trunc) << "saved";
+      })) modeProbeResult="scheduled";
+      return true;
+    }
+    if (command=="probe-audit-stretch-delete") {
+      const auto create=reinterpret_cast<MediaItem*(*)(MediaTrack*)>(sdkFunction("AddMediaItemToTrack"));
+      const auto takeFn=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("AddTakeToMediaItem"));
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto set=reinterpret_cast<bool(*)(MediaItem_Take*,PCM_source*)>(sdkFunction("SetMediaItemTake_Source"));
+      const auto dispose=reinterpret_cast<void(*)(PCM_source*)>(sdkFunction("PCM_Source_Destroy"));
+      const auto mark=reinterpret_cast<int(*)(MediaItem_Take*,int,double,const double*)>(sdkFunction("SetTakeStretchMarker"));
+      const auto del=reinterpret_cast<int(*)(MediaItem_Take*,int,const int*)>(sdkFunction("DeleteTakeStretchMarkers"));
+      const auto count=reinterpret_cast<int(*)(MediaItem_Take*)>(sdkFunction("GetTakeNumStretchMarkers"));
+      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
+      const auto track=fixtureTrack(1);
+      if (!create || !takeFn || !open || !set || !dispose || !mark || !del || !count || !remove || !track) return true;
+      const auto item=create(track);
+      if (!item) return true;
+      const auto take=takeFn(item);
+      const auto path=request.substr(0,request.rfind('/'))+"/source.wav";
+      const auto source=take ? open(path.c_str()) : nullptr;
+      if (!source || !set(take,source)) {
+        if (source) dispose(source);
+        remove(track,item);
+        return true;
+      }
+      for (const double value:{.125,.25,.375,.5}) mark(take,-1,value,&value);
+      const int initial=count(take);
+      const int one=del(take,0,nullptr);
+      const int left=count(take);
+      const int n=2;
+      const int multiple=del(take,0,&n);
+      const int final=count(take);
+      modeProbeResult=std::to_string(initial)+" "+std::to_string(one)+" "+std::to_string(left)+" "+
+        std::to_string(multiple)+" "+std::to_string(final);
+      remove(track,item);
+      return true;
+    }
+    if (command.rfind("probe-audit-extstate-persist ",0)==0) {
+      const auto where=reinterpret_cast<const char*(*)()>(sdkFunction("GetResourcePath"));
+      const auto write=reinterpret_cast<void(*)(const char*,const char*,const char*,bool)>(sdkFunction("SetExtState"));
+      const auto del=reinterpret_cast<void(*)(const char*,const char*,bool)>(sdkFunction("DeleteExtState"));
+      const auto read=reinterpret_cast<const char*(*)(const char*,const char*)>(sdkFunction("GetExtState"));
+      if (!where || !write || !del || !read) return true;
+      constexpr const char* section="ReaWebAuditPersist";
+      constexpr const char* key="DiskKey";
+      constexpr const char* value="REAWEBSDK_PERSIST_SCRATCH";
+      const auto step=command.substr(sizeof("probe-audit-extstate-persist ")-1);
+      if (step=="has") {
+        const auto has=reinterpret_cast<bool(*)(const char*,const char*)>(sdkFunction("HasExtState"));
+        if (has) modeProbeResult=has(section,key) ? "1" : "0";
+        return true;
+      }
+      if (step=="seed") write(section,key,value,true);
+      else if (step=="volatile") del(section,key,false);
+      else if (step=="persistent") del(section,key,true);
+      std::ifstream input(std::filesystem::u8path(std::string(where())+"/reaper-extstate.ini"));
+      const std::string on_disk{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+      const auto current=read(section,key);
+      modeProbeResult=std::to_string(current && std::strcmp(current,value)==0)+" "+
+        std::to_string(on_disk.find(value)!=std::string::npos);
+      return true;
+    }
+    if (target.rfind("probe-audit-dock-read ",0)==0) {
+      const auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
+      char key[168]{};
+      if (read && std::sscanf(target.c_str(),"probe-audit-dock-read %167s",key)==1)
+        modeProbeResult=std::to_string(read(key));
+      return true;
+    }
+    if (target.rfind("probe-surface-exclusion ",0)==0) {
+      char event[16]{};
+      const auto track=fixtureTrack(0);
+      if (!surface || !track || std::sscanf(target.c_str(),"probe-surface-exclusion %15s",event)!=1) return true;
+      auto* excluded=static_cast<IReaperControlSurface*>(surface.get());
+      const std::string_view type=event;
+      if (type=="automation") {
+        const auto call=reinterpret_cast<void(*)(int,IReaperControlSurface*)>(sdkFunction("CSurf_SetAutoMode"));
+        if (!call) return true;
+        call(3,excluded);
+      } else if (type=="playstate") {
+        const auto call=reinterpret_cast<void(*)(bool,bool,bool,IReaperControlSurface*)>(sdkFunction("CSurf_SetPlayState"));
+        if (!call) return true;
+        call(true,true,false,excluded);
+      } else if (type=="repeat") {
+        const auto call=reinterpret_cast<void(*)(bool,IReaperControlSurface*)>(sdkFunction("CSurf_SetRepeatState"));
+        if (!call) return true;
+        call(true,excluded);
+      } else {
+        if (type=="pan" || type=="volume") {
+          const bool pan=type=="pan";
+          const auto call=reinterpret_cast<void(*)(MediaTrack*,double,IReaperControlSurface*)>(
+              sdkFunction(pan ? "CSurf_SetSurfacePan" : "CSurf_SetSurfaceVolume"));
+          if (!call) return true;
+          call(track,pan ? .4375 : .3125,excluded);
+        } else {
+          static constexpr std::pair<std::string_view,const char*> events[]={
+            {"mute","CSurf_SetSurfaceMute"},{"arm","CSurf_SetSurfaceRecArm"},
+            {"selected","CSurf_SetSurfaceSelected"},{"solo","CSurf_SetSurfaceSolo"}};
+          const auto match=std::find_if(std::begin(events),std::end(events),[&](const auto& pair){return pair.first==type;});
+          if (match==std::end(events)) return true;
+          const auto call=reinterpret_cast<void(*)(MediaTrack*,bool,IReaperControlSurface*)>(sdkFunction(match->second));
+          if (!call) return true;
+          call(track,true,excluded);
+        }
+      }
+      modeProbeResult="called";
+      return true;
+    }
+    if (target.rfind("probe-surface-publication ",0)==0) {
+      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+      if (publish && surface) {
+        const auto add=target.rfind("probe-surface-publication add ",0)==0;
+        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_CONTROL_SURFACE,"sdk-audit-native-surface",
+          static_cast<IReaperControlSurface*>(surface.get()),add));
+      }
+      return true;
+    }
+    if (target.rfind("probe-host-docker-set ",0)==0) {
+      char id[96]{};
+      int slot=-1;
+      const auto write=reinterpret_cast<void(*)(const char*,int)>(sdkFunction("Dock_UpdateDockID"));
+      const auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
+      if (write && read && std::sscanf(target.c_str(),"probe-host-docker-set %95s %d",id,&slot)==2) {
+        write(id,slot);
+        modeProbeResult=std::to_string(read(id));
+      }
+      return true;
+    }
+    if (target.rfind("probe-docker-reset ",0)==0) {
+      auto write=reinterpret_cast<void(*)(const char*,int)>(sdkFunction("Dock_UpdateDockID"));
+      auto read=reinterpret_cast<int(*)(const char*)>(sdkFunction("GetConfigWantsDock"));
+      if (!write || !read) return true;
+      constexpr char key[]="reaweb_sdk_285_direct_dock";
+      const int start=read(key);
+      write(key,15);
+      const int assigned=read(key);
+      write(key,-1);
+      const int cleared=read(key);
+      if (start!=-1) write(key,start);
+      modeProbeResult="["+std::to_string(start)+","+std::to_string(assigned)+","+std::to_string(cleared)+"]";
+      return true;
+    }
+    if (command=="probe-audit-midi-item-null") {
+      const auto create=reinterpret_cast<MediaItem*(*)(MediaTrack*,double,double,const bool*)>(sdkFunction("CreateNewMIDIItemInProj"));
+      const auto get=reinterpret_cast<double(*)(MediaItem*,const char*)>(sdkFunction("GetMediaItemInfo_Value"));
+      const auto take=reinterpret_cast<MediaItem_Take*(*)(MediaItem*)>(sdkFunction("GetActiveTake"));
+      const auto events=reinterpret_cast<int(*)(MediaItem_Take*,int*,int*,int*)>(sdkFunction("MIDI_CountEvts"));
+      const auto remove=reinterpret_cast<bool(*)(MediaTrack*,MediaItem*)>(sdkFunction("DeleteTrackMediaItem"));
+      const auto track=fixtureTrack(1);
+      if (!create || !get || !take || !events || !remove || !track) return true;
+      const auto item=create(track,1.125,1.625,nullptr);
+      if (!item) return true;
+      int notes=-1,ccs=-1,text=-1;
+      const auto active=take(item);
+      const int ok=active ? events(active,&notes,&ccs,&text) : 0;
+      std::ostringstream result;
+      result << get(item,"D_POSITION") << ' ' << get(item,"D_LENGTH") << ' ' << ok << ' '
+             << notes << ' ' << ccs << ' ' << text;
+      remove(track,item);
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (command=="probe-audit-midi-input-outside") {
+      const auto count=reinterpret_cast<int(*)()>(sdkFunction("GetNumMIDIInputs"));
+      const auto create=reinterpret_cast<midi_Input*(*)(int)>(sdkFunction("CreateMIDIInput"));
+      if (!count || !create) return true;
+      const auto index=count();
+      auto result=std::to_string(index);
+      for (const int device:{index,-1}) {
+        const auto port=create(device);
+        result+=" "+std::to_string(port!=nullptr);
+        if (port) port->Destroy();
+      }
+      modeProbeResult=std::move(result);
+      return true;
+    }
+    if (target.rfind("probe-host-menu-duplicate ",0)==0) {
+      char id[96]{};
+      const auto add=reinterpret_cast<bool(*)(const char*,const char*,const char*,bool)>(sdkFunction("AddCustomizableMenu"));
+      if (add && std::sscanf(target.c_str(),"probe-host-menu-duplicate %95s",id)==1) {
+        static std::set<std::string> names;
+        const auto name=names.emplace(id).first;
+        modeProbeResult=add(name->c_str(),nullptr,nullptr,false) ? "1" : "0";
+      }
+      return true;
+    }
+    if (target.rfind("probe-host-menu-many ",0)==0) {
+      char label[24]{};
+      if (std::sscanf(target.c_str(),"probe-host-menu-many %23s",label)!=1) return true;
+      const auto add=reinterpret_cast<bool(*)(const char*,const char*,const char*,bool)>(sdkFunction("AddCustomizableMenu"));
+      if (!add) return true;
+      static std::set<std::string> persistent;
+      int count=0;
+      for (int i=0;i<66;++i) {
+        const auto id=persistent.emplace(std::string("sdk-audit-native-many-")+label+"-"+std::to_string(i)).first;
+        count+=add(id->c_str(),nullptr,nullptr,false);
+      }
+      modeProbeResult=std::to_string(count);
+      return true;
+    }
+    if (target.rfind("probe-osc-lifetime ",0)==0) {
+      const auto create=reinterpret_cast<void*(*)(void*,void*)>(sdkFunction("CreateLocalOscHandler"));
+      const auto destroy=reinterpret_cast<void(*)(void*)>(sdkFunction("DestroyLocalOscHandler"));
+      const auto send=reinterpret_cast<void(*)(void*,const char*,int)>(sdkFunction("SendLocalOscMessage"));
+      if (!create || !destroy || !send) return true;
+      static std::atomic<unsigned> feedback{0};
+      static void* handler=nullptr;
+      static ReaWeb_NativeOscReceiver receiver{+[](void* data,const char* packet,int size) {
+        constexpr char address[]="/track/1/mute";
+        if (packet && size>=static_cast<int>(sizeof(address)) && !std::memcmp(packet,address,sizeof(address)))
+          ++*static_cast<std::atomic<unsigned>*>(data);
+      },&feedback};
+      const bool expose=target.rfind("probe-osc-lifetime publish ",0)==0;
+      if (expose || target.rfind("probe-osc-lifetime withdraw ",0)==0) {
+        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+        if (!publish) return true;
+        if (expose) feedback=0;
+        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_OSC_RECEIVER,"sdk-audit-osc",&receiver,expose));
+        return true;
+      }
+      if (target.rfind("probe-osc-lifetime open ",0)==0 && !handler) {
+        feedback=0;
+        handler=create(receiver.user,reinterpret_cast<void*>(receiver.receive));
+      } else if (target.rfind("probe-osc-lifetime close ",0)==0 && handler) {
+        destroy(handler);
+        handler=nullptr;
+      } else if (target.rfind("probe-osc-lifetime send ",0)==0 && handler) {
+        constexpr unsigned char packet[]={'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,',','f',0,0,0x3f,0x80,0,0};
+        send(handler,reinterpret_cast<const char*>(packet),sizeof(packet));
+      } else if (target.rfind("probe-osc-lifetime address-only ",0)==0 && handler) {
+        constexpr char packet[]={'/','p','l','a','y',0,0,0};
+        send(handler,packet,sizeof(packet));
+        modeProbeResult=std::to_string(sizeof(packet));
+        return true;
+      } else if (target.rfind("probe-osc-lifetime nonzero-tail ",0)==0 && handler) {
+        constexpr char packet[]={'/','p','l','a','y',0,0,0,',','f',0,0,63,char(128),0,0,'x','y','z',0};
+        send(handler,packet,sizeof(packet));
+        modeProbeResult=std::to_string(sizeof(packet));
+        return true;
+      } else if (target.rfind("probe-osc-lifetime zero-tail ",0)==0 && handler) {
+        constexpr char packet[]={'/','p','l','a','y',0,0,0,',','f',0,0,63,char(128),0,0,0,0,0,0};
+        send(handler,packet,sizeof(packet));
+        modeProbeResult=std::to_string(sizeof(packet));
+        return true;
+      } else if (target.rfind("probe-osc-lifetime padded ",0)==0 && handler) {
+        constexpr char packet[]={'/','p','l','a','y',0,17,23,',','f',0,29,63,char(128),0,0};
+        send(handler,packet,sizeof(packet));
+        modeProbeResult=std::to_string(sizeof(packet));
+        return true;
+      } else if (target.rfind("probe-osc-lifetime sized ",0)==0 && handler) {
+        char kind[16]{};
+        int count=0;
+        if (std::sscanf(target.c_str(),"probe-osc-lifetime sized %15s %d",kind,&count)!=2 || count<1 ||
+            count>(std::strcmp(kind,"args")==0?13200:320))
+          return true;
+        std::vector<unsigned char> packet;
+        if (!std::strcmp(kind,"bundle")) {
+          packet={'#','b','u','n','d','l','e',0,0,0,0,0,0,0,0,1};
+          const unsigned char inner[]={0,0,0,24,'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,
+                                       ',','f',0,0,0x3f,0x80,0,0};
+          for (int i=0;i<count;++i) packet.insert(packet.end(),std::begin(inner),std::end(inner));
+        } else if (!std::strcmp(kind,"args")) {
+          packet={'/','t','r','a','c','k','/','1','/','m','u','t','e',0,0,0,','};
+          packet.insert(packet.end(),count,'f');
+          packet.resize((packet.size()+4)&~size_t(3),0);
+          for (int i=0;i<count;++i) packet.insert(packet.end(),{0x3f,0x80,0,0});
+        } else return true;
+        send(handler,reinterpret_cast<const char*>(packet.data()),static_cast<int>(packet.size()));
+        modeProbeResult=std::to_string(packet.size());
+        return true;
+      } else if (target.rfind("probe-osc-lifetime send-large ",0)==0 && handler) {
+        const char address[]="/track/1/name\0\0";
+        std::vector<char> packet(address,address+sizeof(address));
+        packet.insert(packet.end(),{',','s',0,0});
+        packet.insert(packet.end(),1200,'z');
+        packet.insert(packet.end(),{0,0,0,0});
+        send(handler,packet.data(),static_cast<int>(packet.size()));
+        modeProbeResult=std::to_string(packet.size());
+        return true;
+      }
+      modeProbeResult=std::to_string(handler!=nullptr)+" "+std::to_string(feedback.load());
+      return true;
+    }
+    if (target.rfind("probe-audio-hook ",0)==0) {
+      const auto registration=reinterpret_cast<int(*)(bool,audio_hook_register_t*)>(sdkFunction("Audio_RegHardwareHook"));
+      if (!registration) return true;
+      struct ReferenceHook {
+        std::atomic<unsigned> pre{0}, post{0}, frames{0}, rate{0};
+        audio_hook_register_t hook{};
+        bool installed=false;
+        static void sample(bool post,int frames,double rate,audio_hook_register_t* hook) {
+          auto& state=*static_cast<ReferenceHook*>(hook->userdata1);
+          ++(post ? state.post : state.pre);
+          state.frames.store(frames);
+          state.rate.store(static_cast<unsigned>(rate));
+        }
+      };
+      static ReferenceHook state;
+      const bool expose=target.rfind("probe-audio-hook publish ",0)==0;
+      if (expose || target.rfind("probe-audio-hook withdraw ",0)==0) {
+        const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+        if (!publish || state.installed) return true;
+        if (expose) {
+          state.pre=0; state.post=0; state.frames=0; state.rate=0;
+          state.hook={ReferenceHook::sample,&state,nullptr,0,0,nullptr};
+        }
+        modeProbeResult=std::to_string(publish(REAWEB_NATIVE_AUDIO_HOOK,"sdk-audit-audio",&state.hook,expose));
+        return true;
+      }
+      if (target.rfind("probe-audio-hook start ",0)==0 && !state.installed) {
+        state.pre=0; state.post=0; state.frames=0; state.rate=0;
+        state.hook={ReferenceHook::sample,&state,nullptr,0,0,nullptr};
+        state.installed=registration(true,&state.hook)>0;
+      } else if (target.rfind("probe-audio-hook stop ",0)==0 && state.installed) {
+        if (registration(false,&state.hook)>0) state.installed=false;
+      }
+      modeProbeResult=std::to_string(state.installed)+" "+std::to_string(state.pre.load())+" "+
+        std::to_string(state.post.load())+" "+std::to_string(state.frames.load())+" "+std::to_string(state.rate.load());
+      return true;
+    }
+    if (target.rfind("probe-script-midi ",0)==0) {
+      const auto update=reinterpret_cast<int(*)(bool,int,const char*,bool)>(sdkFunction("AddRemoveReaScript"));
+      const auto describe=reinterpret_cast<int(*)(const char*)>(sdkFunction("NamedCommandLookup"));
+      const auto reverse=reinterpret_cast<const char*(*)(int)>(sdkFunction("ReverseNamedCommandLookup"));
+      if (!update || !describe || !reverse) return true;
+      const auto path=request.substr(0,request.find_last_of('/'))+"/sdk-midi-direct.lua";
+      const auto command=update(true,32060,path.c_str(),true);
+      const auto* id=command>0 ? reverse(command) : nullptr;
+      const std::string name=id && *id ? std::string("_")+id : std::string{};
+      const bool present=!name.empty() && describe(name.c_str())==command;
+      const auto removed=update(false,32060,path.c_str(),true);
+      modeProbeResult=present && removed>0 ? "true" : "false";
+      return true;
+    }
+    if (target.rfind("probe-normalization-ranges ",0)==0) {
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto calculate=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
+      if (!open || !calculate) return true;
+      const auto path=request.substr(0,request.find_last_of('/'))+"/sdk-normalization.wav";
+      std::unique_ptr<PCM_source> source(open(path.c_str()));
+      if (!source) return true;
+      std::ostringstream out;
+      out.precision(17);
+      out << '[' << calculate(source.get(),2,-12,.125,.25) << ',' << calculate(source.get(),2,-12,.25,.375)
+          << ',' << calculate(source.get(),2,-12,0,0) << ',' << calculate(source.get(),2,-12,0,.5)
+          << ',' << calculate(source.get(),2,-12,.125,.125) << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-normalization-long ",0)==0) {
+      const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto calculate=reinterpret_cast<double(*)(PCM_source*,int,double,double,double)>(sdkFunction("CalculateNormalization"));
+      if (!open || !calculate) return true;
+      const char* filename="sdk-audit-long.wav";
+      if (target.find(" pcm8 ")!=std::string::npos) filename="sdk-normalization-pcm8.wav";
+      if (target.find(" float32 ")!=std::string::npos) filename="sdk-normalization-float32.wav";
+      if (target.find(" float64 ")!=std::string::npos) filename="sdk-normalization-float64.wav";
+      if (target.find(" extensible ")!=std::string::npos) filename="sdk-normalization-extensible.wav";
+      const bool flac=target.find(" flac ")!=std::string::npos;
+      if (flac) filename="sdk-normalization-native.flac";
+      const auto path=request.substr(0,request.find_last_of('/'))+"/"+filename;
+      if (flac) {
+        const auto create=reinterpret_cast<PCM_sink*(*)(const char*,const void*,int,int,int,bool)>(sdkFunction("PCM_Sink_Create"));
+        if (!create) return true;
+        constexpr char tag[]={'c','a','l','f'};
+        std::unique_ptr<PCM_sink> sink(create(path.c_str(),tag,sizeof(tag),1,48000,false));
+        if (!sink) return true;
+        std::vector<ReaSample> signal(48000);
+        ReaSample* channel=signal.data();
+        for (int second=0;second<4;++second) {
+          for (int i=0;i<48000;++i) signal[i]=std::sin(i*(6.283185307179586/120))*0.125*(second+1);
+          sink->WriteDoubles(&channel,48000,1,0,1);
+        }
+      }
+      std::unique_ptr<PCM_source> source(open(path.c_str()));
+      if (!source || (flac && std::strcmp(source->GetType(),"FLAC"))) return true;
+      std::ostringstream out;
+      out.precision(17);
+      if (std::strcmp(filename,"sdk-audit-long.wav")) {
+        out << '[' << source->GetLength();
+        for (int mode=0;mode<6;++mode) out << ',' << calculate(source.get(),mode,-12,0,0);
+        if (flac) out << ',' << calculate(source.get(),2,-12,.25,1) << ',' << calculate(source.get(),2,-12,3,3.75);
+        out << ']';
+        modeProbeResult=out.str();
+        return true;
+      }
+      out << '[' << source->GetLength() << ',' << calculate(source.get(),2,-12,0,0) << ','
+          << calculate(source.get(),2,-12,0,2) << ',' << calculate(source.get(),2,-12,8,10) << ']';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-peaks-managed ",0)==0) {
+      using Calculate=int(*)(PCM_source_transfer_t*,PCM_source_peaktransfer_t*);
+      const bool floats=target.find("float ")!=std::string::npos;
+      const auto calculate=reinterpret_cast<Calculate>(sdkFunction(floats ? "CalculatePeaksFloatSrcPtr" : "CalculatePeaks"));
+      if (!calculate) return true;
+      const bool wide=target.find(" wide-")!=std::string::npos;
+      const int frames=wide ? 140000 : 16384;
+      std::vector<double> samples(frames*2);
+      std::vector<float> floatSamples(samples.size());
+      for (size_t i=0;i<samples.size();i+=2) {
+        if (wide && i%static_cast<size_t>(frames)>=4) continue;
+        const bool negative=i%4==0;
+        const bool second=i>=samples.size()/2;
+        floatSamples[i]=samples[i]=negative ? -.25 : (second ? .75 : .5);
+        floatSamples[i+1]=samples[i+1]=negative ? (second ? -.5 : -.75) : .125;
+      }
+      PCM_source_transfer_t audio{};
+      audio.nch=2;
+      audio.samplerate=wide ? 96000 : 48000;
+      audio.length=audio.samples_out=frames;
+      audio.time_s=.75;
+      audio.samples=reinterpret_cast<ReaSample*>(floats ? static_cast<void*>(floatSamples.data()) : samples.data());
+      PCM_source_peaktransfer_t peaks{};
+      ReaSample maxima[4]{},minima[4]{};
+      peaks.nchpeaks=2;
+      peaks.numpeak_points=2;
+      peaks.peakrate=audio.samplerate*2./frames;
+      peaks.samplerate=audio.samplerate;
+      peaks.start_time=audio.time_s;
+      peaks.peaks=maxima;
+      peaks.peaks_minvals=minima;
+      const auto status=calculate(&audio,&peaks);
+      std::ostringstream out;
+      out << '[' << status << ',' << peaks.peaks_out << ",[";
+      for (size_t i=0;i<4;++i) out << (i ? "," : "") << maxima[i];
+      out << "],[";
+      if (peaks.peaks_minvals_used)
+        for (size_t i=0;i<4;++i) out << (i ? "," : "") << minima[i];
+      out << "]]";
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-published-comparator ",0)==0) {
+      auto sort=reinterpret_cast<void(*)(void*,size_t,size_t,int(*)(const void*,const void*),void*)>(sdkFunction("__mergesort"));
+      const auto publish=reinterpret_cast<ReaWeb_PublishNativeObjectFn>(sdkFunction("ReaWeb_PublishNativeObject"));
+      static ReaWeb_NativeComparator comparator{+[](const void* a,const void* b) {
+        return int(*static_cast<const unsigned char*>(b))-int(*static_cast<const unsigned char*>(a));
+      }};
+      if (!sort || !publish) return true;
+      const bool expose=target.rfind("probe-published-comparator register ",0)==0;
+      if (!publish(REAWEB_NATIVE_COMPARATOR,"sdk-audit-descending",&comparator,expose)) return true;
+      if (!expose) {modeProbeResult="revoked"; return true;}
+      unsigned char values[]{2,7,1,9,2,8,0,3};
+      sort(values,4,2,comparator.compare,nullptr);
+      std::ostringstream out;
+      for (const auto v:values) out << +v << ' ';
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-mergesort-ranges ",0)==0) {
+      auto sort=reinterpret_cast<void(*)(void*,size_t,size_t,int(*)(const void*,const void*),void*)>(
+          sdkFunction("__mergesort"));
+      if (!sort) return true;
+      const auto compare=+[](const void* lhs,const void* rhs) {
+        return int(*static_cast<const unsigned char*>(lhs))-int(*static_cast<const unsigned char*>(rhs));
+      };
+      std::array<unsigned char,26> bytes{{99,98,4,1,9,2,4,3,0,4,1,5,97,96,
+          85,85,85,85,85,85,85,85,85,85,95,94}};
+      auto automatic=bytes;
+      sort(bytes.data()+2,5,2,compare,bytes.data()+14);
+      sort(automatic.data()+2,5,2,compare,nullptr);
+      constexpr size_t count=36, width=32768;
+      std::vector<unsigned char> large(count*width);
+      for (size_t i=0;i<count;++i) {
+        large[i*width]=static_cast<unsigned char>((count-1-i)/2);
+        large[(i+1)*width-1]=static_cast<unsigned char>(i+64);
+      }
+      sort(large.data(),count,width,compare,nullptr);
+      std::ostringstream out;
+      out << "[[";
+      for (size_t i=0;i<bytes.size();++i) out << (i ? "," : "") << int(bytes[i]);
+      out << "],[";
+      for (size_t i=0;i<automatic.size();++i) out << (i ? "," : "") << int(automatic[i]);
+      out << "],[";
+      for (size_t i=0;i<count;++i) out << (i ? "," : "") << int(large[i*width]) << ',' << int(large[(i+1)*width-1]);
+      out << "]]";
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (target.rfind("probe-transport-sample-rate ",0)==0) {
+      auto advance=reinterpret_cast<int(*)(ReaProject*,double,double*,INT64*,double,int*,int*)>(
+        sdkFunction("AdvancePlaybackPosition"));
+      auto loop_count=reinterpret_cast<INT64(*)(ReaProject*,INT64*)>(sdkFunction("GetPlayLoopCnt"));
+      if (!advance || !loop_count) return true;
+      const INT64 initial_count=loop_count(nullptr,nullptr);
+      std::ostringstream result;
+      result.precision(17);
+      result << "[\"" << initial_count << "\"";
+      const auto sample=[&](double start, double rate, int frames) {
+        double next=start+frames/rate;
+        int flags=0;
+        INT64 loops=initial_count;
+        const int status=advance(nullptr,start,&next,&loops,rate,&frames,&flags);
+        result << ",[" << status << ',' << next << ",\"" << loops << "\"," << frames << ',' << flags << ']';
+      };
+      if (target.rfind("probe-transport-sample-rate loop ",0)==0) {
+        sample(2.9,1000000.25,200000);
+      } else {
+        for (const double rate : {1000000.25,.5,2.0e8}) sample(1.0,rate,rate<1 ? 1 : 256);
+      }
+      result << ']';
+      modeProbeResult=result.str();
+      return true;
+    }
+    if (target.rfind("probe-osc-optional ",0)==0) {
+      constexpr char address[]="/reaweb-sdk/test-action";
+      const float value=1;
+      if (target.rfind("probe-osc-optional version1 ",0)==0) {
+        const auto send=reinterpret_cast<void(*)(const char*,const float*)>(sdkFunction("CSurf_OnOscControlMessage"));
+        if (!send) return true;
+        send(address,nullptr);
+      } else {
+        const auto send=reinterpret_cast<void(*)(const char*,const float*,const char*)>(sdkFunction("CSurf_OnOscControlMessage2"));
+        if (!send) return true;
+        const bool string_only=target.rfind("probe-osc-optional string ",0)==0;
+        send(address,string_only ? nullptr : &value,string_only ? "1" : nullptr);
+      }
+      modeProbeResult="called";
+      return true;
+    }
+    return false;
+  }
+
   bool probePortableValueAdapters() {
     const auto command=std::string_view(target).substr(0,target.rfind(' '));
-    if (probeSdkParameters(command) || probeSdkReads(command)) return true;
+    if (probeUndoAndDisk() || probeSinkDiagnostic(command) || probeSdkParameters(command) || probeSdkReads(command) || probeSdkResources(command)) return true;
+    if (command.rfind("probe-audit-set-take-marker ",0)==0) {
+      const auto set=reinterpret_cast<int(*)(MediaItem_Take*,int,const char*,double*,int*)>(sdkFunction("SetTakeMarker"));
+      const auto get=reinterpret_cast<double(*)(MediaItem_Take*,int,char*,int,int*)>(sdkFunction("GetTakeMarker"));
+      const auto take=fixtureTake(0);
+      if (!set || !get || !take) return true;
+      int index=-1,mask=0;
+      const std::string args(command.substr(sizeof("probe-audit-set-take-marker ")-1));
+      if (std::sscanf(args.c_str(),"%d %d",&index,&mask)!=2 || mask<0 || mask>3) return true;
+      double new_position=.375;
+      int new_color=0x0104080C,actual_color=0;
+      char name[128]{};
+      const int changed=set(take,index,"SDK optional marker",mask&1 ? &new_position : nullptr,mask&2 ? &new_color : nullptr);
+      const double position=get(take,changed>=0 ? changed : 0,name,sizeof(name),&actual_color);
+      std::ostringstream out;
+      out.precision(17);
+      out << changed << ' ' << position << ' ' << actual_color << '|' << name;
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-set-stretch-marker ",0)==0) {
+      const auto set=reinterpret_cast<int(*)(MediaItem_Take*,int,double,const double*)>(sdkFunction("SetTakeStretchMarker"));
+      const auto get=reinterpret_cast<int(*)(MediaItem_Take*,int,double*,double*)>(sdkFunction("GetTakeStretchMarker"));
+      const auto take=fixtureTake(1);
+      if (!set || !get || !take) return true;
+      int index=-1,with_source=0;
+      double position=0,source=.21875;
+      const std::string args(command.substr(sizeof("probe-audit-set-stretch-marker ")-1));
+      if (std::sscanf(args.c_str(),"%d %lf %d",&index,&position,&with_source)!=3) return true;
+      const int changed=set(take,index,position,with_source ? &source : nullptr);
+      const auto read=get(take,changed>=0 ? changed : 0,&position,&source);
+      std::ostringstream out;
+      out.precision(17);
+      out << changed << ' ' << read << ' ' << position << ' ' << source;
+      modeProbeResult=out.str();
+      return true;
+    }
+    if (command.rfind("probe-audit-diagnostic ",0)==0) {
+      const auto operation=command.substr(sizeof("probe-audit-diagnostic ")-1);
+      if (auditDiagnosticDirectory.empty()) return true;
+      const auto dispatch=reinterpret_cast<void(*)(int,int)>(sdkFunction("Main_OnCommand"));
+      if (!dispatch) return true;
+      if (operation.rfind("script-",0)==0) {
+        using Script=int(*)(bool,int,const char*,bool);
+        const auto add=reinterpret_cast<Script>(sdkFunction("AddRemoveReaScript"));
+        if (!add) return true;
+        const auto gate=auditDiagnosticDirectory+"sdk-audit-"+std::string(operation);
+        const auto path=gate+".lua";
+        std::ofstream(path,std::ios::trunc)
+          << "local f=assert(io.open([=[" << gate << "-entered.txt]=],'w'))\n"
+          << "f:write('lua'); f:close()\n"
+          << "reaper.ReaWebSDK_AuditScriptDiagnostic()\n"
+          << "reaper.ReaScriptError('SDK audit Lua script diagnostic')\n";
+        if (scheduleAuditContext([add,dispatch,path,gate] {
+          const auto number=add(true,0,path.c_str(),true);
+          std::ofstream(gate+"-action.txt",std::ios::trunc) << number;
+          if (number>0) {
+            auditScriptGate=gate;
+            dispatch(number,0);
+            auditScriptGate.clear();
+            add(false,0,path.c_str(),true);
+          }
+          std::ofstream(gate+"-finished.txt",std::ios::trunc) << "1";
+        })) modeProbeResult="scheduled";
+      }
+#ifdef _WIN32
+      else if (operation.rfind("render-",0)==0) {
+        const auto pattern="sdk-audit-"+std::string(operation);
+        const auto settings=reinterpret_cast<double(*)(ReaProject*,const char*,double,bool)>(sdkFunction("GetSetProjectInfo"));
+        const auto strings=reinterpret_cast<bool(*)(ReaProject*,const char*,char*,bool)>(sdkFunction("GetSetProjectInfo_String"));
+        const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
+        if (!settings || !strings || !renderFixtureRegistered) return true;
+        if (scheduleAuditContext([pattern,settings,strings,extension,dispatch] {
+          for (const auto& pair:std::initializer_list<std::pair<const char*,double>>{
+                 {"RENDER_SETTINGS",0},{"RENDER_BOUNDSFLAG",0},{"RENDER_STARTPOS",0},
+                 {"RENDER_ENDPOS",.25},{"RENDER_CHANNELS",2},{"RENDER_ADDTOPROJ",0}})
+            settings(nullptr,pair.first,pair.second,true);
+          auto output=auditDiagnosticDirectory;
+          auto name=pattern;
+          char format[sizeof(renderFixtureTag)];
+          std::memcpy(format,renderFixtureTag,sizeof(format));
+          strings(nullptr,"RENDER_FILE",output.data(),true);
+          strings(nullptr,"RENDER_PATTERN",name.data(),true);
+          const bool written=strings(nullptr,"RENDER_FORMAT",format,true);
+          char configured[1024]{};
+          const bool read=strings(nullptr,"RENDER_FORMAT",configured,false);
+          const auto recognized=extension ? extension(renderFixtureTag,4) : nullptr;
+          std::ofstream(output+pattern+"-format.txt",std::ios::trunc)
+            << written << ' ' << read << ' ' << configured << ' ' << (recognized ? recognized : "unrecognized");
+          dispatch(42230,0);
+          std::ofstream(output+pattern+"-finished.txt",std::ios::trunc) << "1";
+        })) modeProbeResult="scheduled";
+      }
+#endif
+      return true;
+    }
+    if (command=="probe-audit-bitmap-allocation") {
+      const auto make=reinterpret_cast<LICE_IBitmap*(*)(int,int,int)>(sdkFunction("LICE_CreateBitmap"));
+      const auto destroy=reinterpret_cast<void(*)(LICE_IBitmap*)>(sdkFunction("LICE__Destroy"));
+      const auto clear=reinterpret_cast<void(*)(LICE_IBitmap*,uint32_t)>(sdkFunction("LICE_Clear"));
+      if (!make || !destroy || !clear) return true;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(1,4608,2304),destroy);
+      int scale=384;
+      if (!bitmap || !bitmap->getBits() || !bitmap->Extended(LICE_EXT_SET_SCALING,&scale) ||
+          bitmap->Extended(LICE_EXT_GET_SCALING,nullptr)!=384 || bitmap->getRowSpan()<6912 || !bitmap->getBits()) return true;
+      clear(bitmap.get(),0xff102030);
+      const auto pixel=bitmap->getBits()[(bitmap->isFlipped()?0:3455)*bitmap->getRowSpan()+6911];
+      modeProbeResult=reaweb::Json::array({bitmap->getWidth(),bitmap->getHeight(),bitmap->getRowSpan(),pixel}).dump();
+      return true;
+    }
+    if (command=="probe-audit-project-grid locks-read" || command=="probe-audit-project-grid locks-0" ||
+        command=="probe-audit-project-grid locks-1") {
+      const auto action=command.substr(sizeof("probe-audit-project-grid ")-1);
+      const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      const auto address=reinterpret_cast<void*(*)(ReaProject*,int)>(sdkFunction("projectconfig_var_addr"));
+      const auto offset=reinterpret_cast<int(*)(const char*,int*)>(sdkFunction("projectconfig_var_getoffs"));
+      const auto state=reinterpret_cast<int(*)(int,int)>(sdkFunction("GetToggleCommandStateEx"));
+      if (!list || !address || !offset || !state) return true;
+      auto* active=list(-1,nullptr,0);
+      auto* other=list(active==list(0,nullptr,0)?1:0,nullptr,0);
+      if (!active || !other || active==other) return true;
+      int bytes=0;
+      const int key=offset("projsellock",&bytes);
+      if (key<=0 || bytes!=sizeof(int)) return true;
+      const auto snapshot=[&]() -> reaweb::Json {
+        const auto* current=static_cast<const int*>(address(active,key));
+        const auto* background=static_cast<const int*>(address(other,key));
+        if (!current || !background) return nullptr;
+        auto toggles=reaweb::Json::array();
+        for (const int id:{40573,40576,40585,40591,40588,40594,40579,40582,40597,40600,40629,41851,41854,1135})
+          toggles.push_back(state(0,id));
+        return {{"key",key},{"values",{*current,*background}},{"toggles",toggles}};
+      };
+      auto result=reaweb::Json{{"before",snapshot()}};
+      if (action!="locks-read") {
+        const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+        auto* project=action=="locks-0"?active:other;
+        if (!save || result["before"].is_null()) return true;
+        const int original=result["before"]["values"][project==active?0:1].get<int>();
+        if (original!=1) return true;
+        const auto dir=request.substr(0,request.find_last_of("/\\")+1);
+        int step=0;
+        for (int value:{0x5fff,0x5555,0x0aaa,0x0003,0x4003,original}) {
+          auto* storage=address(project,key);
+          if (!storage) return true;
+          std::memcpy(storage,&value,sizeof(value));
+          auto snap=snapshot();
+          if (project!=active) {
+            const auto select=reinterpret_cast<void(*)(ReaProject*)>(sdkFunction("SelectProjectInstance"));
+            if (!select) return true;
+            select(project);
+            std::swap(active,other);
+            snap["target"]=snapshot();
+            std::swap(active,other);
+            select(active);
+          }
+          result["states"].push_back(snap);
+          save(project,(dir+"sdk-locks-"+std::to_string(step++)+".rpp").c_str(),0);
+        }
+      }
+      modeProbeResult=result.dump();
+      return true;
+    }
+    if (command.rfind("probe-audit-project-grid ",0)==0) {
+      const auto action=command.substr(sizeof("probe-audit-project-grid ")-1);
+      const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+      const auto address=reinterpret_cast<void*(*)(ReaProject*,int)>(sdkFunction("projectconfig_var_addr"));
+      const auto offset=reinterpret_cast<int(*)(const char*,int*)>(sdkFunction("projectconfig_var_getoffs"));
+      const auto run=reinterpret_cast<void(*)(int,int,ReaProject*)>(sdkFunction("Main_OnCommandEx"));
+      const auto state=reinterpret_cast<int(*)(int,int)>(sdkFunction("GetToggleCommandStateEx"));
+      if (!list || !address || !offset || !run || !state) return true;
+      if (action=="discover") {
+        const auto section=reinterpret_cast<KbdSectionInfo*(*)(int)>(sdkFunction("SectionFromUniqueID"));
+        const auto enumerate=reinterpret_cast<int(*)(KbdSectionInfo*,int,const char**)>(sdkFunction("kbd_enumerateActions"));
+        const auto group=section?section(0):nullptr;
+        if (!group || !enumerate) return true;
+        auto catalog=reaweb::Json::array();
+        for (int i=0;i<20000;++i) {
+          const char* name=nullptr;
+          const int id=enumerate(group,i,&name);
+          if (!id) break;
+          if (!name || id==40145 || id<1 || id>=53000) continue;
+          std::string label=name;
+          std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+          if (label.find("toggle")==std::string::npos || (label.find("group")==std::string::npos &&
+              label.find("grid")==std::string::npos && label.find("lock")==std::string::npos)) continue;
+          if (state(0,id)>=0) catalog.push_back({id,name,state(0,id)});
+        }
+        modeProbeResult=catalog.dump();
+        return true;
+      }
+      auto* active=list(-1,nullptr,0);
+      auto* other=list(active==list(0,nullptr,0)?1:0,nullptr,0);
+      if (action.rfind("flags-",0)==0) {
+        const auto option=action.substr(6);
+        const auto split=option.find('-');
+        const auto kind=option.substr(0,split);
+        int id=kind=="item" ? 1156 : kind=="track" ? 40771 : kind=="frame" ? 41885 :
+                     kind=="lock" ? 1135 : kind=="measure" ? 40725 : kind=="swing" ? 42304 : 0;
+        if (kind.size()==9 && kind.substr(0,4)=="lock") {
+          for (const int action_id:{40573,40576,40579,40582,40585,40588,40591,40594,40597,40600,40629,41851,41854})
+            if (kind.substr(4)==std::to_string(action_id)) id=action_id;
+        }
+        if (!id || split==option.npos || !active || !other || active==other) return true;
+        const auto op=option.substr(split+1);
+        const auto snap=[&] {
+          auto info=reaweb::Json{{"state",state(0,id)}};
+          for (const auto* field:{"projgroupsel","projgroupover","projgridframe","projshowgrid","projsellock"}) {
+            int size=0;
+            const int index=offset(field,&size);
+            if (index<=0 || size!=sizeof(int)) continue;
+            const auto* a=static_cast<const int*>(address(active,index));
+            const auto* b=static_cast<const int*>(address(other,index));
+            if (a && b) info[field]={index,*a,*b};
+          }
+          return info;
+        };
+        auto data=reaweb::Json{{"id",id},{"before",snap()}};
+        if (op=="0" || op=="1") {
+          const auto project=op=="0"?active:other;
+          const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+          if (!save) return true;
+          const auto prefix=request.substr(0,request.find_last_of("/\\")+1)+"sdk-flags-"+std::to_string(id)+"-";
+          run(id,0,project);
+          data["after"]=snap();
+          save(project,(prefix+"after.rpp").c_str(),0);
+          run(id,0,project);
+          data["restored"]=snap();
+          save(project,(prefix+"restored.rpp").c_str(),0);
+        }
+        modeProbeResult=data.dump();
+        return true;
+      }
+      int size=0;
+      const auto key=offset("projshowgrid",&size);
+      if (!active || !other || active==other || key<=0 || size!=sizeof(int)) return true;
+      const auto snapshot=[&]() -> reaweb::Json {
+        const auto* a=static_cast<const int*>(address(active,key));
+        const auto* b=static_cast<const int*>(address(other,key));
+        if (!a || !b || active!=list(-1,nullptr,0)) return nullptr;
+        return reaweb::Json{{"foreground",*a},{"background",*b},{"state",state(0,40145)}};
+      };
+      reaweb::Json result{{"offset",key},{"before",snapshot()}};
+      if (action=="foreground" || action=="background") {
+        const auto target=action=="foreground"?active:other;
+        const auto save=reinterpret_cast<void(*)(ReaProject*,const char*,int)>(sdkFunction("Main_SaveProjectEx"));
+        if (!save) return true;
+        const auto prefix=request.substr(0,request.find_last_of("/\\")+1)+"sdk-grid-native-";
+        run(40145,0,target);
+        result["after"]=snapshot();
+        save(target,(prefix+"after.rpp").c_str(),0);
+        run(40145,0,target);
+        result["restored"]=snapshot();
+        save(target,(prefix+"restored.rpp").c_str(),0);
+      }
+      modeProbeResult=result.dump();
+      return true;
+    }
+#ifndef _WIN32
+    if (command.rfind("probe-audit-swell-lice ",0)==0)
+      return probeSwellLiceFont(command.substr(sizeof("probe-audit-swell-lice ")-1));
+    if (command=="probe-audit-swell-colors") {
+      const auto read=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      if (!read) return true;
+      auto rows=reaweb::Json::array();
+      for (int index:{0,1,2,4,5,6,24,25,28,29,35,36,37,38,40,61,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,100,103,104}) {
+        const auto value=read(index,-713);
+        if (value!=-713 && (value < -1 || value > UINT32_MAX)) return true;
+        rows.push_back({index,value});
+      }
+      modeProbeResult=rows.dump();
+      return true;
+    }
+    if (command=="probe-audit-swell-font") {
+      const auto read=reinterpret_cast<INT_PTR(*)(int,int)>(sdkFunction("GetColorTheme"));
+      const auto load=reinterpret_cast<void*(*)(int*)>(sdkFunction("GetColorThemeStruct"));
+      if (!read || !load) return true;
+      int size=0;
+      const auto* base=static_cast<const char*>(load(&size));
+      auto rows=reaweb::Json::array();
+      for (int idx:{-1,-2}) for (int fallback:{-713,0,42}) {
+        const auto ptr=read(idx,fallback);
+        const size_t offset=idx==-1 ? 0 : sizeof(LOGFONT);
+        reaweb::Json row={{"idx",idx},{"fallback",fallback},{"size",size},{"stride",sizeof(LOGFONT)}};
+        if (ptr==fallback) row["value"]=fallback;
+        else if (base && size>=int(offset+sizeof(LOGFONT)) && ptr==reinterpret_cast<INT_PTR>(base+offset)) {
+          LOGFONT font{};
+          std::memcpy(&font,base+offset,sizeof(font));
+          const auto* end=static_cast<const char*>(std::memchr(font.lfFaceName,0,sizeof(font.lfFaceName)));
+          if (!end) return true;
+          row["value"]={{"height",font.lfHeight},{"width",font.lfWidth},{"escapement",font.lfEscapement},
+            {"orientation",font.lfOrientation},{"weight",font.lfWeight},{"italic",int(uint8_t(font.lfItalic))},
+            {"underline",int(uint8_t(font.lfUnderline))},{"strikeOut",int(uint8_t(font.lfStrikeOut))},
+            {"charSet",int(uint8_t(font.lfCharSet))},{"outPrecision",int(uint8_t(font.lfOutPrecision))},
+            {"clipPrecision",int(uint8_t(font.lfClipPrecision))},{"quality",int(uint8_t(font.lfQuality))},
+            {"pitchAndFamily",int(uint8_t(font.lfPitchAndFamily))},{"face",std::string(font.lfFaceName,end-font.lfFaceName)}};
+        } else row["mismatch"]=true;
+        rows.push_back(std::move(row));
+      }
+      modeProbeResult=rows.dump();
+      return true;
+    }
+#endif
     if (command=="probe-audit-vorbis-encoder") {
       const auto enumerate=reinterpret_cast<unsigned int(*)(int,const char**)>(sdkFunction("PCM_Sink_Enum"));
       const auto extension=reinterpret_cast<const char*(*)(const char*,int)>(sdkFunction("PCM_Sink_GetExtension"));
@@ -14703,6 +17418,14 @@ private:
       return true;
     }
 #ifndef _WIN32
+    if (command.rfind("probe-audit-preview ",0)==0 &&
+        probePreviewMeter(command.substr(sizeof("probe-audit-preview ")-1),portableAuditPreview,portablePreviewProject)) return true;
+    if (command=="probe-audit-preview fade-in-long" && portableAuditPreview) {
+      const auto fade=reinterpret_cast<decltype(validation_StartPreviewFade)>(sdkFunction("StartPreviewFade"));
+      const auto project=reinterpret_cast<decltype(validation_EnumProjects)>(sdkFunction("EnumProjects"));
+      if (fade && project) modeProbeResult=std::to_string(fade(project(-1,nullptr,0),portableAuditPreview,61,1));
+      return true;
+    }
     if (command=="probe-audit-preview stop") {
       modeProbeResult=stopPortableAuditPreview() ? "1" : "0";
       return true;
@@ -14712,18 +17435,78 @@ private:
       if (portableAuditPreview) {
         pthread_mutex_lock(&portableAuditPreview->mutex);
         const auto position=portableAuditPreview->curpos;
+        auto peak=std::max(portableAuditPreview->peakvol[0],portableAuditPreview->peakvol[1]);
         pthread_mutex_unlock(&portableAuditPreview->mutex);
-        modeProbeResult=std::to_string(position);
+        if (const auto track=static_cast<MediaTrack*>(portableAuditPreview->preview_track)) {
+          const auto meter=reinterpret_cast<decltype(validation_Track_GetPeakInfo)>(sdkFunction("Track_GetPeakInfo"));
+          if (meter) peak=meter(track,0);
+        }
+        modeProbeResult=std::to_string(position)+" "+std::to_string(peak);
       }
       return true;
     }
+    const auto route=command.rfind("probe-audit-preview ",0)==0 ? command.substr(sizeof("probe-audit-preview ")-1) : std::string_view{};
+    if (probeBackgroundTransport(route)) return true;
+    if (route=="background" || route=="output" || route=="track" || route=="hardware-mono" || route=="legacy-track" ||
+        route.rfind("aligned ",0)==0) {
+      const auto open=reinterpret_cast<decltype(validation_PCM_Source_CreateFromFile)>(sdkFunction("PCM_Source_CreateFromFile"));
+      const auto output=reinterpret_cast<decltype(validation_PlayPreview)>(sdkFunction("PlayPreview"));
+      const auto extended=reinterpret_cast<decltype(validation_PlayPreviewEx)>(sdkFunction("PlayPreviewEx"));
+      const auto indexed=reinterpret_cast<decltype(validation_PlayTrackPreview)>(sdkFunction("PlayTrackPreview"));
+      const auto routed=reinterpret_cast<decltype(validation_PlayTrackPreview2)>(sdkFunction("PlayTrackPreview2"));
+      const auto end=reinterpret_cast<decltype(validation_StopPreview)>(sdkFunction(route=="legacy-track"?"StopTrackPreview":"StopPreview"));
+      if (portableAuditPreview || !open || !output || !extended || !indexed || !routed || !end) return true;
+      const auto projects=reinterpret_cast<decltype(validation_EnumProjects)>(sdkFunction("EnumProjects"));
+      auto* project=route=="background" && projects ? projects(1,nullptr,0) : nullptr;
+      if (route=="background" && !project) return true;
+      const bool shortFile=route=="output" || route=="track";
+      const auto path=request.substr(0,request.rfind('/')+1)+(shortFile?"source.wav":"sdk-audit-sustained.wav");
+      std::unique_ptr<PCM_source> source(open(path.c_str()));
+      auto preview=std::make_unique<preview_register_t>();
+      if (route=="track" && !(preview->preview_track=fixtureTrack(1))) return true;
+      if (!source || pthread_mutex_init(&preview->mutex,nullptr)) return true;
+      preview->src=source.get();
+      preview->m_out_chan=route=="track"?-1:route=="hardware-mono"?1024:route=="legacy-track"?1:0;
+      preview->volume=shortFile?.01:.125;
+      preview->curpos=shortFile?.125:0.;
+      preview->loop=true;
+      int status=0,flags=0;
+      double align=0;
+      if (route=="track" || project) status=routed(project,preview.get());
+      else if (route=="legacy-track") status=indexed(preview.get());
+      else if (route=="output" || route=="hardware-mono") status=output(preview.get());
+      else if (std::sscanf(target.c_str(),"probe-audit-preview aligned %d %lf",&flags,&align)==2)
+        status=extended(preview.get(),flags,align);
+      if (status>0) {
+        source.release();
+        portablePreviewProject=project;
+        portablePreviewStop=route=="track" || project ? nullptr : end;
+        portableAuditPreview=preview.release();
+      } else pthread_mutex_destroy(&preview->mutex);
+      modeProbeResult=std::to_string(status);
+      return true;
+    }
     const bool aac_preview=command=="probe-audit-preview track-ex-borrowed-aac";
-    if (aac_preview || command=="probe-audit-preview track-positive" || command=="probe-audit-preview track-negative") {
+    const bool deep_preview=command=="probe-audit-preview track-ex-borrowed-deep";
+    const bool section_preview=deep_preview || command=="probe-audit-preview track-ex-borrowed-section";
+    const bool borrowed_preview=aac_preview || section_preview || command=="probe-audit-preview track-ex-borrowed-audio";
+    const bool aligned=command.rfind("probe-audit-preview track-aligned ",0)==0;
+    const bool nonloop=command=="probe-audit-preview track-ex-nonloop";
+    if (aligned || borrowed_preview || nonloop || command=="probe-audit-preview track-positive" || command=="probe-audit-preview track-negative") {
       const auto open=reinterpret_cast<PCM_source*(*)(const char*)>(sdkFunction("PCM_Source_CreateFromFile"));
       const auto play=reinterpret_cast<int(*)(ReaProject*,preview_register_t*,int,double)>(sdkFunction("PlayTrackPreview2Ex"));
       const auto track=fixtureTrack(1);
       if (portableAuditPreview || !open || !play || !track) return true;
-      const auto path=request.substr(0,request.rfind('/'))+"/source.wav";
+      double alignment=-1;
+      int flags=0;
+      ReaProject* project=nullptr;
+      if (aligned) {
+        const auto list=reinterpret_cast<ReaProject*(*)(int,char*,int)>(sdkFunction("EnumProjects"));
+        if (!list || !(project=list(-1,nullptr,0)) ||
+            std::sscanf(target.c_str(),"probe-audit-preview track-aligned %lf %d",&alignment,&flags)!=2) return true;
+      }
+      if (nonloop) flags=1;
+      const auto path=request.substr(0,request.rfind('/')+1)+(aligned || nonloop ? "sdk-audit-sustained.wav" : "source.wav");
       std::unique_ptr<PCM_source> source;
       if (aac_preview) {
         const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
@@ -14738,6 +17521,38 @@ private:
         if (!source || !source->IsAvailable() || !source->GetType() || std::strcmp(source->GetType(),"VIDEO") ||
             source->GetNumChannels()<1 ||
             source->Extended(PCM_SOURCE_EXT_NOAUDIO,&audio_only,nullptr,nullptr)!=0 || audio_only!=1) return true;
+      } else if (borrowed_preview) {
+        const auto get=reinterpret_cast<PCM_source*(*)(MediaItem_Take*)>(sdkFunction("GetMediaItemTake_Source"));
+        const auto take=fixtureTake(1);
+        auto* original=get && take ? get(take) : nullptr;
+        auto* leaf=original;
+        std::vector<PCM_source*> layers;
+        while (leaf && leaf->GetType() && !std::strcmp(leaf->GetType(),"SECTION")) {
+          if (layers.size()>=(deep_preview ? 23u : 22u) || std::find(layers.begin(),layers.end(),leaf)!=layers.end()) return true;
+          layers.push_back(leaf);
+          leaf=leaf->GetSource();
+        }
+        if (section_preview==layers.empty() || !leaf || leaf->GetSource() || !leaf->GetType()) return true;
+        const auto file=leaf->GetFileName();
+        const std::string type=leaf->GetType();
+        if (!file || !*file || (type!="OPUS" && type!="WV" && type!="WAVPACK" && type!="WAVE")) return true;
+        const std::string filename=file;
+        auto* copy=original->Duplicate();
+        if (!copy || copy==leaf || std::find(layers.begin(),layers.end(),copy)!=layers.end()) return true;
+        source.reset(copy);
+        const auto info=reinterpret_cast<bool(*)(PCM_source*,double*,double*,bool*)>(sdkFunction("PCM_Source_GetSectionInfo"));
+        for (auto* layer:layers) {
+          double a=0,b=0,c=0,d=0;
+          bool reverse=false,other=false;
+          if (!info || !copy || !copy->GetType() || std::strcmp(copy->GetType(),"SECTION") ||
+              !info(layer,&a,&b,&reverse) || !info(copy,&c,&d,&other) ||
+              a!=c || b!=d || reverse!=other) return true;
+          copy=copy->GetSource();
+        }
+        if (!copy || copy==leaf || copy->GetSource() || !copy->IsAvailable() || !copy->GetType() ||
+            type!=copy->GetType() || !copy->GetFileName() || filename!=copy->GetFileName() ||
+            copy->GetNumChannels()<1 || copy->GetNumChannels()!=leaf->GetNumChannels() ||
+            copy->GetSampleRate()!=leaf->GetSampleRate()) return true;
       } else source.reset(open(path.c_str()));
       if (!source) return true;
       auto preview=std::make_unique<preview_register_t>();
@@ -14745,12 +17560,13 @@ private:
       preview->src=source.get();
       preview->preview_track=track;
       preview->m_out_chan=-1;
-      preview->curpos=.125;
-      preview->loop=true;
-      preview->volume=aac_preview ? .01 : command=="probe-audit-preview track-negative" ? -.125 : .125;
-      const int status=play(nullptr,preview.get(),0,-1);
+      preview->curpos=aligned || nonloop ? 0. : .125;
+      preview->loop=!nonloop;
+      preview->volume=borrowed_preview || nonloop ? .01 : command=="probe-audit-preview track-negative" ? -.125 : .125;
+      const int status=play(project,preview.get(),flags,alignment);
       if (status>0) {
         source.release();
+        portablePreviewProject=project;
         portableAuditPreview=preview.release();
       } else pthread_mutex_destroy(&preview->mutex);
       modeProbeResult=std::to_string(status);
@@ -14928,7 +17744,14 @@ private:
       const int width=steep_wide?2560:8192,height=steep_wide?8192:2560;
       constexpr uint32_t background=0xff102030u,color=0xffdc9118u;
       const bool system=target.find("-sys-")!=std::string::npos;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(system,width,height),destroy);
+      int scale=target.find("-dpi512-")!=std::string::npos?512:target.find("-dpi320-")!=std::string::npos?320:
+                target.find("-dpi192-")!=std::string::npos?192:0;
+      const bool physical=target.find("-physical-")!=std::string::npos;
+      const auto logical=[&](int n){return scale?(n*256+scale-1)/scale:n;};
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> bitmap(make(system || scale,logical(width),logical(height)),destroy);
+      if (scale && (!bitmap || !bitmap->Extended(LICE_EXT_SET_SCALING,&scale) ||
+                    bitmap->Extended(LICE_EXT_GET_SCALING,nullptr)!=scale ||
+                    bitmap->getWidth()*scale/256!=width || bitmap->getHeight()*scale/256!=height)) return true;
       if (!bitmap || !bitmap->getBits() || bitmap->getRowSpan()<width) return true;
       struct Stroke { const char* name; std::array<double,4> points; int width; float gain; };
       const Stroke strokes[]={
@@ -14950,10 +17773,11 @@ private:
           if (extremes) stroke.gain=stroke.gain==1.f?1.f/256:255.f/256;
           else if (axial || fractional) stroke.gain=stroke.gain==1.f?85.f/256:171.f/256;
         }
+        if (scale && !physical) for (auto& point:stroke.points) point=point*256.0/scale;
         clear(bitmap.get(),background);
         const auto [x1,y1,x2,y2]=stroke.points;
         const auto begin=std::chrono::steady_clock::now();
-        line(bitmap.get(),x1,y1,x2,y2,color,stroke.gain,axial_mode,stroke.width);
+        line(bitmap.get(),x1,y1,x2,y2,color,stroke.gain,axial_mode|(physical?LICE_BLIT_IGNORE_SCALING:0),stroke.width);
         const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         uint64_t visible=0;
         auto stripes=reaweb::Json::array();
@@ -14971,7 +17795,7 @@ private:
         results.push_back({{"name",stroke.name},{"points",stroke.points},{"brush",stroke.width},
           {"gain",stroke.gain},{"milliseconds",ms},{"visiblePixels",visible},{"stripes",std::move(stripes)}});
       }
-      modeProbeResult=reaweb::Json{{"width",width},{"height",height},{"flipped",bitmap->isFlipped()},{"results",std::move(results)}}.dump();
+      modeProbeResult=reaweb::Json{{"width",width},{"height",height},{"flipped",bitmap->isFlipped()},{"scale",scale},{"physical",physical},{"results",std::move(results)}}.dump();
       return true;
     }
     if (target.rfind("probe-audit-thick-line-remaining ",0)==0) {
@@ -16093,6 +18917,14 @@ private:
         {"opus-1536001","opus",opus?opus_tag:nullptr,1536001,2},{"opus-4000000","opus",opus?opus_tag:nullptr,4000000,8},
         {"mp3-config-low","mp3","l3pm",800,2,true},{"mp3-config-high","mp3","l3pm",1600000,2,true},
         {"opus-config-low","opus",opus?opus_tag:nullptr,800,6,true},{"opus-config-high","opus",opus?opus_tag:nullptr,1600000,8,true},
+        {"mp3-full-800-3","mp3","l3pm",800,3,true},
+        {"mp3-full-800-6","mp3","l3pm",800,6,true},
+        {"mp3-full-999-8","mp3","l3pm",999,8,true},
+        {"mp3-full-1600000-3","mp3","l3pm",1600000,3,true},
+        {"mp3-full-1600000-6","mp3","l3pm",1600000,6,true},
+        {"flac-full-1536001-1","flac","calf",1536001,1,true},
+        {"flac-full-1600000-2","flac","calf",1600000,2,true},
+        {"flac-full-4000000-8","flac","calf",4000000,8,true},
         {"mp3-800-3","mp3","l3pm",800,3},
         {"mp3-800-6","mp3","l3pm",800,6},
         {"mp3-999-8","mp3","l3pm",999,8},
@@ -16188,7 +19020,8 @@ private:
         if (!first) out << ',';
         first=false;
         const bool chunks=filename=="direct64" && selected.substr(0,14)=="vorbis-config-" && format.rate>=100;
-        const bool write=suite || filename=="direct" || chunks;
+        const bool block256=filename=="direct256" && selected.substr(0,14)=="vorbis-config-" && format.rate==1;
+        const bool write=suite || filename=="direct" || chunks || block256;
         const auto name=write ? std::string("sdk-lossy-")+format.name+(chunks?"-chunks.":".")+format.suffix : std::string(filename);
         const auto file=request.substr(0,request.rfind('/'))+"/"+name;
         int writer_channels=0;
@@ -16209,7 +19042,7 @@ private:
           if (sink) {
             writer_channels=sink->GetNumChannels();
             if (writer_channels==format.channels || (std::string_view(format.suffix)=="mp3" && writer_channels==2)) {
-              const int frames=chunks ? 64 : high_rate ? 4096 : format.rate<100 ? 16 : 256;
+              const int frames=block256 ? 256 : chunks ? 64 : high_rate ? 4096 : format.rate<100 ? 16 : 256;
               const int step=high_rate ? format.rate/4400 : format.rate<100 ? 4 : 16;
               std::vector<std::vector<ReaSample>> samples(writer_channels,std::vector<ReaSample>(frames));
               std::vector<ReaSample*> planes;
@@ -16219,7 +19052,7 @@ private:
                 for (int i=0;i<frames;++i) data[i]=(i%(step*2)<step?.25:-.125)/divisor;
                 planes.push_back(data.data());
               }
-              const int writes=chunks ? 64 : high_rate ? (format.rate>3000000?128:64) : format.rate<25 ? 4 : 16;
+              const int writes=block256 ? 1 : chunks ? 64 : high_rate ? (format.rate>3000000?128:64) : format.rate<25 ? 4 : 16;
               for (int i=0;i<writes;++i) sink->WriteDoubles(planes.data(),frames,writer_channels,0,1);
             }
           }
@@ -17218,6 +20051,58 @@ private:
       modeProbeResult=json.str();
       return true;
     }
+    const bool large_flipped=command=="probe-audit-thick-flipped large-call" || command=="probe-audit-thick-flipped large-run";
+    if (large_flipped || command=="probe-audit-thick-flipped call" || command=="probe-audit-thick-flipped run") {
+      const auto line=reinterpret_cast<decltype(validation_LICE_ThickFLine)>(sdkFunction("LICE_ThickFLine"));
+      if (!line) return true;
+      const int w=large_flipped?4608:4096,h=large_flipped?3968:2304,stride=w+7;
+      constexpr LICE_pixel guard=0xff102030u,color=0xffdc9118u;
+      std::vector<LICE_pixel> ref(stride*(h+2)),out(ref.size());
+      LICE_WrapperBitmap direct(ref.data()+stride,w,h,stride,true);
+      auto bitmap=std::make_shared<LICE_WrapperBitmap>(out.data()+stride,w,h,stride,true);
+      reaweb::Host host;
+      host.native_function=[this](const char* name){return sdkFunction(name);};
+      reaweb::NativeHandles handles;
+      handles.resources["flipped"]=bitmap;
+      handles.objects["flipped"]={bitmap.get(),"LICE_IBitmap*","flipped"};
+      struct Stroke { double ax,ay,bx,by; float gain; int width; };
+      const Stroke standard[]={{2,18.5,4093,18.5,.5f,4580},{4093,128,2,1296,.25f,4300},
+                              {58,2301,1200,2,.75f,8040},{2048.5,1,2048.5,2302,.5f,8192}};
+      auto results=reaweb::Json::array();
+      const Stroke extended[]={{3,33.5,4604,33.5,.5f,7880},{4604,32,1,3400,.25f,8200},
+                               {1,3964,4100,2,.75f,8448},{21.5,3966,21.5,3,.5f,9200}};
+      const auto& strokes=large_flipped?extended:standard;
+      for (auto [ax,ay,bx,by,gain,width]:strokes) {
+        std::fill(ref.begin(),ref.end(),guard);
+        std::fill(out.begin(),out.end(),guard);
+        const auto start=std::chrono::steady_clock::now();
+        line(&direct,ax,ay,bx,by,color,gain,0,width);
+        const auto split=std::chrono::steady_clock::now();
+        reaweb::NativeTask task{host,handles,nullptr,large_flipped?535:23,[]{return false;}};
+        const auto args=reaweb::Json::array({{{"handle","flipped"}},ax,ay,bx,by,color,gain,0,width});
+        std::string error;
+        try {
+          if (command=="probe-audit-thick-flipped run" || command=="probe-audit-thick-flipped large-run")
+            reaweb::native_run(task,"return LICE_ThickFLine(...input)",args);
+          else task.call("LICE_ThickFLine",args,false);
+        } catch (const reaweb::Error& failure) {error=failure.code;}
+        const auto end=std::chrono::steady_clock::now();
+        int changed=0,different=0,padding=0;
+        uint32_t hash=2166136261u;
+        for (int y=0;y<h+2;++y) for (int x=0;x<stride;++x) {
+          const int i=y*stride+x;
+          if (x>=w || y==0 || y==h+1) padding+=(ref[i]!=guard || out[i]!=guard);
+          changed+=ref[i]!=guard;
+          different+=ref[i]!=out[i];
+          hash=(hash^ref[i])*16777619u;
+        }
+        results.push_back({{"width",width},{"changed",changed},{"different",different},{"padding",padding},
+          {"hash",hash},{"error",error},{"cppMs",std::chrono::duration<double,std::milli>(split-start).count()},
+          {"bridgeMs",std::chrono::duration<double,std::milli>(end-split).count()}});
+      }
+      modeProbeResult=results.dump();
+      return true;
+    }
     if (target.rfind("probe-audit-filter-gain ",0)==0) {
       const auto make=reinterpret_cast<decltype(validation_LICE_CreateBitmap)>(sdkFunction("LICE_CreateBitmap"));
       const auto destroy=reinterpret_cast<decltype(validation_LICE__Destroy)>(sdkFunction("LICE__Destroy"));
@@ -17236,6 +20121,8 @@ private:
       if (target.find("-dpi384-128 ")!=std::string::npos) { scale=384; dest_scale=128; }
       if (target.find("-dpi192-512 ")!=std::string::npos) { scale=192; dest_scale=512; }
       if (target.find("-dpi512-192 ")!=std::string::npos) { scale=512; dest_scale=192; }
+      if (target.find("-dpi0-512 ")!=std::string::npos) dest_scale=512;
+      if (target.find("-dpi512-0 ")!=std::string::npos) scale=512;
       if (target.find("-dpi0-384 ")!=std::string::npos) dest_scale=384;
       if (target.find("-dpi384-0 ")!=std::string::npos) scale=384;
       if (target.find("-dpi0-128 ")!=std::string::npos) dest_scale=128;
@@ -17248,12 +20135,19 @@ private:
       if (target.find("-dpi128-32 ")!=std::string::npos) { scale=128; dest_scale=32; }
       if (target.find("-dpi32-384 ")!=std::string::npos) { scale=32; dest_scale=384; }
       if (target.find("-dpi384-32 ")!=std::string::npos) { scale=384; dest_scale=32; }
+      const auto tiny=target.find("-tiny-");
+      if (tiny!=std::string::npos && (std::sscanf(target.c_str()+tiny,"-tiny-%d-%d",&scale,&dest_scale)!=2 ||
+          scale<1 || scale>128 || dest_scale<1 || dest_scale>128)) return true;
       const bool system=scale || dest_scale || target.find("-system ")!=std::string::npos;
-      const int extent=target.find("-eight-")!=std::string::npos?8:4;
-      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(system,extent,extent),destroy),dst(make(system,12,10),destroy);
+      const int dw=tiny==std::string::npos ? 12 : (1536+dest_scale-1)/dest_scale;
+      const int dh=tiny==std::string::npos ? 10 : dw;
+      const int extent=tiny!=std::string::npos ? (1024+scale-1)/scale : target.find("-eight-")!=std::string::npos?8:4;
+      const bool mixed=target.find("-mixed-dpi")!=std::string::npos;
+      std::unique_ptr<LICE_IBitmap,decltype(destroy)> src(make(mixed ? scale!=0 : system,extent,extent),destroy),
+                                                   dst(make(mixed ? dest_scale!=0 : system,dw,dh),destroy);
       if (!src || !dst) return true;
       if ((scale && !src->Extended(LICE_EXT_SET_SCALING,&scale)) || (dest_scale && !dst->Extended(LICE_EXT_SET_SCALING,&dest_scale))) return true;
-      const int unit=dest_scale?dest_scale:256,side=extent*(scale?scale:256)/256,w=12*unit/256,h=10*unit/256;
+      const int unit=dest_scale?dest_scale:256,side=extent*(scale?scale:256)/256,w=dw*unit/256,h=dh*unit/256;
       if (!src->getBits() || !dst->getBits() || src->getRowSpan()<side || dst->getRowSpan()<w) return true;
       for (int y=0;y<side;++y) for (int x=0;x<side;++x)
         src->getBits()[(src->isFlipped()?side-1-y:y)*src->getRowSpan()+x]=0x40203040u+((side*y+x)%16)*0x02050301u;
@@ -17267,6 +20161,9 @@ private:
           if (background) bg(dst.get(),&cfg,2,2,edge,edge,1,1,9,8,alpha,0x10100|mode);
           else if (shape==0) draw(dst.get(),src.get(),2,2,edge,edge,4,0,-4,4,alpha,0x10100|mode);
           else draw(dst.get(),src.get(),2,2,edge,edge,0,0,4,4,alpha,0x10100|mode);
+        } else if (tiny!=std::string::npos) {
+          if (background) bg(dst.get(),&cfg,0,0,dw,dh,0,0,dw,dh,alpha,0x10100|mode);
+          else draw(dst.get(),src.get(),0,0,dw,dh,0,0,extent,extent,alpha,0x10100|mode);
         } else if (background) bg(dst.get(),&cfg,0,0,12,10,1,1,9,8,alpha,0x10100|mode);
         else draw(dst.get(),src.get(),1,1,9,8,0,0,extent,extent,alpha,0x10100|mode);
         uint32_t digest=2166136261u;
@@ -18553,7 +21450,7 @@ private:
       }
       if (target.rfind("probe-audit-build-borrowed prepare ",0)==0) {
         int depth=0;
-        if (!source || std::sscanf(target.c_str(),"probe-audit-build-borrowed prepare %d",&depth)!=1 || depth<13 || depth>22)
+        if (!source || std::sscanf(target.c_str(),"probe-audit-build-borrowed prepare %d",&depth)!=1 || depth<13 || depth>23)
           return true;
         const auto getItem=reinterpret_cast<MediaItem*(*)(MediaTrack*,int)>(sdkFunction("GetTrackMediaItem"));
         const auto getChunk=reinterpret_cast<bool(*)(MediaItem*,char*,int,bool)>(sdkFunction("GetItemStateChunk"));
@@ -18563,8 +21460,9 @@ private:
         std::vector<char> text(65536);
         if (!item || !getChunk || !setChunk || !getChunk(item,text.data(),static_cast<int>(text.size()),false)) return true;
         std::string chunk=text.data();
-        const auto begin=chunk.find("<SOURCE WAVE\n");
-        if (begin==std::string::npos) return true;
+        const auto begin=chunk.find("<SOURCE ");
+        if (begin==std::string::npos || (chunk.compare(begin,12,"<SOURCE WAVE") && chunk.compare(begin,12,"<SOURCE OPUS") &&
+            chunk.compare(begin,15,"<SOURCE WAVPACK") && chunk.compare(begin,10,"<SOURCE WV"))) return true;
         size_t end=begin;
         while ((end=chunk.find('\n',end))!=std::string::npos) {
           const auto line=chunk.find_first_not_of(" \t",++end);
@@ -18677,7 +21575,7 @@ private:
           auto* from=decoder;
           auto* to=copy.get();
           independent=true;
-          while (from && from->GetSource() && layers.size()<20) {
+          while (from && from->GetSource() && layers.size()<22) {
             double start=0,span=0,copyStart=0,copySpan=0;
             bool reverse=false,copyReverse=false;
             if (!to || from==to || !getSection(from,&start,&span,&reverse) ||
@@ -18704,14 +21602,16 @@ private:
             std::strcmp(b->GetFileName(),a->GetFileName()) || !b->IsAvailable() ||
             a->GetSampleRate()!=b->GetSampleRate() || a->GetNumChannels()!=b->GetNumChannels()) return true;
       }
-      const auto subject=slice?copy.get():decoder;
+      const bool build_copy=slice || layers.size()>20;
+      if (build_copy && !independent) return true;
+      const auto subject=build_copy?copy.get():decoder;
       const int begin=build(subject,0);
       int finish=0;
       if (begin) {
         for (int i=0;i<128 && build(subject,1);++i) {}
         finish=build(subject,2);
       }
-      if (slice) copy.reset();
+      if (build_copy) copy.reset();
       ReaSample samples[8]{};
       PCM_source_peaktransfer_t block{};
       block.numpeak_points=8;
@@ -19694,6 +22594,20 @@ private:
     }
   }
 
+  int probePreviewExtended(PCM_source* source,ReaProject* project,int op,double* value,bool paired) {
+    if (!paired) return source->Extended(op,value,nullptr,nullptr);
+    reaweb::Host host;
+    host.native_function=[this](const char* name){return sdkFunction(name);};
+    // This test handle expires before the take or local copy can be released.
+    reaweb::NativeHandles handles;
+    handles.objects["clock"]={source,"PCM_source*","clock"};
+    handles.resources["clock"]=std::shared_ptr<void>(source,[](void*){});
+    reaweb::NativeTask task{host,handles,project,23,[]{return false;}};
+    const auto args=reaweb::Json::array({reaweb::Json{{"handle","clock"}},"Extended",op,
+      value ? reaweb::Json(*value) : reaweb::Json(nullptr)});
+    return task.call("method",args,false).at("returnValue").get<int>();
+  }
+
   void probeMidiOffline() {
     char command[24]{};
     double tempo=0,projectStart=0;
@@ -19768,7 +22682,9 @@ private:
       std::unique_ptr<PCM_source,decltype(destroy)> owned(borrowed ? nullptr : copy,destroy);
       std::unique_ptr<MIDI_eventlist,decltype(clear)> events(create(),clear);
       if (!events) return;
-      const int accepted=copy->Extended(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&tempo,nullptr,nullptr);
+      const bool paired=target.find(" via-bridge ")!=std::string::npos;
+      const auto invoke=[&](int op,double* value) {return probePreviewExtended(copy,project,op,value,paired);};
+      const int accepted=invoke(PCM_SOURCE_EXT_SETPREVIEWTEMPO,&tempo);
       const bool manual=!std::strcmp(command,"decode-forced");
       const bool clock=borrowed || notified || manual || !std::strcmp(command,"decode-clock");
       modeProbeResult="{\"status\":"+std::to_string(accepted)+",\"notes\":[";
@@ -19788,7 +22704,7 @@ private:
         block.samples=samples.data();
         block.nch=2;
         block.midi_events=events.get();
-        if (notified && copy->Extended(PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,&block.time_s,nullptr,nullptr)>0) ++positions;
+        if (notified && invoke(PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,&block.time_s)>0) ++positions;
         copy->GetSamples(&block);
         for (int cursor=0;cursor<events->GetSize();) {
           const auto* event=events->EnumItems(&cursor);
@@ -19808,10 +22724,11 @@ private:
         modeProbeResult+=",\"tempoRead\":"+std::to_string(read)+",\"bpm\":"+std::to_string(bpm)+",\"preview\":"+std::to_string(preview);
       }
       if (notified) {
-        const auto stopStatus=copy->Extended(PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,nullptr,nullptr,nullptr);
+        const auto stopStatus=invoke(PCM_SOURCE_EXT_NOTIFYPREVIEWPLAYPOS,nullptr);
         modeProbeResult+=",\"acceptedPositions\":"+std::to_string(positions)+",\"stopStatus\":"+std::to_string(stopStatus);
       }
       modeProbeResult+="}";
+      if (paired) modeProbeResult="{\"bridge\":"+modeProbeResult+"}";
     }
   }
 
@@ -19918,6 +22835,8 @@ private:
   void runPortableModeProbe() {
     if (probePortableValueAdapters()) return;
 #ifndef _WIN32
+    if (target.rfind("probe-media-tempo ",0)==0) return probeMediaTempo();
+    if (target.rfind("probe-slice-clock ",0)==0) return probePortableSliceClock();
     if (target.rfind("probe-piano ",0)==0) {
       const auto editor=midiWindow ? midiWindow() : nullptr;
       HWND keyboard=nullptr;
@@ -20055,7 +22974,8 @@ private:
 #endif
     if (target.rfind("probe-midi-preview decode-",0)==0 || target.rfind("probe-midi-preview captured-replay ",0)==0 ||
         target.rfind("probe-midi-preview replace-replay ",0)==0) {
-      probeMidiOffline();
+      try { probeMidiOffline(); }
+      catch (const std::exception& e) { modeProbeResult=reaweb::Json{{"error",e.what()}}.dump(); }
       return;
     }
 #if defined(__linux__) || defined(__APPLE__)
@@ -20103,6 +23023,15 @@ private:
         send(address,&value);
       } else return;
       modeProbeResult="called";
+      return;
+    }
+    if (target.rfind("probe-sdk-save-mark ",0)==0 && saveTraceRegistered) {
+      const auto mark=reinterpret_cast<decltype(validation_MarkProjectDirty)>(sdkFunction("MarkProjectDirty"));
+      const auto dirty=reinterpret_cast<decltype(validation_IsProjectDirty)>(sdkFunction("IsProjectDirty"));
+      if (mark && dirty) {
+        mark(nullptr);
+        modeProbeResult=std::to_string(dirty(nullptr));
+      }
       return;
     }
     if (target.rfind("probe-sdk-save-action ",0)==0) {
@@ -20634,6 +23563,15 @@ private:
       case 0: send(output,reinterpret_cast<const char*>(on),sizeof(on)); break;
       case 1: send(output,reinterpret_cast<const char*>(off),sizeof(off)); break;
       case 2: send(output,reinterpret_cast<const char*>(sysex),sizeof(sysex)); break;
+      case 3: send(output,"\xce\x13",2); break;
+      case 4: send(output,"\xf0\x7d\x24\x31\x00\x7f\x33\x42\xf7",9); break;
+      case 5: {
+        const auto stuff=reinterpret_cast<void(*)(int,int,int,int)>(sdkFunction("StuffMIDIMessage"));
+        if (!stuff) return;
+        stuff(16+output,0x9e,71,91);
+        stuff(16+output,0x8e,71,0);
+        break;
+      }
       default: return;
       }
       modeProbeResult="1";
@@ -20941,7 +23879,11 @@ private:
     if (target.rfind("probe-review-stuff-midi ",0)==0) {
       const auto stuff=reinterpret_cast<void(*)(int,int,int,int)>(sdkFunction("StuffMIDIMessage"));
       int status=0;
-      if (stuff && std::sscanf(target.c_str(),"probe-review-stuff-midi %d",&status)==1 && (status==128 || status==144)) {
+      if (stuff && std::sscanf(target.c_str(),"probe-review-stuff-midi current %d",&status)==1 &&
+          (status==149 || status==133)) {
+        stuff(2,status,73,status==149 ? 91 : 0);
+        modeProbeResult="sent";
+      } else if (stuff && std::sscanf(target.c_str(),"probe-review-stuff-midi %d",&status)==1 && (status==128 || status==144)) {
         stuff(0,status,61,status==144 ? 97 : 0);
         modeProbeResult="sent";
       }
@@ -22078,25 +25020,25 @@ private:
 #endif
   std::unique_ptr<PCM_source> originalMidiSource;
   PCM_source* observedMidiSource=nullptr;
-#ifdef _WIN32
   ExplorerAudio explorerAudio;
+#ifdef _WIN32
   std::array<COLORREF,4000> midiGridColors{};
   HWND itemEditWindow=nullptr;
   HWND publishedDockWindow=nullptr;
   HWND publishedDockAnchor=nullptr;
   HFONT publishedFont=nullptr;
-  audio_hook_register_t auditPreviewMeter{};
-  bool auditPreviewMeterActive=false;
-  int auditPreviewOutputs=0;
-  std::atomic<int> auditPreviewChannels{};
-  std::atomic<unsigned> auditPreviewFrames{},auditPreviewBuffered{};
-  std::atomic<double> auditPreviewPeak{},auditPreviewMaximum{};
   HWND itemEditPage=nullptr;
   RECT itemEditPageRect{};
   bool itemEditUsingInput=false;
   POINT itemEditPreviousCursor{},itemEditScreenEnd{};
   POINT itemEditEnd{};
 #endif
+  audio_hook_register_t auditPreviewMeter{};
+  bool auditPreviewMeterActive=false;
+  int auditPreviewOutputs=0;
+  std::atomic<int> auditPreviewChannels{};
+  std::atomic<unsigned> auditPreviewFrames{},auditPreviewBuffered{};
+  std::atomic<double> auditPreviewPeak{},auditPreviewMaximum{};
   std::string modeProbeResult;
   HWND explorerWindow=nullptr;
   int observedMidiTrack=0;
@@ -22116,7 +25058,9 @@ private:
   std::vector<std::unique_ptr<AuditionListProbe>> auditionLists;
   std::shared_ptr<MidiPreviewTrace> previewTrace;
 #ifndef _WIN32
+  HFONT swellLiceFont=nullptr;
   preview_register_t* portableAuditPreview=nullptr;
+  decltype(validation_StopPreview) portablePreviewStop=nullptr;
   ReaProject* portablePreviewProject=nullptr;
   ReaProject* portablePreviewPrevious=nullptr;
   void (*portablePreviewTransportStop)(ReaProject*)=nullptr;
@@ -22282,6 +25226,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
       if (fixturePeakRegistered) registration("-pcmsrc",&fixturePeakSource);
 #ifdef _WIN32
       if (osc_timer) KillTimer(nullptr,osc_timer);
+#endif
       if (auditContextTimer) KillTimer(nullptr,auditContextTimer);
       auditContextTimer=0;
       auditContextWork={};
@@ -22290,6 +25235,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
         registration("-APIvararg_ReaWebSDK_AuditScriptDiagnostic",reinterpret_cast<void*>(&auditScriptVararg));
         registration("-API_ReaWebSDK_AuditScriptDiagnostic",reinterpret_cast<void*>(&auditScriptDiagnostic));
       }
+#ifdef _WIN32
       stopEditorMessages();
       if (renderFixtureRegistered) registration("-pcmsink_ext",&renderFixtureEncoder);
 #endif
@@ -22335,23 +25281,24 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   auto log=std::fopen(file,"w");
   if (!log) return 0;
   registration=info->Register;
-#ifdef _WIN32
   if (registration) {
     const auto app=std::string(path)+"/App/";
     if (std::ifstream(app+"sdk-audit-diagnostic.txt")) {
+      auditMainThread=std::this_thread::get_id();
       auditDiagnosticDirectory=app;
       fixtureHostFunction=info->GetFunc;
       registration("API_ReaWebSDK_AuditScriptDiagnostic",reinterpret_cast<void*>(&auditScriptDiagnostic));
       registration("APIvararg_ReaWebSDK_AuditScriptDiagnostic",reinterpret_cast<void*>(&auditScriptVararg));
       registration("APIdef_ReaWebSDK_AuditScriptDiagnostic",auditScriptDefinition);
     }
+#ifdef _WIN32
     if (auto flag=std::fopen((app+"sdk-extended-render-sink.txt").c_str(),"r")) {
       std::fclose(flag);
       fixtureGetFunc=info->GetFunc;
       renderFixtureRegistered=registration("pcmsink_ext",&renderFixtureEncoder)!=0;
     }
-  }
 #endif
+  }
   if (registration) {
     const auto app=std::string(path)+"/App/";
     if (auto flag=std::fopen((app+"sdk-save-callbacks.txt").c_str(),"r")) {

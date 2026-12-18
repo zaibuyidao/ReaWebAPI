@@ -181,7 +181,7 @@ struct MediaProjectApi {
             const char* name=src->GetFileName();
             if (!name || !*name) continue;
             std::error_code path_error;
-            const auto file=fs::canonical(fs::u8path(name),path_error);
+            const auto file=task.interact([&] { return fs::canonical(fs::u8path(name),path_error); });
             const auto selected=path_error ? index.end() : index.find(file);
             if (selected!=index.end() && selected!=visited) {
               if (!visit(current,take,root,src,selected->second)) return false;
@@ -194,10 +194,13 @@ struct MediaProjectApi {
   }
 };
 
-bool move_file_ready(NativeTask& task,const MediaFile& file) {
-  std::error_code error;
-  return original_unchanged(file) && fs::hard_link_count(file.source,error)==1 && !error &&
-    task.interact([&] { return same_bytes(file); }) && original_unchanged(file);
+bool remove_verified(NativeTask& task,const MediaFile& file,std::error_code& error) {
+  error.clear();
+  return task.interact([&] {
+    std::error_code ec;
+    return original_unchanged(file) && fs::hard_link_count(file.source,ec)==1 && !ec &&
+      same_bytes(file) && original_unchanged(file) && remove_original(file,error);
+  });
 }
 
 bool backups_clear(const fs::path& saved,const std::vector<MediaFile>& files) {
@@ -281,22 +284,24 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
     if (!source || !source->GetFileName() || !*source->GetFileName())
       invalid("Expected a supported WAVE, AIFF, FLAC, MP3 or Ogg Vorbis source or a single SECTION wrapper");
     const auto path=fs::u8path(source->GetFileName());
-    if (!path.is_absolute() || fs::symlink_status(path).type()!=fs::file_type::regular)
-      invalid("Expected an absolute regular media file");
-    const auto file=fs::canonical(path);
-    if (index.count(file)) continue;
-    if (move) {
-      const auto relative=file.lexically_relative(fs::canonical(task.handles.app_root));
-      if (relative.empty() || relative.is_absolute() || *relative.begin()==".." || fs::hard_link_count(file)!=1)
-        invalid("Move sources must be exclusive regular files inside the app directory");
-    }
-    MediaFile entry{file,{},fs::file_size(file),fs::last_write_time(file)};
-    if (move) {
-      entry.identity=file_identity(file);
-      if (!entry.identity) invalid("The identity of a move source could not be verified");
-    }
-    index.emplace(file,files.size());
-    files.push_back(std::move(entry));
+    task.interact([&] {
+      if (!path.is_absolute() || fs::symlink_status(path).type()!=fs::file_type::regular)
+        invalid("Expected an absolute regular media file");
+      const auto file=fs::canonical(path);
+      if (index.count(file)) return;
+      if (move) {
+        const auto relative=file.lexically_relative(fs::canonical(task.handles.app_root));
+        if (relative.empty() || relative.is_absolute() || *relative.begin()==".." || fs::hard_link_count(file)!=1)
+          invalid("Move sources must be exclusive regular files inside the app directory");
+      }
+      MediaFile entry{file,{},fs::file_size(file),fs::last_write_time(file)};
+      if (move) {
+        entry.identity=file_identity(file);
+        if (!entry.identity) invalid("The identity of a move source could not be verified");
+      }
+      index.emplace(file,files.size());
+      files.push_back(std::move(entry));
+    });
   }
 
   std::vector<Relink> changes;
@@ -312,7 +317,8 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
       if (auto* leaf=media_leaf(root)) foreign_sources.insert(leaf);
     } else {
       auto* leaf=media_leaf(root);
-      if (!leaf || !leaf->GetFileName() || fs::canonical(fs::u8path(leaf->GetFileName()))!=files[file].source ||
+      if (!leaf || !leaf->GetFileName() ||
+          task.interact([&] { return fs::canonical(fs::u8path(leaf->GetFileName())); })!=files[file].source ||
           !selected_sources.insert(root).second || (root!=leaf && !selected_sources.insert(leaf).second))
         throw Error("RESOURCE_BUSY","A selected file has an unsupported wrapper or shared source objects");
       changes.push_back({take,root,file});
@@ -325,7 +331,7 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
     if (selected_sources.count(src)) throw Error("RESOURCE_BUSY","Another project shares a selected PCM source");
 
   const auto directory=destination.parent_path()/fs::u8path(destination.stem().u8string()+" Media");
-  if (!fs::create_directory(directory,error) || error)
+  if (!task.interact([&] { return fs::create_directory(directory,error); }) || error)
     throw Error("FILE_IO","Could not create a new media directory");
   bool saving=false;
   try {
@@ -333,9 +339,11 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
       task.check();
       auto& file=files[i];
       file.copy=directory/fs::u8path(std::to_string(i+1)+"-"+file.source.filename().u8string());
-      const bool copied=task.interact([&] { return fs::copy_file(file.source,file.copy,error); });
-      if (!copied || error) throw Error("FILE_IO","Could not copy the selected media file");
-      if (!original_unchanged(file)) throw Error("FILE_IO","A media file changed while it was being copied");
+      task.interact([&] {
+        if (!fs::copy_file(file.source,file.copy,error) || error)
+          throw Error("FILE_IO","Could not copy the selected media file");
+        if (!original_unchanged(file)) throw Error("FILE_IO","A media file changed while it was being copied");
+      });
     }
     if (task.prepare_midi_save) task.prepare_midi_save();
     else task.handles.release_midi_for_save(project);
@@ -343,43 +351,48 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
       task.check();
       if (!validate(project,change.take,"MediaItem_Take*") || get_source(change.take)!=change.previous)
         throw Error("INVALID_HANDLE","A selected take changed before media relinking");
-      std::unique_ptr<PCM_source,decltype(destroy)> replacement(change.previous->Duplicate(),destroy);
-      if (!replacement || replacement.get()==change.previous) {
-        if (replacement.get()==change.previous) replacement.release();
-        throw Error("NATIVE_UNAVAILABLE","The media source could not be duplicated");
-      }
-      const auto& copy=files[change.file].copy;
-      const auto original_leaf=media_leaf(change.previous);
-      const auto replacement_leaf=media_leaf(replacement.get());
-      if (!original_leaf || !replacement_leaf || replacement_leaf==original_leaf)
-        throw Error("NATIVE_UNAVAILABLE","The copied source has no independent file decoder");
-      if (!replacement_leaf->SetFileName(copy.u8string().c_str()) || !replacement->IsAvailable() ||
-          !replacement_leaf->GetFileName() || fs::canonical(fs::u8path(replacement_leaf->GetFileName()))!=fs::canonical(copy) ||
-          replacement->GetLength()!=change.previous->GetLength() ||
-          replacement->GetNumChannels()!=change.previous->GetNumChannels() ||
-          replacement->GetSampleRate()!=change.previous->GetSampleRate())
-        throw Error("NATIVE_RESULT","The copied PCM source does not match its original format");
-      if (original_leaf!=change.previous) {
-        double begin=0,length=0,new_begin=0,new_length=0;
-        bool reverse=false,new_reverse=false;
-        if (!section || !section(change.previous,&begin,&length,&reverse) ||
-            !section(replacement.get(),&new_begin,&new_length,&new_reverse) ||
-            begin!=new_begin || length!=new_length || reverse!=new_reverse)
-          throw Error("NATIVE_RESULT","The copied SECTION source does not preserve its bounds");
-      }
-      set_take(change.take,"P_SOURCE",replacement.get());
-      if (get_source(change.take)!=replacement.get()) throw Error("NATIVE_RESULT","The host did not relink the media take");
-      change.current=replacement.release();
+      // Opening a decoder and verifying its backing file can block on a mounted volume.
+      task.interact([&] {
+        std::unique_ptr<PCM_source,decltype(destroy)> replacement(change.previous->Duplicate(),destroy);
+        if (!replacement || replacement.get()==change.previous) {
+          if (replacement.get()==change.previous) replacement.release();
+          throw Error("NATIVE_UNAVAILABLE","The media source could not be duplicated");
+        }
+        const auto& copy=files[change.file].copy;
+        const auto original_leaf=media_leaf(change.previous);
+        const auto replacement_leaf=media_leaf(replacement.get());
+        if (!original_leaf || !replacement_leaf || replacement_leaf==original_leaf)
+          throw Error("NATIVE_UNAVAILABLE","The copied source has no independent file decoder");
+        if (!replacement_leaf->SetFileName(copy.u8string().c_str()) || !replacement->IsAvailable() ||
+            !replacement_leaf->GetFileName() || fs::canonical(fs::u8path(replacement_leaf->GetFileName()))!=fs::canonical(copy) ||
+            replacement->GetLength()!=change.previous->GetLength() ||
+            replacement->GetNumChannels()!=change.previous->GetNumChannels() ||
+            replacement->GetSampleRate()!=change.previous->GetSampleRate())
+          throw Error("NATIVE_RESULT","The copied PCM source does not match its original format");
+        if (original_leaf!=change.previous) {
+          double begin=0,length=0,new_begin=0,new_length=0;
+          bool reverse=false,new_reverse=false;
+          if (!section || !section(change.previous,&begin,&length,&reverse) ||
+              !section(replacement.get(),&new_begin,&new_length,&new_reverse) ||
+              begin!=new_begin || length!=new_length || reverse!=new_reverse)
+            throw Error("NATIVE_RESULT","The copied SECTION source does not preserve its bounds");
+        }
+        set_take(change.take,"P_SOURCE",replacement.get());
+        if (get_source(change.take)!=replacement.get()) throw Error("NATIVE_RESULT","The host did not relink the media take");
+        change.current=replacement.release();
+      });
     }
     task.check();
     saving=true;
-    task.interact([&] { save(project,destination.u8string().c_str(),8); });
-    for (auto& change:changes) {
-      if (move) change.previous->SetAvailable(false);
-      destroy(change.previous);
-      change.previous=nullptr;
-    }
-    const bool verified=task.interact([&] { return verified_rpp(destination,files,move); });
+    const bool verified=task.interact([&] {
+      save(project,destination.u8string().c_str(),8);
+      for (auto& change:changes) {
+        if (move) change.previous->SetAvailable(false);
+        destroy(change.previous);
+        change.previous=nullptr;
+      }
+      return verified_rpp(destination,files,move);
+    });
     if (!verified) throw Error("NATIVE_RESULT","Could not verify saved media references. Copies and originals were kept");
   } catch (...) {
     if (!saving) {
@@ -408,13 +421,9 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
     result["files"].push_back(file.copy.u8string());
     if (move) {
       task.check();
-      const auto verify=[&] {
-        return can_remove && move_file_ready(task,file);
-      };
-      const bool safe=verify();
-      bool removed=safe && remove_original(file,error);
+      bool removed=can_remove && remove_verified(task,file,error);
 #ifdef _WIN32
-      if (!removed && safe && reduce && !released_cache && error.value()==ERROR_SHARING_VIOLATION) {
+      if (!removed && can_remove && reduce && !released_cache && error.value()==ERROR_SHARING_VIOLATION) {
         released_cache=true;
         task.interact([&] { reduce(2); });
         task.check();
@@ -423,7 +432,7 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
             return validate(project,change.take,"MediaItem_Take*") && get_source(change.take)==change.current;
           }) && scan_originals([](auto...) { return false; }) &&
           task.interact([&] { return verified_rpp(destination,files,true); });
-        removed=verify() && remove_original(file,error);
+        removed=can_remove && remove_verified(task,file,error);
       }
 #endif
       result[removed ? "removed" : "retained"].push_back(file.source.u8string());
@@ -432,8 +441,10 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
   }
   if (!retained.empty()) {
     const auto token=external_token();
-    const auto saved=fs::canonical(destination);
-    const MediaFile snapshot{saved,{},fs::file_size(saved),fs::last_write_time(saved),file_identity(saved)};
+    const auto snapshot=task.interact([&] {
+      const auto saved=fs::canonical(destination);
+      return MediaFile{saved,{},fs::file_size(saved),fs::last_write_time(saved),file_identity(saved)};
+    });
     const auto generation=task.host.project_generation ? task.host.project_generation() : 0;
     if (!snapshot.identity) return result;
     auto registration=std::make_shared<NativeRegistration>();
@@ -457,7 +468,7 @@ Json save_project_media(NativeTask& task,const fs::path& destination,const Json&
       auto entry=files.begin();
       while (entry!=files.end()) {
         current.check();
-        const bool removed=verified && move_file_ready(current,*entry) && remove_original(*entry,error);
+        const bool removed=verified && remove_verified(current,*entry,error);
         outcome[removed ? "removed" : "retained"].push_back(entry->source.u8string());
         if (removed) entry=files.erase(entry); else ++entry;
       }

@@ -117,8 +117,10 @@ typedef struct ReaWeb_NativeEncoderProfile {
    dots, underscores, or hyphens. Use a plugin-specific ID.
    For a surface, pass the exact registered IReaperControlSurface*.
    For a window, pass a live, dockable HWND owned by the publishing extension.
-   For a font on Windows, pass a live HFONT. The bridge copies the font for LICE.
-   Publishing REAWEB_NATIVE_OWNED_FONT transfers a live Windows HFONT on success.
+   Pass a live HFONT from the host's GDI or SWELL implementation. Copy mode
+   creates a GDI font or retains a separate SWELL reference. A borrow pins
+   the publication until the LICE font is replaced or destroyed.
+   Publishing REAWEB_NATIVE_OWNED_FONT transfers a live HFONT on success.
    Withdraw an unused offer to delete it. A consumer can take it once.
    For a resource module on Windows, pass a live HINSTANCE for the loaded module or resource mapping.
    For a comparator, keep a ReaWeb_NativeComparator alive until unpublication.

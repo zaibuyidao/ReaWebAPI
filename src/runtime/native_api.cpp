@@ -301,7 +301,6 @@ struct Slot {
   bool immutable_decoder=false;
   std::shared_ptr<NativeRegistration> registration;
   std::shared_ptr<MediaSnapshot> snapshot;
-  int* midi_delay = nullptr;
   std::shared_ptr<std::vector<char>> managed_buffer;
   std::optional<ReaWeb_NativeEncoderProfile> encoder_profile;
   PCM_source* editing = nullptr;
@@ -600,6 +599,14 @@ uint64_t bitmap_pixel_budget(const NativeTask& task) {
   return uint64_t(task.access&512 ? 256 : 64)*1024*1024/sizeof(LICE_pixel);
 }
 
+bool account_system_bitmap_allocation(NativeTask& task,uint64_t pixels) {
+  // Only discount host allocation time up to one document budget per task.
+  if (pixels<=4*1024*1024 || pixels>bitmap_pixel_budget(task)-task.bitmap_allocation_host_pixels) return false;
+  task.check();
+  task.bitmap_allocation_host_pixels+=pixels;
+  return true;
+}
+
 int bitmap_physical_extent(int logical,intptr_t scale) {
   return scale>0 ? static_cast<int>((int64_t(logical)*scale)>>8) : logical;
 }
@@ -709,10 +716,8 @@ bool safe_lice_blend_gain(int blend,float alpha,bool source_alpha) {
 }
 
 bool owned_system_bitmap(const NativeTask& task,LICE_IBitmap* bitmap) {
-#ifdef _WIN32
   for (const auto& [token,obj]:task.handles.objects)
     if (obj.address==bitmap && obj.system_bitmap && task.handles.resources.count(token)) return true;
-#endif
   return false;
 }
 
@@ -725,13 +730,11 @@ bool safe_scaled_source_alpha_gain(NativeTask& task,LICE_IBitmap* dest,LICE_IBit
   const auto dest_scale=dest->Extended(LICE_EXT_GET_SCALING,nullptr);
   const bool scaled=scale>0 || dest_scale>0;
   if (scaled && (mode&LICE_BLIT_IGNORE_SCALING)) return false;
-  // WDL reports zero for a bitmap drawn at its native size.
-  if (scale!=dest_scale && ((scale && scale<32) || (dest_scale && dest_scale<32))) return false;
-  const auto readable=[&](LICE_IBitmap* bitmap) {
-    if (!scaled && !bitmap->getDC()) return true;
+  const auto readable=[&](LICE_IBitmap* bitmap,auto drawing_scale) {
+    if (drawing_scale<=0 && !bitmap->getDC()) return true;
     return owned_system_bitmap(task,bitmap);
   };
-  if (!readable(source) || !readable(dest)) return false;
+  if (!readable(source,scale) || !readable(dest,dest_scale)) return false;
   const double gain=std::trunc(double(alpha)*256);
   if (gain<INT32_MIN || gain>INT32_MAX) return false;
   const auto source_bits=source->getBits(), dest_bits=dest->getBits();
@@ -1610,14 +1613,8 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
     if constexpr (std::is_same_v<T,int*>) {
       if (p.value("encoding","")=="midi-delay") {
         if (v.is_null()) return nullptr;
-        const int delay=integer(v,INT32_MIN,INT32_MAX);
-        // Destroy() may return before the driver releases this pointer.
-        static auto cells=new std::array<int,4096>{};
-        static size_t next=0;
-        if (next==cells->size()) throw Error("HANDLE_LIMIT","Process MIDI delay storage limit reached");
-        slot.midi_delay=&(*cells)[next++];
-        *slot.midi_delay=delay;
-        return slot.midi_delay;
+        slot.number=integer(v,INT32_MIN,INT32_MAX);
+        return &slot.number;
       }
     }
     if constexpr (std::is_same_v<Base, double>) {
@@ -1662,6 +1659,9 @@ template<class T> T decode(NativeTask& task, const Json& args, const Json& p, si
         }
         return slot.coordinates.data();
       }
+    }
+    if constexpr (std::is_same_v<Base, double>) {
+      if (v.is_null() && p.value("zeroOnNull",false)) return &slot.real;
     }
     bool input = p["direction"] != "out";
     if (p.value("encoding","")=="null") return nullptr;
@@ -1899,7 +1899,7 @@ Json outputs(NativeTask& task, const Json& params, const Json& args, Slot* slots
       }
       continue;
     }
-    if (args[i].is_null() && p["direction"] == "inout" && type != "char*") v = nullptr;
+    if (args[i].is_null() && p["direction"] == "inout" && type != "char*" && !p.value("zeroOnNull",false)) v = nullptr;
     else if (p.value("encoding","") == "peak-block") {
       v=peak_result(slot);
     } else if (!slot.samples.empty()) {
@@ -2153,6 +2153,14 @@ Json window_object(NativeTask& t, HWND window, const std::string& role, const Js
   t.handles.tokens[key] = token;
   return {{"handle",token}};
 }
+template<class Font>
+Json theme_font_fields(const Font& font, Json face) {
+  return {{"face",std::move(face)},{"height",font.lfHeight},{"width",font.lfWidth},
+    {"escapement",font.lfEscapement},{"orientation",font.lfOrientation},{"weight",font.lfWeight},
+    {"italic",uint8_t(font.lfItalic)},{"underline",uint8_t(font.lfUnderline)},{"strikeOut",uint8_t(font.lfStrikeOut)},
+    {"charSet",uint8_t(font.lfCharSet)},{"outPrecision",uint8_t(font.lfOutPrecision)},{"clipPrecision",uint8_t(font.lfClipPrecision)},
+    {"quality",uint8_t(font.lfQuality)},{"pitchAndFamily",uint8_t(font.lfPitchAndFamily)}};
+}
 #ifdef _WIN32
 Json theme_font(INT_PTR value, int fallback) {
   if (value==fallback) return fallback;
@@ -2169,11 +2177,19 @@ Json theme_font(INT_PTR value, int fallback) {
     if (!bytes) throw Error("NATIVE_RESULT","Host font face name is invalid");
     face.assign(utf8,bytes);
   }
-  return {{"face",std::move(face)},{"height",font.lfHeight},{"width",font.lfWidth},
-    {"escapement",font.lfEscapement},{"orientation",font.lfOrientation},{"weight",font.lfWeight},
-    {"italic",font.lfItalic},{"underline",font.lfUnderline},{"strikeOut",font.lfStrikeOut},
-    {"charSet",font.lfCharSet},{"outPrecision",font.lfOutPrecision},{"clipPrecision",font.lfClipPrecision},
-    {"quality",font.lfQuality},{"pitchAndFamily",font.lfPitchAndFamily}};
+  return theme_font_fields(font,std::move(face));
+}
+#else
+Json theme_font(NativeTask& task, int index, INT_PTR value, int fallback) {
+  if (value==fallback) return fallback;
+  const auto load=reinterpret_cast<decltype(sdk_GetColorThemeStruct)>(task.host.native_function("GetColorThemeStruct"));
+  int bytes=0;
+  const auto* base=load ? static_cast<const char*>(load(&bytes)) : nullptr;
+  const size_t offset=index==-1 ? 0 : sizeof(LOGFONT);
+  if (!base || (index!=-1 && index!=-2) || bytes<int(offset+sizeof(LOGFONT)) ||
+      value!=reinterpret_cast<INT_PTR>(base+offset))
+    throw Error("NATIVE_UNAVAILABLE","Host did not confirm the SWELL theme font layout");
+  return native_theme_font(base+offset);
 }
 #endif
 template<class R, class... A, size_t... I>
@@ -2204,14 +2220,14 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       if (extended_rate || channels>128) {
         const auto has_format=[&](const char* tag) { return config && config_size>=4 && !std::memcmp(config,tag,4); };
         const bool lossless=has_format("evaw") || has_format("ffia") || has_format("ffac") || has_format("kpvw");
-        const bool flac=channels<=8 && has_format("calf") && (rate<1000 || config_size==4);
+        const bool dialog_config=config_size>4 && !slots[2].managed_buffer;
+        const bool flac=channels<=8 && has_format("calf") && (rate<1000 || config_size==4 || dialog_config);
         const bool vorbis=has_format("vggo") && channels<=vorbis_channel_limit;
         const auto extension=reinterpret_cast<decltype(sdk_PCM_Sink_GetExtension)>(task.host.native_function("PCM_Sink_GetExtension"));
         bool resampling_encoder=false;
-        const bool dialog_config=config_size>4 && !slots[2].managed_buffer;
         if (config && (config_size==4 || dialog_config) && channels<=8 && rate>0 && extended_rate) {
           const char* selected=extension ? extension(config,config_size) : nullptr;
-          sink_mp3_downmix=channels>2 && config_size==4 && has_format("l3pm");
+          sink_mp3_downmix=channels>2 && has_format("l3pm");
           resampling_encoder=sink_mp3_downmix || (channels<=2 && has_format("l3pm")) || (selected && std::string_view(selected)=="opus");
           if (resampling_encoder && rate<1000) sink_low_input_rate=rate;
         }
@@ -2650,8 +2666,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       const bool slow_blend=blend==LICE_BLIT_MODE_DODGE || blend==LICE_BLIT_MODE_OVERLAY || blend==LICE_BLIT_MODE_HSVADJ;
       const auto clipped_limit=[&] {
         const bool copy=blend==LICE_BLIT_MODE_COPY;
-        if (!known_blend || quantized_gain<1 || quantized_gain>256 || scaling>0) return work_budget;
-        const bool system=bitmap->getDC()!=nullptr;
+        if (!known_blend || quantized_gain<1 || quantized_gain>256) return work_budget;
+        const bool system=scaling>0 || bitmap->getDC()!=nullptr;
         if (system && (bitmap->isFlipped() || !owned_system_bitmap(task,bitmap))) return work_budget;
         const auto limit=!system && straight && copy && quantized_gain==256 ? 2*work_budget : work_budget+work_budget/4;
         return std::min(bitmap_pixel_budget(task),limit);
@@ -2662,7 +2678,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           invalid("Clipped thick line does not fit bitmap storage");
         return storage;
       };
-      const auto exact_copy=[blend](int weight) {
+      const auto exact_copy=[blend](double weight) {
         return blend==LICE_BLIT_MODE_COPY && (weight==64 || weight==128 || weight==192);
       };
       const auto copy_pixel=[color](LICE_pixel dest,int weight) {
@@ -2686,7 +2702,16 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
              blend|LICE_BLIT_IGNORE_SCALING);
       };
       const auto paint=[&](uint64_t work,uint64_t host_budget,const auto& draw) {
-        if (!host_budget) { draw(); return; }
+        if (!host_budget) {
+          // Exact COPY weights require a pixel loop even for a rectangular span after clipping.
+          if (work>4*1024*1024 && exact_copy(quantized_gain) &&
+              work<=work_budget-task.thick_line_copy_pixels) {
+            task.check();
+            task.thick_line_copy_pixels+=work;
+            task.interact(draw);
+          } else draw();
+          return;
+        }
         if (task.thick_line_host_pixels>host_budget || work>host_budget-task.thick_line_host_pixels)
           invalid("Thick lines exceed the native task drawing-work budget");
         task.check();
@@ -3361,7 +3386,11 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
             const auto type=source ? source->GetType() : nullptr;
             return std::string_view(type ? type : "");
           };
+#ifdef _WIN32
           constexpr size_t maximum_sections=20;
+#else
+          constexpr size_t maximum_sections=22;
+#endif
           std::vector<PCM_source*> sections;
           auto* leaf=borrowed;
           while (source_type(leaf)=="SECTION") {
@@ -3372,6 +3401,8 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
           }
           const auto path=leaf ? leaf->GetFileName() : nullptr;
           const std::string format(source_type(leaf));
+          if (sections.size()>20 && format!="WAVE" && format!="OPUS" && format!="WAVPACK")
+            invalid("SECTION chain exceeds the validated peak build depth for this decoder");
           const bool midi=sections.empty() && format=="MIDI";
           const bool opus=format=="OPUS";
           const bool rex=sections.size()<=1 && format=="REX";
@@ -3528,6 +3559,10 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
       (args[3]==true || ((args[1]=="RENDER_STATS" || args[1]=="RENDER_STATS_SUMMARY") &&
         args[2].is_string() && !args[2].get_ref<const std::string&>().empty()));
     const bool folder_change=task.api=="SetMediaTrackInfo_Value" && args[1]=="I_FOLDERDEPTH";
+    if constexpr (std::is_same_v<decltype(address),decltype(sdk_LICE_CreateBitmap)>) {
+      if (bitmap_reservation && std::get<0>(native)!=0 && account_system_bitmap_allocation(task,bitmap_reservation))
+        return task.interact([&]{return std::apply(address,native);});
+    }
     if (folder_change || project_settings_interaction || meta.value("hostInteraction",false))
       return task.interact([&]{return std::apply(address,native);});
     return std::apply(address,native);
@@ -3705,7 +3740,20 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
     if constexpr (std::is_same_v<R,midi_Input*> || std::is_same_v<R,midi_Output*>) {
       if constexpr (std::is_same_v<R,midi_Output*>) {
         const auto count=reinterpret_cast<decltype(sdk_GetNumMIDIOutputs)>(task.host.native_function("GetNumMIDIOutputs"));
-        integer(args[0],0,count()-1);
+        const auto device=std::get<0>(native);
+        if (device<0 || device>=count()) {
+          ++task.calls;
+          return nullptr;
+        }
+        auto& delay=std::get<2>(native);
+        if (delay) {
+          // Destroy() may return before the driver releases the timing pointer.
+          static auto cells=new std::array<int,4096>{};
+          static size_t next=0;
+          if (next==cells->size()) throw Error("HANDLE_LIMIT","Process MIDI delay storage limit reached");
+          (*cells)[next]=*delay;
+          delay=&(*cells)[next++];
+        }
       }
       release=[](void* ptr){ static_cast<R>(ptr)->Destroy(); };
     }
@@ -3774,7 +3822,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
         }
       }
       if constexpr (std::is_same_v<R,midi_Output*>)
-        if (std::get<1>(native)) deleter.midi_stream_delay=slots[2].midi_delay;
+        if (std::get<1>(native)) deleter.midi_stream_delay=std::get<2>(native);
       deleter.transferable=!deleter.source_midi_preview &&
         (task.api=="PCM_Source_CreateFromType" || ((task.access & native_host_files) && task.api.find("PCM_Source_CreateFromFile")==0));
       if constexpr (sizeof...(A)>0) deleter.snapshot = slots[0].snapshot;
@@ -3885,7 +3933,7 @@ Json typed(NativeTask& task, const Json& args, const Json& meta, R(*address)(A..
 #ifdef _WIN32
           result=theme_font(value,args[1].get<int>());
 #else
-          throw Error("API_UNAVAILABLE","Theme font queries require Windows LOGFONT");
+          result=theme_font(task,args[0].get<int>(),value,args[1].get<int>());
 #endif
         } else {
           if (value!=args[1].get<int>() && (value < -1 || value > UINT32_MAX))
@@ -8259,7 +8307,7 @@ Json resource_method(NativeTask& task,const Json& args) {
             spec.contains("latency"))
         invalid("Invalid MIDI write descriptor");
       const int mode=integer(spec.value("mode",Json(-1)),-2,0x1ffff);
-      if (mode>1 && mode<=0x10000) invalid("Invalid MIDI overwrite mode or channel mask");
+      if (mode>1 && mode<0x10000) invalid("Invalid MIDI overwrite mode or channel mask");
       if (spec.contains("pooled") && !spec.at("pooled").is_boolean()) invalid("Expected a boolean pooled opt-in");
       const bool pooled=spec.value("pooled",false);
       project_midi(true,pooled);
@@ -8300,8 +8348,8 @@ Json resource_method(NativeTask& task,const Json& args) {
       midi_quantize_mode_t quant{};
       if (spec.contains("quantizeCutoff")) {
         write.do_not_quantize_past_sec=finite(spec.at("quantizeCutoff"));
-        if (!spec.contains("quantize") || write.do_not_quantize_past_sec<0)
-          invalid("Expected a nonnegative cutoff in seconds with quantization");
+        if (write.do_not_quantize_past_sec<0 || (mode<=0 && !spec.contains("quantize")))
+          invalid("Expected a nonnegative cutoff in seconds with quantization or replacement");
       }
       if (spec.contains("quantize")) {
         if (mode<0) invalid("MIDI write quantization requires overdub or replacement");
@@ -8776,8 +8824,10 @@ Json resource_method(NativeTask& task,const Json& args) {
     if (bitmap_physical_extent(width,scale)<1 || bitmap_physical_extent(height,scale)<1)
       invalid("Drawing scale leaves no physical bitmap pixels");
     task.check();
+    const bool large=account_system_bitmap_allocation(task,reserved);
     ++object.revision;
-    if (!bitmap->Extended(LICE_EXT_SET_SCALING,&scale))
+    const auto apply=[&]{return bitmap->Extended(LICE_EXT_SET_SCALING,&scale);};
+    if (!(large ? task.interact(apply) : apply()))
       throw Error("NATIVE_UNAVAILABLE","Host bitmap does not expose drawing scaling");
     object.bitmap_reserved_pixels=bitmap->getBits() ? reserved : 0;
     if (!bitmap->getBits()) throw Error("NATIVE_RESOURCE","Host could not allocate the scaled bitmap");
@@ -9369,14 +9419,16 @@ Json resource_method(NativeTask& task,const Json& args) {
       sink->WriteMIDI(events,integer(args[3],0,INT32_MAX),positive(4));
     } else if (method=="WriteDoubles") {
       arity(5);
-      const int max_channels=std::clamp(sink->GetNumChannels(),128,512);
+      const int sink_channels=sink->GetNumChannels();
+      const int max_channels=std::clamp(sink_channels,128,512);
       const int channels=integer(args[4],1,max_channels);
-      if (owner->sink_mp3_downmix && channels!=sink->GetNumChannels())
+      if (owner->sink_mp3_downmix && channels!=sink_channels)
         invalid("Use the channel count reported by the MP3 encoder");
       if (owner->sink_low_input_rate>0 && owner->sink_low_input_rate<200) {
         const int resampled=65536*owner->sink_low_input_rate/(200*channels);
-        // Vorbis preserves the input rate and accepts a 16-frame block even at 1 Hz.
-        const int limit=owner->sink_extended_vorbis && channels<=vorbis_channel_limit ? std::max(16,resampled) : resampled;
+        // Vorbis preserves the input rate. Only extend the block for the encoder's actual channel layout.
+        const bool vorbis=owner->sink_extended_vorbis && channels<=vorbis_channel_limit;
+        const int limit=vorbis ? std::max(channels==sink_channels ? 256 : 16,resampled) : resampled;
         if (integer(args[3],1,65536/channels)>limit)
           invalid("Low-rate encoder write exceeds the resampling budget");
       }
@@ -9465,11 +9517,16 @@ const char* unavailable(NativeTask& t, const Entry* e, bool run) {
 }
 }
 
-#ifdef _WIN32
 Json native_theme_font(const void* value) {
+#ifdef _WIN32
   return theme_font(reinterpret_cast<INT_PTR>(value),0);
-}
+#else
+  LOGFONT font{};
+  if (!copy_host_memory(value,&font,sizeof(font)))
+    throw Error("NATIVE_RESULT","Host did not supply a readable SWELL font");
+  return theme_font_fields(font,utf8(font.lfFaceName,sizeof(font.lfFaceName)));
 #endif
+}
 
 const std::vector<const char*>& native_script_names() {
   static const auto names = [] {
@@ -9657,6 +9714,21 @@ void* NativeTask::resolve(const Json& v, const std::string& type) {
   }
   if (type == "PCM_source*") {
     auto& obj = it->second;
+    struct RestoreSourceProject {
+      void*& current;
+      void* previous;
+      ~RestoreSourceProject() { current=previous; }
+    } restore{project,project};
+    if (api=="ValidatePtr2" && obj.depth && host.current_project) {
+      // The SDK query project need not own the take that backs this borrowed source.
+      auto owner=handles.objects.find(obj.parent);
+      for (unsigned n=1;n<obj.depth && owner!=handles.objects.end() && owner->second.type=="PCM_source*";++n)
+        owner=handles.objects.find(owner->second.parent);
+      if (owner!=handles.objects.end() && owner->second.type=="MediaItem_Take*") {
+        const auto& token=owner->second.project_token;
+        project=token.empty() ? host.current_project() : resolve(Json{{"handle",token}},"ReaProject*");
+      }
+    }
     if (project_revision(*this) != obj.revision) throw Error("INVALID_HANDLE", "Borrowed source project revision changed");
     if (obj.parent=="metronome") {
       auto offset=reinterpret_cast<decltype(sdk_projectconfig_var_getoffs)>(host.native_function("projectconfig_var_getoffs"));
@@ -10004,16 +10076,10 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
       const bool locking=matches("projsellock",sizeof(int));
       if (grid_visibility || grid_mode || grouping || locking || matches("autoxfade",sizeof(int))) {
         if (!(access&256)) throw Error("PERMISSION_DENIED","Changing project toggles requires Native action access");
-        const int setting=integer(edit.at("value"),0,locking?INT32_MAX:grid_mode?64:1);
-        const auto grid_action=[](int value) {
-          switch (value) {
-            case 1: return 41885;
-            case 8: return 42304;
-            case 64: return 40725;
-            default: return 0;
-          }
-        };
-        if (grid_mode && setting && !grid_action(setting)) invalid("Expected grid mode 0, 1, 8 or 64");
+        static constexpr int frame=1,swing=8,measure=64,grid_base=frame|measure;
+        const int setting=integer(edit.at("value"),0,locking?INT32_MAX:grid_mode?measure+swing:1);
+        const auto valid_grid=[](int flags) { return !(flags&~(grid_base|swing)) && (flags&grid_base)!=grid_base; };
+        if (grid_mode && !valid_grid(setting)) invalid("Expected grid flags 0, 1, 8, 9, 64 or 72");
         const auto address=reinterpret_cast<decltype(sdk_projectconfig_var_addr)>(host.native_function(name.c_str()));
         const auto state=reinterpret_cast<decltype(sdk_GetToggleCommandStateEx)>(host.native_function("GetToggleCommandStateEx"));
         if (!state || !host.current_project) throw Error("NATIVE_UNAVAILABLE","Host project toggle state is unavailable");
@@ -10040,36 +10106,56 @@ Json NativeTask::call(const std::string& name, const Json& args, bool run) {
         const int mask=locking ? (*before^setting) : 1;
         int lock_action=1135;
         if (locking && mask && mask!=0x4000) {
-          // A lock-mode action also enables global locking when it is off.
-          if (!(*before&0x4000) || (mask&~0x1fff) || (mask&(mask-1)))
-            invalid("Enable locking before changing one lock mode at a time");
           constexpr int actions[]={40573,40576,40585,40591,40588,40594,40579,40582,40597,40600,40629,41851,41854};
+          if (mask&~0x5fff) invalid("Preserve unknown project lock bits");
+          // Individual actions enable locking and cannot apply a compound mask in one step.
+          if (!(*before&0x4000) || (mask&(mask-1))) {
+            const auto refresh=reinterpret_cast<decltype(sdk_RefreshToolbar2)>(host.native_function("RefreshToolbar2"));
+            void* storage=address(target,requested);
+            if (!storage) return nullptr;
+            std::memcpy(storage,&setting,sizeof(setting));
+            if (target==active && refresh) {
+              if (mask&0x4000) refresh(0,1135);
+              for (int bit=0;bit<13;++bit)
+                if (mask&(1<<bit)) refresh(0,actions[bit]);
+            }
+            return setting;
+          }
           int bit=0;
           while ((1<<bit)!=mask) ++bit;
           lock_action=actions[bit];
         }
-        const auto expected=grid_mode || locking ? setting : ((*before&~mask)|setting);
-        if (grid_mode && *before && (!grid_action(*before) || (setting && setting!=*before)))
-          invalid("Clear a supported grid mode before switching to another");
-        const int toggle=grid_mode ? grid_action(setting ? setting : *before) :
-                         grouping ? 1156 : locking ? lock_action : grid_visibility ? 40145 : 40041;
-        const auto confirm=[&](int flags) {
-          if (!toggle || !mask || (locking && mask!=0x4000 && target!=active)) return;
-          // Grid actions describe individual modes. The grouping action is on when override is off.
-          const bool enabled=grid_mode ? flags==(*before?*before:setting) : bool(flags&mask)!=grouping;
-          if (state(0,toggle)!=int(enabled))
-            throw Error("NATIVE_RESULT","Host toggle action and project setting disagree");
+        int current=*before;
+        const auto apply=[&](int toggle,int bit,int expected) {
+          const auto confirm=[&](int flags) {
+            if (!bit || (locking && bit!=0x4000 && target!=active)) return;
+            if (state(0,toggle)!=int(bool(flags&bit)!=grouping))
+              throw Error("NATIVE_RESULT","Host toggle action and project setting disagree");
+          };
+          confirm(target==active ? current : *foreground);
+          if (current==expected) return;
+          call("Main_OnCommandEx",Json::array({toggle,0,args[0]}),run);
+          if (target!=active && (read(active)!=foreground || resolve(args[0],"ReaProject*")!=target))
+            throw Error("NATIVE_RESULT","Toggle action changed the wrong project");
+          if (read(target)!=expected)
+            throw Error("NATIVE_RESULT","Host did not apply the project toggle change");
+          current=expected;
+          confirm(target==active ? current : *foreground);
         };
-        confirm(*foreground);
-        if (*before==expected) return *before;
-        call("Main_OnCommandEx",Json::array({toggle,0,args[0]}),run);
-        if (target!=active && (read(active)!=foreground || resolve(args[0],"ReaProject*")!=target))
-          throw Error("NATIVE_RESULT","Toggle action changed the wrong project");
-        const auto after=read(target);
-        if (!after || *after!=expected)
-          throw Error("NATIVE_RESULT","Host did not apply the project toggle change");
-        confirm(target==active ? *after : *foreground);
-        return *after;
+        if (grid_mode) {
+          if (!valid_grid(current)) invalid("Cannot replace unknown grid flags");
+          // Frame and measure replace each other. Swing is an independent toggle.
+          const int base=setting&grid_base;
+          if ((current&grid_base)!=base) {
+            const int bit=base ? base : (current&grid_base);
+            apply(bit==frame ? 41885 : 40725,bit,base|(current&swing));
+          }
+          if (current!=setting) apply(42304,swing,setting);
+        } else {
+          apply(grouping ? 1156 : locking ? lock_action : grid_visibility ? 40145 : 40041,
+                mask,locking ? setting : ((*before&~mask)|setting));
+        }
+        return current;
       }
       if (matches("projmetroen",sizeof(int))) {
         constexpr int metronome_flags=31;

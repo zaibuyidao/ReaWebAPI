@@ -79,6 +79,7 @@ Thumbs.db
 !/tests/
 /tests/*
 !/tests/*.cpp
+!/tests/macos_sdk_save_panel.m
 !/tests/*.mm
 !/tests/*.hpp
 !/tests/*.py
@@ -103,6 +104,8 @@ Thumbs.db
 !/tests/fixtures/
 /tests/fixtures/*
 !/tests/fixtures/retired-mirror-names.json
+!/tests/fixtures/native_midi_replacement_linux.json
+!/tests/fixtures/native_midi_replacement_macos.json
 !/tests/fixtures/realtime_tracks.js
 !/tests/fixtures/realtime_tracks.lua
 !/tests/fixtures/native_dialog_mac.mm

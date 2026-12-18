@@ -2,13 +2,13 @@
 
 [维护说明](README.md) · [验收数据](windows.json) · [三平台对照](comparison.md)
 
-ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
+ReaWebAPI 0.3.10.17 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 
 | SDK API | 已对齐 | 未对齐 | 待证 | 声明参数 |
 | ---: | ---: | ---: | ---: | ---: |
 | 879 | 861 | 18 | 0 | 2554 |
 
-原审查已对齐 861 项、未对齐 18 项、待证 0 项。保留 8054 条历史记录。固定样例不足以证明带参 API 的完整模式。
+原审查已对齐 861 项、未对齐 18 项、待证 0 项。保留 8263 条历史记录。固定样例不足以证明带参 API 的完整模式。
 
 ## 证据范围
 
@@ -16,13 +16,13 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 
 | 统计范围 | 数量 |
 | --- | ---: |
-| 专项用例及历史尝试 | 5868 |
-| 其中仅供追溯 | 1045 |
-| 按名称与路径去重 | 4518 |
-| 宿主效果记录 | 1031 |
-| 有输入或输出样本的形参 | 2361 |
-| 未定位样本的形参 | 193 |
-| 有取值摘录的形参 | 2360 |
+| 专项用例及历史尝试 | 6077 |
+| 其中仅供追溯 | 1046 |
+| 按名称与路径去重 | 4719 |
+| 宿主效果记录 | 1209 |
+| 有输入或输出样本的形参 | 2364 |
+| 未定位样本的形参 | 190 |
+| 有取值摘录的形参 | 2363 |
 | 待证 API 的关联形参 | 0 |
 | 仅核返回与效果的待证 API | 0 |
 
@@ -43,7 +43,7 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 
 ## 限制来源
 
-有 C++ 直调一致记录的 API 共 470 项。桥接对齐只覆盖列出的调用范围。各来源按 API 去重，同一 API 可涉及多类来源。
+有 C++ 直调一致记录的 API 共 479 项。桥接对齐只覆盖列出的调用范围。各来源按 API 去重，同一 API 可涉及多类来源。
 
 | 限制来源 | 涉及 API | 判定依据 |
 | --- | ---: | --- |
@@ -61,10 +61,10 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 | API | 来源 | 处理性质 | 范围 | 依据 |
 | --- | --- | --- | --- | --- |
 | `LICE_ScaledBlit` | REAPER 宿主行为 | 宿主观察 | 可见采样游标与混合算术边界 | 历史 out-of-bound-blend 组合中 C++ 改写 2 个像素，当前安全范围须分组合复核。 |
-| `PCM_Sink_CreateEx` | REAPER 宿主行为 | 宿主观察 | 编码器扩展配置与采样率、声道组合 | 完整 Vorbis 配置在 1.6 MHz 下未创建编码器。 999 Hz 64、128 声道与 800 Hz 96 声道的 Vorbis 以不同块长提交相同样本，C++ 直调解码摘要随块长变化。 1536000 Hz、255 声道直调未创建编码器。该组合的每秒双精度样本字节数也超过 INT32_MAX，桥接在调用前拒绝。 192001 Hz、129 声道可重开解码。另七组 256000 至 1536000 Hz 配置在 C++ 和桥接两端均未创建编码器。 四字节 vggo 在 1536000 Hz、129 声道时两端均未创建编码器。 四字节标记和完整配置的 5 组 1536001 至 4000000 Hz 请求均未创建编码器。两端空结果一致。 扩展采样率的 5 组多声道 MP3 请求均得到双声道写入器。3 组高采样率 FLAC 请求均未创建编码器。 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | 宿主观察 | 编码器扩展配置与采样率、声道组合 | 完整 Vorbis 配置在 1.6 MHz 下未创建编码器。 999 Hz 64、128 声道与 800 Hz 96 声道的 Vorbis 以不同块长提交相同样本，C++ 直调解码摘要随块长变化。 1536000 Hz、255 声道直调未创建编码器。该组合的每秒双精度样本字节数也超过 INT32_MAX，桥接在调用前拒绝。 192001 Hz、129 声道可重开解码。另七组 256000 至 1536000 Hz 配置在 C++ 和桥接两端均未创建编码器。 四字节 vggo 在 1536000 Hz、129 声道时两端均未创建编码器。 四字节标记和完整配置的 5 组 1536001 至 4000000 Hz 请求均未创建编码器。两端空结果一致。 扩展采样率的 5 组多声道 MP3 请求均得到双声道写入器。3 组高采样率 FLAC 请求均未创建编码器。 完整对话框配置下，MP3 多声道请求仍报告双声道，FLAC 的 1536001、1600000、4000000 Hz 请求均返回空。 |
 | `PCM_Source_BuildPeaks` | REAPER 宿主行为 | 宿主观察 | 超过十六层 SECTION 的 VIDEO、无有效音轨及其他借用实例 | 独立副本的同步释放耗时超过 31 秒。峰值构建完成且读回 8 个点，仅 C++ 直调。 REX 源模式 0 返回 0，释放独立副本后原源仍可读取 7 个峰值点（请求 8 个）。 一层 SECTION 的 REX 源模式 0 同样返回 0，释放副本后原源请求 8 点并返回 8 点。 |
 | `PlayTrackPreview2Ex` | REAPER 宿主行为 | 宿主观察 | 超过 22 层的音频源与超过十六层 SECTION 的 VIDEO 预览 | 23 层副本启动后位置停在 0.125 秒，轨道电平为零。 |
-| `PlayTrackPreview2Ex` | REAPER 宿主行为 | 宿主观察 | measure_align 大于 524288.5 | 6 组多标签大对齐值下，两端首次检出电平均早于构造边界。回调 output_nch 为 0，设备报告 2 路。按设备通道计数取输出缓冲，峰值均为 0.03125。 |
+| `PlayTrackPreview2Ex` | REAPER 宿主行为 | 宿主观察 | measure_align 大于 1048576.5 | 6 组多标签大对齐值下，两端首次检出电平均早于构造边界。回调 output_nch 为 0，设备报告 2 路。按设备通道计数取输出缓冲，峰值均为 0.03125。 切换工程后 524289、1048576、1048576.5 三组目标轨道与设备峰值均与 C++ 一致。首次电平观测差值小于 0.3 秒，未判定采样级对齐。 |
 | `plugin_register` | REAPER 宿主行为 | 宿主观察 | file_in_project_ex2 另存重命名后的注销 | 另存已复制并发出重命名通知，后续试验中断，未确定注销行为。 |
 | `plugin_register` | REAPER 宿主行为 | 宿主观察 | hwnd_info 三参数非空 MSG | 三参数 hwnd_info 仅观察到空 MSG。 |
 | `projectconfig_var_addr` | REAPER 宿主行为 | 宿主观察 | 未知偏移和未覆盖标志写入 | 网格显示在内存中切换 3326 和 3327。C++ 与桥接保存的 RPP 均记录 GRID 3198 和 3199。 动作 40771 改变 GROUPOVERRIDE 的第二个值，projgroupover 和 projgroupsel 均未随之改变。 锁定关闭时，原生动作 40573 会同时开启锁定，重复调用没有恢复原掩码。 |
@@ -75,7 +75,7 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 | `screenset_register` | REAPER 宿主行为 | 宿主观察 | 旧入口 void* 回调 | 隔离窗口组保存和加载未触发旧回调。 |
 | `ReaperGetPitchShiftAPI` | REAPER 宿主行为 | 待外部契约 | 返回对象超过 64 声道 | 超过 64 声道须由算法提供可验证的声道范围，不能将查询返回 0 当作无限制。 |
 | `get_config_var` | SDK 公开约定不足 | 待外部契约 | g_config_project | 待确认 g_config_project 的实际类型、长度和借用期。非空地址不能按工程指针读取。 |
-| `GetColorThemeStruct` | SDK 公开约定不足 | 待外部契约 | 未公开的颜色主题结构字段 | 需要当前平台的字段偏移、宽度及字体布局。结构总长不能证明成员类型。 |
+| `GetColorThemeStruct` | SDK 公开约定不足 | 待外部契约 | 颜色主题后段未定型的 288 个位置 | 按公开成员声明或可独立验证的字段映射，确认余下位置的宽度、类型与有效期。SDK 按索引返回整数不能证明其为颜色。 |
 | `GetIconThemePointer` | SDK 公开约定不足 | 待外部契约 | 未知资源的返回类型和借用期 | 未知资源缺少非空对象类型、复制时机和失效约定。 |
 | `GetIconThemePointerForDPI` | SDK 公开约定不足 | 待外部契约 | 未知资源的返回对象 | 未知条目需要明确对象类型和借用期。空条目不代表已验证非空对象。 |
 | `GetIconThemeStruct` | SDK 公开约定不足 | 待外部契约 | 未公开的图标主题结构字段 | 待取得图标结构成员布局和嵌套指针有效期。 |
@@ -194,6 +194,22 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 | `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 四字节标记 1536001 Hz × 1 声道。原生未创建编码器，未验证编码或解码。 | windows-0.3.10.15-boundaries-09.json / cases / windows-bound-pairs-run / windows-audit-bound-flac-1536001-1<br>windows-audit-bound-flac-1536001-1 |
 | `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 四字节标记 1600000 Hz × 2 声道。原生未创建编码器，未验证编码或解码。 | windows-0.3.10.15-boundaries-09.json / cases / windows-bound-pairs-run / windows-audit-bound-flac-1600000-2<br>windows-audit-bound-flac-1600000-2 |
 | `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 四字节标记 4000000 Hz × 8 声道。原生未创建编码器，未验证编码或解码。 | windows-0.3.10.15-boundaries-09.json / cases / windows-bound-pairs-run / windows-audit-bound-flac-4000000-8<br>windows-audit-bound-flac-4000000-8 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 800 Hz × 3 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 335757517，峰值文件 13482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-mp3-full-800-3<br>windows-audit-bound-mp3-full-800-3 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 800 Hz × 6 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 335757517，峰值文件 13482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-mp3-full-800-6<br>windows-audit-bound-mp3-full-800-6 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 999 Hz × 8 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 3756029649，峰值文件 10802 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-mp3-full-999-8<br>windows-audit-bound-mp3-full-999-8 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 1600000 Hz × 3 声道。写入器报告 2 声道。重开解码 48000 Hz、2 声道，256 帧摘要 1248445946，峰值文件 482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-mp3-full-1600000-3<br>windows-audit-bound-mp3-full-1600000-3 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 1600000 Hz × 6 声道。写入器报告 2 声道。重开解码 24000 Hz、2 声道，256 帧摘要 3300991449，峰值文件 482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-mp3-full-1600000-6<br>windows-audit-bound-mp3-full-1600000-6 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 1536001 Hz × 1 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-flac-full-1536001-1<br>windows-audit-bound-flac-full-1536001-1 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 1600000 Hz × 2 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-flac-full-1600000-2<br>windows-audit-bound-flac-full-1600000-2 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 4000000 Hz × 8 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-finish-run / windows-audit-bound-flac-full-4000000-8<br>windows-audit-bound-flac-full-4000000-8 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 800 Hz × 3 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 335757517，峰值文件 13482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-mp3-full-800-3<br>windows-audit-bound-mp3-full-800-3 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 800 Hz × 6 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 335757517，峰值文件 13482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-mp3-full-800-6<br>windows-audit-bound-mp3-full-800-6 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 999 Hz × 8 声道。写入器报告 2 声道。重开解码 8000 Hz、2 声道，256 帧摘要 3756029649，峰值文件 10802 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-mp3-full-999-8<br>windows-audit-bound-mp3-full-999-8 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 1600000 Hz × 3 声道。写入器报告 2 声道。重开解码 48000 Hz、2 声道，256 帧摘要 1248445946，峰值文件 482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-mp3-full-1600000-3<br>windows-audit-bound-mp3-full-1600000-3 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | MP3 宿主完整配置 1600000 Hz × 6 声道。写入器报告 2 声道。重开解码 24000 Hz、2 声道，256 帧摘要 3300991449，峰值文件 482 字节。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-mp3-full-1600000-6<br>windows-audit-bound-mp3-full-1600000-6 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 1536001 Hz × 1 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-flac-full-1536001-1<br>windows-audit-bound-flac-full-1536001-1 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 1600000 Hz × 2 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-flac-full-1600000-2<br>windows-audit-bound-flac-full-1600000-2 |
+| `PCM_Sink_CreateEx` | REAPER 宿主行为 | FLAC 宿主完整配置 4000000 Hz × 8 声道。C++ 工厂未创建编码器，未验证编码或解码。 | windows-0.3.10.17-boundaries-01.json / cases / windows-bound-pairs-call / windows-audit-bound-flac-full-4000000-8<br>windows-audit-bound-flac-full-4000000-8 |
 | `PCM_Source_BuildPeaks` | REAPER 宿主行为 | 借用文件型 REX 源的峰值请求。独立副本模式 0 返回 0，无需继续构建。释放副本后对原源请求 8 点，返回 7 点，最大 0.353149，最小 −0.295654。 | windows-0.3.10.15-boundaries-08.json / cases / windows-bound-pairs-call / windows-audit-bound-rex-peaks<br>windows-audit-bound-rex-peaks |
 | `PCM_Source_BuildPeaks` | REAPER 宿主行为 | 借用文件型 REX 源的峰值请求。独立副本模式 0 返回 0，无需继续构建。释放副本后对原源请求 8 点，返回 7 点，最大 0.353149，最小 −0.295654。 | windows-0.3.10.15-boundaries-08.json / cases / windows-bound-pairs-run / windows-audit-bound-rex-peaks<br>windows-audit-bound-rex-peaks |
 | `PCM_Source_BuildPeaks` | REAPER 宿主行为 | 单层 SECTION 的文件型 REX 源 · 峰值请求。独立副本模式 0 返回 0，无需继续构建。释放副本后对原源请求 8 点，返回 8 点，最大 0.353149，最小 −0.295654。 | windows-0.3.10.15-boundaries-09.json / cases / windows-bound-pairs-call / windows-audit-bound-rex-section-peaks<br>windows-audit-bound-rex-section-peaks |
@@ -269,28 +285,28 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 | API | 参数或模式 | 处理性质 | 限制来源 | 依据与边界 | 后续验收 |
 | --- | --- | --- | --- | --- | --- |
 | `get_config_var` | g_config_project<br>`name, szOut` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | g_config_project 在 C++ 中地址非空、宽度为 0，与当前工程指针不同。缺少可解引用的公开布局，桥接拒绝读取。空返回另见 C++ 对照。 | 核实指针类型、可读范围及有效期后再转换。 |
-| `GetColorThemeStruct` | 未公开的颜色主题结构字段<br>`szOut` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 返回结构地址与 2912 字节总长，公开 SDK 缺 icontheme.h。 | 取得字段偏移、宽度及类型，按字段对照读回。 |
+| `GetColorThemeStruct` | 颜色主题后段未定型的 288 个位置<br>`szOut` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 结构长 2912 字节，字体槽 60 字节。前 244 个索引含 229 个整数和 15 个播放状态字体位置。351 个颜色键逐项修改和恢复，另确认 136 个具名颜色位置。未定型的 288 个位置返回 null。 | 按公开成员声明或可独立验证的字段映射，确认余下位置的宽度、类型与有效期。SDK 按索引返回整数不能证明其为颜色。 |
 | `GetIconThemePointer` | 未知资源的返回类型和借用期<br>`name` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 已核验的旋钮可复制。隔离主题中的箭头两端均为空，尚不能推定未知非空资源的类型与借用期。 | 核实非空资源的类型、布局和借用期，比较像素及切换主题后的副本。 |
 | `GetIconThemePointerForDPI` | 未知资源的返回对象<br>`name` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | C++ 直查箭头为空，不能推断非空资源的对象类型。 | 核实每类返回对象的布局、所有权和安全复制时机。 |
 | `GetIconThemeStruct` | 未公开的图标主题结构字段<br>`szOut` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 宿主返回 27456 字节总长，公开头文件不含该结构定义。 | 核实字段偏移、类型及成员指针生命周期。 |
 | `GetMediaItemTake_Source` | 返回源的 BeginMidiWrite / 外部 MIDI | 保留保护 | ReaWebAPI 桥接限制 | 取得 take 源与调用托管方法分开判断。未转换的文件源不能直接进入写入会话。 | 用可写独立文件验证多块提交及失败回滚。可先显式转换为工程内源。 |
-| `LICE_ScaledBlit` | 可见采样游标与混合算术边界<br>`srcx, srcy, srcw, srch, dstw, dsth, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 4×4 源按 0.25 倍和 8×8 源按 0.125 倍缩为 1×1 物理像素时，负增益复制无写入，其他混合操作有像素变化。两端输出相同。可见采样游标及混合算术仍受限。 | 复核低于 0.125 倍的异比例位图、重叠存储和接近定点上限的可见步幅。 |
-| `LICE_ThickFLine` | 缩放或倒置存储位图上的超宽笔画、极端增益和累计工作量<br>`dest, x1, y1, x2, y2, wid, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制 | 未缩放软件位图与自上而下存储的未缩放托管 Windows 系统位图的轴向和斜向超宽笔画在混合模式 0 至 5 下支持扩展预算。仍检查实际工作量及存储边界。 | 核对缩放位图的物理边界和抗锯齿权重。倒置存储须核对行方向和像素寻址。 |
-| `PCM_Sink_CreateEx` | 编码器扩展配置与采样率、声道组合<br>`cfg, cfg_sz, nch, srate` | 边界待核、保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 完整 Vorbis 配置在 1.6 MHz 下未创建编码器。四字节 Vorbis 格式标记或完整配置在 1–4000000 Hz 可请求最多 255 声道，字节率须在有符号 32 位范围内。能否创建取决于编码器。MP3 四字节标记在扩展采样率下可请求 3 至 8 声道，WriteDoubles 须使用 GetNumChannels 返回的实际声道数。四字节 FLAC 标记在高于 1.536 MHz 至 4 MHz 时可请求最多 8 声道，创建结果由编码器决定。 | 复核多声道 MP3 的完整配置和其他编码器的扩展采样率。 |
-| `PCM_Source_BuildPeaks` | 借用源超过 20 层 SECTION<br>`src` | 边界待核、保留保护 | ReaWebAPI 桥接限制、缺少验收条件 | 21、22 层 WAVE 在安装阶段超时，CAF 未完成准备，均未证明峰值构建失败。 | 分阶段验证安装、复制、构建和释放。 |
+| `LICE_ScaledBlit` | 可见采样游标与混合算术边界<br>`srcx, srcy, srcw, srch, dstw, dsth, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 4×4 源按 0.25 倍和 8×8 源按 0.125 倍缩为 1×1 物理像素时，负增益复制无写入，其他混合操作有像素变化。两端输出相同。可见采样游标及混合算术仍受限。 双线性源 Alpha 的 8 组异比例位图（最低 1/256 倍），48 组操作与增益的像素摘要、覆盖数均与 C++ 一致。 软件位图与 0.5、1.5、2 倍系统位图双向混合，36 组双线性采样的像素摘要和覆盖数均与 SDK 一致。 | 重叠存储、可见区域的定点采样游标和混合中间值仍受限。 |
+| `LICE_ThickFLine` | 倒置存储位图上的超宽笔画、极端增益和累计工作量<br>`dest, x1, y1, x2, y2, wid, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制 | 未缩放软件位图与自上而下存储的托管 Windows 系统位图（含缩放位图）的轴向和斜向超宽笔画在混合模式 0 至 5 下支持扩展预算。仍检查实际工作量及存储边界。 倒置存储的 4096×2304 位图上，4 组超宽笔画逐像素相同，行填充和首尾保护行完整。 | 倒置系统位图的扩展预算、极端增益及更高工作量仍需核对寻址、混合和主线程耗时。 |
+| `PCM_Sink_CreateEx` | 编码器扩展配置与采样率、声道组合<br>`cfg, cfg_sz, nch, srate` | 边界待核、保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 完整 Vorbis 配置在 1.6 MHz 下未创建编码器。四字节 Vorbis 格式标记或完整配置在 1–4000000 Hz 可请求最多 255 声道，字节率须在有符号 32 位范围内。能否创建取决于编码器。MP3 四字节标记或完整对话框配置在扩展采样率下可请求最多 8 声道，WriteDoubles 须使用 GetNumChannels 返回的实际声道数。四字节 FLAC 标记或完整对话框配置在高于 1.536 MHz 至 4 MHz 时可请求最多 8 声道，创建结果由编码器决定。 Vorbis 1 Hz，64、128、255 声道按写入器实际声道数单次写入 256 帧，重开后的样本摘要、峰值文件长度与 C++ 一致。257 帧超限请求已拒绝。 | 核对其他编码器及受支持字节率内超过 8 声道的 MP3、Opus 请求，先确认写入器的声道布局和输入缓冲要求。 |
+| `PCM_Source_BuildPeaks` | 借用源超过 20 层 SECTION<br>`src` | 边界待核、保留保护 | ReaWebAPI 桥接限制、缺少验收条件 | WAVE 21 层准备及 C++ 对照耗时过长，两条路径均超过 265 秒验收窗口，未取得桥接峰值。22 层 WAVE 与深层 CAF 未完成准备。 | 需在可控耗时内完成副本创建、峰值读回和释放。windows-0.3.10.17-parameters-peaks-preview.json |
 | `PCM_Source_BuildPeaks` | 超过十六层 SECTION 的 VIDEO、无有效音轨及其他借用实例<br>`src` | 边界待核、待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足、REAPER 宿主行为 | C++ 直调 17 层 H.264/AAC 视频，复制 6908 ms，峰值三阶段合计约 14 ms，释放副本 31601 ms。原源身份保持，桥接仍限 16 层。 | 确认深层 VIDEO 的复制和释放是否有可中断的宿主接口。其他借用源需核实有效期。 多层 REX 尚需核对独立解码和逐层释放。 |
 | `PlayTrackPreview2Ex` | 超过 22 层的音频源与超过十六层 SECTION 的 VIDEO 预览<br>`preview` | 边界待核、保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 23 层副本获准启动，但位置停在 0.125 秒且轨道电平为零。 | 分别核对源复制、播放进度、实际输出和停止释放。 多层 REX 须核对裁切、进度及释放后静音。 |
-| `PlayTrackPreview2Ex` | measure_align 大于 524288.5<br>`measure_align` | 边界待核 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 已有大值试验的起音早于构造的拍位边界。 | 继续核对超过 524288.5 的值。精确起音需在音频块内标记起始采样，不能用异步轮询推断。 |
+| `PlayTrackPreview2Ex` | measure_align 大于 1048576.5<br>`measure_align` | 边界待核 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 切换工程后 524289、1048576、1048576.5 三组目标轨道与设备峰值均与 C++ 一致。首次电平观测差值小于 0.3 秒，未判定采样级对齐。 | 大于 1048576.5 的值仍受限。需用音频块内的起始采样核对精确时序。 |
 | `plugin_getapi` | 独立扩展导出<br>`name` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | SDK 别名可用地址和签名核对，独立地址无法表明调用约定。 | 核实 ABI、执行线程、返回值所有权及注销时机。 |
 | `plugin_register` | hwnd_info 三参数非空 MSG<br>`name, infostruct` | 待补条件 | ReaWebAPI 桥接限制、REAPER 宿主行为、缺少验收条件 | SDK 触发过空 MSG，未复现非空消息调度。 | 捕获非空 MSG 的实际回调并确认调用线程和消息有效期。 |
 | `plugin_register` | 其他注册键的载荷和回调<br>`name, infostruct` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 注册键不共享统一的载荷和线程约定。 | 逐键核对签名、宿主调度和注销契约。 |
-| `projectconfig_var_addr` | 未知偏移和未覆盖标志写入<br>`proj, idx` | 边界待核、待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足、REAPER 宿主行为 | 活动和后台工程的 autoxfade、projshowgrid 最低位均有对照。8 个渲染尾部及区间候选字段未返回偏移或宽度。 新核对 3 个字段的前台、后台写入和独立保存值，其他工程未变化。 锁定开启时，13 个子项的前后台单独切换、状态及保存结果一致。 | 尚缺全轨分组动作 40771 的独立命名偏移。两个已有子项下单独修改另一子项已有对照。一次修改多位仍需验证动作顺序和回滚。 |
+| `projectconfig_var_addr` | 未知偏移和未覆盖标志写入<br>`proj, idx` | 边界待核、待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足、REAPER 宿主行为 | 活动和后台工程的 autoxfade、projshowgrid 最低位均有对照。8 个渲染尾部及区间候选字段未返回偏移或宽度。 新核对 3 个字段的前台、后台写入和独立保存值，其他工程未变化。 锁定开启时，13 个子项的前后台单独切换、状态及保存结果一致。 前后台工程在总锁开启及关闭时均可写入组合掩码，动作状态、另一标签和保存值与 C++ 直调一致。 前台、后台各 18 种网格切换的返回值、动作状态、另一标签和 RPP 保存值与 C++ 一致。重复写 72 保持原值，2、65、73 被拒绝。 | 全轨分组动作 40771 缺少独立命名偏移。未知锁定位缺少标志定义，保留原值。 |
 | `projectconfig_var_addr` | 写入工程速度与帧率的适用范围<br>`proj, idx` | 边界待核 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 仅写入帧率时，两端都未新增可撤销操作。撤销与重做均返回 0，读回值保持不变。保存重开恢复写入值。光标在 5 秒时 SetCurrentBPM 新增第三个标记，基础速度仍为 120 BPM。 非零光标改用 SetTempoTimeSigMarker 更新零秒处首标记，未插入标记。光标保留拍位，秒数随速度图改变。 工程文件可保存 10001、12000，但实际帧率按基数 10000 计算。桥接拒绝超过 10000 的写入。 | 复核首个标记不在零秒或与基础速度不同的工程。 |
 | `realloc_cmd_register_buf` | 跨文档清理注册缓冲<br>`ptr, ptr_size` | 保留保护 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 原生 clear 会清理全局栈后续注册，无法单独撤销外部条目。 | 需可隔离清理的 SDK 契约，验证其他文档的缓冲不受影响。 |
 | `ReaperGetPitchShiftAPI` | 返回对象的扩展乘积查询第三参数非空 | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足 | 公开 SDK 缺少该载荷的类型、长度和用途。 | 先确认扩展参数契约，再比较缓冲写入及边界。 |
 | `ReaperGetPitchShiftAPI` | 返回对象超过 64 声道 | 待外部契约 | ReaWebAPI 桥接限制、REAPER 宿主行为 | 算法声道上限查询返回 0，宿主未给出可用上限。 | 取得受支持声道范围，逐算法核对分配、处理和释放。 |
 | `screenset_register` | 旧入口 void* 回调<br>`callbackFunc, param` | 待外部契约 | ReaWebAPI 桥接限制、SDK 公开约定不足、REAPER 宿主行为 | 隔离窗口组保存及加载未触发旧回调，公开签名不足。 | 取得旧回调 ABI 并验证保存、加载及注销。可用 screenset_registerNew。 |
-| `WDL_VirtualWnd_ScaledBlitBG` | 裁剪、定点混合和透明度组合<br>`destx, desty, destw, desth, clipx, clipy, clipw, cliph, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制 | 整图双线性采样支持绘图比例相同或两端均不低于 0.125 倍（原始尺寸按 1 倍计）的托管 Windows 系统位图。分块透明度组合及极端裁剪中间值仍受限。 | 按分片比较裁剪边界、混合像素和定点中间值。 |
+| `WDL_VirtualWnd_ScaledBlitBG` | 裁剪、定点混合和透明度组合<br>`destx, desty, destw, desth, clipx, clipy, clipw, cliph, alpha, mode` | 边界待核、保留保护 | ReaWebAPI 桥接限制 | 整图双线性采样支持物理像素范围有效的托管 Windows 系统位图。分块透明度组合及极端裁剪中间值仍受限。 双线性源 Alpha 的 8 组异比例位图（最低 1/256 倍），48 组操作与增益的像素摘要、覆盖数均与 C++ 一致。未据此认定布尔返回值。 软件位图与 0.5、1.5、2 倍系统位图双向混合，36 组双线性采样的像素摘要和覆盖数均与 SDK 一致。仅核对像素。 | 透明分块、复杂裁剪和混合算术仍需核对。布尔返回契约另核。 |
 
 ## 另需确认的约定与条件
 
@@ -311,6 +327,6 @@ ReaWebAPI 0.3.10.15 · REAPER 7.86/Windows-x64 · SDK `61cc0d4ada1e`
 
 | 通过 | 桥接对齐 | 未对齐 | 缺验收条件 | 仅原生对照 | 历史记录 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4762 | 61 | 0 | 0 | 0 | 1045 |
+| 4970 | 61 | 0 | 0 | 0 | 1046 |
 
 「逐项用例」保留原始执行路径及历史尝试。「实测证据」另含基线、固定样例和条件审查。未定位版本的记录仅作历史依据。宿主效果单列，未填表示没有独立登记。

@@ -134,7 +134,7 @@ DIRTY_CACHE_CASES = {"track-item-dirty-native-cache", "track-item-dirty-native-c
 OSC_LEARN_CASES = {"osc-action-shortcut", "osc-action-shortcut2", "osc-track-mute-shortcut", "osc-track-mute-shortcut2",
                    "windows-audit-osc-optional"}
 CACHE_STATE_CASES = {"ClearPeakCache-generation", "screenset-registered-focus", "mac-live-cursor-context",
-                     "DockWindowRefresh-cocoa"} | DIRTY_CACHE_CASES
+                     "DockWindowRefresh-cocoa", "windows-audit-params-screenset_updateLastFocus"} | DIRTY_CACHE_CASES
 # The state readbacks are valid for these REAPER 7.86 binaries.
 CACHE_STATE_HOST_SHA256 = {
     "win32": "1d3befc95395b722d16647dc92b9fc6ba35b8f67037227fe1f6dbb12e35a7c1d",
@@ -240,6 +240,29 @@ def release_item_edit(user, state, ctypes, wintypes):
     if user.GetCursorPos(ctypes.byref(current)) and [current.x, current.y] == state["point"]:
         user.SetCursorPos(*state["previous"])
     state["phase"] = "released"
+
+
+def send_xvfb_drag(x, y, destination, release):
+    display = os.environ.get("DISPLAY", "")
+    if not display.startswith(":") or not display[1:].isdigit():
+        raise RuntimeError("Arrange drag tests require a private Xvfb display")
+    server = Path("/tmp/.X" + display[1:] + "-lock").read_text().strip()
+    if Path("/proc", server, "comm").read_text().strip() != "Xvfb":
+        raise RuntimeError("Arrange drag tests require Xvfb")
+
+    def post(kind, column):
+        action = {1: ["mousedown", "1"], 2: ["mouseup", "1"]}.get(kind, ["mousemove", str(column), str(y)])
+        subprocess.run(["xdotool", *action], check=True, timeout=2)
+
+    if release:
+        post(2, destination)
+        return
+    post(5, x)
+    time.sleep(.1)
+    post(1, x)
+    for i in range(1, 9):
+        time.sleep(.035)
+        post(6, x + (destination-x)*i//8)
 
 
 def drive_item_edit(user, pid, app, step, events, ctypes, wintypes):
@@ -653,6 +676,13 @@ def observe_swell(app, step, events, prompts, file_panel=None):
     except FileNotFoundError:
         return
     name = step.split(" ", 1)[0]
+    paired = name in ("windows-audit-params-CalcMediaSrcLoudness", "windows-audit-params-CrossfadeEditor_OnCommand",
+                      "windows-audit-params-DoActionShortcutDialog", "windows-audit-params-EditTempoTimeSigMarker",
+                      "windows-audit-params-GR_SelectColor", "windows-audit-params-PitchShiftSubModeMenu",
+                      "windows-audit-params-ShowPopupMenu", "windows-audit-params-ShowActionList",
+                      "windows-audit-params-ViewPrefs")
+    if paired:
+        name = name.removeprefix("windows-audit-params-")
     dialogs = [row for row in state["windows"] if row["class"] != "REAPERwnd"]
 
     def press(row, command, value=None):
@@ -662,13 +692,27 @@ def observe_swell(app, step, events, prompts, file_panel=None):
         pending.write_text(request if value is None else request + value + "\n", encoding="utf-8")
         pending.replace(action)
 
+    if name in DISK_ERROR_CASES and step+":writeError" not in events:
+        warning = next((row for row in dialogs if re.search(
+            r"disk.*(?:full|write error)|error writing", " ".join([row["title"], *row["texts"]]), re.I)), None)
+        if warning:
+            events[step+":writeError"] = {"title":warning["title"], "texts":[
+                text for text in warning["texts"] if text and not text.startswith("<NSImage")]}
+            press(warning,1)
     if prompts and dialogs:
         title, body, command, *values = prompts[0]
         current = next((row for row in dialogs if (row["title"] == title or title in row["texts"]) and
                         (body is None or body in [s.replace("\r\n","\n") for s in row["texts"]])), None)
         if current and events.get("lastPrompt") != (current["token"], title, body):
             confirmed = True
-            if file_panel and name.startswith("modal-file-select-"):
+            if file_panel and name == "midi-source-save-as-callbacks" and title == "Save Project":
+                helper, pid = file_panel
+                try:
+                    result = subprocess.run([str(helper), str(pid), str(app)], capture_output=True, timeout=2)
+                    confirmed = result.returncode == 0
+                except subprocess.TimeoutExpired:
+                    confirmed = False
+            elif file_panel and name.startswith("modal-file-select-"):
                 helper, pid = file_panel
                 action, names = {
                     "save": ("Save", ["select-new.txt"]), "open": ("Open", ["select-a.txt"]),
@@ -703,8 +747,15 @@ def observe_swell(app, step, events, prompts, file_panel=None):
         if shortcut:
             press(shortcut,1)
             events[step] = shortcut
-    if name in MODAL_TESTS:
-        pattern, operation = MODAL_TESTS[name]
+    if name=="windows-audit-sdk-script-context":
+        for dialog in dialogs:
+            lines = [text for text in dialog["texts"] if "SDK audit " in text and "script diagnostic" in text]
+            if lines:
+                messages = events.setdefault(step+":diagnostics", [])
+                messages.extend(text for text in lines if text not in messages)
+                press(dialog, 1)
+    if name in MODAL_TESTS or (paired and name == "ShowActionList"):
+        pattern, operation = MODAL_TESTS.get(name, (r"^actions\b", "close"))
         menu_labels = {"PitchShiftSubModeMenu":"Default settings","ShowPopupMenu":"Pin tracks to top of arrange view"}
         dialog = next((row for row in dialogs if
                        (operation=="menu" and (row["class"]=="__SWELL_MENU" or
@@ -712,7 +763,18 @@ def observe_swell(app, step, events, prompts, file_panel=None):
                         (name=="APITest" and (row["title"]=="API test" or "API test" in row["texts"]) and
                             "Hello, world!" in row["texts"]) or
                         (name!="APITest" and operation!="menu" and re.search(pattern,row["title"],re.I))), None)
-        if dialog and events.get(step,{}).get("token") != dialog["token"]:
+        if paired and not dialog and step in events:
+            events[step]["closed"] = True
+        # SWELL can reuse the same window token for successive saves in one probe.
+        save_request = None
+        if dialog and operation == "save-screenset" and name.startswith("windows-audit-published-screenset"):
+            try:
+                save_request = (app / "sdk-window-events.txt").read_text(encoding="utf-8").partition("\n")[0]
+            except FileNotFoundError:
+                return
+        if dialog and (events.get(step,{}).get("token") != dialog["token"] or
+                       save_request and save_request != events.get(step,{}).get("save_request") or
+                       paired and events.get(step,{}).get("closed")):
             if name=="custom-menu-named-section":
                 mode=step.split()[1]
                 choices=dialog.get("menuChoices",[])
@@ -721,10 +783,15 @@ def observe_swell(app, step, events, prompts, file_panel=None):
                 if not ready and time.monotonic()-events.setdefault("wait:"+step,time.monotonic())<1.5:
                     return
             command = {"ok":1,"close":0,"save":1,"save-screenset":1,"menu":27}[operation]
-            if name in ("DoActionShortcutDialog","EditTempoTimeSigMarker","GR_SelectColor"):
+            if name in ("DoActionShortcutDialog","EditTempoTimeSigMarker","GR_SelectColor","ViewPrefs"):
                 command = 2
             press(dialog,command)
+            serial = events.get(step, {}).get("serial", 0) + 1
             events[step] = dict(dialog)
+            if save_request:
+                events[step]["save_request"] = save_request
+            if paired:
+                events[step]["serial"] = serial
             if name=="APITest" and not dialog["title"]:
                 events[step]["title"]="API test"
             if operation=="menu" and not dialog["class"]:
@@ -1128,8 +1195,7 @@ local function launch()
   if subprojectSource then
     local child=root.."/App/sdk-299-child.rpp"
     local tracks=reaper.CountTracks(0)
-    reaper.Main_SaveProjectEx(0,child,8)
-    reaper.Main_OnCommand(40859,0)
+    reaper.Main_SaveProjectEx(0,child,0)
     reaper.defer(function()
       local parent=reaper.EnumProjects(-1,"")
       local inserted=reaper.InsertMedia(child,0)
@@ -1355,12 +1421,20 @@ def prepare(args):
     if args.vst_fixture:
         vst = profile / 'VstFixture'
         vst.mkdir()
-        shutil.copy2(args.vst_fixture, vst)
-        ini = ini.replace('vst_scan=0\n', f'vst_scan=1\nvstpath64={vst}\n')
+        if args.vst_fixture.is_dir():
+            shutil.copytree(args.vst_fixture, vst / args.vst_fixture.name)
+        else:
+            shutil.copy2(args.vst_fixture, vst)
+        vst_key = 'vstpath' if sys.platform.startswith('linux') else (
+            'vstpath_arm64' if sys.platform == 'darwin' and os.uname().machine == 'arm64' else 'vstpath64')
+        ini = ini.replace('vst_scan=0\n', f'vst_scan=1\n{vst_key}={vst}\n')
     if args.midi_chase_fx:
         fx_directory=profile/"ClapFixture"
         fx_directory.mkdir()
-        shutil.copy2(args.midi_chase_fx,fx_directory)
+        if args.midi_chase_fx.is_dir():
+            shutil.copytree(args.midi_chase_fx, fx_directory / args.midi_chase_fx.name)
+        else:
+            shutil.copy2(args.midi_chase_fx,fx_directory)
         (profile/"reaper-clap-win64.ini").unlink(missing_ok=True)
         ini += f"clap_path={fx_directory}\n"
     if "midi-source-save-callbacks" in args.case:
@@ -1395,7 +1469,7 @@ def prepare(args):
             rows.append(f"{key:016X}={translated}")
         pack.write_text("\n".join(rows)+"\n",encoding="ascii")
         ini += f"langpack={pack.name}\n"
-    probe_run_fx = "PluginWantsAlwaysRunFx" in args.case
+    probe_run_fx = any(name.removeprefix("windows-audit-params-") == "PluginWantsAlwaysRunFx" for name in args.case)
     probe_preview_midi = bool({"source-midi-preview-direct","source-midi-preview-bridge","windows-audit-native-tempo-midi-preview",
                                "source-midi-editor-audition","source-midi-editor-matched-audition",
                                "source-midi-editor-route","source-midi-tempo-follow","source-midi-tempo-context",
@@ -1433,7 +1507,7 @@ def prepare(args):
                                "source-slice-tempo-project-map","source-slice-tempo-project-failure","source-slice-tempo-live-map","source-slice-tempo-live-invalid",
             "source-slice-tempo-ramp-control","source-slice-tempo-ramp-map","source-slice-tempo-ramp-tolerance","source-slice-tempo-ramp-live","source-slice-tempo-long-seek","source-slice-tempo-explicit-long","source-slice-tempo-explicit-recovery","source-slice-tempo-map-recovery","source-slice-tempo-coalesce","source-slice-tempo-coalesce-close","source-slice-tempo-rolling-capacity","source-slice-tempo-wait-append","source-slice-tempo-forward-explicit","source-slice-tempo-explicit-rewind","source-slice-tempo-explicit-short-clock","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close","source-slice-tempo-append","source-slice-tempo-native-density","source-slice-tempo-native-density-stock","source-slice-tempo-dense-loop-stress","source-slice-short-seek-repeat-position",
                                "source-slice-clock-seek","source-slice-clock-notify",
-                               "source-midi-overlap-raw","source-midi-preview-project-binding",
+                               "source-midi-overlap-raw","source-midi-preview-paired","source-midi-preview-project-binding",
                                "source-midi-preview-native-clock","source-midi-preview-context-trace"}.intersection(args.case))
     if probe_run_fx:
         ini += "runallonstop=0\nrunafterstop=0\n"
@@ -1485,14 +1559,25 @@ def prepare(args):
             ini += "jack_midiins=1\njack_midiouts=1\n"
         ini += "[audioconfig]\nmode=4\n"
     (profile / "reaper.ini").write_text(ini + "\n")
+    if "windows-audit-evidence-midi-aliases" in args.case and sys.platform != "win32":
+        core_midi = sys.platform == "darwin"
+        device = "ReaWeb SDK Loopback" if core_midi else "virtual"
+        cache = profile / ("reaper-midihw.ini" if core_midi else "reaper-midihw-alsa.ini")
+        with cache.open("w", encoding="utf-8") as stream:
+            stream.write("[mididevcache]\n")
+            for prefix, label in (("i", "Input"), ("o", "Output")):
+                stream.write(f"{prefix}t0=1\n{prefix}n0={device}\n{prefix}a0=SDK Audit {label} Alias\n")
+                if core_midi:
+                    stream.write(f"{prefix}x0={device}\n")
     if {"kbd_OnMidiEvent","kbd_OnMidiList","kbd_processMidiEventActionEx","midi-control-binding",
         "windows-audit-evidence-midi-event-device","windows-audit-evidence-midi-list-device",
-        "windows-audit-evidence-midi-action-window"}.intersection(args.case):
+        "windows-audit-evidence-midi-action-window","windows-audit-params-kbd_OnMidiList",
+        "windows-audit-params-kbd_OnMidiEvent","windows-audit-params-kbd_processMidiEventActionEx"}.intersection(args.case):
         (profile/"reaper-kb.ini").write_text("KEY 144 94 40297 0\n")
     menus = []
     if "windows-audit-evidence-menu-hash-snapshot" in args.case:
         menus.append("[Main file]\nitem_0=40001 SDK audit insert track\nitem_1=40859 SDK audit new project tab\n")
-    if any(case in ("RefreshToolbar","RefreshToolbar2") for case in args.case):
+    if any(case.removeprefix("windows-audit-params-") in ("RefreshToolbar","RefreshToolbar2") for case in args.case):
         menus.append("[Main toolbar]\nitem_0=_REAWEBSDKFIXTUREACTION SDK toggle\nicon_0=text_wide\n")
     if "windows-audit-toolbar-icon-map" in args.case:
         import zlib
@@ -1693,9 +1778,14 @@ gmem[1800]=frame_index+1;
             raise RuntimeError("The lossy PCM fixture requires REAWEB_SDK_FFMPEG or ffmpeg on PATH")
         codecs=(("wv","wavpack"),) if "peak-bitmap-source-wavpack-snapshot" in args.case else (("mp3","libmp3lame"),("ogg","libvorbis"))
         for suffix, codec in codecs:
+            encoder = ["-c:a", codec]
+            if codec == "libvorbis":
+                available = subprocess.check_output([ffmpeg, "-hide_banner", "-encoders"], text=True, timeout=10)
+                if "libvorbis" not in available and " vorbis " in available:
+                    encoder = ["-c:a", "vorbis", "-strict", "experimental"]
             subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-nostdin","-f","lavfi","-i",
                 "aevalsrc=0.37*sin(2*PI*(223+18*t)*t)|0.24*cos(2*PI*(103+47*t)*t):s=48000:d=6:c=stereo",
-                "-c:a",codec,str(app/f"sdk-peak-lossy.{suffix}")],check=True,timeout=25)
+                *encoder,str(app/f"sdk-peak-lossy.{suffix}")],check=True,timeout=25)
     if PEAK_SNAPSHOT_FILE_CASES.intersection(args.case):
         first = struct.pack("<8h", *[-4000 + 240*i for i in range(8)])
         second = struct.pack("<8h", *[4000 - 240*i for i in range(8)])
@@ -1780,6 +1870,7 @@ gmem[1800]=frame_index+1;
             (app / "sdk-foreground-input.txt").touch()
         if sys.platform=="darwin":
             focus_cases = {"DockWindowRefresh", "GetTouchedOrFocusedFX", "UpdateTimeline", "context-focus",
+                           "windows-audit-params-screenset_updateLastFocus",
                            "screenset_updateLastFocus", "GetFocusedFX", "GetFocusedFX2", "mac-live-cursor-context",
                            "DockWindowRefresh-cocoa", "midi-source-native-save-actions", "midi-source-lower-clef-save",
                            "midi-source-save-as-callbacks", "midi-source-save-callbacks",
@@ -1806,7 +1897,9 @@ gmem[1800]=frame_index+1;
         if any(name.startswith("windows-audit-project-file-reference-extended-") for name in args.case):
             (directory / "linked").mkdir()
             (directory / "unlinked").mkdir()
-    direct_deep_peaks = any(name.startswith("windows-audit-borrowed-peaks-direct-depth-") for name in args.case)
+    direct_deep_peaks = any(name.startswith(("windows-audit-borrowed-peaks-direct-depth-",
+                                             "windows-audit-evidence-borrowed-peak-section-21",
+                                             "windows-audit-evidence-borrowed-peak-section-22")) for name in args.case)
     if {"windows-audit-evidence-borrowed-peak-section", "windows-audit-evidence-borrowed-peak-section-reverse",
         "windows-audit-evidence-borrowed-peak-section-nested", "windows-audit-evidence-borrowed-peak-section-deep",
         "windows-audit-evidence-borrowed-peak-section-nine", "windows-audit-evidence-borrowed-peak-section-twelve",
@@ -1827,7 +1920,8 @@ gmem[1800]=frame_index+1;
             source.setparams((1,2,rate,rate//2,"NONE",""))
             source.writeframes(b"".join(struct.pack("<h",level)*(rate//8) for level in (2048,4096,12288,16384)))
     if {"windows-audit-sdk-preview-fade-nonloop", "windows-audit-evidence-background-track-preview",
-        "windows-audit-preview-inactive-ex",
+        "windows-audit-preview-inactive-ex", "windows-audit-params-StopTrackPreview",
+        "windows-audit-params-StopTrackPreview2-background",
         "windows-audit-evidence-preview-hardware-mono", "windows-audit-evidence-preview-legacy-track",
         "windows-audit-evidence-preview-alignment", "windows-audit-evidence-preview-fade-in",
         "windows-audit-evidence-preview-align-large", "windows-audit-evidence-track-preview-align-large",
@@ -1838,12 +1932,13 @@ gmem[1800]=frame_index+1;
             period = struct.pack("<120h",*(int(8192*math.sin(i*math.tau/120)) for i in range(120)))
             source.writeframes(period*4000)
     wav_path = app / "source.wav"
-    if {"windows-audit-peak-source-copy-base", "windows-audit-peak-source-copy-extended"}.intersection(args.case):
+    if {"windows-audit-peak-source-copy-base", "windows-audit-peak-source-copy-extended",
+        "windows-audit-peak-source-copy-integer"}.intersection(args.case):
         filenames = ("sdk-peak-direct.wav", "sdk-peak-direct-ex.wav",
-                     *(f"sdk-peak-bridge-{variant}-{mode}.wav" for variant in ("base", "extended") for mode in ("call", "run")))
+                     *(f"sdk-peak-bridge-{variant}-{mode}.wav" for variant in ("base", "extended", "integer") for mode in ("call", "run")))
         for filename in filenames:
             shutil.copy2(wav_path, app / filename)
-    if {"windows-audit-accessor-stereo", "windows-audit-audio-buffer-wide", "windows-audit-source-peaks-wide"}.intersection(args.case):
+    if {"windows-audit-accessor-stereo", "windows-audit-accessor-wide", "windows-audit-take-peaks-wide", "windows-audit-audio-buffer-wide", "windows-audit-source-peaks-wide"}.intersection(args.case):
         with wave.open(str(app / "sdk-audit-stereo.wav"),"wb") as source:
             source.setparams((2,2,48000,24000,"NONE",""))
             source.writeframes(struct.pack("<hh",8192,-16384)*24000)
@@ -1955,6 +2050,8 @@ gmem[1800]=frame_index+1;
     midi_text_fixtures = {
         "peak-text.mid": {"peak-slot-recheck","midi-slot-channel-recheck"},
         "sdk-independent.mid": {"midi-source-clone-editor","midi-source-independent-file","midi-source-independent-file-peaks",
+                                "windows-audit-params-PCM_Source_CreateFromFile", "windows-audit-params-PCM_Source_CreateFromFileEx",
+                                "windows-audit-params-PCM_Source_Destroy",
                                 "midi-source-temporary-file-take","midi-source-temporary-file-take-bridge",
                                 "midi-source-managed-file","midi-source-managed-file-project","midi-source-managed-file-close",
                                 "midi-source-managed-save","midi-source-save-callbacks","midi-source-save-as-callbacks",
@@ -2237,14 +2334,17 @@ gmem[1800]=frame_index+1;
         with wave.open(str(app/"loopback-tone.wav"),"wb") as source:
             source.setparams((2,2,48000,48000,"NONE",""))
             source.writeframes(tone)
-    if {"reduce_open_files", "reduce_open_files-incremental"}.intersection(args.case):
+    if {"reduce_open_files", "reduce_open_files-incremental", "windows-audit-params-reduce_open_files",
+        "windows-audit-params-reduce_open_files-count"}.intersection(args.case):
         with wave.open(str(app/"streamed.wav"),"wb") as source:
             source.setparams((1,2,48000,1440000,"NONE",""))
             source.writeframes(b"\x00\x20"*1440000)
-    if {"GetTempoMatchPlayRate", "source-tempo-info"}.intersection(args.case):
+    if {"GetTempoMatchPlayRate", "source-tempo-info", "windows-audit-params-GetTempoMatchPlayRate"}.intersection(args.case):
         acid = struct.pack("<IHHfIHHf",4,60,0,0.,1,4,4,120.)
         loop = b"acid" + struct.pack("<I",len(acid)) + acid
         (app/"tempo-loop.wav").write_bytes(wav[:4]+struct.pack("<I",len(wav)+len(loop)-8)+wav[8:]+loop)
+        if "windows-audit-params-GetTempoMatchPlayRate" in args.case:
+            shutil.copyfile(app/"tempo-loop.wav", app/"source.wav")
     if {"source-media-explorer-tempo","source-media-explorer-loopback"}.intersection(args.case):
         frames=bytearray(4*48000*2)
         frequency=3600 if "source-media-explorer-loopback" in args.case else 1000
@@ -2269,9 +2369,9 @@ gmem[1800]=frame_index+1;
             b"".join(b"MTrk"+struct.pack(">I",len(track))+track for track in (conductor,notes)))
     if {"source-midi-preview-context-trace","source-midi-audition-file","source-midi-tempo-file-context","source-midi-preview-native-clock","source-midi-file-stop",
         "source-midi-staged-file","source-midi-file-block","source-midi-file-embed-direct","source-midi-file-embed-bridge",
-        "source-midi-write-split-file","source-midi-watch-file","source-midi-clock-offset",
+        "source-midi-write-split-file","source-midi-watch-file","source-midi-paired-maps","source-midi-clock-offset",
         "source-midi-submit-file",
-        "source-midi-preview-project-binding","source-media-explorer-midi-clock","source-media-explorer-midi-late"}.intersection(args.case):
+        "source-midi-preview-paired","source-midi-preview-project-binding","source-media-explorer-midi-clock","source-media-explorer-midi-late"}.intersection(args.case):
         events=bytes.fromhex("00 ff 51 03 0a 2c 2b 3c 90 41 60 78 80 41 00 "
                              "82 68 90 42 60 78 80 42 00 82 2c ff 51 03 06 1a 80 "
                              "3c 90 43 60 78 80 43 00 82 68 90 44 60 78 80 44 00 82 2c ff 2f 00")
@@ -2289,7 +2389,8 @@ gmem[1800]=frame_index+1;
             samples=pair*12000
             body=b"WAVEfmt "+struct.pack("<I",len(fmt))+fmt+b"data"+struct.pack("<I",len(samples))+samples
             (app/f"extensible-{name}.wav").write_bytes(b"RIFF"+struct.pack("<I",len(body))+body)
-    if {"windows-audit-paths", "windows-audit-png", "windows-audit-media-reader",
+    if {"windows-audit-params-EnumerateFiles", "windows-audit-params-EnumerateSubdirectories", "windows-audit-params-file_exists",
+        "windows-audit-paths", "windows-audit-png", "windows-audit-png-pair-file", "windows-audit-media-reader",
         "windows-audit-sdk-image", "windows-audit-sdk-image-scoped"}.intersection(args.case):
         import zlib
         folder = app / "sdk-332"
@@ -2329,6 +2430,8 @@ gmem[1800]=frame_index+1;
     settings = {"cases":args.case, "directory":str(app), "surface":bool(args.surface), "observeUI":args.observe_ui,
                 "mode":args.mode, "platform":sys.platform,
                 "audioLoopback":args.wasapi_loopback is not None or args.coreaudio_loopback}
+    if args.cpp_setup:
+        settings["cppSetup"] = True
     if args.midi_drag_point:
         settings["midiDragPoint"] = args.midi_drag_point
     if args.video_decoder:
@@ -2339,6 +2442,10 @@ gmem[1800]=frame_index+1;
         settings["midiRecordInput"] = record_input
     if args.midi_record_blocks:
         shutil.copyfile(args.midi_record_blocks,app/"sdk-recorded-blocks.txt")
+    elif "source-midi-replacement-latency-paired" in (args.case or []):
+        fixture = "macos" if sys.platform == "darwin" else "linux"
+        shutil.copyfile(Path(__file__).with_name("fixtures") / f"native_midi_replacement_{fixture}.json",
+                        app / "sdk-recorded-blocks.txt")
     if args.slice_tempo_sample:
         shutil.copyfile(args.slice_tempo_sample,app/"sdk-clock.rx2")
     if args.lang_pack:
@@ -2361,16 +2468,17 @@ gmem[1800]=frame_index+1;
     seed_theme = args.seed / "ColorThemes/Default_7.0.ReaperThemeZip"
     icon_overlay = any(name.startswith("windows-audit-icon-positive-overlay-") for name in args.case)
     icon_background = any(name.startswith("windows-audit-icon-background-") for name in args.case)
-    if seed_theme.is_file() and (icon_overlay or icon_background or any(name.startswith(("ThemeLayout_", "windows-audit-params-ThemeLayout_")) or name in ("SetThemeColor","OpenColorThemeFile") for name in args.case)):
+    theme_open = any(name.removeprefix("windows-audit-params-") == "OpenColorThemeFile" for name in args.case)
+    if seed_theme.is_file() and (icon_overlay or icon_background or theme_open or any(name.startswith(("ThemeLayout_", "windows-audit-params-ThemeLayout_")) or name=="SetThemeColor" for name in args.case)):
         shutil.copy2(seed_theme,app / "sdk-default.ReaperThemeZip")
-        if "windows-audit-params-ThemeLayout_SetParameter" in args.case:
+        if {"windows-audit-params-ThemeLayout_GetParameter", "windows-audit-params-ThemeLayout_SetParameter"}.intersection(args.case):
             from zipfile import ZipFile
             layouts=profile / "ColorThemes"
             with ZipFile(seed_theme) as theme:
                 for entry in ("Default_7.0_unpacked.ReaperTheme", "Default_7.0_unpacked/rtconfig.txt"):
                     theme.extract(entry,layouts)
         other_theme = args.seed / "ColorThemes/Default_6.0.ReaperThemeZip"
-        if other_theme.is_file() and (icon_overlay or icon_background or "OpenColorThemeFile" in args.case):
+        if other_theme.is_file() and (icon_overlay or icon_background or theme_open):
             shutil.copy2(other_theme,app / "sdk-other.ReaperThemeZip")
         if other_theme.is_file() and any(name.startswith("windows-audit-icon-background-populated-") for name in args.case):
             from zipfile import ZIP_DEFLATED, ZipFile
@@ -2409,7 +2517,9 @@ gmem[1800]=frame_index+1;
         settings["commands"] = [f"{command}_{timeout}" for timeout in (0,3000)]
         prompts += [("ReaWebAPI","Run command line?\n\n"+json.dumps(text),6)
                     for _ in range(1 if args.mode else 2) for text in settings["commands"]]
-    if sys.platform == "win32" and can_answer and "windows-audit-evidence-process-edge" in args.case:
+    edges = {kind for kind in ("timeout", "missing")
+             if "windows-audit-evidence-process-edge" in args.case or f"windows-audit-evidence-process-{kind}" in args.case}
+    if can_answer and edges:
         script = app / "sdk-audit-process-slow.py"
         script.write_text("import time\ntime.sleep(2)\nprint('REAWEB_SLOW_PROCESS_DONE')\n", encoding="utf-8")
         settings["processEdges"] = {
@@ -2419,7 +2529,8 @@ gmem[1800]=frame_index+1;
         for kind, command in settings["processEdges"].items():
             (app / f"sdk-audit-process-{kind}.txt").write_text(command, encoding="utf-8")
         prompts.extend(("ReaWebAPI","Run command line?\n\n"+json.dumps(command),6)
-                       for _ in range(1 if args.mode else 2) for command in settings["processEdges"].values())
+                       for _ in range(1 if args.mode else 2) for kind, command in settings["processEdges"].items()
+                       if kind in edges for _attempt in range(2 if sys.platform=="linux" and kind=="missing" else 1))
     if can_answer and "guarded-process-async" in args.case:
         if sys.platform != "win32":
             writer = app / "sdk-async-writer.py"
@@ -2518,6 +2629,19 @@ gmem[1800]=frame_index+1;
         ]
         prompts += [(title, None, reply) for _ in range(1 if args.mode else 2)
                     for _, _, reply, title in settings["messageCases"]]
+    for api, variants in (("GetUserFileName", range(4)), ("GetUserFileNameForRead", (4,))):
+        if args.observe_ui and "windows-audit-params-"+api in args.case:
+            prompts += [(f"SDK {kind} choose {index}", None, 2)
+                        for _ in range(1 if args.mode else 2) for index in variants for kind in ("C++", "bridge")]
+    if args.observe_ui and {"windows-audit-params-MB", "windows-audit-params-ShowMessageBox"}.intersection(args.case):
+        prompts += [(f"SDK message {side}", None, reply)
+                    for _ in range(1 if args.mode else 2) for reply in (1, 2, 7, 7, 2, 4)
+                    for side in ("reference", "bridge")]
+    if args.observe_ui and "windows-audit-params-Main_SaveProject-cancel" in args.case:
+        prompts += [("Save Project", None, 2)] * (2 if args.mode else 4)
+    if args.observe_ui and "windows-audit-params-GetUserInputs" in args.case:
+        prompts += [(f"SDK {kind} input fields", None, reply)
+                    for _ in range(1 if args.mode else 2) for reply in (1, 2) for kind in ("C++", "bridge")]
     if sys.platform == "win32" and "windows-audit-input-dialog" in args.case:
         settings["inputDialogTitle"] = f"{profile.name} input fields"
         prompts += [(settings["inputDialogTitle"], None, reply)
@@ -2687,6 +2811,7 @@ await reaper.window.close();
                                                    "windows-audit-evidence-inactive-project-metadata", "windows-audit-evidence-extstate-reopened", "windows-audit-evidence-background-track-preview", "windows-audit-preview-inactive-ex", "windows-audit-evidence-midi-sink-configs", "windows-audit-evidence-midi-config-inactive",
                                                    "windows-audit-validate-pointers","windows-audit-native-undo-background",
                                                    "windows-audit-config-master-native","windows-audit-config-master",
+                                                   "windows-audit-params-StopTrackPreview2-background",
                                                    "windows-audit-undo-interleaved","windows-audit-undo-two-documents",
                                                    "windows-audit-undo-two-documents-cpp"}.intersection(args.case) else "false")+
                                        "\nlocal metronomeConfigFixture="+
@@ -2733,7 +2858,7 @@ await reaper.window.close();
                                                    "source-midi-bezier-14-adjacent","source-midi-bezier-14-priority",
                                                    "source-midi-bezier-14-budget","source-midi-bezier-14-seam",
                                                    "source-midi-bezier-14-multi-cycle","source-midi-bezier-14-late-window","source-midi-bezier-14-late-pairs","source-midi-bezier-14-regions","source-midi-bezier-14-sparse-cycles","source-midi-bezier-14-multi-window","source-midi-bezier-14-window-budget","source-midi-bezier-block-compaction","source-midi-bezier-earlier-compaction","source-midi-bezier-mixed-compaction","source-midi-bezier-explicit-tail","source-midi-bezier-fragmented","source-midi-bezier-fractional-compaction","source-midi-bezier-subframe-seam","source-midi-notes-subframe-seam","source-midi-retrigger-subframe","source-midi-retrigger-subframe-stop","source-midi-mixed-subframe","source-midi-mixed-subframe-two-channels","source-midi-retrigger-mixed-subframe","source-midi-retrigger-mixed-subframe-prepared","source-midi-mixed-subframe-prepared","source-midi-retrigger-cc-prepared-blocks","source-midi-retrigger-mixed-stop","source-midi-retrigger-overlap","source-midi-retrigger-overlap-reopened","source-midi-retrigger-overlap-stop-reference","source-midi-bezier-gap-compaction","source-midi-bezier-offgrid-compaction","source-midi-bezier-ordered-overlap-compaction","source-midi-bezier-fragmented-bounds","source-midi-bezier-unanchored-both","source-midi-bezier-unanchored-both-reopened","source-midi-bezier-window-join","source-midi-bezier-extended-budget","source-midi-bezier-upper-budget","source-midi-bezier-prepared-full","source-midi-prepare-window-capacity","source-midi-prepare-window-limit","source-midi-prepare-window-timing","source-midi-prepare-controller-resume","source-midi-prepare-trace-short","source-midi-prepare-trace-long","source-midi-prepare-trace-profile","source-midi-prepare-phase-profile","source-midi-prepare-decoder-reuse","source-midi-prepare-shared-reference","source-midi-prepare-shared-reference-invalid","source-midi-prepare-shared-prefix","source-midi-prepare-shared-prefix-partial","source-midi-bezier-prepared-late-tolerance","source-midi-bezier-seam-native","source-midi-bezier-seam-unanchored-control","source-midi-bezier-seam-anchored","source-midi-bezier-seam-reset","source-midi-bezier-seam-overlap"}.intersection(args.case) else "false")+"\nlocal previewProjectBinding="+
-                                       ("true" if {"source-midi-preview-context-trace","source-midi-preview-project-binding","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
+                                       ("true" if {"source-midi-preview-context-trace","source-midi-preview-paired","source-midi-preview-project-binding","source-slice-clock-live","source-slice-audio-clock-epochs","source-slice-clap-transport-probe","source-slice-clap-bound-instances","source-slice-clap-lifecycle-seek","source-slice-tempo-marker-block","source-slice-position-confirmation-controls","source-slice-position-rate-controls","source-slice-tempo-marker-rate-seek","source-slice-tempo-marker-single-block","source-slice-tempo-marker-explicit-control","source-slice-tempo-marker-audio-compare","source-slice-tempo-marker-audio-envelope","source-slice-tempo-marker-sample-compare","source-slice-tempo-marker-transition-wave","source-slice-tempo-marker-voiced-wave","source-slice-tempo-marker-clock-ids","source-slice-tempo-marker-sustained-wave","source-slice-source-position-native","source-midi-show-owned-preview","source-midi-show-retained-preview","source-midi-show-completed-preview","source-midi-show-background-completion","source-midi-show-stop-completion-race","source-midi-show-concurrent-documents","source-midi-show-project-invalidation","source-midi-show-background-close","source-midi-show-retained-close",
                                                    "source-midi-clap-drain","source-midi-clap-external-release",
                                                    "source-midi-clap-managed-release","source-midi-clap-managed-disconnect",
                                                    "source-midi-clap-managed-update","source-midi-clap-managed-reconnect","source-midi-clap-managed-endpoint","source-midi-clap-managed-endpoint-channels","source-midi-clap-managed-group","source-midi-clap-pinned-reconnect","source-midi-clap-reconnect-retire","source-midi-clap-reconnect-partial","source-midi-clap-late-stop-receipt","source-midi-clap-managed-batch-publication","source-midi-clap-managed-generation-replace","source-midi-clap-managed-topology","source-midi-clap-managed-topology-confirm","source-midi-clap-managed-topology-destination","source-midi-clap-managed-topology-direct","source-midi-clap-publication-race","source-midi-clap-container-release","source-midi-clap-container-move","source-midi-clap-cross-track","source-midi-clap-cross-track-handoff","source-midi-clap-cross-track-postcommit","source-midi-clap-cross-track-cancel","source-midi-clap-cross-track-contend","source-midi-clap-provider-voices","source-midi-clap-managed-topology-instance","source-midi-clap-provider-reused-voice",
@@ -2787,6 +2912,7 @@ def main():
     cli.add_argument("--midi-record-input", type=Path, help="Name and index of a private virtual MIDI recording input.")
     cli.add_argument("--midi-record-blocks", type=Path, help="Recorded MIDI blocks for the isolated C++ replay.")
     cli.add_argument("--slice-tempo-sample", type=Path, help="An RX2 sample for the isolated stock slice-source control.")
+    cli.add_argument("--cpp-setup", action="store_true", help="Run a separate C++ control for the preview clock or Save As fixture.")
     cli.add_argument("--midi-drag-point", type=int, nargs=2, metavar=("X","Y"),
                      help="Reuse a verified stock-editor piano roll coordinate for the forwarding source test.")
     cli.add_argument("--midi-output-index", type=int, choices=range(32), metavar="INDEX",
@@ -2804,8 +2930,8 @@ def main():
     cli.add_argument("--jack-fixture", nargs="?", type=int, choices=(0,1), const=1,
                      help="Select the isolated Linux audio driver while testing JACK connectivity.")
     cli.add_argument("--surface", type=Path, help="Native control-surface observer module for surface notification cases.")
-    cli.add_argument("--midi-chase-fx", type=Path, help="Native CLAP MIDI chase fixture for the isolated Windows profile.")
-    cli.add_argument("--vst-fixture", type=Path, help="Put one VST2 test plug-in in a private Windows scan path.")
+    cli.add_argument("--midi-chase-fx", type=Path, help="Native CLAP MIDI chase file or bundle for the isolated profile.")
+    cli.add_argument("--vst-fixture", type=Path, help="Put one VST2 test plug-in in a private scan path.")
     cli.add_argument("--video-decoder", choices=("ffmpeg","vlc","dshow"), help="Select an isolated Windows video decoder.")
     cli.add_argument("--decoder-dll-dir", type=Path, help="Copy FFmpeg shared libraries into the isolated UserPlugins directory.")
     cli.add_argument("--video-fixtures", type=Path, help="Reuse identical H.264 fixtures across decoder runs.")
@@ -2827,6 +2953,18 @@ def main():
         if (not args.surface or
             hashlib.sha256(args.reaper.read_bytes()).hexdigest() != CACHE_STATE_HOST_SHA256.get(sys.platform)):
             cli.error("State readbacks require a measured REAPER 7.86 image and --surface")
+    if sys.platform != "win32" and args.surface and (RENDER_STATISTICS_CASES | {
+            "windows-audit-params-GetThingFromPoint", "windows-audit-params-GetTrackFromPoint",
+            "windows-audit-params-GetUserFileName", "windows-audit-params-GetUserFileNameForRead",
+            "windows-audit-params-Main_SaveProject-cancel", "windows-audit-params-MB",
+            "windows-audit-params-GetUserInputs", "windows-audit-params-GR_SelectColor"}).intersection(args.case):
+        args.observe_ui = True
+    if args.cpp_setup and (not args.surface or args.mode=="run" or not args.case or not set(args.case).issubset({
+            "source-media-explorer-tempo", "source-media-explorer-midi-clock", "source-media-explorer-midi-late",
+            "source-media-explorer-loopback", "source-slice-preview-clock", "midi-source-save-as-callbacks"})):
+        cli.error("--cpp-setup requires --surface and explicit preview clock or Save As cases in call mode")
+    if args.cpp_setup:
+        args.mode = "call"
     if args.observe_ui and sys.platform != "win32" and not args.surface:
         cli.error("--observe-ui requires --surface outside Windows")
     if args.mac_foreground_helper and (sys.platform!="darwin" or not args.observe_ui or not args.mac_foreground_helper.is_file()):
@@ -2915,6 +3053,7 @@ def main():
                                     "-ignoreerrors", "-nosplash", str(profile/"launch.lua")],
                                    cwd=profile,stdout=log,stderr=log,env=environment)
         events = {}
+        drag = None
         try:
             if scratch:
                 disk_worker = threading.Thread(target=fill_snapshot_volume, args=(profile/"App",Path(scratch.name),disk_stop))
@@ -2960,6 +3099,23 @@ def main():
                     step = checkpoint.read_text().strip()
                 except (FileNotFoundError, PermissionError):
                     step = ""
+                if sys.platform.startswith("linux") and step.startswith("windows-audit-evidence-item-drag-external-"):
+                    case, mode = step.split(" ", 1)
+                    action = case.rsplit("-", 1)[1]
+                    request = profile / "App" / f"sdk-item-drag-{action}-{mode}.json"
+                    if case in args.case and mode in ("call", "run") and request.is_file():
+                        try:
+                            phase, x, y, destination = json.loads(request.read_bytes())
+                        except (ValueError, OSError):
+                            continue
+                        if phase == "start" and not drag:
+                            drag = (x, y, destination)
+                            send_xvfb_drag(*drag, False)
+                            request.with_suffix(".phase").write_text("held")
+                        elif phase == "release" and drag:
+                            send_xvfb_drag(*drag, True)
+                            drag = None
+                            request.with_suffix(".phase").write_text("released")
                 if watch_wave and step:
                     replace_fixture_wave(profile/"App",step)
                 if "ClearPeakCache-peak-reader" in args.case and step:
@@ -3151,6 +3307,8 @@ def main():
                 time.sleep(.1)
             return report_interruption(f"No SDK case report within {args.timeout} seconds")
         finally:
+            if drag and process.poll() is None:
+                send_xvfb_drag(*drag, True)
             if sys.platform=="win32" and any(name.startswith("windows-audit-evidence-item-drag-external-") for name in args.case):
                 import ctypes
                 from ctypes import wintypes
