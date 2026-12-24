@@ -11,6 +11,10 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 for name in ('reaper', 'extension', 'output'):
     parser.add_argument('--' + name, type=Path, required=True)
+parser.add_argument('--isolation', action='store_true',
+                    help='Require JSFX isolation, disable DAW Space routing and request high page refresh')
+parser.add_argument('--change-entry', action='store_true',
+                    help='Switch between live HTML files in the same directory and a subdirectory between editors')
 parser.add_argument('--chain', action='store_true', help='Use FX chain editors instead of floating editors')
 parser.add_argument('--cold-monitoring', action='store_true',
                     help='Restore a selected Monitoring FX at startup without clicking its editor')
@@ -42,7 +46,10 @@ spl0=0; spl1=0;
 (root / 'Data/enum-files').mkdir(parents=True)
 (root / 'Data/enum-files/default.wav').write_bytes(b'')
 (root / 'Data/enum-files/other.wav').write_bytes(b'')
-(effect / 'probe.json').write_text(json.dumps({'schema': 1, 'JSFX_WebUI': {'entry': 'index.html'}}))
+ui = {'entry': 'index.html'}
+if args.isolation:
+    ui.update(crossOriginIsolation='required', dawKeyboard=False, videoHighRefreshRate=True)
+(effect / 'probe.json').write_text(json.dumps({'schema': 1, 'JSFX_WebUI': ui}))
 (effect / 'index.html').write_text('''<!doctype html><meta charset="utf-8"><title>Metadata acceptance</title>
 <pre id="status">Connecting</pre><script type="module">
 import {connectJSFX} from './jsfx-webui.mjs';
@@ -82,11 +89,26 @@ try {
   }
   verify(fx.params.snapshot);check(changes>0,'Missing onChange');
   const refreshed=await fx.params.getState();verify(refreshed);
-  const result={initial,final:refreshed,changes};
+  const {crossOriginIsolation}=(await reaper.system.getCapabilities()).webRuntime;
+  const {dawKeyboard}=await reaper.window.getState();
+  const app=await reaper.app.getInfo();
+  const result={app,initial,final:refreshed,changes,crossOriginIsolation,dawKeyboard,isolated:globalThis.crossOriginIsolated};
   document.getElementById('status').textContent=JSON.stringify(result);
   await reportValue('result',JSON.stringify(result));
 }catch(e){await report(e);}
 </script>''', encoding='utf-8')
+# Leave every previous entry on disk. Each switch must keep the FX identity and
+# report fresh metadata, including clearing the previous page's optional version.
+entries = ['index.html']
+if args.change_entry:
+    (effect / 'ui').mkdir()
+    shutil.copy2(effect / 'jsfx-webui.mjs', effect / 'ui')
+    page = (effect / 'index.html').read_text(encoding='utf-8')
+    (effect / 'alternate.htm').write_text(page.replace('<title>', '<meta name="reawebapi-version" content="2.0.0"><title>'),
+                                         encoding='utf-8')
+    (effect / 'ui/main.HTM').write_text(page, encoding='utf-8')
+    entries += ['alternate.htm', 'ui/main.HTM', 'index.html', 'ui/main.HTM']
+associations = ['[=[' + json.dumps({'schema': 1, 'JSFX_WebUI': dict(ui, entry=entry)}) + ']=]' for entry in entries]
 (root / 'EmptyVST').mkdir()
 settings = ('[reaper]\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nerrnowarn=5\nhasrecentlyopened=1\n'
             'newprojdo=0\nvst_scan=0\nvstfullstate=49989\nvstpath64=' + str(root / 'EmptyVST') + '\n')
@@ -137,11 +159,16 @@ shutil.copy2(args.extension, binary)
 if sys.platform == 'darwin':
     subprocess.run(['codesign', '--force', '--sign', '-', str(binary)], check=True)
 elif sys.platform.startswith('linux'):
-    helper = args.extension.parent / ('reawebapi-webview-' + args.extension.stem.split('reaper_reawebapi-', 1)[1])
+    arch = args.extension.stem.split('reaper_reawebapi-', 1)[1]
+    helper = args.extension.parent / ('reawebapi-webview-' + arch)
     shutil.copy2(helper, root / 'UserPlugins' / helper.name)
+    runtime = args.extension.parent / ('reawebapi-webkit-' + arch)
+    if runtime.is_dir():
+        (root / 'UserPlugins' / runtime.name).symlink_to(runtime.resolve(), target_is_directory=True)
     (root / 'UserPlugins' / helper.name).chmod(0o755)
 lua = r'''
 local root=ROOT
+local associations=ASSOCIATIONS
 local chain=CHAIN
 local cold_monitoring=COLD_MONITORING
 local function write(name,text) local f=assert(io.open(root..'/'..name,'w'));f:write(text);f:close() end
@@ -179,6 +206,7 @@ local function main()
       return
     end
     for _,key in ipairs({'ready','result','error','initial'}) do reaper.DeleteExtState('Metadata',key,false) end
+    if index>1 and associations[index] then write('Effects/metadata/probe.json',associations[index]) end
     source(original)
     local add=reaper[c.prefix..'AddByName']
     local fx=c.prefix=='TrackFX_' and add(c.owner,'metadata/probe.jsfx',c.input or false,-1) or add(c.owner,'metadata/probe.jsfx',-1)
@@ -221,6 +249,7 @@ end
 reaper.defer(start)
 '''
 (root / 'launch.lua').write_text(lua.replace('ROOT', '[[' + root.as_posix() + ']]')
+    .replace('ASSOCIATIONS', '{' + ','.join(associations) + '}')
     .replace('CHAIN', str(args.chain or args.cold_monitoring).lower())
     .replace('COLD_MONITORING', str(args.cold_monitoring).lower()), encoding='utf-8')
 with (root / 'process.log').open('w') as log:
@@ -246,8 +275,21 @@ with (root / 'process.log').open('w') as log:
                 process.kill(); process.wait()
 assert not (root / 'error.txt').exists(), (root / 'error.txt').read_text()
 assert (root / 'done.txt').exists(), 'REAPER did not complete metadata acceptance'
-for kind in (('monitoring',) if args.cold_monitoring else ('track', 'take', 'input', 'master', 'monitoring')):
+kinds = ('monitoring',) if args.cold_monitoring else ('track', 'take', 'input', 'master', 'monitoring')
+identities = set()
+for index, kind in enumerate(kinds):
     result = json.loads((root / (kind + '.json')).read_text(encoding='utf-8'))
+    entry = effect / entries[index % len(entries)]
+    app = result['app']
+    identities.add((app['id'], app['dataPath']))
+    assert app['type'] == 'jsfx' and app['name'] == 'Metadata acceptance', app
+    assert app['entry'] == entry.name and entry.parent.samefile(app['rootPath']), app
+    assert app['version'] == ('2.0.0' if entry.name == 'alternate.htm' else None), app
+    assert result['dawKeyboard'] is (not args.isolation), kind
+    assert result['crossOriginIsolation']['requested'] == ('required' if args.isolation else 'off'), kind
+    if args.isolation:
+        assert result['isolated'] and result['crossOriginIsolation']['active'], kind
     assert result['initial']['parameters'][0]['formatted'] == 'Off'
     assert result['final']['parameters'][0]['formatted'] == 'Low'
+assert len(identities) == 1, identities
 print(json.dumps({'passed': True, 'version': (root / 'version.txt').read_text(), 'output': str(root)}))

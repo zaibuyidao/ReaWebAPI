@@ -1243,8 +1243,9 @@
   api.dragDrop = Object.freeze({
     startFiles: host('ReaWeb_DragFiles'), startText: host('ReaWeb_DragText')
   });
-  const appValue = key => async () => (await call('ReaWeb_GetAppInfo', []))[key];
-  api.app = Object.freeze({ getId: appValue('id'), getName: appValue('name'), getVersion: appValue('version'),
+  const appInfo = () => call('ReaWeb_GetAppInfo', []);
+  const appValue = key => async () => (await appInfo())[key];
+  api.app = Object.freeze({ getInfo: appInfo, getId: appValue('id'), getName: appValue('name'), getVersion: appValue('version'),
     getRootPath: appValue('rootPath'), getDataPath: appValue('dataPath') });
   // WebView2 converts real dropped File objects into native ICoreWebView2File
   // objects. Never infer native filesystem paths from browser file names.

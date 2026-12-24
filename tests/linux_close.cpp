@@ -91,7 +91,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if (!fs::exists(resource / "close-test.enabled")) return 0;
   display = XOpenDisplay(nullptr); if (!display) return 0;
   auto page = resource / "Scripts/Close/index.html"; fs::create_directories(page.parent_path());
-  std::ofstream(page.parent_path() / "app.json") << R"({"id":"close-acceptance"})";
   std::ofstream(page) << "<!doctype html><title>Close acceptance</title><style>html{background:#182838}</style><input value=Close>";
   started = GetTickCount(); host->Register("timer", reinterpret_cast<void*>(tick)); return 1;
 }

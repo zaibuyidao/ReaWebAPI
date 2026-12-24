@@ -39,18 +39,18 @@ setInterval(async()=>{
     if(!d.jsfx?.presented||d.startup.milestones.revealCompleteMs===undefined)return;
     const state=await reaper.host.service('jsfx').invoke('getParamState',{sessionId:d.startup.sessionId});
     if(!state.ok)throw new Error(JSON.stringify(state.error));
-    const token=await reaper.GetExtState('StartupProbe','token');
+    const token=await reaper.native.run('return GetExtState(...input)', ['StartupProbe','token']);
     const native=state.data.parameters[0].normalized;
     const hex=d.jsfx.fxGuid.map(x=>x.toString(16).padStart(2,'0').toUpperCase());
     const guid='{'+[[3,2,1,0],[5,4],[7,6],[8,9],[10,11,12,13,14,15]].map(group=>group.map(i=>hex[i]).join('')).join('-')+'}';
     const message=document.getElementById('message');
-    await reaper.SetExtState('StartupProbe',guid,JSON.stringify({token,native,
+    await reaper.native.run('return SetExtState(...input)', ['StartupProbe',guid,JSON.stringify({token,native,
       startup:d.startup,presentationMs:d.jsfx.presentationMs,controllerPrewarmed:d.controllerPrewarmed,idleWebViews:d.idleWebViews,
       measures:performance.getEntriesByType('measure').filter(x=>x.name.startsWith('reaweb.jsfx.')).map(x=>x.toJSON()),
       navigation:performance.getEntriesByType('navigation')[0]?.toJSON(),
       resources:performance.getEntriesByType('resource').slice(0,64).map(({initiatorType,startTime,duration})=>({initiatorType,startTime,duration})),
-      error:message&&!message.hidden?message.textContent:''}),false);
-  }catch(e){await reaper.SetExtState('StartupProbe','error',e.message,false);}
+      error:message&&!message.hidden?message.textContent:''}),false]);
+  }catch(e){await reaper.native.run('return SetExtState(...input)', ['StartupProbe','error',e.message,false]);}
   finally{busy=false;}
 },100);
 ''', encoding='utf-8')

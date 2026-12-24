@@ -207,6 +207,7 @@ class Page {
     watched_parent_ = parent;
     watched_parent_width_ = watched_parent_height_ = 0;
     last_parent_configure_ = 0;
+    if (!parent) return;
     // StructureNotifyMask is not exclusive, so REAPER keeps receiving its own
     // events for this window; this process only adds its own copy.
     gdk_x11_display_error_trap_push(gtk_display);
@@ -252,6 +253,7 @@ class Page {
     }
   }
 public:
+  bool owns_plug(GtkWidget* widget) const { return widget == plug_; }
   bool frame_event(GdkEvent* event) {
     if (!frameless_ || docked_ || failed_ || !parent_ || !visible_ || !mapped_ ||
         (event->type != GDK_BUTTON_PRESS && event->type != GDK_2BUTTON_PRESS)) return false;
@@ -325,6 +327,10 @@ public:
     if (!same_document(uri, uri_)) {
       webkit_web_view_stop_loading(view_);
       reject_navigation(uri);
+    } else if (main_loading_) {
+      // WebKitGTK can announce the same main resource again when COOP switches
+      // processes. The active load already owns this navigation and its reload permit.
+      return;
     } else if (intercept_reload_ && loaded_ && !allow_reload_) {
       webkit_web_view_stop_loading(view_);
       try { channel_.send({{"id", id_}, {"op", "reload-request"}}); }
@@ -606,7 +612,11 @@ public:
     g_signal_handlers_disconnect_by_data(view_, this);
     webkit_web_view_stop_loading(view_);
     g_object_set_data(G_OBJECT(view_), "reaweb-resources", nullptr);
+    // GTK updates _XEMBED_INFO on unmap even if SWELL already destroyed the XID.
+    auto display = gtk_widget_get_display(plug_);
+    gdk_x11_display_error_trap_push(display);
     gtk_widget_destroy(plug_);
+    gdk_x11_display_error_trap_pop_ignored(display);
     g_object_unref(view_); g_object_unref(manager_); g_object_unref(plug_);
   }
   void command(const Json& request) {
@@ -655,17 +665,21 @@ public:
       resize(width, height);
     } else if (op == "park") {
       // SWELL destroys its old X11 top-level when docking. Move out before that
-      // happens, and stop watching it before its XID can be reused.
+      // happens. On close the parent may already be gone, including the plug
+      // receiving the final XEmbed focus-out and unmap requests.
+      auto gtk_display = gtk_widget_get_display(plug_);
+      gdk_x11_display_error_trap_push(gtk_display);
       set_host_focus(false);
       visible_ = false;
       mapped_ = false;
       watchParent(0, false);
       gtk_widget_hide(plug_);
-      auto display = gdk_x11_display_get_xdisplay(gtk_widget_get_display(plug_));
+      auto display = gdk_x11_display_get_xdisplay(gtk_display);
       const auto xid = gdk_x11_window_get_xid(gtk_widget_get_window(plug_));
       XUnmapWindow(display, xid);
       XReparentWindow(display, xid, DefaultRootWindow(display), 0, 0);
       XSync(display, False);
+      gdk_x11_display_error_trap_pop_ignored(gtk_display);
       parent_ = 0;
       alpha_parent_ = 0;
       geometry_initialized_ = false;
@@ -757,15 +771,18 @@ public:
       gdk_x11_display_error_trap_pop_ignored(gtk_widget_get_display(plug_));
       prepare_alpha();
     } else if (op == "focus" && parent_) {
+      auto window = gtk_widget_get_window(plug_);
+      if (!window || gdk_window_is_destroyed(window)) return;
       const bool focused = request.value("focused", true);
+      // SWELL can close the X11 parent while an XEmbed focus notification is in flight.
+      auto display = gtk_widget_get_display(plug_);
+      gdk_x11_display_error_trap_push(display);
       set_host_focus(focused);
       if (focused && !(devtools_ && devtools_->floating_active())) {
         if (!devtools_ || !devtools_->owns_focus()) gtk_widget_grab_focus(GTK_WIDGET(view_));
-        auto display = gtk_widget_get_display(plug_);
-        gdk_x11_display_error_trap_push(display);
-        XSetInputFocus(gdk_x11_display_get_xdisplay(display), gdk_x11_window_get_xid(gtk_widget_get_window(plug_)), RevertToParent, CurrentTime);
-        gdk_x11_display_error_trap_pop_ignored(display);
+        XSetInputFocus(gdk_x11_display_get_xdisplay(display), gdk_x11_window_get_xid(window), RevertToParent, CurrentTime);
       }
+      gdk_x11_display_error_trap_pop_ignored(display);
     }
   }
   void start_drag(const Json& payload, std::function<void(Json)> reply) { drag_->start(payload, std::move(reply)); }
@@ -963,6 +980,8 @@ struct Process {
           pages.emplace(id, std::make_unique<Page>(channel, context, request, idle.take()));
         } else if (op == "close") pages.erase(id);
         else if (auto it = pages.find(id); it != pages.end()) it->second->command(request);
+        // A destroyed plug is already detached. Do not block the host's close handshake.
+        else if (op == "park") channel.send({{"id", id}, {"op", "parked"}});
       } catch (const std::exception& error) { channel.send({{"id", id}, {"op", "error"}, {"error", error.what()}}); }
     });
   }
@@ -989,6 +1008,16 @@ int main(int argc, char** argv) {
     reaweb::Process process(argv[1]);
     gdk_event_handler_set(+[](GdkEvent* event, gpointer data) {
       auto self = static_cast<reaweb::Process*>(data);
+      if (event->type == GDK_DESTROY) {
+        // A disappearing X11 parent can tear down the plug before the queued close.
+        // Release the page while its child widgets are still valid.
+        auto widget = gtk_get_event_widget(event);
+        for (auto it = self->pages.begin(); it != self->pages.end(); ++it) {
+          if (!it->second->owns_plug(widget)) continue;
+          self->pages.erase(it);
+          return;
+        }
+      }
       for (const auto& page : self->pages) if (page.second->frame_event(event)) return;
       gtk_main_do_event(event);
     }, &process, nullptr);

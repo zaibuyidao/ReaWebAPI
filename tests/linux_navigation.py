@@ -1,4 +1,5 @@
-"""Run the instrumented WebKit helper without launching system applications."""
+"""Test the real WebKit helper for isolation, or the instrumented one for external navigation."""
+import argparse
 import functools
 import http.server
 import json
@@ -12,12 +13,52 @@ import threading
 import time
 
 
-def run(helper):
+class PageHandler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        if self.path == '/isolated.html':
+            self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+            self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+            self.send_header('Permissions-Policy', 'cross-origin-isolated=(self)')
+        super().end_headers()
+
+
+def check_isolated_navigation(root, port, send, until, events):
+    origin = f'http://127.0.0.1:{port}'
+    (root / 'isolated.html').write_text('<!doctype html><title>Isolated</title>')
+    bridge = (Path(__file__).resolve().parents[1] / 'runtime/reaper.js').read_text(encoding='utf-8')
+    send(id=1, op='open', uri=origin + '/isolated.html', appOrigin=origin, resourceRoot=str(root),
+         isolationRequired=True, lifecycleReload=True, authorization='Bearer navigation-test',
+         script='const reawebIsolationRequired = true;\n' + bridge)
+
+    def count(op):
+        return sum(e.get('id') == 1 and e['op'] == op for e in events)
+
+    def document(number):
+        until(lambda: count('loaded') >= number or count('reload-request') >= number)
+        assert count('reload-request') == number - 1, events[-5:]
+        until(lambda: count('message') >= number)
+        hello = [e['message'] for e in events if e['op'] == 'message' and e['id'] == 1]
+        assert count('navigating') == count('loaded') == len(hello) == number, events[-6:]
+        assert hello[-1]['method'] == '__reawebHello' and hello[-1]['browser']['crossOriginIsolated'], hello
+        return hello[-1]['document']
+
+    first = document(1)
+    send(id=1, op='eval', script='location.reload()')
+    until(lambda: count('reload-request') == 1)
+    assert count('navigating') == 1
+    send(id=1, op='reload')
+    second = document(2)
+    assert second != first
+    send(id=1, op='close')
+    print('WebKitGTK isolated navigation and host-approved reload passed')
+
+
+def run(helper, isolation_only):
     with tempfile.TemporaryDirectory(prefix='reaweb-navigation-') as directory:
         root = Path(directory)
         entry = root / 'index.html'
         entry.write_text('<!doctype html><title>Navigation test</title><body>Retained page</body>')
-        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+        handler = functools.partial(PageHandler, directory=directory)
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         parent, child = socket.socketpair()
@@ -55,6 +96,9 @@ def run(helper):
 
         try:
             until(lambda: any(e['op'] == 'ready' for e in events))
+            if isolation_only:
+                check_isolated_navigation(root, server.server_port, send, until, events)
+                return
             url = f'http://127.0.0.1:{server.server_port}/index.html'
             app_origin = 'reaweb://navigation-test'
             for window, uri in enumerate((entry.as_uri(), url, url + '?dev=1', app_origin + '/index.html'), 1):
@@ -112,4 +156,11 @@ def run(helper):
 
 
 if __name__ == '__main__':
-    run(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('helper', type=Path)
+    parser.add_argument('--isolation-only', action='store_true')
+    args = parser.parse_args()
+    if not os.environ.get('DISPLAY'):
+        print('WebKitGTK navigation tests need an X11 display or xvfb-run')
+        sys.exit(77)
+    run(args.helper.resolve(), args.isolation_only)

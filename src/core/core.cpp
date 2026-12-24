@@ -17,6 +17,12 @@ std::string string_arg(const Json& value) {
 }
 }
 
+bool has_html_extension(const fs::path& path) {
+  auto ext = path.extension().u8string();
+  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return ext == ".html" || ext == ".htm";
+}
+
 fs::path resolve_html(const fs::path& base, const std::string& input) {
   if (input.empty() || input.size() > 32768 || input.find('\0') != std::string::npos ||
       input.find("://") != std::string::npos)
@@ -26,9 +32,7 @@ fs::path resolve_html(const fs::path& base, const std::string& input) {
   std::error_code ec;
   path = fs::canonical(path, ec);
   if (ec || !fs::is_regular_file(path)) throw Error("INVALID_PATH", "HTML file does not exist: " + input);
-  auto ext = path.extension().u8string();
-  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (ext != ".html" && ext != ".htm") throw Error("INVALID_PATH", "Entry point must be .html or .htm");
+  if (!has_html_extension(path)) throw Error("INVALID_PATH", "Entry point must be .html or .htm");
   return path;
 }
 
@@ -75,9 +79,9 @@ Bridge::Bridge(Host& host, Controls controls)
     string_arg(a[0]);
     if (!a[1].is_object()) throw Error("INVALID_ARGUMENT", "Expected window open options");
     for (const auto& field : a[1].items())
-      if ((field.key() == "layer" || field.key() == "mouseMode") ? !field.value().is_string() :
+      if ((field.key() == "layer" || field.key() == "mouseMode" || field.key() == "crossOriginIsolation") ? !field.value().is_string() :
           field.key() == "mouseRegions" ? !field.value().is_array() :
-          (field.key() != "hidden" && field.key() != "frameless" && field.key() != "resizable" && field.key() != "transparent") || !field.value().is_boolean())
+          (field.key() != "dawKeyboard" && field.key() != "videoHighRefreshRate" && field.key() != "hidden" && field.key() != "frameless" && field.key() != "resizable" && field.key() != "transparent") || !field.value().is_boolean())
         throw Error("INVALID_ARGUMENT", "Unknown or invalid window open option: " + field.key());
     return controls_.host_call("ReaWeb_OpenEx", a);
   });

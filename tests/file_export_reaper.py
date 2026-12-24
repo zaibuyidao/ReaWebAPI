@@ -47,7 +47,6 @@ if sys.platform != 'win32':
 (root / 'ReaWebAPI.ini').write_text('[ReaWebAPI]\nIdleWebViews=0\n')
 app = root / 'Scripts/Export'
 app.mkdir()
-(app / 'app.json').write_text(json.dumps({'name':'File export acceptance','webRuntime':{'crossOriginIsolation':args.mode}}))
 (app / 'index.html').write_text('<!doctype html><meta charset="utf-8"><title>File export acceptance</title><pre id="result">Running</pre><script type="module" src="app.js"></script>')
 shutil.copyfile(Path(__file__).resolve().parents[1] / 'runtime/browser-files.mjs', app / 'browser-files.mjs')
 (app / 'app.js').write_text(r'''import {saveBlob,installDownloadHandler} from './browser-files.mjs';
@@ -99,7 +98,7 @@ try {
 local r = reaper
 local root = r.GetResourcePath():gsub('\\\\','/')
 local out = assert(io.open(root..'/result.jsonl','w'))
-local id = r.ReaWeb_Open(root..'/Scripts/Export/index.html')
+local id = r.ReaWeb_OpenEx(root..'/Scripts/Export/index.html', '{"crossOriginIsolation":"MODE"}')
 assert(id > 0, r.ReaWeb_GetLastError())
 local count, ticks, last, maxGap, start = 0, 0, r.time_precise(), 0, r.time_precise()
 local function step()
@@ -117,7 +116,7 @@ local function step()
   else r.defer(step) end
 end
 r.defer(step)
-''', encoding='utf-8')
+'''.replace('MODE', args.mode), encoding='utf-8')
 startup = None
 if sys.platform == 'win32':
     startup = subprocess.STARTUPINFO()

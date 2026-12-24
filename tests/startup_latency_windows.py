@@ -63,7 +63,6 @@ def prepare():
             (web/'index.html').write_text(html,encoding='utf-8')
             with (web/'app.js').open('a',encoding='utf-8') as f:f.write('\nif(jsfx) await window.__latencyDone();\n')
     dest=PORT/'Scripts/minimal';dest.mkdir(exist_ok=True)
-    (dest/'app.json').write_text('{"id":"latency-minimal","name":"Latency minimal","version":"1.0.0"}',encoding='utf-8')
     (dest/'index.html').write_text(MINIMAL,encoding='utf-8');(dest/'probe.js').write_text(PROBE,encoding='utf-8')
     shutil.copy2(FX/'.webui/jsfx-webui.mjs',dest)
     dest=PORT/'Scripts/starter';shutil.copytree(ROOT/'examples/templates/starter',dest,dirs_exist_ok=True)

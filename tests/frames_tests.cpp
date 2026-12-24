@@ -78,7 +78,6 @@ int main() {
     auto root = fs::current_path() / ("frame-test-" + std::to_string(Clock::now().time_since_epoch().count()));
     auto entry = root / "Scripts" / "Tool" / "index.html";
     fs::create_directories(entry.parent_path()); std::ofstream(entry) << "<html></html>";
-    std::ofstream(entry.parent_path() / "app.json") << Json{{"id", "frame-" + state_key(entry.parent_path().u8string(), 0)}};
     int storage = 0, changes = 0, track = 0;
     void* current = &storage;
     Guid guid{};

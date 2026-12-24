@@ -63,8 +63,6 @@ def prepare(directory, executable, extension):
         settings += '[audioconfig]\nmode=0\n'
     (directory / 'reaper.ini').write_text(settings, encoding='utf-8')
     (directory / 'app').mkdir()
-    (directory / 'app' / 'app.json').write_text(
-        '{"id":"eel-api-probe","name":"EEL API probe","version":"1.0.0","entry":"index.html"}', encoding='utf-8')
     (directory / 'app' / 'index.html').write_text(PAGE, encoding='utf-8')
 
 

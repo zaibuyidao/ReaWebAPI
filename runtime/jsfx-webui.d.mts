@@ -1,4 +1,23 @@
 /// <reference path="./runtime-api.d.ts" />
+/** Contents of the same-basename JSON beside a JSFX. No launcher or App ID is required. */
+export interface JSFXWebUIAssociation {
+  schema: 1;
+  JSFX_WebUI: {
+    /** Required local .html or .htm page inside the JSFX directory. */
+    entry: string;
+    enabled?: boolean;
+    width?: number;
+    height?: number;
+    /** Route Space to REAPER outside editable fields. Defaults to true. */
+    dawKeyboard?: boolean;
+    /** Defaults to 'off'. Close all editors for this FX before changing it. */
+    crossOriginIsolation?: 'off' | 'required';
+    /** Request high refresh on supported macOS WebKit versions. Defaults to false. */
+    videoHighRefreshRate?: boolean;
+    native?: Record<string, unknown>;
+  };
+}
+
 export interface JSFXEnumOption {
   /** Raw parameter value. */
   readonly value: number;

@@ -2,6 +2,9 @@
 from pathlib import Path
 import argparse, configparser, json, shutil, subprocess, sys, time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.version import source_version
+
 PAGE_PROBE = r'''(async () => {
   await reaper.lifecycle.ready;
   await reaper.events.on('message', raw => {
@@ -13,7 +16,8 @@ PAGE_PROBE = r'''(async () => {
       throw new Error('diagnostic injected callback error');
     }
   });
-  await reaper.host.send('DIAGNOSTIC_READY');
+  const {id}=await reaper.window.getState();
+  await reaper.native.run('return SetExtState(...input)', ['DiagnosticsProbe','ready',String(id),false]);
 })();'''
 
 RUNNER = r'''
@@ -34,23 +38,23 @@ local co=coroutine.create(function()
  r.Audio_Init();r.OnPlayButton()
  local app=r.ReaWeb_Open(root..'/Scripts/diagnostics-app/index.html');assert(app>0,r.ReaWeb_GetLastError());ids[1]=app
  local deadline=r.time_precise()+20
- while not r.ReaWeb_IsReady(app) and r.time_precise()<deadline do wait(.1) end
- assert(r.ReaWeb_IsReady(app),'App initialization timed out')
+ while tonumber(r.GetExtState('DiagnosticsProbe','ready'))~=app and r.time_precise()<deadline do wait(.1) end
+ assert(tonumber(r.GetExtState('DiagnosticsProbe','ready'))==app,'App initialization timed out')
  local tracks={}
  for i,name in ipairs({'Motor/sbp_MotorSynth_v2.jsfx','Ultra/sbp_ultraComb_webui.jsfx'}) do
   r.InsertTrackAtIndex(i-1,false);local track=r.GetTrack(0,i-1);tracks[i]=track
   r.SetMediaTrackInfo_Value(track,'D_VOL',0)
   local fx=r.TrackFX_AddByName(track,'Diagnostics/'..name,false,-1);assert(fx>=0,'Cannot add '..name)
+  r.DeleteExtState('DiagnosticsProbe','ready',false)
   r.TrackFX_Show(track,fx,3)
-  local found=false;deadline=r.time_precise()+20
+  local id;deadline=r.time_precise()+20
   repeat
    wait(.1)
-   for id=app+1,app+10 do
-    local known=false;for _,previous in ipairs(ids) do if previous==id then known=true end end
-    if not known and r.ReaWeb_IsOpen(id) and r.ReaWeb_IsReady(id) then ids[#ids+1]=id;found=true;break end
-   end
-  until found or r.time_precise()>=deadline
-  assert(found,'JSFX initialization timed out: '..name)
+   id=tonumber(r.GetExtState('DiagnosticsProbe','ready'))
+  until id or r.time_precise()>=deadline
+  assert(id and r.ReaWeb_IsReady(id),'JSFX initialization timed out: '..name..' '..r.ReaWeb_GetLastError())
+  for _,previous in ipairs(ids) do assert(previous~=id,'Duplicate JSFX window') end
+  ids[#ids+1]=id
  end
  wait(12)
  assert(#ids==3,'Expected App plus two JSFX windows, got '..#ids)
@@ -112,7 +116,6 @@ def prepare(args):
         p.write_text(html.replace('<head>','<head><script defer src="diagnostic-test.js"></script>',1),encoding='utf-8')
         (p.parent/'diagnostic-test.js').write_text(PAGE_PROBE,encoding='utf-8')
     app=profile/'Scripts/diagnostics-app'
-    (app/'app.json').write_text('{"id":"diagnostics-acceptance","name":"Diagnostics acceptance"}')
     (app/'index.html').write_text('<!doctype html><title>Diagnostics acceptance</title><script defer src="diagnostic-test.js"></script><h1>Diagnostics acceptance</h1>')
     (app/'diagnostic-test.js').write_text(PAGE_PROBE,encoding='utf-8')
     (profile/'runner.lua').write_text(RUNNER,encoding='utf-8')
@@ -157,9 +160,10 @@ def run(args):
     events=[json.loads(line) for line in (profile/'ReaWebAPI/Diagnostics/runtime.log').read_text(encoding='utf-8').splitlines()]
     baseline=[row for row in rows if row['phase']=='baseline']
     assert len(baseline)==3
+    expected_version=source_version()
     for row in baseline:
         snapshot=row['snapshot']
-        assert snapshot['version']=='0.3.9.18',snapshot['version']
+        assert snapshot['version']==expected_version,snapshot['version']
         assert snapshot['bridgeHealth']['enabled'] == (args.monitoring == 'on'),snapshot
         if args.monitoring == 'on': assert snapshot['bridgeHealth'].get('pagePending') is not None,snapshot
         if 'jsfx' in snapshot:

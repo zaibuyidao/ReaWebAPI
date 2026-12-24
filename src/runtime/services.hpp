@@ -10,10 +10,13 @@ const std::string* runtime_event_alias(const std::string& source);
 const std::string& runtime_event_source(const std::string& name);
 std::vector<std::string> with_runtime_event_aliases(std::vector<std::string> names);
 Json theme_colors(const Host& host);
+struct AppLaunchOptions {
+  bool daw_keyboard = false;
+  bool video_high_refresh_rate = false;
+  std::optional<bool> isolation;
+  static AppLaunchOptions parse(const Json& options, bool jsfx = false);
+};
 Json app_info(const fs::path& root, const fs::path& data, const std::string& id);
-bool app_daw_keyboard(const fs::path& root);
-bool app_cross_origin_isolation(const fs::path& root);
-bool app_video_high_refresh_rate(const fs::path& root);
 std::string runtime_platform();
 std::string runtime_architecture();
 Json system_diagnostics();

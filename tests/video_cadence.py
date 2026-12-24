@@ -14,20 +14,21 @@ from video_preview_fixture import stage_video_preview_renderers
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video cadence</title><canvas width="1280" height="720" style="width:1280px;height:720px"></canvas><script type="module">
 import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVideoRenderer } from './video-preview.js';
 (async()=>{
+ const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
  const minimum=__MINIMUM__,maxSkipped=__MAX_SKIPPED__,modes=__PHASES__;
  const rendererMode=__RENDERER__,continuous=rendererMode==='continuous',barcode=__BARCODE__,pixelFormat=__FORMAT__;
  const result={phases:[],renderer:rendererMode,smokeOnly:minimum===null&&maxSkipped===null,minimumUniqueFPS:minimum,maxSkippedFrames:maxSkipped,identity:barcode?'barcode':'sampledPixelHash'};let stream,renderer,videoRenderer,raf=0;
  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
  try {
-  await reaper.lifecycle.ready;await reaper.SetExtState('VideoCadence','progress','ready',false);await reaper.window.show();await reaper.SetExtState('VideoCadence','progress','shown',false);await reaper.window.focus();await reaper.SetExtState('VideoCadence','progress','focused',false);
-  const duration=Number(await reaper.GetExtState('VideoCadence','duration'));
-  result.audioDevice={};for(const key of ['MODE','SRATE','BSIZE'])result.audioDevice[key]=await reaper.GetAudioDeviceInfo(key);
-  const probe=(await reaper.GetExtState('CadenceProbe','available'))==='1';result.nativeProbe=probe;
+  await reaper.lifecycle.ready;await sdk('SetExtState','VideoCadence','progress','ready',false);await reaper.window.show();await sdk('SetExtState','VideoCadence','progress','shown',false);await reaper.window.focus();await sdk('SetExtState','VideoCadence','progress','focused',false);
+  const duration=Number(await sdk('GetExtState','VideoCadence','duration'));
+  result.audioDevice={};for(const key of ['MODE','SRATE','BSIZE'])result.audioDevice[key]=(await sdk('GetAudioDeviceInfo',key,null,512)).out.descOut;
+  const probe=(await sdk('GetExtState','CadenceProbe','available'))==='1';result.nativeProbe=probe;
   if(probe){
-   await reaper.SetExtState('CadenceProbe','prepared','',false);
-   await reaper.SetExtState('CadenceProbe','request','prepare',false);
+   await sdk('SetExtState','CadenceProbe','prepared','',false);
+   await sdk('SetExtState','CadenceProbe','request','prepare',false);
    const deadline=performance.now()+5000;let prepared='';
-   while(prepared===''&&performance.now()<deadline){await sleep(20);prepared=await reaper.GetExtState('CadenceProbe','prepared');}
+   while(prepared===''&&performance.now()<deadline){await sleep(20);prepared=await sdk('GetExtState','CadenceProbe','prepared');}
    if(prepared!=='1')throw Error('Native cadence probe could not verify the video module');
   }
   const canvas=document.querySelector('canvas'),painter=rendererMode!=='worker'&&__GPU__?(pixelFormat==='i420'?createI420Renderer(canvas):createCanvasRenderer(canvas)):null,ctx=painter||rendererMode==='worker'?null:canvas.getContext('2d');
@@ -37,10 +38,10 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
    for(const id of ids){if(previous!==undefined&&id!==previous){++changes;const d=(id-previous+4096)%4096;if(barcode&&d<120)skipped+=Math.max(0,d-1);}previous=id;}
    return {samples:ids.length,distinct:unique.size,changes,skipped,first:ids[0],last:ids.at(-1)};};
   for(const mode of modes) {
-   await reaper.SetExtState('VideoCadence','progress',mode,false);
-   await reaper.OnStopButton();await reaper.SetEditCurPos(1,false,true);
-   const visible=(await reaper.GetToggleCommandState(50125))===1;
-   if(visible!==(mode!=='app'))await reaper.Main_OnCommand(50125,0);
+   await sdk('SetExtState','VideoCadence','progress',mode,false);
+   await reaper.audio.controlTransport('stop');await sdk('SetEditCurPos',1,false,true);
+   const visible=(await sdk('GetToggleCommandState',50125))===1;
+   if(visible!==(mode!=='app'))await sdk('Main_OnCommand',50125,0);
    let pending,record={active:false},received=[],painted=[],sequences=[],paintedSequences=[],times=[],ticks=[],receiveTicks=[],refreshTicks=[],paintAges=[],longTasks=[],arrivals=new WeakMap(),refresh=0;
    const workerFrames=new Map();
    onWorkerDraw=sequence=>{const f=workerFrames.get(sequence);if(record.active&&f){painted.push(f.id);paintedSequences.push(Number(sequence));ticks.push(performance.now());paintAges.push(performance.now()-f.arrival);}for(const key of workerFrames.keys())if(key<=sequence)workerFrames.delete(key);};
@@ -52,7 +53,7 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
    const draw=()=>{raf=0;if(continuous)raf=requestAnimationFrame(draw);if(!pending)return;const f=pending;pending=null;paint(f);};
    if(mode!=='native') {
     refresh=requestAnimationFrame(refreshTick);
-    if(probe)await reaper.SetExtState('CadenceProbe','request','show',false);
+    if(probe)await sdk('SetExtState','CadenceProbe','request','show',false);
     await reaper.window.setPosition(100,100);await reaper.window.setSize(1296,760);await reaper.window.show();await reaper.window.focus();
     const visibleDeadline=performance.now()+5000;while(document.hidden&&performance.now()<visibleDeadline)await sleep(50);
     if(document.hidden)throw Error('Preview page remains hidden');
@@ -68,9 +69,9 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
    if(__VERIFY_PIXELS__&&stream){
     const deadline=performance.now()+10000;while((!stream.latest()||stream.latest().discontinuity)&&performance.now()<deadline)await sleep(50);
     await sleep(300);const frame=stream.latest();
-    await reaper.SetExtState('CadenceProbe','snapshot','',false);await reaper.SetExtState('CadenceProbe','request','snapshot',false);
+    await sdk('SetExtState','CadenceProbe','snapshot','',false);await sdk('SetExtState','CadenceProbe','request','snapshot',false);
     const snapshotDeadline=performance.now()+10000;
-    let native='';while(!native&&performance.now()<snapshotDeadline){await sleep(20);native=await reaper.GetExtState('CadenceProbe','snapshot');}
+    let native='';while(!native&&performance.now()<snapshotDeadline){await sleep(20);native=await sdk('GetExtState','CadenceProbe','snapshot');}
     if(!native)throw Error('Native pixel snapshot timed out');
     native=JSON.parse(native);let hash=2166136261;for(let i=0;i<frame.bytes.length;i+=4)for(let c=0;c<3;c++)hash=Math.imul(hash^frame.bytes[i+c],16777619);
     painter.draw(frame);const gl=canvas.getContext(pixelFormat==='i420'?'webgl2':'webgl'),actual=new Uint8Array(canvas.width*canvas.height*4);gl.readPixels(0,0,canvas.width,canvas.height,gl.RGBA,gl.UNSIGNED_BYTE,actual);
@@ -82,9 +83,9 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
     result.pixels||=[];const comparison={mode,native,format:pixelFormat,streamRGBHash:pixelFormat==='rgba8'?hash>>>0:null,gpuRGBHash:gpuHash>>>0,gpuMismatchedBytes:pixelFormat==='rgba8'?mismatches:null,width:canvas.width,height:canvas.height};result.pixels.push(comparison);
     if(native.width!==canvas.width||native.height!==canvas.height||native.rgbHash!==(gpuHash>>>0)||(pixelFormat==='rgba8'&&native.rgbHash!==(hash>>>0))||mismatches)throw Error('Native/stream/GPU pixel comparison failed');
    }
-   await reaper.OnPlayButton();await sleep(__WARMUP__*1000);
+   await reaper.audio.controlTransport('play');await sleep(__WARMUP__*1000);
    const before=await reaper.video.getDiagnostics();
-   if(probe)await reaper.SetExtState('CadenceProbe','request','start',false);
+   if(probe)await sdk('SetExtState','CadenceProbe','request','start',false);
    const dropsBefore=renderer?.dropped||0;
    const begin=performance.now();record.active=true;await sleep(duration*1000);record.active=false;
    const rendererDrops=(renderer?.dropped||0)-dropsBefore;
@@ -92,7 +93,7 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
    if(refresh)cancelAnimationFrame(refresh);
    const elapsed=(performance.now()-begin)/1000,after=await reaper.video.getDiagnostics();
    observer?.disconnect();
-   let official=null;if(probe){await reaper.SetExtState('CadenceProbe','request','stop',false);await sleep(100);official=JSON.parse(await reaper.GetExtState('CadenceProbe','result'));}
+   let official=null;if(probe){await sdk('SetExtState','CadenceProbe','request','stop',false);await sleep(100);official=JSON.parse(await sdk('GetExtState','CadenceProbe','result'));}
    {
    const {received,painted,sequences,paintedSequences,times,ticks,receiveTicks,refreshTicks,paintAges,longTasks}=measured;
    const phase={mode,seconds:elapsed,received:stats(received),painted:stats(painted),receivedFPS:received.length/elapsed,paintedFPS:painted.length/elapsed,uniqueReceivedFPS:stats(received).changes/elapsed,uniquePaintedFPS:stats(painted).changes/elapsed,captured:after.capturedFrames-before.capturedFrames,capturedFPS:(after.capturedFrames-before.capturedFrames)/elapsed,target:after.targetUpdateRate,firstTimestamp:times[0],lastTimestamp:times.at(-1),maxPaintGapMs:Math.max(0,...ticks.slice(1).map((v,i)=>v-ticks[i])),official,checks:{}};
@@ -127,13 +128,13 @@ import { createFrameRenderer, createCanvasRenderer, createI420Renderer, createVi
    }
    result.phases.push(phase);
    }
-   await reaper.OnStopButton();await stream?.close();stream=null;renderer?.clear();renderer=null;if(raf)cancelAnimationFrame(raf);raf=0;await sleep(200);
+   await reaper.audio.controlTransport('stop');await stream?.close();stream=null;renderer?.clear();renderer=null;if(raf)cancelAnimationFrame(raf);raf=0;await sleep(200);
   }
   const appPhases=result.phases.filter(p=>p.mode!=='native');
   result.ok=appPhases.length?appPhases.every(p=>p.ok)&&result.phases.filter(p=>p.mode==='native'&&probe).every(p=>p.ok):result.phases.every(p=>p.ok===true);
  }catch(e){result.ok=false;result.error=String(e);result.stack=e.stack;}
  finally{renderer?.clear();videoRenderer?.dispose();if(raf)cancelAnimationFrame(raf);await stream?.close().catch(()=>{});}
- await reaper.SetExtState('VideoCadence','result',JSON.stringify(result),false);
+ await reaper.host.send(JSON.stringify(result));
 })();</script>'''
 RUNNER = r'''
 local r=reaper
@@ -156,7 +157,7 @@ local function main()
  local function poll()
   local progress=r.GetExtState('VideoCadence','progress')
   if progress~=last_progress then last_progress=progress;write('progress.txt',progress)end
-  local result=r.GetExtState('VideoCadence','result')
+  local result=r.ReaWeb_Receive(id)
   if result~='' then write('result.json',result);write('diagnostics.json',r.ReaWeb_GetDiagnostics(id));r.ReaWeb_Close(id);r.OnStopButton();if r.GetToggleCommandState(50125)==1 then r.Main_OnCommand(50125,0)end;return end
   if r.time_precise()-begin>__TIMEOUT__ then write('error.txt','Page timeout');return end
   r.defer(poll)
@@ -222,7 +223,6 @@ def main():
   if (resources/name).exists():shutil.copy2(resources/name,root/name)
  shutil.copy2(args.media,root/'motion.mp4')
  (root/'reaper.ini').write_text(config+'[reaper_video]\nvisible=0\nleft=1450\ntop=100\nright=1840\nbottom=432\nresize_vidwin=0\n')
- (root/'app/app.json').write_text('{"id":"video-cadence","entry":"index.html"}')
  stage_video_preview_renderers(root/'app')
  options={'resolution':'source','updateRate':'auto'} if args.source_resolution else {'width':1280,'height':720,'updateRate':'auto'}
  if args.video_format!='rgba8':options['format']=args.video_format

@@ -41,7 +41,6 @@ interface ReaWebBrowserCapabilities {
     sharedRoundTrip: boolean | null;
   }>>;
 }
-interface ReaWebManifestRuntime { crossOriginIsolation?: 'off' | 'required'; }
 interface ReaWebCapabilities {
   webRuntime: ReaWebRuntimeInfo;
   version: string;

@@ -222,7 +222,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   std::ifstream(resource / "frameless-test.enabled") >> resizable;
   input_enabled = !fs::exists(resource / "frameless-test.no-input");
   auto page = resource / "Scripts/Frameless/index.html"; fs::create_directories(page.parent_path());
-  std::ofstream(page.parent_path() / "app.json") << R"({"id":"frameless-acceptance"})";
   std::ofstream(page) << R"HTML(<!doctype html><title>Frameless acceptance</title><style>html{background:#182838;color:white}body{margin:0}header{height:60px;padding:16px;box-sizing:border-box}button{float:right}</style><header data-reaweb-drag>Native title <button onclick="++window.clicks">Button</button></header><input value="Editable"><script>window.marker=731;window.clicks=0;</script>)HTML";
   saved_cursor = NSEvent.mouseLocation; started = GetTickCount();
   host->Register("timer", reinterpret_cast<void*>(tick)); return 1;

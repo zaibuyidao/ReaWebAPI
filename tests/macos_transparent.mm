@@ -151,7 +151,6 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   if (!fs::exists(resource / "transparent-test.enabled")) return 0;
   std::ifstream(resource / "transparent-test.enabled") >> variant;
   const auto page = resource / "Scripts/Alpha/index.html"; fs::create_directories(page.parent_path());
-  std::ofstream(page.parent_path() / "app.json") << R"({"id":"transparent-pixel-acceptance"})";
   std::ofstream(page) << R"(<!doctype html><style>html,body{background:transparent;margin:0}div{position:absolute;left:100px;top:100px;width:200px;height:160px;background:rgba(255,0,0,.5);border-radius:20px;box-shadow:0 8px 15px #0008}</style><div></div>)";
   started = GetTickCount(); host->Register("timer", reinterpret_cast<void*>(tick)); return 1;
 }

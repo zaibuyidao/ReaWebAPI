@@ -72,7 +72,7 @@ def demo_entries(directory):
     if not directory.is_dir():
         raise ValueError(f'Missing Demo directory: {directory}')
     # ReaPack ships only the main Demo, not the other example applications.
-    names = ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css')
+    names = ('ReaWebAPI_Demo.lua', 'app.js', 'index.html', 'logo.svg', 'style.css')
     entries = [directory / name for name in names]
     for path in entries:
         if not path.is_file():

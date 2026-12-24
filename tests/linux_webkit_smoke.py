@@ -80,7 +80,7 @@ def receive_until(condition, timeout=20):
                 value = '7.smoke'
                 if request['method'] == '__reawebHello':
                     value = dict(protocol=1, projectEpoch=1, events=['windowstatechange'],
-                                 methods=['ReaWeb_GetPlatform','ReaWeb_SetTitle','ReaWeb_GetWindowState'])
+                                 methods=['ReaWeb_GetPlatform','ReaWeb_SetTitle','ReaWeb_GetWindowState','ReaWeb_HostSend'])
                 elif request['method'] in ('ReaWeb_GetWindowState', 'ReaWeb_Subscribe'):
                     value = dict(framelessActive=False)
                 response = {'id': request['id'], 'document': request['document'], 'result': value}
@@ -127,37 +127,37 @@ try:
     send(dict(id=1, op='eval', script='''(() => {
       const deadline = performance.now() + 5000;
       const check = () => {
-        if (innerWidth === 337 && innerHeight === 298 && window.token === "kept") reaper.CountSelectedTracks(801);
+        if (innerWidth === 337 && innerHeight === 298 && window.token === "kept") reaper.host.send(801);
         else if (performance.now() >= deadline) {
           reaper.debug.inspect({width: innerWidth, height: innerHeight, token: window.token});
-          reaper.CountSelectedTracks(999);
+          reaper.host.send(999);
         } else requestAnimationFrame(check);
       };
       requestAnimationFrame(check);
     })();'''))
-    receive_until(lambda: (1, 'CountSelectedTracks', [801]) in results)
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['801']) in results)
     geometry(1, parents[0])
     send(dict(id=1, op='eval', script='reaper.fs.writeFile("large.txt", "x".repeat(100000));'))
     receive_until(lambda: any(row[1] == 'ReaWeb_WriteFile' and len(row[2][1]) == 100000 for row in results))
     navigations = sum(row[1] == 'navigating' for row in results)
-    send(dict(id=1, op='eval', script='location.hash="fragment"; reaper.CountSelectedTracks(42);'))
-    receive_until(lambda: (1, 'CountSelectedTracks', [42]) in results)
+    send(dict(id=1, op='eval', script='location.hash="fragment"; reaper.host.send(42);'))
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['42']) in results)
     assert sum(row[1] == 'navigating' for row in results) == navigations, 'Fragment invalidated document'
     send(dict(id=1, op='focus'))
-    send(dict(id=1, op='eval', script='let focusSeen=false; const focusProbe=setInterval(()=>{if(document.hasFocus()&&!focusSeen){focusSeen=true;reaper.CountSelectedTracks(701);}if(focusSeen&&!document.hasFocus()){clearInterval(focusProbe);reaper.CountSelectedTracks(702);}},20);'))
-    receive_until(lambda: (1, 'CountSelectedTracks', [701]) in results)
+    send(dict(id=1, op='eval', script='let focusSeen=false; const focusProbe=setInterval(()=>{if(document.hasFocus()&&!focusSeen){focusSeen=true;reaper.host.send(701);}if(focusSeen&&!document.hasFocus()){clearInterval(focusProbe);reaper.host.send(702);}},20);'))
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['701']) in results)
     geometry(1, parents[0], focused=False)
-    receive_until(lambda: (1, 'CountSelectedTracks', [702]) in results)
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['702']) in results)
     first_children = children(parents[0])
     assert first_children, 'WebKit is not embedded'
     assert all(mapped(child) for child in first_children), 'WebKit native window is not visible in its foreign parent'
     send(dict(id=1, op='geometry', parent=parents[0], x=0, y=0, width=350, height=250, visible=False))
-    send(dict(id=1, op='eval', script='reaper.CountSelectedTracks(703);'))
-    receive_until(lambda: (1, 'CountSelectedTracks', [703]) in results)
+    send(dict(id=1, op='eval', script='reaper.host.send(703);'))
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['703']) in results)
     assert all(not mapped(child) for child in first_children), 'Hidden WebKit native window remained mapped'
     geometry(1, parents[0])
-    send(dict(id=1, op='eval', script='reaper.CountSelectedTracks(704);'))
-    receive_until(lambda: (1, 'CountSelectedTracks', [704]) in results)
+    send(dict(id=1, op='eval', script='reaper.host.send(704);'))
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['704']) in results)
     assert all(mapped(child) for child in first_children), 'WebKit native window did not remap'
     send(dict(id=1, op='park'))
     receive_until(lambda: (1, 'parked', None) in results)
@@ -168,8 +168,8 @@ try:
     x.XMapWindow(display, parents[0])
     x.XSync(display, 0)
     geometry(1, parents[1])
-    send(dict(id=1, op='eval', script='reaper.CountSelectedTracks(window.token === "kept" ? 0 : 999);'))
-    receive_until(lambda: (1, 'CountSelectedTracks', [0]) in results)
+    send(dict(id=1, op='eval', script='reaper.host.send(window.token === "kept" ? 0 : 999);'))
+    receive_until(lambda: (1, 'ReaWeb_HostSend', ['0']) in results)
     assert set(first_children).issubset(children(parents[1])), 'WebKit was not reparented'
     send(dict(id=2, op='open', uri=page.as_uri(), script=script, lifecycleReload=True))
     geometry(2, parents[0])
@@ -181,12 +181,29 @@ try:
         filling = False
         send(dict(id=0, op='idle-pool', target=0))
         receive_until(lambda: idle_state['target'] == 0 and idle_state['ready'] == 0 and idle_state['pending'] == 0)
+    # Pause only this helper so the parent is gone when it processes the
+    # queued focus-in and the focus-out implicit in the host's close handshake.
+    parked = results.count((1, 'parked', None))
+    os.kill(process, signal.SIGSTOP)
+    try:
+        os.waitpid(process, os.WUNTRACED)
+        send(dict(id=1, op='focus', focused=True))
+        x.XDestroyWindow(display, parents.pop(1))
+        x.XSync(display, 0)
+        send(dict(id=1, op='park'))
+    finally:
+        os.kill(process, signal.SIGCONT)
+    receive_until(lambda: results.count((1, 'parked', None)) == parked + 1)
     send(dict(id=1, op='close'))
+    # The second window must still receive commands, focus and reloads.
+    send(dict(id=2, op='focus', focused=True))
+    send(dict(id=2, op='eval', script='const checkFocus=setInterval(()=>{if(document.hasFocus()){clearInterval(checkFocus);reaper.host.send(705);}},20);'))
+    receive_until(lambda: (2, 'ReaWeb_HostSend', ['705']) in results)
     send(dict(id=2, op='eval', script='reaper.window.getState();'))
     receive_until(lambda: (2, 'ReaWeb_GetWindowState', []) in results)
     hellos = sum(row[1] == '__reawebHello' for row in results)
-    send(dict(id=2, op='eval', script='location.hash="fragment"; reaper.CountSelectedTracks(43);'))
-    receive_until(lambda: (2, 'CountSelectedTracks', [43]) in results)
+    send(dict(id=2, op='eval', script='location.hash="fragment"; reaper.host.send(43);'))
+    receive_until(lambda: (2, 'ReaWeb_HostSend', ['43']) in results)
     assert not any(row[1] == 'reload-request' for row in results), 'Fragment triggered cleanup'
     for attempt in (1, 2):
         send(dict(id=2, op='eval', script='location.reload();'))
@@ -196,7 +213,7 @@ try:
         receive_until(lambda: sum(row[1] == '__reawebHello' for row in results) > hellos)
         hellos += 1
     send(dict(id=2, op='close'))
-    print('WebKitGTK: resize/background/theme/transparency, JS round-trip, host focus/blur, two windows, docking after old parent destruction, preserved page state, two host-gated reloads and independent close passed')
+    print('WebKitGTK: resize/background/theme/transparency, JS round-trip, host focus/blur, two windows, docking after old parent destruction, preserved page state, late focus after parent close, two host-gated reloads and independent close passed')
 finally:
     parent.close()
     deadline = time.monotonic() + 2

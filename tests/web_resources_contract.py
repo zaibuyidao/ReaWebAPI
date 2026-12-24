@@ -32,11 +32,10 @@ class ResourceTests(unittest.TestCase):
         (self.root / 'module.wasm').write_bytes(b'\0asm')
         (self.root / 'binary.bin').write_bytes(bytes(range(256)) * 4096)
         (self.base / 'secret.txt').write_text('outside')
-        (self.root / 'app.json').write_text('{"id":"timefold"}')
         self.start()
 
-    def start(self):
-        self.process = subprocess.Popen([BINARY, str(self.root), str(self.profile)],
+    def start(self, mode="--bound"):
+        self.process = subprocess.Popen([BINARY, str(self.root), str(self.profile), mode],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         self.origin = self.process.stdout.readline().strip()
         self.assertEqual(self.origin, 'reaweb://timefold')
@@ -59,11 +58,19 @@ class ResourceTests(unittest.TestCase):
         response = json.loads(self.process.stdout.readline())
         return response['status'], response['headers'], base64.b64decode(response['body']['__reawebBytes'])
 
+    def test_html_extension_case_is_preserved_and_served_as_html(self):
+        for filename in ('Page.HTM', 'main.HtMl', 'other.htm'):
+            with self.subTest(entry=filename):
+                (self.root / filename).write_bytes(b'<title>Page</title>')
+                status, headers, body = self.request('/' + filename)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['Content-Type'].split(';')[0], 'text/html')
+                self.assertEqual(body, b'<title>Page</title>')
+
     def test_isolation_policy_and_probe_resource(self):
         self.assertNotIn('Cross-Origin-Opener-Policy', self.request('/index.html')[1])
         self.stop()
-        (self.root / 'app.json').write_text(json.dumps({'id': 'timefold', 'webRuntime': {'crossOriginIsolation': 'required'}}))
-        self.start()
+        self.start('--isolated')
         for path in ('/index.html', '/app.js', '/module.wasm', '/missing', '/__reaweb_runtime__/probe.js'):
             status, headers, body = self.request(path)
             self.assertEqual(status, 404 if path == '/missing' else 200)
@@ -179,7 +186,7 @@ class ResourceTests(unittest.TestCase):
 
     def test_persisted_origin_without_port(self):
         initial = self.origin
-        duplicate = subprocess.run([BINARY, str(self.root), str(self.profile)], input='\n',
+        duplicate = subprocess.run([BINARY, str(self.root), str(self.profile), "--bound"], input='\n',
                                    capture_output=True, text=True, encoding='utf-8', timeout=8)
         self.assertEqual(duplicate.returncode, 0, duplicate.stdout)
         self.assertEqual(duplicate.stdout.strip(), self.origin)
@@ -194,7 +201,7 @@ class ResourceTests(unittest.TestCase):
         status, _, body = self.request('/binary.bin')
         self.assertEqual((status, len(body)), (200, 1048576))
 
-    def launch(self, root=None, profile=None, source='@zaibuyidao_ReaGBA.lua', entry='index.html'):
+    def launch(self, root=None, profile=None, source='--bound', entry='index.html'):
         return subprocess.run([BINARY, str(root or self.root), str(profile or self.profile), source, entry],
             input='\n', capture_output=True, text=True, encoding='utf-8', timeout=8)
 
@@ -302,19 +309,7 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(self.launch().returncode, 0)
         self.assertEqual(self.record()['entry'], 'index.html')
 
-    def test_legacy_manifest_entry_is_authoritative(self):
-        self.stop()
-        other = self.copy_root()
-        data = self.record()
-        data.pop('entry')
-        (self.root / 'app.json').write_text('{"id":"timefold","entry":"original.htm"}')
-        (self.root / 'original.htm').write_text('original')
-        self.write_record(data)
-        self.assertIn('original entry is valid', self.launch(root=other).stdout)
-        (self.root / 'original.htm').unlink()
-        self.assert_rebound(other)
-
-    def test_legacy_manifest_errors_do_not_allow_takeover(self):
+    def test_obsolete_config_cannot_authorize_takeover(self):
         self.stop()
         other = self.copy_root()
         data = self.record()
@@ -345,7 +340,7 @@ class ResourceTests(unittest.TestCase):
         other = self.copy_root()
         result = self.launch(root=other)
         for text in ('APP_ID_CONFLICT', 'timefold', 'old Root exists', 'original entry is valid',
-                     'origin.json', 'remove its directory and retry'):
+                     'origin.json', 'Check the original entry', 'Keep both installations'):
             self.assertIn(text, result.stdout)
         self.assertIn(other.resolve().as_posix().lower(), result.stdout.replace('\\', '/').lower())
 
@@ -398,7 +393,7 @@ class ResourceTests(unittest.TestCase):
         self.stop()
         roots = [self.copy_root('Copy1'), self.copy_root('Copy2')]
         (self.root / 'index.html').unlink()
-        processes = [subprocess.Popen([BINARY, str(root), str(self.profile)], stdin=subprocess.PIPE,
+        processes = [subprocess.Popen([BINARY, str(root), str(self.profile), "--bound"], stdin=subprocess.PIPE,
                      stdout=subprocess.PIPE, text=True, encoding='utf-8') for root in roots]
         try:
             lines = [process.stdout.readline().strip() for process in processes]
@@ -483,27 +478,14 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(self.origin, 'reaweb://timefold')
         self.assertEqual(self.request('/data.json')[0], 200)
 
-    def test_manifest_precedence_and_automatic_identity(self):
-        self.assertEqual(self.launch(source='not-a-lua-source').stdout.strip(), 'reaweb://timefold')
+    def test_launcher_independent_automatic_identity(self):
         self.stop()
-        (self.root / 'app.json').write_text('{"name":"Ignored display name"}')
         (self.root / 'Wrong.lua').write_text('-- Never infer identity from directory contents')
         fallback = self.base / 'fallback'
-        origin = self.launch(profile=fallback).stdout.strip()
-        self.assertRegex(origin, r'^reaweb://app-ignored-display-name-[0-9a-f]{16}$')
-        for source in ('@/Scripts/Renamed.lua', r'C:\Scripts\Zaibuyidao ReaGBA.LUA', '', 'opaque key'):
+        origin = self.launch(profile=fallback, source='').stdout.strip()
+        self.assertRegex(origin, r'^reaweb://app-app-[0-9a-f]{16}$')
+        for source in ('@/Scripts/Renamed.lua', '', 'opaque key'):
             self.assertEqual(self.launch(profile=fallback, source=source).stdout.strip(), origin)
-        copy = self.base / 'OtherRoot'
-        shutil.copytree(self.root, copy)
-        copied = self.launch(root=copy, profile=fallback).stdout.strip()
-        self.assertRegex(copied, r'^reaweb://app-ignored-display-name-[0-9a-f]{16}$')
-        self.assertNotEqual(copied, origin)
-
-    def test_invalid_ids_are_not_silently_rewritten(self):
-        self.stop()
-        for identity in ('', 'TimeFold', 'a_b', 'with space', '../escape', 'a.b', '音', None, 42):
-            (self.root / 'app.json').write_text(json.dumps({'id': identity}))
-            self.assertIn('APP_MANIFEST_INVALID', self.launch(profile=self.base / 'invalid').stdout, identity)
 
     def test_old_metadata_upgrade_retains_browser_data(self):
         self.stop()

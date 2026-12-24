@@ -35,7 +35,6 @@ for source in (Path.home()/'Library/Application Support/REAPER').glob('reaper-*p
 (root/'reaper-kb.ini').write_text('KEY 1 32 1016 0\n')
 folder=root/('Effects/keyboard' if a.jsfx else 'Scripts/Keyboard');folder.mkdir(parents=True)
 (folder/'index.html').write_text(PAGE)
-if not a.jsfx:(folder/'app.json').write_text('{"id":"keyboard-acceptance"}')
 if a.jsfx:
     (folder/'probe.jsfx').write_text('desc:Keyboard acceptance\nslider1:0.5<0,1,0.01>Gain\n@sample\nspl0*=slider1;spl1*=slider1;\n')
     ui=dict(entry='index.html',width=640,height=420)
@@ -143,15 +142,14 @@ with (root/'process.log').open('w') as log:
             ev('window.initialDawKeyboard=null;reaper.window.getState().then(s=>initialDawKeyboard=s.dawKeyboard);true')
             wait(lambda:ev('initialDawKeyboard!==null'));assert ev('initialDawKeyboard') is False
             for initial in [True,False,None]:
-                config={'id':'keyboard-acceptance'}
-                if initial is not None:config['dawKeyboard']=initial
-                manifest=folder/'app.json';manifest.write_text(json.dumps(config));before=manifest.read_bytes()
-                reload_page();expected=initial is True
+                options = {} if initial is None else {'dawKeyboard':initial}
+                cmd('open',options=options);time.sleep(.5);wait(lambda:cmd('select'))
+                promise('reaper.lifecycle.ready');cmd('focus',content=True);time.sleep(.3)
+                expected=initial is True
                 assert promise('reaper.window.getState()')['dawKeyboard']==expected
                 ev("document.querySelector('#button').focus();keys=[];true");before_keys=cmd('state')['shortcuts'];press(49)
                 assert cmd('state')['shortcuts']-before_keys==int(expected)
                 promise('reaper.window.setDawKeyboard('+str(not expected).lower()+')')
-                assert manifest.read_bytes()==before
                 reload_page();assert promise('reaper.window.getState()')['dawKeyboard']==expected
                 report.append(dict(appConfig=initial,reload=expected))
             def setting(method,value):

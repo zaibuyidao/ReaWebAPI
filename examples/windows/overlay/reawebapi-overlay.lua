@@ -12,7 +12,7 @@ for _, name in ipairs({
 end
 
 local directory = debug.getinfo(1, 'S').source:sub(2):match('^(.*[/\\])')
-local instance = 'reawebapi-overlay-demo'
+local instance = directory
 local id = reaper.ReaWeb_OpenEx(directory .. 'index.html',
   '{"instanceKey":"reawebapi-overlay-demo","frameless":true,"transparent":true,"resizable":true,"layer":"overlay","mouseMode":"regions"}')
 if id == 0 then
@@ -20,7 +20,7 @@ if id == 0 then
   return
 end
 
-reaper.SetExtState('ReaWebAPI.OverlayDemo', 'window', tostring(id), false)
+reaper.SetExtState('ReaWebAPI.OverlayDemo', directory, tostring(id), false)
 local owners = 'ReaWebAPI.Backends'
 if tonumber(reaper.GetExtState(owners, instance)) == id then return end
 reaper.SetExtState(owners, instance, tostring(id), false)
@@ -30,8 +30,8 @@ reaper.atexit(function()
     reaper.ReaWeb_Close(id)
     reaper.DeleteExtState(owners, instance, false)
   end
-  if reaper.GetExtState('ReaWebAPI.OverlayDemo', 'window') == tostring(id) then
-    reaper.DeleteExtState('ReaWebAPI.OverlayDemo', 'window', false)
+  if reaper.GetExtState('ReaWebAPI.OverlayDemo', directory) == tostring(id) then
+    reaper.DeleteExtState('ReaWebAPI.OverlayDemo', directory, false)
   end
 end)
 

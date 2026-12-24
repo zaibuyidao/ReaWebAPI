@@ -38,7 +38,7 @@ function groups(nodes) {
 }
 
 function contract(project) {
-  const files = ['runtime/reaper.d.ts', 'runtime/runtime-api.d.ts'].map(path => {
+  const files = ['runtime/reaper.d.ts', 'runtime/runtime-api.d.ts', 'runtime/jsfx-webui.d.mts'].map(path => {
     const filename = resolve(path);
     assert.equal(project.program.getSyntacticDiagnostics(filename).length, 0, path);
     assert.equal(project.program.getSemanticDiagnostics(filename).length, 0, path);
@@ -51,7 +51,7 @@ function contract(project) {
   const actual = checker.getTypeAtLocation(global.name);
   const publicNames = checker.getPropertiesOfType(actual).map(s => s.name).sort();
   const types = groups(statements.filter(n => (isInterfaceDeclaration(n) || isTypeAliasDeclaration(n))
-    && source(n.name).startsWith('ReaWeb')));
+    && (source(n.name).startsWith('ReaWeb') || source(n.name) === 'JSFXWebUIAssociation')));
   const api = types.get('ReaWebAPI').flatMap(n => [...n.members]);
   const entries = [];
   const window = { addEventListener() {} };

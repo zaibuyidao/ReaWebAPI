@@ -180,7 +180,7 @@ JavaScript opens pages with `reaper.window.open(path, options?)` and waits on `r
 
 ### Window instances
 
-`ReaWeb_Open(path, instanceKey?, id?, multiple?)` uses positional arguments, not a Lua table. Since v0.3.5, a nonempty `instanceKey` reuses and focuses the matching open or initializing window and returns its existing numeric window ID. Reuse preserves the page and ignores the new HTML path. Omitted, nil or empty keys create a new window on every call. `multiple = true` bypasses reuse without replacing an existing singleton.
+`ReaWeb_Open(path, instanceKey?, id?, multiple?)` uses positional arguments, not a Lua table. Since v0.3.5, a nonempty `instanceKey` reuses and focuses the matching open or initializing window and returns its existing numeric window ID. Reuse preserves the page. Since v0.3.10.19 a valid HTML path must belong to the same entry directory for reuse. A missing `.html` or `.htm` file can focus a window only when exactly one window matches the key and ID and the path is a bare filename or names that same directory. With multiple matching copies, supply a valid path. An ambiguous missing path returns `0` (`INVALID_PATH`) without focusing a window. The same rules apply to `ReaWeb_OpenEx`. Omitted, nil or empty keys create a new window on every call. `multiple = true` bypasses reuse without replacing an existing singleton.
 
 ```lua
 local instanceKey = debug.getinfo(1, "S").source
@@ -190,7 +190,7 @@ local settings = reaper.ReaWeb_Open(directory .. "settings.html", instanceKey, "
 local extra = reaper.ReaWeb_Open(directory .. "index.html", instanceKey, nil, true)
 ```
 
-Runtime compares `(instanceKey, id)` as separate, case-sensitive strings. Nil or empty `id` selects the default window. Instance matching treats keys as opaque and does not normalize paths or remove the `@` prefix. App identity is independent of `instanceKey`: without `app.json.id`, ordinary WebUIs use the persistent random ID in `.reawebapi/identity.json`. Runtime does not inspect the Lua stack. Capture the launcher source in the launcher itself and pass it through any helper. Use the same spelling on subsequent calls. Copied launchers in different directories have different keys. Closing or failed windows are excluded from reuse, and destroying the session releases its identity.
+Runtime compares `(instanceKey, id)` as separate, case-sensitive strings. Nil or empty `id` selects the default window. Instance matching treats keys as opaque and does not normalize paths or remove the `@` prefix. App identity is independent of `instanceKey`. Ordinary WebUIs use the persistent random ID in `.reawebapi/identity.json`. Runtime does not inspect the Lua stack. Capture the launcher source in the launcher itself and pass it through any helper. Use the same spelling on subsequent calls. Copied launchers in different directories have different keys. Closing or failed windows are excluded from reuse, and destroying the session releases its identity.
 
 JavaScript `reaper.window.open(path, options?)` and `ReaWeb_OpenDev(url)` retain their existing behavior. Native C/C++ consumers must use the v0.3.5 signature `int ReaWeb_Open(const char* path, const char* instanceKey, const char* id, const bool* multiple)` and pass `nullptr` for omitted options. One-argument Lua calls also support automatic App IDs. Pass the launching Lua source as `instanceKey` when window reuse is desired.
 
@@ -228,6 +228,18 @@ loop()
 ### Hidden startup
 
 Since v0.3.8.15, `ReaWeb_OpenEx(path, optionsJson)` accepts a JSON object string with optional `instanceKey:string`, `id:string`, `multiple:boolean`, `hidden:boolean`, `frameless:boolean`, `resizable:boolean` and `transparent:boolean`. Defaults match `ReaWeb_Open`, with `hidden:false`, `frameless:false` and `resizable:true`. `frameless` and `resizable` require v0.3.8.16. `transparent` requires v0.3.8.18 and defaults to `false`. Unknown fields, wrong types, null, empty or invalid JSON fail with `0` and `ReaWeb_GetLastError()`. Omitted or empty identity strings retain the existing instance rules.
+
+Since v0.3.10.19 both `ReaWeb_OpenEx` and JS `reaper.window.open` accept the following options. Reload restores the launch settings. `id` distinguishes named windows. The Runtime assigns installation identities.
+
+| Option | Type and default | Effect |
+| --- | --- | --- |
+| `dawKeyboard` | boolean, `false` | Route Space outside editable fields to REAPER |
+| `videoHighRefreshRate` | boolean, `false` | Request higher video refresh rates on macOS |
+| `crossOriginIsolation` | `"off"` or `"required"`, initially `"off"` | Shared across the App. Omit to inherit an active policy. Conflicts return `APP_ISOLATION_CONFLICT` |
+
+```lua
+local window = reaper.ReaWeb_OpenEx(path, '{"dawKeyboard":true,"crossOriginIsolation":"required"}')
+```
 
 ```lua
 assert(reaper.APIExists("ReaWeb_OpenEx") and reaper.APIExists("ReaWeb_Show"), "ReaWebAPI v0.3.8.15 required")

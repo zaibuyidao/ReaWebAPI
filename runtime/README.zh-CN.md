@@ -9,6 +9,7 @@
 | `reaper.d.ts` | 网页 SDK 类型入口，引用 `runtime-api.d.ts` |
 | `runtime-api.d.ts` | Runtime 命名空间和数据类型 |
 | `native-transport/` | [Realtime 播放状态](../docs/realtime.zh-CN.md)，演示普通 Web 的 60/120 Hz 订阅、原始位置变化统计和 CSV 导出 |
+| `jsfx-webui.d.mts` | `JSFXWebUIAssociation` 描述 JSFX 同名关联 JSON。在离线 API 手册中搜索该类型可查看完整示例。 |
 | `jsfx-webui.mjs` | [JSFX Web UI](../docs/jsfx-webui.zh-CN.md) 的共享 `editor` 尺寸、`params` 参数绑定、Promise 合并写入、参数组手势、DSP 流、状态、命令和二进制资源。 |
 | `browser-files.mjs` | 可选的 Blob/data URL 原生保存模块，附带 `browser-files.d.mts` 类型声明。参见[浏览器媒体接入](../docs/browser-media.md)。 |
 | [Native Service Demo](../examples/integrations/native-service/README.md) | 原生事件、服务与 Lua 共存。SDK 包含 `native/reaweb_service.h` 和 `native/test_extension.cpp`，参见 [接入文档](../docs/native-services.zh-CN.md)。 |
@@ -16,13 +17,13 @@
 | `modern/` | Vite 与 TypeScript 模板 |
 | `runtime-demo/` | Runtime Studio，演示窗口、事件、音频和应用服务 |
 | `web-runtime/` | 模块、资源、存储和浏览器能力检查 |
-| `app-manifest.schema.json` | 应用元数据格式 |
+| `tools/validate_app.py` | 校验 HTML 入口和元数据 |
 
 将 SDK 复制到工作目录，在 REAPER 的 Action List 运行 `starter/reawebapi-starter.lua`。整合现有项目时，在 `jsconfig.json` 或 `tsconfig.json` 中包含 `reaper.d.ts`，并将两个声明文件保存在同一目录。
 
 修改 `starter/index.html` 的 `<title>` 即可自定义模板的原生窗口名称。动态标题和显式覆盖见[窗口标题](../docs/runtime-api.zh-CN.md#窗口标题)。
 
-扩展自动注入浏览器运行时。Lua 通过 `reaper.ReaWeb_Open(path, instanceKey)` 打开页面。传入 `debug.getinfo(1, "S").source` 作为 `instanceKey` 可复用该启动脚本的窗口，省略 key 则每次创建新窗口。普通 App 未定义 `app.json.id` 时，在根目录的 `.reawebapi/identity.json` 持久化随机 ID。移动时保留标记即可保留身份，复制后若原绑定仍有效，副本自动获得独立身份。启动脚本文件名不再决定 App ID，旧 launcher 身份的存储不自动迁移。生产页面通常使用 `reaweb://<appId>/...`。macOS/Linux 的 required App 使用经过认证、持久绑定的回环来源，详见前端指南。显式 ID 仍须全局唯一。JavaScript 在 `reaper.lifecycle.ready` 完成后调用 Runtime API。
+在 `index.html` 的 `<head>` 设置 `application-name`、`reawebapi-version`、`author` 和 `description` 元数据。省略应用名称时采用静态标题或目录名。Lua 用 `reaper.ReaWeb_Open(path, instanceKey)` 打开页面，传入 `debug.getinfo(1, "S").source` 可复用启动器的窗口。无需填写 App ID。更新时保留 `.reawebapi/`，分发时排除它。扩展自动注入 JS 运行时，`await reaper.lifecycle.ready` 后可通过 `await reaper.app.getInfo()` 获取应用信息。详见[身份与存储](../docs/frontend.zh-CN.md#资源来源与存储)。
 
 已认证的外部 WebSocket 客户端可通过 `system.getCapabilities` 查询具名服务、事件和流。
 
@@ -44,7 +45,7 @@ JSFX helper 在 Windows、macOS 和 Linux 共用初始化路径。能力握手�
 
 [SVG 覆盖层示例](../examples/windows/overlay/README.zh-CN.md) 为中英文单文件 HTML，演示原生层级、SVG 参数控件、鼠标路由和 REAPER Main 快捷键。窗口交互模式支持背景拖动与边缘缩放。
 
-Manifest 支持 `webRuntime.crossOriginIsolation: "off" | "required"`。生效时机、错误及平台状态见 [隔离与浏览器能力](../docs/frontend.zh-CN.md#app-级跨源隔离)。
+普通应用通过 `ReaWeb_OpenEx` 的 `crossOriginIsolation` 设置跨源隔离。JSFX 直接在[同名 JSON](../docs/jsfx-webui.zh-CN.md#启动设置) 的 `JSFX_WebUI` 中设置 `dawKeyboard`、`crossOriginIsolation` 和 `videoHighRefreshRate`。SDK 提供 `JSFXWebUIAssociation` 类型及 `jsfx/examples/` 示例。参见[前端指南](../docs/frontend.zh-CN.md)。
 
 ## 工程视频
 

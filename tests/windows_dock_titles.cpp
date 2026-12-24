@@ -143,7 +143,7 @@ extern "C" __declspec(dllexport) int ReaperPluginEntry(HINSTANCE, reaper_plugin_
   };
   await check('HTML title');
   document.title = 'Dynamic 标题'; await check(document.title);
-  document.title = ''; await check('ReaWebAPI — dock-title-test');
+  document.title = ''; await check('HTML title');
   await reaper.window.setTitle('Explicit 标题'); await check('Explicit 标题');
   document.title = 'Ignored'; await check('Explicit 标题');
   await reaper.host.send('CLOSE');

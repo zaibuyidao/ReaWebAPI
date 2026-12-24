@@ -128,7 +128,7 @@ void tick() {
       main_small = icon(host->hwnd_main, ICON_SMALL); main_large = icon(host->hwnd_main, ICON_BIG);
       id = open_window(page.u8string().c_str(), "dock-icon-a", nullptr, nullptr);
       require(id != 0, "ReaWeb_Open failed");
-      window = find(L"ReaWebAPI — dock-icon-test"); second = nullptr;
+      window = find(L"Dock icon test"); second = nullptr;
       if (is_docked(id)) require(!set_docked(id, false) && !is_docked(id), "Initial undock failed");
     }
     report(id, ready, startup_hidden); report(other_id, other_ready, other_startup_hidden);
@@ -168,7 +168,7 @@ void tick() {
         if (color(window) != 0x0000ff) return;
         require(restored(), "Inactive WebView overwrote the Docker icon"); unchanged();
         other_id = open_window(page.u8string().c_str(), "dock-icon-b", nullptr, nullptr);
-        require(other_id != 0, "Second WebView failed"); second = find(L"ReaWebAPI — dock-icon-test"); advance(); break;
+        require(other_id != 0, "Second WebView failed"); second = find(L"Dock icon test"); advance(); break;
       case 9:
         if (!other_ready || color(second) != 0xff0000) return;
         require(set_docked(other_id, true), "Second dock failed"); advance(); break;
@@ -191,7 +191,7 @@ void tick() {
         if (is_open(id) || IsWindow(window) || !restored()) return;
         ready = false; id = open_window(page.u8string().c_str(), "dock-icon-a", nullptr, nullptr);
         require(id && is_docked(id), "Docking was not restored after close");
-        window = find(L"ReaWebAPI — dock-icon-test"); second = nullptr; advance(); break;
+        window = find(L"Dock icon test"); second = nullptr; advance(); break;
       case 16:
         if (!ready || !matches(window, 0xff0000)) return;
         request("clear"); advance(); break;

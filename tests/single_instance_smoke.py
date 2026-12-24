@@ -78,9 +78,14 @@ local function start()
         end
       end
       check(run() == first, 'Ready window was not reused')
-      check(open(root .. 'missing.html', source) == replacement, 'Reuse navigated to a new path')
+      check(open(root .. 'Scripts/Tool/missing.html', source) == replacement, 'Same-folder focus failed')
+      check(reaper.ReaWeb_Open(root .. 'Scripts/Copy/missing.html', source) == 0, 'Wrong folder reused the main window')
+      local copied = open(root .. 'Scripts/Copy/index.html', source)
+      check(copied ~= replacement, 'Valid copy reused the main window')
+      check(reaper.ReaWeb_Open('missing.html', source) == 0, 'Ambiguous key focused a copy')
+      check(open(page, source) == replacement, 'Valid path failed to disambiguate the main window')
       check(reaper.ReaWeb_IsReady(replacement), 'Reuse lost the ready document')
-      finish('PASS: fresh Lua states, explicit source keys, copied/different launchers, named windows, no key, multiple, initializing/ready reuse and close/reopen')
+      finish('PASS: explicit keys, copied launchers, ambiguous paths, named windows, multiple and close/reopen')
     end)
     if not success then finish('FAIL: ' .. tostring(message)) end
   end
@@ -101,9 +106,12 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     (root / 'UserPlugins').mkdir()
     (root / 'EmptyPlugins').mkdir()
-    (root / 'reaper.ini').write_text(
-        '[REAPER]\naudiomode=4\nloadlastproj=0\nsplash=0\nnewprojdo=0\n'
-        f'vstpath64={root / "EmptyPlugins"}\nvstfullstate=49989\n', encoding='utf-8')
+    settings = ('[REAPER]\naudiomode=4\nloadlastproj=0\nshowlastproj=0\nsplash=0\nnewprojdo=0\n'
+                'verchk=0\nerrnowarn=5\nhasrecentlyopened=1\nvst_scan=0\n'
+                f'vstpath64={root / "EmptyPlugins"}\nvstfullstate=49989\n')
+    if sys.platform == 'win32':
+        settings += '[audioconfig]\nmode=4\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\n'
+    (root / 'reaper.ini').write_text(settings, encoding='utf-8')
     binary = root / 'UserPlugins' / args.extension.name
     shutil.copy2(args.extension, binary)
     if sys.platform == 'darwin':
@@ -125,7 +133,7 @@ reaper.SetExtState('ReaWebAPI.InstanceTest', 'id', tostring(open()), false)
     script = root / 'single_instance_smoke.lua'
     script.write_text(SCRIPT, encoding='utf-8')
     command = [str(args.reaper.resolve()), '-newinst', '-cfgfile', str(root / 'reaper.ini'),
-               '-new', '-nosplash', str(script)]
+               '-new', '-ignoreerrors', '-nosplash', str(script)]
     with (root / 'process.log').open('w', encoding='utf-8') as log:
         process = subprocess.Popen(command, stdout=log, stderr=log)
         try:

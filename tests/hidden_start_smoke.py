@@ -118,7 +118,6 @@ def main():
     app = root / 'Scripts/Hidden'
     app.mkdir(parents=True)
     (app / 'index.html').write_text(PAGE, encoding='utf-8')
-    (app / 'app.json').write_text('{"id":"hidden-acceptance"}')
     script = root / 'test.lua'
     script.write_text(SCRIPT.replace('RUN_COUNT', str(args.count)).replace('HOLD_SECONDS', str(args.hold_seconds)), encoding='utf-8')
     with (root / 'process.log').open('w') as log:

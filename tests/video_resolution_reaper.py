@@ -34,6 +34,7 @@ harness.PAGE = r'''<!doctype html><meta charset="utf-8"><title>Resolution accept
 <canvas></canvas><script type="module">
 import { createFrameRenderer, createCanvasRenderer } from "./video-preview.js";
 (async()=>{
+ const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
  const result={checks:[],outputs:[]};let stream,second,raf=0,pending,renderer,painter;
  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
  const check=(value,label)=>{if(!value)throw Error(label);result.checks.push(label);};
@@ -41,8 +42,8 @@ import { createFrameRenderer, createCanvasRenderer } from "./video-preview.js";
  const close=async()=>{renderer?.clear();renderer=null;await stream?.close();stream=null;await second?.close();second=null;pending=null;if(raf)cancelAnimationFrame(raf);raf=0;await sleep(150);};
  try{
   await reaper.lifecycle.ready;await reaper.window.show();await reaper.window.focus();
-  const root=await reaper.GetResourcePath();result.audioDevice={};for(const key of ['MODE','SRATE','BSIZE'])result.audioDevice[key]=await reaper.GetAudioDeviceInfo(key);
-  const select=async file=>{await close();await reaper.OnStopButton();while(await reaper.CountTracks(0))await reaper.DeleteTrack(await reaper.GetTrack(0,0));await reaper.SetEditCurPos(0,false,true);await reaper.InsertMedia(root+'/'+file,1);if(file.endsWith('.png'))await reaper.SetMediaItemInfo_Value(await reaper.GetMediaItem(0,0),'D_LENGTH',2);await sleep(100);};
+  const root=await sdk('GetResourcePath');result.audioDevice={};for(const key of ['MODE','SRATE','BSIZE'])result.audioDevice[key]=(await sdk('GetAudioDeviceInfo',key,null,512)).out.descOut;
+  const select=async file=>{await close();await reaper.audio.controlTransport('stop');while(await sdk('CountTracks',0))await sdk('DeleteTrack',await sdk('GetTrack',0,0));await sdk('SetEditCurPos',0,false,true);await sdk('InsertMedia',root+'/'+file,1);if(file.endsWith('.png'))await sdk('SetMediaItemInfo_Value',await sdk('GetMediaItem',0,0),'D_LENGTH',2);await sleep(100);};
   const info=()=>wait(async()=>{const i=await reaper.video.getSourceInfo();return i.available&&i;});
   const open=options=>wait(async()=>{try{return await reaper.video.openStream(options);}catch(e){if(e.code==='VIDEO_FRAME_PENDING')return false;throw e;}});
   const frame=()=>wait(async()=>{const f=stream.latest(),d=await reaper.video.getState();return d.status==='ready'&&f&&!f.discontinuity&&f;});
@@ -78,12 +79,20 @@ import { createFrameRenderer, createCanvasRenderer } from "./video-preview.js";
   await close();stream=await open({width:640,height:360,preserveAspect:false});f=await frame();
   check(pixel(f,0,180)==='240,240,240','aspect toggle stretches source without baked black bars');
   await close();let limit=false;try{await open({width:8192,height:8192});}catch(e){limit=e.code==='VIDEO_RESOLUTION_LIMIT';}check(limit,'oversize output rejected before allocation');
-  await select('frame-1280-720.png');stream=await open({resolution:'source'});await frame();
-  await reaper.SetEditCurPos(2,false,false);await reaper.InsertMedia(root+'/frame-720-1280.png',0);await reaper.SetEditCurPos(2.5,false,true);
-  await wait(()=>stream.closed);check((await reaper.video.getState()).error==='VIDEO_RESOLUTION_CHANGED','source dimension change closes stale profile');
-  await close();const changed=await info();check(changed.width===720&&changed.height===1280,'new source dimensions can be resolved');
+  await select('frame-1280-720.png');stream=await open({resolution:'source'});
+  const landscape=await frame(), original=stream.info.name;
+  check(landscape.width===1280&&landscape.height===720,'initial landscape frame');
+  await sdk('SetEditCurPos',2,false,false);await sdk('InsertMedia',root+'/frame-720-1280.png',0);await sdk('SetEditCurPos',2.5,false,true);
+  await wait(()=>{
+    const next=stream.latest();
+    return next&&!next.discontinuity&&next.sequence>landscape.sequence&&next.width===720&&next.height===1280;
+  });
+  const state=await reaper.video.getState();
+  check(!stream.closed&&state.stream===original&&state.status==='ready'&&!state.error,'source resize preserves the active stream');
+  const changed=await info();check(changed.width===720&&changed.height===1280,'new source dimensions can be resolved');
+  await close();
   }
-  if(await reaper.GetExtState('VideoAcceptance','duration')){
+  if(await sdk('GetExtState','VideoAcceptance','duration')){
    result.performance=[];
    for(const options of [{resolution:'fit',width:1280,height:720},{resolution:'source'}]){
     await select('motion.mp4');await info();stream=await open(options);await frame();
@@ -91,14 +100,14 @@ import { createFrameRenderer, createCanvasRenderer } from "./video-preview.js";
     let received=0,drawn=0,last,sequenceGaps=0,active=false;
     renderer=createFrameRenderer(f=>{if(painter.draw(f)&&active)drawn++;});
     stream.on('data',f=>{renderer.push(f);if(active){received++;if(last!==undefined)sequenceGaps+=Number(f.sequence-last-1n);last=f.sequence;}});
-    await reaper.OnPlayButton();await sleep(1000);const before=await reaper.video.getDiagnostics(),drops=renderer.dropped,start=performance.now();active=true;await sleep(6000);active=false;const seconds=(performance.now()-start)/1000,after=await reaper.video.getDiagnostics();
+    await reaper.audio.controlTransport('play');await sleep(1000);const before=await reaper.video.getDiagnostics(),drops=renderer.dropped,start=performance.now();active=true;await sleep(6000);active=false;const seconds=(performance.now()-start)/1000,after=await reaper.video.getDiagnostics();
     result.performance.push({renderer:painter.kind,options,width:canvas.width,height:canvas.height,receivedFPS:received/seconds,canvasFPS:drawn/seconds,capturedFPS:(after.capturedFrames-before.capturedFrames)/seconds,captureMs:after.captureMs,sequenceGaps,rendererDrops:renderer.dropped-drops,clearedFrames:after.clearedFrames-before.clearedFrames});
    }
   }
   result.ok=true;
  }catch(e){result.ok=false;result.error=String(e);result.stack=e.stack;result.state=await reaper.video.getDiagnostics().catch(()=>null);}
- finally{await close();await reaper.OnStopButton();}
- await reaper.SetExtState('VideoAcceptance','result',JSON.stringify(result),false);
+ finally{await close();await reaper.audio.controlTransport('stop');}
+ await reaper.host.send(JSON.stringify(result));
 })();</script>'''.replace('__SIZES__', str(SIZES).replace('(', '[').replace(')', ']'))
 
 if __name__ == '__main__':

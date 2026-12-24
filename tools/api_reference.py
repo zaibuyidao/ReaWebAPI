@@ -195,7 +195,7 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
     host_notes = {
         'GrantNative': '为规范的本地 HTML 入口覆盖默认 Native 权限。读取、写入和执行位分别为 1、2、4。传 0 禁用，传 32767 恢复默认权限。设置在 REAPER 退出时失效。',
         'Open': '打开本地 HTML，相对路径以 REAPER 资源目录的 Scripts 为基准。成功返回窗口 ID，失败返回 0。',
-        'OpenEx': '使用 JSON 指定实例键、窗口层级、初始外观和鼠标策略。复用已有窗口时保留其配置。成功返回窗口 ID，失败返回 0。',
+        'OpenEx': '用 JSON 设置实例键、窗口层级、外观、鼠标、键盘、跨域隔离和视频高刷新率。复用已有窗口时保留其配置。成功返回窗口 ID，失败返回 0。',
         'OpenDev': '打开明确受信任的本机回环 HTTP 开发页面，失败返回 0。',
         'Close': '关闭指定 ID 的 ReaWebAPI 窗口。',
         'Show': '显示窗口并保留当前焦点。窗口 ID 无效或已关闭时返回 false。',
@@ -220,6 +220,18 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
                         ('Native C/C++ SDK', 'native-services'), ('Native Streams', 'native-streams')]:
         entries.append(dict(id='guide.' + page, name=label, group='guides', kind='guide', guide=page))
     names = {e['name']: e for e in entries}
+    # Reuse the complete association from the guides so offline examples stay in sync.
+    examples = [re.search(r'```json\n(.*?)\n```', docs[guide], re.S)[1]
+                for guide in ('jsfx-webui', 'jsfx-webui.zh-CN')]
+    if json.loads(examples[0]) != json.loads(examples[1]):
+        raise ValueError('JSFX association examples differ between guides')
+    names['JSFX Web UI SDK'].update(
+        examples={'JSON': examples[0]}, related=['type.JSFXWebUIAssociation'],
+        detailEn=['Place this JSON beside the JSFX with the same basename. Only entry is required inside JSFX_WebUI. '
+                  'Reload the page for dawKeyboard. Close and reopen all editor windows for this effect after changing '
+                  'entry, crossOriginIsolation or videoHighRefreshRate.'],
+        detailZh=['将同名 JSON 放在 JSFX 旁。JSFX_WebUI 内只需填写 entry。修改 dawKeyboard 后重新加载页面。'
+                  '更改 entry、crossOriginIsolation 或 videoHighRefreshRate 后，关闭该效果的所有编辑器窗口再打开。'])
     for row in (TEMPLATES / 'descriptions.tsv').read_text(encoding='utf-8').splitlines():
         if not row or row.startswith('#'):
             continue
@@ -243,6 +255,8 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
     for e in entries:
         if e['kind'] == 'type':
             e['related'] = [item['id'] for item in entries if item['id'].startswith(e['id'] + '.')]
+            if e['name'] == 'JSFXWebUIAssociation':
+                e['related'].append('guide.jsfx-webui')
             if e['name'] == 'ReaWebEvents':
                 e['related'] += [item['id'] for item in entries if item['kind'] == 'event']
         text = json.dumps(e.get('signatures', e.get('definitions', [])))
@@ -397,7 +411,7 @@ def write(path, content):
 def build(directory, version, revision, *, sdk_header=SDK_HEADER):
     inputs = [Path(__file__), sdk_header, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/native_config_fields.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
               ROOT / 'examples/templates/modern/package-lock.json', ROOT / 'runtime/reaper.js',
-              ROOT / 'runtime/reaper.d.ts', ROOT / 'runtime/runtime-api.d.ts',
+              ROOT / 'runtime/reaper.d.ts', ROOT / 'runtime/runtime-api.d.ts', ROOT / 'runtime/jsfx-webui.d.mts',
               *(TEMPLATES / name for name in ('page.html', 'contract.mjs', 'tsconfig.json', 'descriptions.tsv', 'comments.zh-CN.tsv')), *(ROOT / f'docs/{name}.md' for name in DOCS)]
     key = hashlib.sha256(json.dumps([version, revision]).encode())
     for path in inputs:

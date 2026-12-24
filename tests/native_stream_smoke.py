@@ -77,7 +77,7 @@ with wave.open(str(root / 'tone.wav'), 'wb') as wav:
   await other.close();await sleep(50);check(!stream.closed&&stream.latest(),'one consumer detach preserves another');
   await service.invoke('stop');await until(()=>stream.closed,'producer close notification');render=false;
   await service.invoke('start');const reopened=await reaper.stream.open('test.video');await until(()=>reopened.latest(),'stream reopen');await reopened.close();await service.invoke('stop');
-  await reaper.SetEditCurPos(0,false,false);await reaper.OnPlayButton();await sleep(300);metrics.audioDevice=(await reaper.system.getDevices()).audio;
+  await reaper.native.run('return SetEditCurPos(...input)', [0,false,false]);await reaper.audio.controlTransport('play');await sleep(300);metrics.audioDevice=(await reaper.system.getDevices()).audio;
   for(const kind of ['audio','spectrum','meter','waveform']){
    const source=await reaper.audio.openStream(kind,{source:'master',fftSize:2048,updateRate:30});
    await until(()=>source.latest(),'hardware '+kind+' binary delivery');
@@ -90,11 +90,11 @@ with wave.open(str(root / 'tone.wav'), 'wb') as wav:
   }
   const selected=await reaper.audio.openStream('spectrum',{source:'selected-track'});await until(()=>selected.latest(),'selected-track native analysis');await selected.close();
   const info=await reaper.audio.getWaveform('tone.wav',{points:128,start:1,duration:2});check(info.points>0&&info.data.length===2,'cached zoom-dependent waveform peaks');
-  await reaper.OnStopButton();
+  await reaper.audio.controlTransport('stop');
   const devices=await reaper.system.getDevices();check(Array.isArray(devices.midiInputs)&&Array.isArray(devices.audio.outputs),'device inventory');
   const midi=await reaper.system.openMIDIInput();check(midi.info.kind==='midi','native MIDI consumer attach');
   const midiEvents=[];midi.on('data',packet=>midiEvents.push(Array.from(packet.bytes.subarray(16))));await sleep(100);
-  await reaper.StuffMIDIMessage(0,0x90,60,100);await reaper.StuffMIDIMessage(0,0xb0,1,64);await reaper.StuffMIDIMessage(0,0x80,60,0);
+  await reaper.native.run('return StuffMIDIMessage(...input)', [0,0x90,60,100]);await reaper.native.run('return StuffMIDIMessage(...input)', [0,0xb0,1,64]);await reaper.native.run('return StuffMIDIMessage(...input)', [0,0x80,60,0]);
   await until(()=>[0x90,0xb0,0x80].every(status=>midiEvents.some(data=>data[0]===status)),'real REAPER MIDI note on CC note off');await midi.close();
   const displays=await reaper.system.getDisplays();check(displays.length>0&&displays.every(d=>d.dpi>0&&d.bounds.width>0),'monitor geometry and DPI');
   await reaper.clipboard.writeBinary('application/x-reaweb-test',new Uint8Array([0,255,128,1]));

@@ -1,6 +1,6 @@
 # WebAssembly threads
 
-Run `reawebapi-isolation.lua` inside REAPER. The manifest requires cross-origin isolation. Close all windows of this App before changing the policy.
+Use ReaWebAPI v0.3.10.19 or later. Run `reawebapi-isolation.lua` inside REAPER. The Lua launcher requests cross-origin isolation. Close all windows of this App before changing the policy.
 
 The page reports actual browser capabilities and runs four URL Workers followed by four Blob Workers. Each group shares a WASM memory and a SAB, waits/notifies with Atomics and executes `atomic.wasm` to produce 100000. `atomic.wat` is its source. The fixture also exercises Worker dependencies, exceptions, self-exit and persistent localStorage/IndexedDB counters. The App terminates Workers and revokes its Blob URLs on completion.
 

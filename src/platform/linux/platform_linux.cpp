@@ -42,7 +42,12 @@ class LinuxProcess {
   std::unique_ptr<LinuxChannel> channel_;
   std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
   bool ready_ = false;
-  std::set<int> parked_;
+  struct PendingPark { unsigned requests = 0; std::unique_ptr<SwellWindow> closing_host; };
+  std::map<int, PendingPark> parking_;
+  void request_park(int id) {
+    send({{"id", id}, {"op", "park"}});
+    ++parking_[id].requests;
+  }
   uint64_t next_desktop_ = 0;
   struct Desktop { Platform::DesktopReply reply; std::chrono::steady_clock::time_point deadline; };
   std::map<std::string, Desktop> desktop_;
@@ -155,7 +160,12 @@ public:
           version = message.value("browserVersion", "");
           frameless_supported = message.value("frameless", false); ready_ = true; return;
         }
-        if (op == "parked") { parked_.insert(message.at("id").get<int>()); return; }
+        if (op == "parked") {
+          // A late reply after a docking timeout must not retire a newer request.
+          auto it = parking_.find(message.at("id").get<int>());
+          if (it != parking_.end() && --it->second.requests == 0) parking_.erase(it);
+          return;
+        }
         if (op == "video-native-ready") { video_native.insert(message.at("id").get<int>()); return; }
         auto it = listeners.find(message.at("id").get<int>());
         if (it == listeners.end()) return;
@@ -206,14 +216,21 @@ public:
     catch (...) { desktop_.erase(id); throw; }
   }
   void park(int id) {
-    parked_.erase(id);
-    send({{"id", id}, {"op", "park"}});
+    request_park(id);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-    while (error.empty() && !parked_.count(id) && std::chrono::steady_clock::now() < deadline) {
+    while (error.empty() && parking_.count(id) && std::chrono::steady_clock::now() < deadline) {
       pump();
-      if (!parked_.count(id)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      if (parking_.count(id)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    if (!parked_.erase(id)) throw Error("DOCK_BUSY", "WebKit is busy. Retry docking when the page is ready.");
+    if (parking_.count(id)) throw Error("DOCK_BUSY", "WebKit is busy. Retry docking when the page is ready.");
+  }
+  void close_window(int id, std::unique_ptr<SwellWindow> host) {
+    // A busy WebKit can outlast the docking timeout. Keep the hidden X11
+    // parent alive until the helper confirms reparenting, without blocking
+    // REAPER or keeping callbacks into the retiring LinuxWindow.
+    request_park(id);
+    parking_.at(id).closing_host = std::move(host);
+    send({{"id", id}, {"op", "close"}});
   }
   void require_frameless() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -405,19 +422,14 @@ public:
     alpha_.detach();
     process_->alpha_frames.erase(id_);
     immediate_resize_enabled_ = false;
-    window_->resize = {};
-    window_->before_destroy = {};
+    window_->clear_callbacks();
     process_->listeners.erase(id_);
     process_->prewarmed.erase(id_);
     process_->video_native.erase(id_);
     process_->inspectors.erase(id_);
     process_->backgrounds.erase(id_);
     process_->mouse_scales.erase(id_);
-    try {
-      // Detach before SWELL destroys the X11 parent, preserving other pages.
-      process_->park(id_);
-      process_->send({{"id", id_}, {"op", "close"}});
-    } catch (...) {}
+    try { process_->close_window(id_, std::move(window_)); } catch (...) {}
   }
   void sync() {
     if (closed()) {

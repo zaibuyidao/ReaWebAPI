@@ -5,6 +5,8 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 await build({
   root,
   build: {
+    // Keep the Runtime's .reawebapi/identity.json between local builds.
+    emptyOutDir: false,
     target: 'es2022',
     lib: { entry: fileURLToPath(new URL('src/main.ts', import.meta.url)), name: 'ReaWebStarter', formats: ['iife'], fileName: () => 'app.js', cssFileName: 'style' },
     cssCodeSplit: false

@@ -5,7 +5,7 @@ struct ShortcutKey { int key = 0, modifiers = 0; bool down = false, repeat = fal
 inline const char* shortcut_keyboard_script = R"JS(
 (() => {
   if (window !== window.top) return;
-  const post = window.chrome?.webview
+  const post = typeof reawebPostMessage === 'function' ? reawebPostMessage : window.chrome?.webview
     ? message => window.chrome.webview.postMessage(message)
     : message => window.webkit.messageHandlers.reaweb.postMessage(message);
   const roots = new WeakMap(), attach = Element.prototype.attachShadow;

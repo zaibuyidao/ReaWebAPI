@@ -84,11 +84,11 @@ No special support is added for Service Worker, PWA, push, geolocation, camera, 
 
 ## App-level cross-origin isolation
 
-Set `"webRuntime": { "crossOriginIsolation": "required" }` in the App root's `app.json`. The default is `"off"`. Unknown `webRuntime` fields, values and invalid types fail with `APP_MANIFEST_INVALID`. The policy is read when the first App window opens and retained through reloads and additional windows. Close **all** App windows before applying a configuration change.
+For ordinary Apps pass `crossOriginIsolation: "required"` to `ReaWeb_OpenEx` or `reaper.window.open`. For JSFX set `JSFX_WebUI.crossOriginIsolation` in the [association JSON](jsfx-webui.md#launch-settings). The first window selects the policy (default `"off"`). Later windows inherit it when omitted. A conflicting explicit policy returns `APP_ISOLATION_CONFLICT`. Close all App windows before changing it.
 
 Required resources receive `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and `Permissions-Policy: cross-origin-isolated=(self)`. Windows retains `reaweb://<appId>`. On macOS/Linux, required Apps use an authenticated `http://127.0.0.1:<port>` origin, persistently bound to the App ID in `Apps/<appId>/isolation-origin.json`. A saved port conflict fails with `APP_ORIGIN_IN_USE`, without changing origin. Ordinary Apps retain their custom-scheme origins. External scripts, images, fonts and media need compatible CORS/CORP responses. App CSP remains authoritative. Use `worker-src 'self' blob:` for URL/Blob Workers and `script-src 'self' 'wasm-unsafe-eval'` for WASM where supported.
 
-App IDs, private files and window state remain unchanged. Browser storage is origin-specific. Enabling required mode on macOS/Linux starts separate localStorage/IndexedDB storage and retains the old data without automatic migration. Export existing browser state before switching modes if it is needed. Returning to off mode restores the previous origin. Keep `app.json` and the persistent origin record with the App's data. Linux requires a WebKitGTK engine with isolated-process SharedArrayBuffer support. See [the private runtime build](linux-webkit-runtime.md). Required HTTP documents use the existing stream transport for project video instead of custom-scheme frame delivery.
+App IDs, private files and window state remain unchanged. Browser storage is origin-specific. Enabling required mode on macOS/Linux starts separate localStorage/IndexedDB storage and retains the old data without automatic migration. Export existing browser state before switching modes if it is needed. Returning to off mode restores the previous origin. Keep `.reawebapi/` and the persistent origin record with the App's data. On Linux, an isolated page can still lack `SharedArrayBuffer`. WASM threads require a WebKitGTK build that enables shared memory in isolated processes. See [the private runtime build](linux-webkit-runtime.md). Required HTTP documents use the existing stream transport for project video instead of custom-scheme frame delivery.
 
 The document-start guard checks the browser's actual isolation state. Failure stops loading and reports `CROSS_ORIGIN_ISOLATION_FAILED`, or `CROSS_ORIGIN_ISOLATION_UNSUPPORTED` when the browser does not expose isolation. The host closes the failed window and records the error in REAPER Console and native Runtime Diagnostics, including failures before the API handshake. Ordinary Apps are unaffected.
 
@@ -110,29 +110,27 @@ The [threaded WASM example](../examples/runtime-features/isolation/README.md) co
 
 For browser File/Blob playback, native file selection and opt-in download exports, see [browser files and media](browser-media.md).
 
-`reaper.window.open(path)` accepts a local HTML path. Its canonical parent directory is the **App root**. Production pages normally use `reaweb://<appId>/<entry>`. Required macOS/Linux Apps use the persistent loopback origin described above. Both paths serve the same read-only resources. Relative URLs, ES modules, local fetch, Unicode/space/#/% names, MIME, HEAD and single byte ranges are supported. Encode `#` and `%` in resource URLs, for example `file%23%25.js`. Directory listing, writes, traversal and symlinks/junctions outside the root are rejected.
+Since v0.3.10.19, launch the main HTML directly from Lua. Its canonical parent directory is the App root. The Runtime assigns the installation ID. Pages opened by `reaper.window.open` in the same directory or its subdirectories share the caller’s identity, metadata and storage. Targets outside the root or inside a separately marked installation open independently.
 
-Define a stable, globally unique `id` in the root's `app.json`:
-
-```json
-{ "id": "timefold", "name": "TimeFold", "version": "1.0.5" }
+```lua
+local source = debug.getinfo(1, "S").source
+local folder = source:sub(2):match("^(.*[/\\])")
+local window = reaper.ReaWeb_Open(folder .. "index.html", source)
 ```
 
-This produces `reaweb://timefold/index.html`, and `reaper.app.getId()` returns `timefold`. IDs contain only lowercase ASCII `a-z`, `0-9` and `-`. Display names and directory names do not define identity. Assign a new ID when copying a template to create a different App.
+Ordinary Apps keep `.reawebapi/identity.json` in the writable entry directory. New IDs have the form `app-<slug>-<16 random hex digits>`. The launcher key and named window parameter only control reuse. JSFX derives its identity from `fx_ident` and keeps markers in `Apps/.jsfx-identities/`. Renaming an App or changing a window title preserves the ID.
 
-When `id` is absent, ordinary WebUIs use a persistent `app-<name>-<16 random hex digits>` ID stored in `<App root>/.reawebapi/identity.json` as `{"schema":1,"appId":"app-…"}`. The directory moves with the App and is excluded from Web resource responses, including resolved aliases. Marker creation and binding checks are serialized. An unreadable or malformed marker fails with `APP_IDENTITY_INVALID`. Failure to create or update it fails with `APP_IDENTITY_UNAVAILABLE`, without a transient-ID fallback. `app.json` is never modified.
+| Action | Result |
+| --- | --- |
+| First launch | Records the explicit `.html` or `.htm` entry (extension case is ignored). After a move, opening `settings.html` first still uses `index.html` for metadata if it was the recorded main entry and remains valid in the new directory. Otherwise the requested page becomes the main entry |
+| Copy the entire folder, including the marker | When the original binding is valid, the copy receives its own ID, data directory and browser storage on first launch |
+| Move or update in place | Keep the marker. A missing original root or entry can be rebound when unused. New layouts use the App ID, relative entry and slot |
+| Build or distribute | Exclude `.reawebapi/` from published archives and keep it during local updates. Deleting an ordinary automatic marker causes a new ID to be assigned |
+| Uncertain original status or active binding with a missing entry | `APP_ID_CONFLICT`. Damaged markers report `APP_IDENTITY_INVALID` and unwritable identity locations report `APP_IDENTITY_UNAVAILABLE` |
 
-Moving the directory with its marker preserves identity. A complete copy receives a new ID when the copied ID is already bound to another valid installation. If the old binding is invalid, the existing recovery rules apply instead. Uncertain filesystem status, corrupt bindings and active windows using an invalid old binding remain errors. Deleting the marker initializes a new identity on the next open.
+**Upgrade**. The Runtime ignores `app.json`. First launch the old installation in place. Without a marker, the Runtime can adopt a single legacy fixed ID with matching root, entry and App type, retaining its origin and storage. Missing or ambiguous records, IDs resembling automatic IDs, and installations moved before upgrade can receive new IDs. Existing data is retained and never merged by display name. Move isolation, keyboard and refresh settings to the launcher for ordinary Apps or to `JSFX_WebUI` for JSFX. See [App information](runtime-api.md#app-identity-data-and-system).
 
-Lua source and `instanceKey` retain their path-resolution and window-reuse roles but do not generate App IDs. JSFX WebUI continues to derive its fallback ID from `fx_ident`, including when `app.json` exists without `id`. An explicit valid `app.json.id` takes precedence for both types. `app.json.entry` identifies an HTML entry, not an App ID.
-
-New JSFX IDs use `jsfx-<name>-<16 hex digits from fx_ident>`. The profile stores the first assigned ID in `Apps/.jsfx-identities/`. Both types use `Apps/<appId>/` for storage. Renaming an application updates `origin.json.displayName` on its next launch. Existing IDs, including `app-<32 hex>` and `jsfx-<16 hex>-0`, retain their origins and data directories. The ID name component allows up to 40 ASCII characters. Non-ASCII characters use `u` followed by their hexadecimal code point.
-
-**Upgrade:** ordinary WebUIs without an explicit ID or identity marker receive a new random ID. There is no lookup, fallback or migration from launcher-derived IDs. Their previous localStorage, IndexedDB, Data and WindowState are retained but are not automatically associated with the new identity. Explicit-ID Apps are unaffected.
-
-Two valid installations cannot bind the same ID, even after closing their windows. The second root fails with `APP_ID_CONFLICT`. A binding can recover automatically when the old root is missing or its recorded HTML entry is missing or no longer a regular file, provided no active or initializing window uses it. Root comparisons follow platform path rules. Uncertain filesystem status fails safely, and conflict diagnostics include both roots and the identity record path. Changing an ID creates a different origin and data directory.
-
-Legacy schema 2 records without `entry` remain supported. A missing old root can be recovered when unused. If the old root still exists, its `app.json.entry` can identify the original entry. Without reliable entry metadata, the runtime retains `APP_ID_CONFLICT` rather than inferring the original entry from other HTML files or the new request. Successful normal opens backfill the actual entry. Recovery preserves App ID, origin, private data, window-state files and the shared browser profile.
+Production URLs normally use `reaweb://<appId>/<entry>`. Required Apps on macOS/Linux use the persistent loopback origin above. Both provide read-only resources with ES modules, local fetch, Unicode, spaces, HEAD and single byte ranges. Encode `#` and `%` in URLs. Directory listings, writes, traversal, escaping links and Web access to identity metadata are denied.
 
 All Apps share the existing browser profile. localStorage and IndexedDB are isolated by the App's actual origin and persist across restarts. Cookie behavior remains native to each engine. Custom schemes may not support cookies, so use localStorage or IndexedDB for persistent App state. Each bridge document retains its own handles and subscriptions.
 

@@ -118,3 +118,6 @@ Thumbs.db
 !/tests/fixtures/realtime_fx.lua
 node_modules/
 /examples/templates/modern/dist/
+
+# Per-installation Runtime identity
+.reawebapi/

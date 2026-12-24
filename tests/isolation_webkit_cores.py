@@ -43,7 +43,6 @@ game = 'test.com' if args.core == 'dosbox_pure' else 'palette.nes'
 if args.core == 'ppsspp':
     assert args.psp_program, '--psp-program is required'
     game = args.psp_program.name; shutil.copy2(args.psp_program, app / game)
-(app / 'app.json').write_text(json.dumps({'id': 'emulator-webkit-acceptance', 'webRuntime': {'crossOriginIsolation': 'required'}}))
 worker_monitor = '''
 // Preserve rendered pixels only in this fixture so asynchronous WebKit readback is deterministic.
 const acceptanceGetContext = HTMLCanvasElement.prototype.getContext;
@@ -61,7 +60,6 @@ window.Worker = class extends AcceptanceWorker {
 window.acceptanceWorkers=acceptanceWorkers;
 '''
 script = Path(__file__).with_name('isolation_emulator.js').read_text()
-script = script.replace('reaper.ShowConsoleMsg', 'reaper.host.send')
 script = script.replace('diagnostics: await reaper.debug.getDiagnostics()', 'workers: {...acceptanceWorkers}, diagnostics: await reaper.debug.getDiagnostics()')
 (app / 'test.js').write_text(worker_monitor + script)
 if sys.platform.startswith('linux'):
@@ -94,7 +92,7 @@ local co=coroutine.create(function()
       f=assert(io.open(path,'w'));f:write((html:gsub('window.acceptanceSoakSeconds=%d+', 'window.acceptanceSoakSeconds=0')));f:close()
     end
     status('cycle '..cycle)
-    local id=r.ReaWeb_Open(root..'/Scripts/Emulator/index.html');assert(id>0,r.ReaWeb_GetLastError())
+    local id=r.ReaWeb_OpenEx(root..'/Scripts/Emulator/index.html', '{"crossOriginIsolation":"required"}');assert(id>0,r.ReaWeb_GetLastError())
     local deadline=r.time_precise()+100+SOAK
     local finished=false
     repeat

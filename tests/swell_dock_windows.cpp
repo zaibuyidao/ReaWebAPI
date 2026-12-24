@@ -213,7 +213,7 @@ void tick() {
       id = open_window(page.u8string().c_str(), "swell-dock-a", nullptr, nullptr);
       require(id != 0, "Cannot open WebView");
       if (run) require(is_docked(id), "Dock state was not restored after close");
-      window = find("ReaWebAPI — swell-dock-test");
+      window = find("Rea&GBA 音");
     }
     report(id, ready); report(other_id, other_ready);
     require(icons(main_window) == main_icons, "Changed REAPER's main window icon");
@@ -241,7 +241,7 @@ void tick() {
 #ifdef __APPLE__
         check_menus(window, true, @"Rea&GBA 音");
 #endif
-        title("ReaWebAPI — swell-dock-test"); unchanged(); request("explicit"); advance(); break;
+        title("Rea&GBA 音"); unchanged(); request("explicit"); advance(); break;
       case 4:
         if (!acknowledged) return;
 #ifdef __APPLE__
@@ -276,7 +276,7 @@ void tick() {
         if (!acknowledged) return;
         require(matches(window, id, 0x00ff00), "Current icon was not restored"); unchanged();
         other_id = open_window(page.u8string().c_str(), "swell-dock-b", nullptr, nullptr);
-        require(other_id != 0, "Second WebView failed"); second = find("ReaWebAPI — swell-dock-test"); advance(); break;
+        require(other_id != 0, "Second WebView failed"); second = find("Rea&GBA 音"); advance(); break;
       case 12:
         if (!other_ready || !matches(second, other_id, 0xff0000)) return;
         require(set_docked(other_id, true), "Second dock failed"); advance(); break;
@@ -311,17 +311,16 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
   resource = fs::u8path(reinterpret_cast<const char*(*)()>(host->GetFunc("GetResourcePath"))());
   if (!fs::exists(resource / "swell-dock-test.enabled")) return 0;
   page = resource / "Scripts" / "swell-dock-test" / "index.html"; fs::create_directories(page.parent_path());
-  std::ofstream(page.parent_path() / "app.json") << R"({"id":"swell-dock-test","name":"Rea&GBA 音"})";
   for (const auto& name : {"red", "green"}) std::ofstream(page.parent_path() / (std::string(name) + ".svg"))
     << "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='"
     << (std::string(name) == "red" ? "#ff0000" : "#00ff00") << "'/></svg>";
-  std::ofstream(page) << R"(<meta charset="utf-8"><title>HTML title</title><link rel="icon" href="red.svg"><h1>Dock title and icon test</h1><script>
+  std::ofstream(page) << R"(<meta charset="utf-8"><meta name="application-name" content="Rea&amp;GBA 音"><title>HTML title</title><link rel="icon" href="red.svg"><h1>Dock title and icon test</h1><script>
 (async () => {
   await reaper.lifecycle.ready;
   await reaper.events.on('message', async command => {
     try {
       if (command === 'title' || command === 'blank') {
-        const expected = command === 'title' ? 'Dynamic 标题' : 'ReaWebAPI — swell-dock-test';
+        const expected = command === 'title' ? 'Dynamic 标题' : 'Rea&GBA 音';
         document.title = command === 'title' ? expected : '';
         for (let n = 0; (await reaper.window.getState()).title !== expected; ++n) {
           if (n > 300) throw Error('Title synchronization timed out');

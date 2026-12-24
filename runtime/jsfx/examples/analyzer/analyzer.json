@@ -4,6 +4,9 @@
     "entry": "index.html",
     "width": 680,
     "height": 600,
+    "dawKeyboard": true,
+    "crossOriginIsolation": "off",
+    "videoHighRefreshRate": false,
     "native": {
       "protocolVersion": 1,
       "gmem": "ReaWebAPI_Demo_v1",

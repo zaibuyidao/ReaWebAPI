@@ -11,6 +11,9 @@ import sys
 import time
 import wave
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.version import source_version
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--reaper', type=Path, required=True)
 parser.add_argument('--extension', type=Path, required=True)
@@ -80,6 +83,7 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
 ''', encoding='utf-8')
 (root / 'app.js').write_text(r'''
 (async()=>{
+ const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
  const checks=[],metrics={},sleep=ms=>new Promise(r=>setTimeout(r,ms));
  const check=(v,name)=>{if(!v)throw Error(name);checks.push(name);};
  const near=(a,b)=>Math.abs(a-b)<.003;
@@ -89,9 +93,9 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
  try {
   await reaper.lifecycle.ready;
   metrics.extensionVersion=(await reaper.debug.getDiagnostics()).version;
-  check(metrics.extensionVersion==='0.3.8.3','extension version');
-  const t=[]; for(let i=0;i<8;i++)t.push(await reaper.GetTrack(0,i));
-  const source=async i=>'track:'+await reaper.GetTrackGUID(t[i]);
+  check(metrics.extensionVersion===@VERSION@,'extension version');
+  const t=await reaper.native.run('return Array.from({length:8},(_,i)=>GetTrack(0,i))');
+  const source=async i=>'track:'+await sdk('GetTrackGUID',t[i]);
   const opts=async i=>({source:await source(i),aggregate:true,fftSize:2048,updateRate:30});
   metrics.switchMs=[];
   for(let i=0;i<20;i++){
@@ -106,17 +110,17 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
   await sleep(100);
   check((await reaper.stream.getDiagnostics()).streams.length===0,'rapid switches release all producers');
   const take=async(kind,options)=>{
-   if(kind==='meter'){await reaper.SetEditCurPos(.5,false,false);await reaper.OnPlayButton();}
-   const before=await reaper.GetProjectStateChangeCount(0),undo=await reaper.Undo_CanUndo2(0);
+   if(kind==='meter'){await sdk('SetEditCurPos',.5,false,false);await reaper.audio.controlTransport('play');}
+   const before=await sdk('GetProjectStateChangeCount',0),undo=await sdk('Undo_CanUndo2',0);
    const stream=await reaper.audio.openStream(kind,options); active=stream;
    await until(()=>stream.latest()); await sleep(180);
-   if(kind==='meter')await until(()=>stream.latest().data[25]>=.1);
+   if(kind==='meter')await until(()=>reaper.audio.decodeMeter(stream.latest().data,stream.info.channels).processedSeconds>=.1);
    const packet=stream.latest(),data=Array.from(packet.data);
    if(kind==='meter')metrics.lastMeter={source:stream.info.source,rate:stream.info.sampleRate,data};
    check(stream.info.channels===2,kind+' stereo');
    await stream.close();active=null;await sleep(60);
-   if(kind==='meter')await reaper.OnStopButton();
-   check(await reaper.GetProjectStateChangeCount(0)===before&&await reaper.Undo_CanUndo2(0)===undo,'stream preserves project and Undo');
+   if(kind==='meter')await reaper.audio.controlTransport('stop');
+   check(await sdk('GetProjectStateChangeCount',0)===before&&await sdk('Undo_CanUndo2',0)===undo,'stream preserves project and Undo');
    return data;
   };
   for(const kind of ['audio','spectrum','meter','waveform']){
@@ -132,40 +136,40 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
   }
   const pcm=async(i,expected,name)=>{const data=await take('audio',await opts(i));check(near(peak(data),expected),name);};
   await pcm(4,.375,'receive bus includes own source and upstream');
-  await reaper.SetMediaTrackInfo_Value(t[1],'B_MUTE',1);await pcm(0,.75,'track mute');await reaper.SetMediaTrackInfo_Value(t[1],'B_MUTE',0);
-  await reaper.SetMediaTrackInfo_Value(t[2],'B_MUTE',1);await pcm(0,.875,'nested parent mute');await reaper.SetMediaTrackInfo_Value(t[2],'B_MUTE',0);
-  await reaper.SetMediaTrackInfo_Value(t[0],'B_MUTE',1);await pcm(0,0,'root mute');await reaper.SetMediaTrackInfo_Value(t[0],'B_MUTE',0);
-  await reaper.SetMediaTrackInfo_Value(t[1],'I_SOLO',2);await pcm(0,.75,'solo child excludes other source branches');await reaper.SetMediaTrackInfo_Value(t[1],'I_SOLO',0);
-  await reaper.SetMediaTrackInfo_Value(t[2],'I_SOLO',2);await pcm(0,.625,'solo nested folder');await reaper.SetMediaTrackInfo_Value(t[2],'I_SOLO',0);
-  await reaper.SetMediaTrackInfo_Value(t[7],'I_SOLO',2);await pcm(0,0,'unrelated solo excludes root');
-  await reaper.SetMediaTrackInfo_Value(t[1],'B_SOLO_DEFEAT',1);await pcm(0,.75,'solo defeat');await reaper.SetMediaTrackInfo_Value(t[1],'B_SOLO_DEFEAT',0);await reaper.SetMediaTrackInfo_Value(t[7],'I_SOLO',0);
-  const item=await reaper.GetTrackMediaItem(t[1],0);
-  await reaper.SetMediaItemInfo_Value(item,'B_MUTE',1);await pcm(0,.75,'muted item follows accessor PCM');await reaper.SetMediaItemInfo_Value(item,'B_MUTE',0);
-  await reaper.SetMediaTrackInfo_Value(t[1],'B_MAINSEND',0);await pcm(0,.75,'disabled parent send');await reaper.SetMediaTrackInfo_Value(t[1],'B_MAINSEND',1);
-  await reaper.SetTrackSendInfo_Value(t[5],0,0,'B_MUTE',1);await pcm(4,.125,'muted receive');await reaper.SetTrackSendInfo_Value(t[5],0,0,'B_MUTE',0);
-  const busItem=await reaper.GetTrackMediaItem(t[4],0);await reaper.SetMediaItemInfo_Value(busItem,'B_MUTE',1);
-  await reaper.CreateTrackSend(t[6],t[4]);await pcm(4,0,'opposite-phase source PCM cancels');
+  await sdk('SetMediaTrackInfo_Value',t[1],'B_MUTE',1);await pcm(0,.75,'track mute');await sdk('SetMediaTrackInfo_Value',t[1],'B_MUTE',0);
+  await sdk('SetMediaTrackInfo_Value',t[2],'B_MUTE',1);await pcm(0,.875,'nested parent mute');await sdk('SetMediaTrackInfo_Value',t[2],'B_MUTE',0);
+  await sdk('SetMediaTrackInfo_Value',t[0],'B_MUTE',1);await pcm(0,0,'root mute');await sdk('SetMediaTrackInfo_Value',t[0],'B_MUTE',0);
+  await sdk('SetMediaTrackInfo_Value',t[1],'I_SOLO',2);await pcm(0,.75,'solo child excludes other source branches');await sdk('SetMediaTrackInfo_Value',t[1],'I_SOLO',0);
+  await sdk('SetMediaTrackInfo_Value',t[2],'I_SOLO',2);await pcm(0,.625,'solo nested folder');await sdk('SetMediaTrackInfo_Value',t[2],'I_SOLO',0);
+  await sdk('SetMediaTrackInfo_Value',t[7],'I_SOLO',2);await pcm(0,0,'unrelated solo excludes root');
+  await sdk('SetMediaTrackInfo_Value',t[1],'B_SOLO_DEFEAT',1);await pcm(0,.75,'solo defeat');await sdk('SetMediaTrackInfo_Value',t[1],'B_SOLO_DEFEAT',0);await sdk('SetMediaTrackInfo_Value',t[7],'I_SOLO',0);
+  const item=await sdk('GetTrackMediaItem',t[1],0);
+  await sdk('SetMediaItemInfo_Value',item,'B_MUTE',1);await pcm(0,.75,'muted item follows accessor PCM');await sdk('SetMediaItemInfo_Value',item,'B_MUTE',0);
+  await sdk('SetMediaTrackInfo_Value',t[1],'B_MAINSEND',0);await pcm(0,.75,'disabled parent send');await sdk('SetMediaTrackInfo_Value',t[1],'B_MAINSEND',1);
+  await sdk('SetTrackSendInfo_Value',t[5],0,0,'B_MUTE',1);await pcm(4,.125,'muted receive');await sdk('SetTrackSendInfo_Value',t[5],0,0,'B_MUTE',0);
+  const busItem=await sdk('GetTrackMediaItem',t[4],0);await sdk('SetMediaItemInfo_Value',busItem,'B_MUTE',1);
+  await sdk('CreateTrackSend',t[6],t[4]);await pcm(4,0,'opposite-phase source PCM cancels');
   for(const kind of ['spectrum','meter','waveform']){
    const data=await take(kind,await opts(4));
    check(peak(kind==='meter'?data.slice(0,6):data)<.0001,kind+' analyzes PCM cancellation');
   }
-  const dup=await reaper.CreateTrackSend(t[1],t[0]);await pcm(0,1.5,'duplicate folder and receive path counted once');
-  const cycle=await reaper.CreateTrackSend(t[0],t[1]);await pcm(0,1.5,'routing cycle terminates and deduplicates');
-  await reaper.RemoveTrackSend(t[0],0,cycle);await reaper.RemoveTrackSend(t[1],0,dup);
+  const dup=await sdk('CreateTrackSend',t[1],t[0]);await pcm(0,1.5,'duplicate folder and receive path counted once');
+  const cycle=await sdk('CreateTrackSend',t[0],t[1]);await pcm(0,1.5,'routing cycle terminates and deduplicates');
+  await sdk('RemoveTrackSend',t[0],0,cycle);await sdk('RemoveTrackSend',t[1],0,dup);
   active=await reaper.audio.openStream('audio',await opts(0));await until(()=>active.latest());
   check((await reaper.debug.getDiagnostics()).streams.streams.length===1,'one public native stream');
-  await reaper.SetMediaTrackInfo_Value(t[1],'B_MUTE',1);await sleep(250);check(near(peak(active.latest().data),.75),'live mute refresh');
-  await reaper.SetMediaTrackInfo_Value(t[1],'B_MUTE',0);await sleep(250);check(near(peak(active.latest().data),1.5),'live unmute refresh');
-  const sequence=active.latest().sequence;await reaper.SetOnlyTrackSelected(t[7]);await sleep(100);
+  await sdk('SetMediaTrackInfo_Value',t[1],'B_MUTE',1);await sleep(250);check(near(peak(active.latest().data),.75),'live mute refresh');
+  await sdk('SetMediaTrackInfo_Value',t[1],'B_MUTE',0);await sleep(250);check(near(peak(active.latest().data),1.5),'live unmute refresh');
+  const sequence=active.latest().sequence;await sdk('SetOnlyTrackSelected',t[7]);await sleep(100);
   check(active.latest().sequence>sequence&&near(peak(active.latest().data),1.5),'root remains bound after selection change');
-  const route=await reaper.CreateTrackSend(t[6],t[0]);await sleep(250);check(near(peak(active.latest().data),1.25),'live receive added');
-  await reaper.RemoveTrackSend(t[6],0,route);await sleep(250);check(near(peak(active.latest().data),1.5),'live receive removed');
-  await reaper.CreateTrackSend(t[6],t[0]);await sleep(150);await reaper.DeleteTrack(t[6]);
+  const route=await sdk('CreateTrackSend',t[6],t[0]);await sleep(250);check(near(peak(active.latest().data),1.25),'live receive added');
+  await sdk('RemoveTrackSend',t[6],0,route);await sleep(250);check(near(peak(active.latest().data),1.5),'live receive removed');
+  await sdk('CreateTrackSend',t[6],t[0]);await sleep(150);await sdk('DeleteTrack',t[6]);
   await sleep(250);check(!active.closed&&near(peak(active.latest().data),1.5),'upstream deletion preserves root stream');
-  await reaper.OnPlayButton();
+  await reaper.audio.controlTransport('play');
   await until(()=>{while(active.read()){}const packet=active.latest();metrics.playback={timestamp:packet.timestamp,peak:peak(packet.data)};return packet.timestamp>.5&&near(metrics.playback.peak,1.5);});
-  check((await reaper.GetPlayState()&1)!==0,'folder aggregate follows playback time');
-  await reaper.OnStopButton();
+  check((await sdk('GetPlayState')&1)!==0,'folder aggregate follows playback time');
+  await reaper.audio.controlTransport('stop');
   await active.close(); active=null;await sleep(100);
   check((await reaper.debug.getDiagnostics()).streams.streams.length===0,'last consumer releases native stream');
   for(const source of ['master','input']){
@@ -173,15 +177,15 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
    check(code==='INVALID_ARGUMENT',source+' aggregate rejected');
   }
   active=await reaper.audio.openStream('audio',await opts(4));await until(()=>active.latest());
-  await reaper.DeleteTrack(t[4]);await until(()=>active.closed);check(active.closed,'root deletion closes stream');active=null;
-  metrics.reaperVersion=await reaper.GetAppVersion();
+  await sdk('DeleteTrack',t[4]);await until(()=>active.closed);check(active.closed,'root deletion closes stream');active=null;
+  metrics.reaperVersion=await sdk('GetAppVersion');
   await reaper.fs.writeText('result.json',JSON.stringify({passed:true,checks,metrics}));
  }catch(error){
   if(active)await active.close().catch(()=>{});
   await reaper.fs.writeText('result.json',JSON.stringify({passed:false,checks,metrics,error:String(error),stack:error.stack}));
  }
 })();
-''', encoding='utf-8')
+'''.replace('@VERSION@', json.dumps(source_version())), encoding='utf-8')
 command = [str(args.reaper.resolve()), '-newinst', '-cfgfile', str(root / 'reaper.ini'), '-new', '-ignoreerrors', '-nosplash', str(root / 'launch.lua')]
 with (root / 'process.log').open('w', encoding='utf-8') as log:
     process = subprocess.Popen(command, stdout=log, stderr=log)

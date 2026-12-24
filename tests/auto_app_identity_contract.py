@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.validate_app import validate
+
 if sys.platform == 'win32':
     # Create real junctions without starting PowerShell (which can time out on CI).
     from _winapi import CreateJunction
@@ -78,18 +81,34 @@ class AutoIdentityTests(unittest.TestCase):
         self.assertEqual(data.read_text(), 'retained')
         self.assertEqual(self.opened(), identity)
 
-    def test_manifest_without_id_and_non_index_entry(self):
-        manifest = self.root / 'app.json'
-        manifest.write_text('{"name":"Tool","version":"1.0.0","entry":"launch.htm"}')
-        before = manifest.read_bytes()
-        (self.root / 'index.html').rename(self.root / 'launch.htm')
+    def test_move_then_secondary_page_keeps_main_entry(self):
+        (self.root / 'index.html').write_text('<title>Main</title>')
+        (self.root / 'settings.html').write_text('<title>Settings</title>')
+        identity = self.opened()
+        record = self.apps / identity / 'origin.json'
+        self.root = self.root.rename(self.base / 'Moved')
+        for page in ('settings.html', 'index.html'):
+            self.assertEqual(self.opened(entry=page), identity)
+            data = json.loads(record.read_bytes())
+            self.assertEqual((data['entry'], data['displayName']), ('index.html', 'Main'))
+            self.assertTrue(self.root.samefile(data['root']))
+        self.root = self.root.rename(self.base / 'MovedAgain')
+        (self.root / 'index.html').unlink()
+        self.assertEqual(self.opened(entry='settings.html'), identity)
+        data = json.loads(record.read_bytes())
+        self.assertEqual((data['entry'], data['displayName']), ('settings.html', 'Settings'))
+
+    def test_metadata_precedence_and_non_index_entry(self):
+        (self.root / 'launch.htm').write_text(
+            '<head><title>Page</title><!-- <meta name=application-name content=Bad> -->'
+            '<template><meta name=application-name content=Wrong></template>'
+            '<MeTa CONTENT="Tool &amp; 音" NAME=APPLICATION-NAME>'
+            '<meta name="application-name" content="Later"></head>', encoding='utf-8')
         identity = self.opened(entry='launch.htm')
-        self.assertEqual(self.opened(source='not a Lua filename', entry='launch.htm'), identity)
-        self.assertEqual(manifest.read_bytes(), before)
-        record = json.loads((self.apps / identity / 'origin.json').read_text())
+        self.assertRegex(identity, r'^app-tool-u97f3-[0-9a-f]{16}$')
+        record = json.loads((self.apps / identity / 'origin.json').read_bytes())
         self.assertEqual(record['entry'], 'launch.htm')
-        self.assertRegex(identity, r'^app-tool-[0-9a-f]{16}$')
-        self.assertEqual(record['displayName'], 'Tool')
+        self.assertEqual(record['displayName'], 'Tool & 音')
 
     def test_entry_title_and_stable_profile(self):
         page = self.root / 'index.html'
@@ -120,6 +139,25 @@ class AutoIdentityTests(unittest.TestCase):
                 identity = self.opened()
                 record = self.apps / identity / 'origin.json'
                 self.assertEqual(json.loads(record.read_bytes())['displayName'], expected)
+                self.assertEqual(validate(page)[0]['name'], expected)
+
+    def test_sdk_and_native_name_agree(self):
+        page = self.root / 'index.html'
+        for markup, expected in [
+            ('<title></title><title>Second</title>', 'Second'),
+            ('<title>Fallback</title><meta name=application-name content="A&nbsp;B &notit;">', 'A\xa0B &notit;'),
+            ('<meta name=application-name content="&amp=2 &amp; &copy">', '&amp=2 & ©'),
+            ('<script>"<title>Bad</title>"</script><template><title>Bad</title></template><title>OK</title>', 'OK'),
+            ('<title>' + 'é' * 512 + '</title>', 'é' * 512),
+            ('<title>' + 'é' * 513 + '</title>', 'App'),
+            ('<meta name=application-name content="' + 'é' * 513 + '"><title>OK</title>', 'OK'),
+            (' ' * 65536 + '<title>Too late</title>', 'App'),
+        ]:
+            with self.subTest(markup=markup[:60]):
+                page.write_text(markup, encoding='utf-8')
+                record = self.apps / self.opened() / 'origin.json'
+                self.assertEqual(json.loads(record.read_bytes())['displayName'], expected)
+                self.assertEqual(validate(page)[0]['name'], expected)
 
     def test_title_outside_nested_templates(self):
         page = self.root / 'index.html'
@@ -135,7 +173,7 @@ class AutoIdentityTests(unittest.TestCase):
         self.assertEqual(json.loads(record.read_bytes())['displayName'], 'Café Mixer')
         (self.root / 'app.json').write_text('{"name":"Manifest name"}')
         self.assertEqual(self.opened(), identity)
-        self.assertEqual(json.loads(record.read_bytes())['displayName'], 'Manifest name')
+        self.assertEqual(json.loads(record.read_bytes())['displayName'], 'Café Mixer')
 
     def test_independent_and_complete_copies(self):
         plain = self.copy('Plain')
@@ -208,15 +246,50 @@ class AutoIdentityTests(unittest.TestCase):
             self.assertEqual(marker.read_text(), text)
         self.assertFalse(self.apps.exists())
 
-    def test_explicit_id_ignores_marker_and_remains_authoritative(self):
-        self.opened()
-        marker = self.marker()
-        marker.write_text('{broken')
-        (self.root / 'app.json').write_text('{"id":"explicit-tool"}')
-        self.assertEqual(self.launch().stdout.strip(), 'reaweb://explicit-tool')
-        self.assertEqual(marker.read_text(), '{broken')
+    def test_old_config_never_controls_identity_or_metadata(self):
+        old = self.root / 'app.json'
+        old.write_text('{"id":"same","name":"Ignored","webRuntime":42}')
+        original = self.opened()
+        self.assertTrue(original.startswith('app-app-'))
         copied = self.copy()
-        self.assertIn('APP_ID_CONFLICT', self.launch(copied).stdout)
+        self.assertNotEqual(self.opened(copied), original)
+        old.write_text('{broken')
+        self.assertEqual(self.opened(), original)
+        self.marker().write_text('{broken')
+        self.assertIn('APP_IDENTITY_INVALID', self.launch().stdout)
+
+    def test_existing_fixed_id_migrates_only_for_bound_root_and_clones_split(self):
+        old = self.apps / 'old-tool'
+        (old / 'Data').mkdir(parents=True)
+        (old / 'Data' / 'settings').write_text('keep')
+        (old / 'origin.json').write_text(json.dumps({
+            'schema': 2, 'appId': 'old-tool', 'origin': 'reaweb://old-tool', 'appType': 'ordinary',
+            'root': self.root.resolve().as_posix().lower() if sys.platform == 'win32' else self.root.resolve().as_posix(),
+            'entry': 'index.html'}))
+        self.assertEqual(self.launch().stdout.strip(), 'reaweb://old-tool')
+        self.assertEqual(json.loads(self.marker().read_bytes())['appId'], 'old-tool')
+        copy = self.copy()
+        self.assertNotEqual(self.opened(copy), 'old-tool')
+        self.root.rename(self.base / 'Moved')
+        self.root = self.base / 'Moved'
+        self.assertEqual(self.launch().stdout.strip(), 'reaweb://old-tool')
+        self.assertEqual((old / 'Data' / 'settings').read_text(), 'keep')
+
+    def test_ambiguous_upgrade_preserves_both_profiles(self):
+        root = self.root.resolve().as_posix()
+        profiles = {}
+        for identity in ('old-tool', 'other-tool'):
+            record = self.apps / identity / 'origin.json'
+            record.parent.mkdir(parents=True)
+            profiles[record] = json.dumps({
+                'schema': 2, 'appId': identity, 'origin': 'reaweb://' + identity,
+                'root': root.lower() if sys.platform == 'win32' else root, 'entry': 'index.html'})
+            record.write_text(profiles[record])
+        (self.root / 'app.json').write_text('{"id":"old-tool"}')
+        assigned = self.opened()
+        self.assertEqual(self.opened(), assigned)
+        for record, original in profiles.items():
+            self.assertEqual(record.read_text(), original)
 
     def test_upgrade_does_not_consult_or_delete_launcher_identity(self):
         old = self.apps / 'same'

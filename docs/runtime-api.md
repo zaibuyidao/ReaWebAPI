@@ -44,7 +44,7 @@ Lifecycle events are `before-close`, `before-reload` and `cleanup`; all run befo
 
 Native close buttons, bridge close requests and same-document reloads participate. The bridge remains usable during cleanup. Reload invalidates old requests, handles, subscriptions and audio jobs. Forced unload/process exit/crash cannot guarantee asynchronous persistence; pagehide only attempts synchronous cleanup with reason `unload` and timeout 0. Persist important state during normal operation.
 
-On Windows, macOS and Linux, the WebView context menu contains **Dock <App> in Docker** (checked when docked), **Reload**, **Find**, **Open DevTools** / **Hide DevTools**, **Float DevTools** / **Embed DevTools**, **Open HTML Folder** and **Close <App>**. Mode switching is disabled while DevTools is hidden. Default browser menu entries, including Inspect, are hidden without disabling the underlying capabilities. Page `contextmenu` handlers and `preventDefault()` remain effective. Title-bar and Docker tab menus use the same actions and docking state. App names follow the current window title (`setTitle()` or the HTML title), falling back to `app.json` and then the App directory name when no title is set. Reload and close use the existing lifecycle. The Windows title-bar system menu uses the same App name and docking state. All docking entries use the same integration as `setDocked()` and preserve the current document.
+On Windows, macOS and Linux, the WebView context menu contains **Dock <App> in Docker** (checked when docked), **Reload**, **Find**, **Open DevTools** / **Hide DevTools**, **Float DevTools** / **Embed DevTools**, **Open HTML Folder** and **Close <App>**. Mode switching is disabled while DevTools is hidden. Default browser menu entries, including Inspect, are hidden without disabling the underlying capabilities. Page `contextmenu` handlers and `preventDefault()` remain effective. Title-bar and Docker tab menus use the same actions and docking state. Menu labels use the current window title, falling back to the App name. Reload and close use the existing lifecycle. The Windows title-bar system menu uses the same App name and docking state. All docking entries use the same integration as `setDocked()` and preserve the current document.
 
 **Open HTML Folder** opens the directory of the local HTML displayed in that window, including a child page opened with `reaper.window.open(path)`. Development server URLs have no local folder mapping. **Reload** and **Find** use Ctrl+R and Ctrl+F on Windows/Linux, or Command+R and Command+F on macOS. The DevTools visibility item shows Ctrl+Shift+I (Option+Command+I on macOS). macOS also accepts the Ctrl combinations. The Windows Find menu command requires a WebView2 runtime with the Find API.
 
@@ -61,7 +61,7 @@ document.title = 'SendFlow — Mixer';
 await reaper.window.setTitle('SendFlow'); // Explicit native-window override.
 ```
 
-Priority is an explicit `setTitle()` override, then a nonempty page title, then the existing `ReaWebAPI — <entry directory>` fallback. `instanceKey` and named-window `id` never supply the title. Missing, removed or blank page titles restore the fallback. Automatic titles remove NUL and surrounding whitespace and truncate to 256 UTF-8 bytes without splitting a character.
+Priority is an explicit `setTitle()` override, then a nonempty page title, then the App name. `instanceKey` and named-window `id` never supply the title. Missing, removed or blank page titles restore the fallback. Automatic titles remove NUL and surrounding whitespace and truncate to 256 UTF-8 bytes without splitting a character.
 
 `setTitle()` retains its existing contract: 1–256 UTF-8 bytes without NUL, returning `Promise<boolean>`. It overrides automatic synchronization for the lifetime of the window, including reloads and instance reuse, without changing `document.title`. Invalid calls leave the title and automatic synchronization unchanged. Closing and reopening creates fresh title state. Automatic updates are asynchronous and apply to floating windows, Docker labels and single-tab floating Docker captions, including when saved docking is restored before the page loads. Background title updates do not select an inactive tab.
 
@@ -151,9 +151,28 @@ Track meters return per-channel peak and peakDb; silence is null in dB. They are
 
 ## App identity, data and system
 
-All five App getters return Promises. Production `getId()` returns `app.json.id`, or the persistent random ID from `.reawebapi/identity.json` for ordinary WebUIs without an explicit ID. JSFX retains its `fx_ident` fallback. The ID determines `reaweb://<appId>` and the App data directory. An unused binding recovers if its previous root is missing or its known original HTML entry is missing or no longer a regular file. Copies of automatic-ID Apps receive a new ID when the original binding is valid. Explicit-ID conflicts and existing legacy roots without reliable entry metadata still fail with `APP_ID_CONFLICT`. Old launcher-derived identities are not migrated. Development identity remains based on its trusted URL. See [App identity](frontend.md#resource-origin-and-storage).
+New in v0.3.10.19, `reaper.app.getInfo()` returns the whole metadata and path snapshot in one call. The individual `getName()`, `getVersion()`, `getId()`, `getRootPath()` and `getDataPath()` methods remain available. All return Promises. Every HTML field below is optional.
 
-`getRootPath()` returns the absolute local entry/resource directory. Development pages use the local launch base (REAPER's Scripts directory for Lua launchers). `getName()` reads optional `name` from that directory's `app.json`, then checks the entry HTML title for ordinary WebUIs or the first JSFX `desc:` for effect UIs (first 64 KiB of UTF-8 source). The entry directory name is the fallback. `getVersion()` reads optional `version`, otherwise null; it never returns the extension version as the App version. Metadata is read when the App is created, shared by its open windows, and refreshed after all its windows close and it is reopened. Invalid metadata rejects opening with `APP_MANIFEST_INVALID`; the file must be a JSON object no larger than 64 KiB. Name must be nonblank and at most 256 characters; version follows the manifest schema's `N.N.N[-suffix]` format. Complete manifest/entry validation remains a separate tool; these getters do not install or launch manifests.
+```html
+<head>
+  <meta charset="utf-8">
+  <meta name="application-name" content="My Mixer">
+  <meta name="reawebapi-version" content="1.2.0">
+  <meta name="author" content="Ada">
+  <meta name="description" content="Track controls">
+  <title>My Mixer · Tracks</title>
+</head>
+```
+
+```js
+await reaper.lifecycle.ready
+const { id, name, version, author, description, type, entry, rootPath, dataPath } =
+  await reaper.app.getInfo()
+```
+
+Ordinary Apps use the main entry’s `application-name`, static `<title>` or directory name in that order. JSFX uses its first `desc:` or directory name. The Runtime reads the first 64 KiB of UTF-8 source. Each text field is limited to 1024 bytes. `version` follows `N.N.N[-suffix]` with a 128-byte limit. Missing or invalid optional fields return `null`. Windows share the App snapshot until the last window closes. Changing `document.title` affects only that window.
+
+`type` is `ordinary`, `jsfx` or `dev`. `entry` is the relative main entry or `null` in development. `rootPath` is the absolute local resource directory or the local launch base in development. The Runtime assigns `id` automatically and uses the URL in development. See [copies, moves and upgrades](frontend.md#resource-origin-and-storage).
 
 `getDataPath()` returns `<REAPER resource>/ReaWebAPI/Apps/<appId>/Data`, created for the App independently of web resources and browser caches. Paths are native absolute paths, without a promised trailing separator. Use the existing file API, for example `await reaper.fs.writeText((await reaper.app.getDataPath()) + '/settings.json', '{}', {overwrite:true})`. This directory is intended for configuration, cache and state; trusted Apps can still access other local paths. Directory creation failures reject with `APP_DATA_UNAVAILABLE`; subsequent filesystem failures retain normal file errors.
 
@@ -181,11 +200,9 @@ await dispose(); // Still safe after off.
 
 `events.off(name, callback)` returns `Promise<void>` and removes all registrations of that exact callback for that name, including pending registration; other callbacks/names are unchanged. Missing registrations are a no-op. Callback execution already in progress is not aborted. The disposer returned by `events.on()` cancels an individual subscription. `debug.log` writes entries at the `info` level.
 
-## Manifest validation and example
+## HTML entry validation and example
 
-`SDK/app-manifest.schema.json` defines name/version/entry with optional id, schemaVersion, author and dawKeyboard. Run `python tools/validate_app.py examples/runtime-features/runtime-demo/app.json` in source, or `python tools/validate_app.py runtime-demo/app.json` inside the SDK. Validation is read-only and checks field types, existence and resolved entry containment.
-
-Manifest files do not automatically launch/install an App; existing HTML launchers remain the entry point. No app manager, updater, installer or permission enforcement is included. Unsupported permissions fields are rejected. Apps remain trusted; the resource-server root is not a native API sandbox.
+Run `python tools/validate_app.py examples/runtime-features/runtime-demo/index.html` in the source tree or `python tools/validate_app.py runtime-demo/index.html` in the SDK. This read-only check inspects a local HTML or HTM entry and its static metadata without launching it. The check uses the first valid value for each field, collapses ASCII whitespace and preserves `&nbsp;` as a nonbreaking space. Invalid optional metadata produces a warning and follows the Runtime fallback rules. Invalid entries fail validation. Only open trusted code.
 
 Run reawebapi-runtime-demo.lua beside [Runtime Studio](../examples/runtime-features/runtime-demo/index.html) for an unbundled example covering windows, events, theme, dialogs, audio waveform, manual meters, diagnostics and cleanup-state persistence.
 
@@ -247,19 +264,19 @@ Ordinary Apps and JSFX Web UI both use `reaper.window.setDawKeyboard(boolean)` t
 
 | Page type | Initial configuration | Default when omitted |
 | --- | --- | --- |
-| Ordinary App | `dawKeyboard` in the entry directory's `app.json` | `false` |
+| Ordinary App | `dawKeyboard` launch option | `false` |
 | JSFX Web UI | `JSFX_WebUI.dawKeyboard` in the association JSON | `true` |
 
-Ordinary Apps can add `"dawKeyboard": true` to their existing `app.json`. JSFX always uses its association JSON and ignores the adjacent `app.json.dawKeyboard`. Values must be booleans. Invalid ordinary App values return `APP_MANIFEST_INVALID`.
+Pass `dawKeyboard: true` to `ReaWeb_OpenEx` or `reaper.window.open` for an ordinary window. Only boolean values are accepted. JSFX sets `dawKeyboard`, `crossOriginIsolation` and `videoHighRefreshRate` under `JSFX_WebUI` in its [association JSON](jsfx-webui.md#launch-settings).
 
 ```js
 await reaper.lifecycle.ready;
-// Optional override of the JSON initial value for this page only.
+// Optional override of the initial value for this page only.
 await reaper.window.setDawKeyboard(true);
 const enabled = (await reaper.window.getState()).dawKeyboard;
 ```
 
-Window creation and navigation or reload reread JSON and apply its initial state before `lifecycle.ready` resolves. Runtime overrides never write configuration. Reusing a cached JSFX page retains its override until that page reloads. A missing or invalid JSFX association rejects the reload handshake with `JSFX_ASSOCIATION_INVALID`.
+Navigation or reload restores the window’s launch setting before `lifecycle.ready` resolves. JSFX rereads its association JSON. Runtime overrides never write configuration. Reusing a cached JSFX page retains its override until that page reloads. A missing or invalid JSFX association rejects the reload handshake with `JSFX_ASSOCIATION_INVALID`.
 
 When enabled, unmodified Space outside editable fields uses REAPER's current main-section shortcut binding. Text inputs, textareas, contenteditable, editable controls in open or closed Shadow DOM, and IME composition retain browser behavior. Other keys and newly pressed modified keys retain existing handling. A held Space retains its initial owner. Blur or disabling the switch releases a host-owned key.
 

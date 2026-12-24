@@ -113,20 +113,58 @@ int main() {
     std::ofstream(source) << "desc:Renamed\n";
     CHECK(open(apps).id == named);
     CHECK(Json::parse(std::ifstream(apps / named / "origin.json")).at("displayName") == "Renamed");
+    const auto ui = root / "Utility/ui";
+    fs::create_directories(ui);
+    std::ofstream(ui / "main.HTM") << "<meta name=reawebapi-version content=2.0.0>";
+    std::ofstream(source.parent_path() / "alternate.htm") << "<title>Alternate</title>";
+    const auto change_entry = [&] { return open_app_binding(ui, apps, "main.HTM", legacy, {}, "Renamed"); };
+    {
+      const auto active = open(apps);
+      const auto second = open(apps);
+      CHECK(second.id == active.id && second.metadata["entry"] == "index.html");
+      for (const auto& target : {ui / "main.HTM", source.parent_path() / "alternate.htm"}) {
+        bool conflict = false;
+        try { open_app_binding(target.parent_path(), apps, target.filename(), legacy, {}, "Renamed"); }
+        catch (const Error& error) { conflict = error.code == "APP_ID_CONFLICT"; }
+        CHECK(conflict && Json::parse(std::ifstream(apps / named / "origin.json")).at("entry") == "index.html");
+      }
+    }
+    {
+      const auto changed = change_entry();
+      CHECK(changed.id == named && changed.metadata["version"] == "2.0.0" && changed.metadata["entry"] == "main.HTM");
+    }
     const auto old_apps = root / "OldApps";
     fs::create_directories(old_apps / legacy / "Data");
     CHECK(open(old_apps).id == legacy);
     CHECK(fs::exists(old_apps / legacy / "origin.json") && !fs::exists(old_apps / named));
     CHECK(!jsfx_association(root, "Utility/utility.jsfx"));
     std::ofstream(root / "Utility/utility.json") << R"({"schema":1,"JSFX_WebUI":{"entry":"index.html"}})";
-    CHECK(jsfx_association(root, "Utility/utility.jsfx").has_value());
-    CHECK(jsfx_association(root, "Utility/utility.jsfx")->daw_keyboard);
-    for (const auto value : {Json(true), Json(false), Json(), Json(0), Json("false"), Json::array(), Json::object()}) {
-      std::ofstream(root / "Utility/utility.json") << Json{{"schema", 1}, {"JSFX_WebUI", {{"entry", "index.html"}, {"dawKeyboard", value}}}};
-      const auto association = jsfx_association(root, "Utility/utility.jsfx");
-      CHECK(bool(association) == value.is_boolean());
-      if (association) CHECK(association->daw_keyboard == value.get<bool>());
+    const auto defaults = jsfx_association(root, "Utility/utility.jsfx");
+    CHECK(defaults && defaults->launch.daw_keyboard && !defaults->launch.video_high_refresh_rate);
+    CHECK(defaults->launch.isolation == false);
+    const auto with_option = [&](const char* name, const Json& value) {
+      std::ofstream(root / "Utility/utility.json") << Json{{"schema", 1}, {"JSFX_WebUI", {{"entry", "index.html"}, {name, value}}}};
+      return jsfx_association(root, "Utility/utility.jsfx");
+    };
+    for (const auto& value : Json::array({true, false, nullptr, 0, "false", Json::array(), Json::object()})) {
+      const auto keyboard = with_option("dawKeyboard", value);
+      const auto video = with_option("videoHighRefreshRate", value);
+      CHECK(bool(keyboard) == value.is_boolean() && bool(video) == value.is_boolean());
+      if (keyboard) CHECK(keyboard->launch.daw_keyboard == value.get<bool>());
+      if (video) CHECK(video->launch.video_high_refresh_rate == value.get<bool>());
+      CHECK(!with_option("crossOriginIsolation", value));
     }
+    const auto with_entry = [&](const char* name) {
+      std::ofstream(root / "Utility/utility.json") << Json{{"schema", 1}, {"JSFX_WebUI", {{"entry", name}}}};
+      return jsfx_association(root, "Utility/utility.jsfx");
+    };
+    std::ofstream(root / "Utility/utility.json") << R"({"schema":1,"JSFX_WebUI":{}})";
+    CHECK(!jsfx_association(root, "Utility/utility.jsfx"));
+    CHECK(!with_entry("utility.jsfx"));
+    CHECK(with_entry("ui/main.HTM").value().entry == fs::canonical(ui / "main.HTM"));
+    CHECK(!with_option("crossOriginIsolation", "auto"));
+    CHECK(with_option("crossOriginIsolation", "required").value().launch.isolation == true);
+    CHECK(with_option("crossOriginIsolation", "off").value().launch.isolation == false);
     std::ofstream(root / "Utility/utility.json") << R"({"schema":1,"JSFX_WebUI":{"entry":"../outside.html"}})";
     std::ofstream(root / "outside.html") << "<!doctype html>";
     CHECK(!jsfx_association(root, "Utility/utility.jsfx"));

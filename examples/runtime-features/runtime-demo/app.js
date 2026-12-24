@@ -75,12 +75,11 @@ try {
   el('daw-keyboard').checked = (await reaper.window.getState()).dawKeyboard;
   el('daw-keyboard').disabled = false;
   const infoStarted = performance.now();
-  const [name, id, version, rootPath, dataPath, platform, architecture] = await Promise.all([
-    reaper.app.getName(), reaper.app.getId(), reaper.app.getVersion(), reaper.app.getRootPath(),
-    reaper.app.getDataPath(), reaper.system.getPlatform(), reaper.system.getArchitecture()
+  const [app, platform, architecture] = await Promise.all([
+    reaper.app.getInfo(), reaper.system.getPlatform(), reaper.system.getArchitecture()
   ]);
-  appName = name;
-  el('app-info').textContent = JSON.stringify({id,name,version,rootPath,dataPath,platform,architecture},null,2);
+  appName = app.name;
+  el('app-info').textContent = JSON.stringify({...app, platform, architecture}, null, 2);
   try { performance.measure('reaweb.demo.appInfo', { start: infoStarted, end: performance.now() }); } catch {}
   await reaper.events.on('native-drop', payload => { el('drop').textContent = JSON.stringify(payload,null,2); });
   await reaper.theme.apply();

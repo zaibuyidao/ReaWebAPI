@@ -1,6 +1,8 @@
 # Linux 隔离 WebKit 运行库
 
-required App 同时需要隔离的 HTTP 文档及隔离 Web 进程中的 SharedArrayBuffer 支持。独立运行库使用 WebKitGTK 2.54.2，回移[上游修复 104506cd](https://github.com/WebKit/WebKit/commit/104506cdb2c45aa547db1eb50313abc15473b815)的四行生产代码，仅对 GTK/WPE 隔离进程启用共享内存。本地路径补丁允许发布构建使用 `WEBKIT_EXEC_PATH`，无需开启开发模式。不全局设置 `JSC_useSharedArrayBuffer`，不关闭 WebKit 沙箱。
+`crossOriginIsolation: "required"` 要求页面建立跨源隔离。部分系统 WebKitGTK 能隔离页面，但不提供共享内存。即使 `webRuntime.crossOriginIsolation.active` 为 `true`，启动 WASM 线程前仍需通过 `reaper.system.getCapabilities()` 确认 `webRuntime.browser.sharedArrayBuffer` 和 `webRuntime.browser.wasmSharedMemory` 均为 `true`。
+
+独立运行库使用 WebKitGTK 2.54.2，回移[上游修复 104506cd](https://github.com/WebKit/WebKit/commit/104506cdb2c45aa547db1eb50313abc15473b815)的四行生产代码，仅对 GTK/WPE 隔离进程启用共享内存。本地路径补丁允许发布构建使用 `WEBKIT_EXEC_PATH`，无需开启开发模式。不全局设置 `JSC_useSharedArrayBuffer`，不关闭 WebKit 沙箱。
 
 在 Linux 上使用 Clang 18、CMake、Ninja、Python 3.12+、Ruby、Bison、Flex、gperf，以及 WebKitGTK 所需的 GTK 3 / libsoup 3 开发依赖构建。构建脚本固定源码压缩包校验值及回移补丁。构建需要较多时间和内存。
 

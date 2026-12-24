@@ -47,7 +47,7 @@ class ReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(self.directory / f'ReaWebAPI-ReaPack-v{self.version}.zip') as bundle:
             demo = Path(__file__).parents[1] / 'examples/main-demo'
             demo_files = {f'web/{name}': (demo / name).read_bytes() for name in
-                          ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css')}
+                          ('ReaWebAPI_Demo.lua', 'app.js', 'index.html', 'logo.svg', 'style.css')}
             demo_files['api-reference/' + release.api_reference.NAME] = self.page
             demo_files['api-reference/native-api.json'] = release.manifest_bytes(release.inventory(release.api_reference.SDK_HEADER))
             launcher = release.HELP_LAUNCHER
@@ -93,7 +93,7 @@ class ReleaseTests(unittest.TestCase):
         demo = self.directory / 'source-demo'
         (demo / 'assets/empty').mkdir(parents=True)
         resources = {name: ('Demo ' + name).encode() for name in
-                     ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css')}
+                     ('ReaWebAPI_Demo.lua', 'app.js', 'index.html', 'logo.svg', 'style.css')}
         for name, data in resources.items():
             (demo / name).write_bytes(data)
         (demo / '.config').write_bytes(b'hidden')
@@ -112,14 +112,14 @@ class ReleaseTests(unittest.TestCase):
     def test_descriptor_excludes_unlisted_resources(self):
         demo = self.directory / 'demo'
         (demo / 'assets').mkdir(parents=True)
-        for name in ('ReaWebAPI_Demo.lua', 'app.js', 'app.json', 'index.html', 'logo.svg', 'style.css'):
+        for name in ('ReaWebAPI_Demo.lua', 'app.js', 'index.html', 'logo.svg', 'style.css'):
             (demo / name).write_bytes(b'Demo')
         (demo / 'assets/音频 #%.wav').write_bytes(bytes(range(256)))
         (demo / '.config').write_text('hidden', encoding='utf-8')
         descriptor = release.descriptor(self.version, demo)
         self.assertNotIn('web/.config', descriptor)
         self.assertNotIn('web/assets/', descriptor)
-        self.assertEqual(descriptor.count('[script nomain]'), 7)
+        self.assertEqual(descriptor.count('[script nomain]'), 6)
         self.assertEqual(descriptor.count('[script main]'), 2)
     def test_missing_demo_launcher_blocks_descriptor(self):
         demo = self.directory / 'demo'

@@ -3,6 +3,7 @@
 #include "web/loopback_origin.hpp"
 #include "platform/shared/idle_pool.hpp"
 #include "platform/shared/daw_keyboard.hpp"
+#include <algorithm>
 #include <limits>
 
 namespace reaweb {
@@ -44,29 +45,50 @@ int Runtime::open_ex(const std::string& path, const std::string& options) {
   if (!value.is_object()) throw Error("INVALID_ARGUMENT", "optionsJson must be a JSON object string");
   for (const auto& field : value.items()) {
     const auto& key = field.key();
-    if ((key == "instanceKey" || key == "id" || key == "layer" || key == "mouseMode") ? !field.value().is_string() :
-        (key == "multiple" || key == "hidden" || key == "frameless" || key == "resizable" || key == "transparent") ? !field.value().is_boolean() : key == "mouseRegions" ? !field.value().is_array() : true)
+    if ((key == "instanceKey" || key == "id" || key == "layer" || key == "mouseMode" || key == "crossOriginIsolation") ? !field.value().is_string() :
+        (key == "dawKeyboard" || key == "videoHighRefreshRate" || key == "multiple" || key == "hidden" || key == "frameless" || key == "resizable" || key == "transparent") ? !field.value().is_boolean() : key == "mouseRegions" ? !field.value().is_array() : true)
       throw Error("INVALID_ARGUMENT", "Unknown or invalid open option: " + key);
   }
   return open_instance(path, value.value("instanceKey", ""), value.value("id", ""),
-    value.value("multiple", false), value.value("hidden", false), value.value("frameless", false), value.value("resizable", true), value.value("transparent", false), OverlayOptions::parse(value));
+    value.value("multiple", false), value.value("hidden", false), value.value("frameless", false), value.value("resizable", true), value.value("transparent", false), OverlayOptions::parse(value), AppLaunchOptions::parse(value));
 }
 
-int Runtime::open_instance(const std::string& path, const std::string& instance_key, const std::string& name, bool multiple, bool hidden, bool frameless, bool resizable, bool transparent, OverlayOptions overlay) {
+int Runtime::open_instance(const std::string& path, const std::string& instance_key, const std::string& name, bool multiple, bool hidden, bool frameless, bool resizable, bool transparent, OverlayOptions overlay, AppLaunchOptions launch) {
   check_thread();
   if (instance_key.find('\0') != std::string::npos || name.find('\0') != std::string::npos)
     throw Error("INVALID_ARGUMENT", "Instance key and window name must not contain NUL");
-  if (multiple || instance_key.empty()) return open_impl(path, {}, "", instance_key, hidden, frameless, resizable, transparent, {}, overlay);
+  if (multiple || instance_key.empty()) return open_impl(path, {}, "", instance_key, hidden, frameless, resizable, transparent, {}, overlay, NativeBridge::all_access, launch);
   const auto key = std::make_pair(instance_key, name);
-  // The identity lives with the session, so destruction cannot leave a stale registry entry.
+  std::vector<Session*> candidates;
   for (const auto& item : sessions_) {
     auto& session = *item.second;
-    if (session.instance == key && !session.failed && session.lifecycle_action != "close" && is_open(session.id)) {
-      if (!hidden) focus(session.id);
-      return session.id;
+    if (session.instance == key && !session.failed && session.lifecycle_action != "close" && is_open(session.id))
+      candidates.push_back(&session);
+  }
+  if (!candidates.empty()) {
+    const auto base = resource_ / "Scripts";
+    fs::path directory;
+    try { directory = resolve_html(base, path).parent_path(); }
+    catch (const Error& error) {
+      // A missing HTML placeholder can only focus a unique window. Never ignore an
+      // explicit directory or guess between copies when the path cannot be resolved.
+      if (error.code != "INVALID_PATH" || candidates.size() != 1 || path.size() > 32768 ||
+          path.find('\0') != std::string::npos || path.find("://") != std::string::npos) throw;
+      const auto input = fs::u8path(path);
+      std::error_code ec;
+      if (!has_html_extension(input) || fs::symlink_status(base / input, ec).type() != fs::file_type::not_found) throw;
+      directory = input.has_parent_path() ? (base / input).parent_path() : candidates.front()->entry.parent_path();
+    }
+    for (auto* session : candidates) {
+      std::error_code ec;
+      if (!fs::equivalent(directory, session->entry.parent_path(), ec)) continue;
+      if (launch.isolation && *launch.isolation != session->app->resources->isolation_required())
+        throw Error("APP_ISOLATION_CONFLICT", "Close all App windows before changing crossOriginIsolation");
+      if (!hidden) focus(session->id);
+      return session->id;
     }
   }
-  const auto id = open_impl(path, {}, "", instance_key, hidden, frameless, resizable, transparent, {}, overlay);
+  const auto id = open_impl(path, {}, "", instance_key, hidden, frameless, resizable, transparent, {}, overlay, NativeBridge::all_access, launch);
   sessions_.at(id)->instance = key;
   return id;
 }
@@ -75,7 +97,15 @@ int Runtime::open_dev(const std::string& url, const fs::path& base) {
   return open_impl("", base, validate_dev_url(url));
 }
 
-int Runtime::open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source, bool hidden, bool frameless, bool resizable, bool transparent, std::shared_ptr<Session::Jsfx> jsfx, OverlayOptions overlay, int native_limit) {
+int Runtime::open_child(Session& parent, const std::string& path, const Json& options) {
+  return open_impl(path, parent.entry.parent_path(), "", parent.app->launcher_source, options.value("hidden", false),
+    options.value("frameless", false), options.value("resizable", true), options.value("transparent", false),
+    {}, OverlayOptions::parse(options), native_bridge_.access(parent), AppLaunchOptions::parse(options),
+    parent.jsfx ? nullptr : parent.app);
+}
+
+int Runtime::open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source, bool hidden, bool frameless, bool resizable, bool transparent, std::shared_ptr<Session::Jsfx> jsfx, OverlayOptions overlay, int native_limit,
+    AppLaunchOptions launch, std::shared_ptr<App> parent) {
   check_thread();
   const auto requested = Clock::now();
   std::string diagnostic_app;
@@ -87,33 +117,67 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
   if (next_id_ == std::numeric_limits<int>::max()) throw Error("WINDOW_LIMIT", "Window id space exhausted");
   const auto apps = resource_ / "ReaWebAPI" / "Apps";
   std::shared_ptr<App> app;
+  // Nested documents opened by a WebUI share the parent App. An existing
+  // nested installation with its own marker remains independent.
+  if (parent && parent->resources) {
+    const auto& root = parent->resources->root();
+    const auto relative = entry.lexically_relative(root);
+    if (!relative.empty() && !relative.is_absolute() && *relative.begin() != "..") {
+      app = parent;
+      for (auto dir = entry.parent_path(); dir != root; dir = dir.parent_path()) {
+        if (fs::exists(dir / ".reawebapi" / "identity.json")) { app.reset(); break; }
+      }
+    }
+  }
   Json info;
   const auto prepare = [&](const std::string& id) {
     diagnostic_app = id;
-    app = apps_[(dev_url.empty() ? "app:" : "dev:") + id].lock();
+    const auto key = (dev_url.empty() ? "app:" : "dev:") + id;
+    app = apps_[key].lock();
+    if (app && jsfx) {
+      const bool changed = app->resources->root() / fs::u8path(app->info.at("entry").get<std::string>()) != entry;
+      const bool isolation_changed = launch.isolation && *launch.isolation != app->resources->isolation_required();
+      if (changed || isolation_changed) {
+        // Parked editors retain the old root lease and loopback port for up to 60 seconds.
+        // Release them before binding the new association. Live editors keep their snapshot.
+        for (const auto& item : sessions_) {
+          const auto& other = *item.second;
+          if (other.app != app || (other.jsfx && !other.jsfx->editor.host)) continue;
+          if (changed) throw Error("APP_ID_CONFLICT", "Close all editors for this JSFX before changing entry");
+          throw Error("APP_ISOLATION_CONFLICT", "Close all editors for this JSFX before changing crossOriginIsolation");
+        }
+        for (const auto& item : sessions_) if (item.second->app == app) item.second->closing = true;
+        apps_.erase(key);
+        app->loopback.reset();
+        app->binding.reset();
+        app.reset();
+      }
+    }
     if (!app) info = app_info(fs::canonical(entry.parent_path()), apps / id / "Data", id);
   };
   const auto ident = jsfx ? jsfx->instance->binding->ident() : std::string();
-  auto binding = dev_url.empty() ? open_app_binding(entry.parent_path(), apps, entry,
+  auto binding = app ? AppBinding{app->id, {}, {}} : dev_url.empty() ? open_app_binding(entry.parent_path(), apps, entry,
     jsfx ? "jsfx-" + state_key(ident, 0) : "", prepare,
     jsfx ? jsfx_display_name(resource_ / "Effects" / fs::u8path(ident)) : "") :
-    AppBinding{"dev-" + state_key(dev_url, 0), {}};
+    AppBinding{"dev-" + state_key(dev_url, 0), {}, {}};
   const auto& app_id = binding.id;
   if (!dev_url.empty()) prepare(app_id);
   diagnostic_app = app_id;
   diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "app.resolve.end", app_id);
   const auto profile = apps / app_id;
   const auto app_key = (dev_url.empty() ? "app:" : "dev:") + app_id;
+  if (app && launch.isolation && *launch.isolation != app->resources->isolation_required())
+    throw Error("APP_ISOLATION_CONFLICT", "Close all App windows before changing crossOriginIsolation");
   if (!app) {
     app = std::make_shared<App>();
     app->id = app_id;
     app->mode = dev_url.empty() ? "app-virtual" : "dev-http";
     app->launcher_source = launcher_source;
     app->info = std::move(info);
-    if (!binding.name.empty()) app->info["name"] = binding.name;
+    if (binding.metadata.is_object()) app->info.update(binding.metadata);
     if (dev_url.empty()) {
       app->binding = std::move(binding.lease);
-      app->resources = std::make_shared<WebResources>(entry.parent_path(), app_id, app_cross_origin_isolation(entry.parent_path()));
+      app->resources = std::make_shared<WebResources>(entry.parent_path(), app_id, launch.isolation.value_or(false));
 #ifndef _WIN32
       if (app->resources->isolation_required()) {
         app->loopback = std::make_shared<LoopbackOrigin>(profile, app_id, app->resources);
@@ -145,19 +209,19 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
     trace(*session, "jsfx.instance.identified", Diagnostics::Level::Info);
     if (!session->jsfx->instance->native_error.empty()) trace(*session, "jsfx.native.unavailable", Diagnostics::Level::Warn, session->jsfx->instance->native_error.c_str());
   }
-  session->daw_keyboard = daw_keyboard_default(*session);
+  session->launch = launch;
+  session->daw_keyboard = launch.daw_keyboard;
   std::set<int> slots;
   for (const auto& item : sessions_) if (item.second->entry == entry) slots.insert(item.second->slot);
   while (slots.count(session->slot)) ++session->slot;
-  auto key = state_key(entry.generic_u8string(), session->slot);
+  session->state_entry = app->resources ? entry.lexically_relative(app->resources->root()).generic_u8string() : entry.generic_u8string();
+  const auto key = state_key(app_id + "/" + session->state_entry, session->slot);
   session->ident = "ReaWebAPI:" + key;
   session->state_path = profile / "WindowState" / (key + ".json");
-  session->title = "ReaWebAPI — " + entry.parent_path().filename().u8string();
+  session->title = app->info.at("name").get<std::string>();
   session->default_title = session->title;
   session->bridge = std::make_unique<Bridge>(host_, Bridge::Controls{
-    [this, id, entry, launcher = app->launcher_source](const std::string& next) {
-      return open_impl(next, entry.parent_path(), "", launcher, false, false, true, false, {}, {}, native_bridge_.access(*sessions_.at(id)));
-    },
+    [this, id](const std::string& next) { return open_child(*sessions_.at(id), next, Json::object()); },
     [this, id] { close(id); }, [this, id] { devtools(id); },
     [this, id](bool docked) { return set_docked(id, docked); }, [this, id] { return is_docked(id); },
     [this, id](const std::string& method, const Json& args) { return host_call(id, method, args); },
@@ -311,7 +375,7 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
         s->native_dock_request = !s->native_dock_request.value_or(is_docked(s->id));
     }) : std::function<void()>{}, [this, id] { return is_docked(id); }, [weak] {
       if (auto s = weak.lock())
-        return s->title != s->default_title || s->title_explicit ? s->title : s->app->info.at("name").get<std::string>();
+        return s->title;
       return std::string();
     }, window_resources, [this, weak] {
       if (auto s = weak.lock(); s && !s->closing && is_docked(s->id) && dock_.activate)
@@ -319,7 +383,7 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
     }, hidden, frameless, resizable, transparent, bool(session->jsfx), session->startup_timing,
     [weak] { auto s = weak.lock(); return s && !s->closing && (s->capture_keyboard || s->shortcut_routing); }, overlay,
     [weak] { auto s = weak.lock(); return s && !s->closing && s->shortcut_routing; },
-    !session->jsfx && app_video_high_refresh_rate(entry.parent_path())});
+    launch.video_high_refresh_rate});
   trace(*session, "webview.create.end");
   trace(*session, "webview.load.begin");
   session->window->set_media_resources(window_resources);
@@ -328,7 +392,12 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
   if (session->jsfx) attach_jsfx(*session, session->jsfx->editor);
   try { if (!session->jsfx) {
     auto cached = state_cache_.find(session->ident);
-    session->saved_state = cached != state_cache_.end() ? cached->second : read_state(session->state_path, entry.generic_u8string());
+    session->saved_state = cached != state_cache_.end() ? cached->second : read_state(session->state_path, session->state_entry);
+    if (session->saved_state.is_null()) {
+      // v0.3.10.18 and earlier keyed layout by absolute path. Save under the portable key on next write.
+      const auto old_key = state_key(entry.generic_u8string(), session->slot);
+      session->saved_state = read_state(profile / "WindowState" / (old_key + ".json"), entry.generic_u8string());
+    }
     if (!session->saved_state.is_null()) {
       session->window->restore_placement(session->saved_state["placement"]);
       session->window->restore_devtools(session->saved_state.value("devtools", Json()));
@@ -420,11 +489,11 @@ bool Runtime::show(int id) {
 }
 
 bool Runtime::daw_keyboard_default(Session& session) {
-  if (!session.jsfx) return app_daw_keyboard(session.entry.parent_path());
+  if (!session.jsfx) return session.launch.daw_keyboard;
   const auto association = jsfx_association(resource_ / "Effects", session.jsfx->instance->binding->ident());
   if (!association) throw Error("JSFX_ASSOCIATION_INVALID", "The JSFX Web UI association is missing or invalid");
-  session.jsfx->daw_keyboard = association->daw_keyboard;
-  return association->daw_keyboard;
+  session.launch.daw_keyboard = association->launch.daw_keyboard;
+  return session.launch.daw_keyboard;
 }
 
 void Runtime::release_daw_space(Session& session) {
@@ -667,7 +736,7 @@ void Runtime::persist(Session& s, bool force) {
     int index = dock_.index ? dock_.index(s.window->native_handle()) : -1;
     if (index < 0 && s.pending_state.is_object()) index = s.pending_state.value("dockId", -1);
     if (index < 0 && s.saved_state.is_object()) index = s.saved_state.value("dockId", -1);
-    state = {{"schema", 1}, {"entry", s.entry.generic_u8string()}, {"placement", placement}, {"docked", docked}, {"dockId", index}};
+    state = {{"schema", 1}, {"entry", s.state_entry}, {"placement", placement}, {"docked", docked}, {"dockId", index}};
     // Floating-only policies preserve the saved Dock preference for the session.
     if (s.preserve_dock) state["docked"] = s.saved_state.is_object() && s.saved_state.value("docked", false);
     const auto devtools = s.window->devtools_state();

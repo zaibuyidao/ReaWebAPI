@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/shared/jsfx_editor.hpp"
+#include "runtime/services.hpp"
 #include <optional>
 
 namespace reaweb {
@@ -8,7 +9,7 @@ struct JsfxAssociation {
   std::string ident;
   int width = 640, height = 420;
   Json native;
-  bool daw_keyboard = true;
+  AppLaunchOptions launch;
 };
 std::optional<JsfxAssociation> jsfx_association(const fs::path& effects, const std::string& ident);
 std::string jsfx_display_name(const fs::path& source);

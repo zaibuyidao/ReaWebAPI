@@ -36,14 +36,14 @@ for (const type of ['keydown', 'keyup']) addEventListener(type, event => {
   keyboardEvents.push({ type, keyCode: event.keyCode, trusted: event.isTrusted });
 }, true);
 const pressKey = async keyCode => {
-  await reaper.ShowConsoleMsg(`CORE_KEY:${keyCode},1\n`); await sleep(200);
-  await reaper.ShowConsoleMsg(`CORE_KEY:${keyCode},0\n`); await sleep(400);
+  await reaper.host.send(`CORE_KEY:${keyCode},1\n`); await sleep(200);
+  await reaper.host.send(`CORE_KEY:${keyCode},0\n`); await sleep(400);
 };
 const coreScreenshot = async (manager, label) => {
   const bytes = await bounded(manager.screenshot());
   if (label) {
     let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
-    await reaper.ShowConsoleMsg(`CORE_IMAGE:${label}:${btoa(binary)}\n`);
+    await reaper.host.send(`CORE_IMAGE:${label}:${btoa(binary)}\n`);
   }
   const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
   const canvas = document.createElement('canvas'); canvas.width = bitmap.width; canvas.height = bitmap.height;
@@ -57,7 +57,7 @@ const color = (pixels, canvas) => Array.from(pixels.slice((Math.floor(canvas.hei
 let sent = false;
 const report = async result => {
   if (sent) return; sent = true;
-  await reaper.ShowConsoleMsg('CORE_REPORT:' + JSON.stringify({ core: EJS_core, threads: EJS_threads, ...result, logs }) + '\n');
+  await reaper.host.send('CORE_REPORT:' + JSON.stringify({ core: EJS_core, threads: EJS_threads, ...result, logs }) + '\n');
 };
 window.EJS_onGameStart = async () => {
   try {
@@ -77,10 +77,10 @@ window.EJS_onGameStart = async () => {
       if (scenario === 'controller') {
         const key = emulator.controls[0][0].value;
         emulator.canvas.focus();
-        await reaper.ShowConsoleMsg(`CORE_KEY:${key},1\n`); await sleep(400);
+        await reaper.host.send(`CORE_KEY:${key},1\n`); await sleep(400);
         pressed = hash(await coreScreenshot(manager, 'psp-pressed'));
         const inputSaved = manager.getState();
-        await reaper.ShowConsoleMsg(`CORE_KEY:${key},0\n`); await sleep(400);
+        await reaper.host.send(`CORE_KEY:${key},0\n`); await sleep(400);
         const alternate = emulator.controls[0][8].value;
         await pressKey(alternate);
         released = hash(await coreScreenshot(manager, 'psp-alternate'));
@@ -146,7 +146,7 @@ window.EJS_onGameStart = async () => {
       focused:document.hasFocus(), visibility:document.visibilityState, paused:emulator.paused,
       frames:[initialFrame,manager.getFrameNum()], audio:audio.contexts.map(context=>({state:context.state,sampleRate:context.sampleRate})),
       window:await reaper.window.getState()}));
-    await reaper.ShowConsoleMsg('CORE_BEHAVIOR:' + JSON.stringify({passed:true,behavior,rendering}) + '\n');
+    await reaper.host.send('CORE_BEHAVIOR:' + JSON.stringify({passed:true,behavior,rendering}) + '\n');
     const soak = [], soakStart = performance.now();
     while (performance.now() - soakStart < (window.acceptanceSoakSeconds || 0) * 1000) {
       await sleep(Math.min(30000, window.acceptanceSoakSeconds * 1000 - (performance.now() - soakStart)));
@@ -159,7 +159,7 @@ window.EJS_onGameStart = async () => {
       if (soak.length % 5 === 0) { const saved = manager.getState(); manager.loadState(saved); }
       soak.push({ seconds: (performance.now() - soakStart) / 1000, before, after,
         wasmBytes: emulator.Module.HEAPU8.length, audioBuffers: audio.buffers });
-      await reaper.ShowConsoleMsg('CORE_PROGRESS:' + JSON.stringify(soak.at(-1)) + '\n');
+      await reaper.host.send('CORE_PROGRESS:' + JSON.stringify(soak.at(-1)) + '\n');
     }
     await report({ passed: first.length > 100 && second.length > 100 && state.length > 0 &&
       (behavior?.passed ?? hash(first) !== hash(second)) && (EJS_core !== 'ppsspp' || rendering.webgl2) &&

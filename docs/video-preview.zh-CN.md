@@ -8,7 +8,7 @@
 
 Windows x64、macOS arm64、Linux x86_64 均已逐版实测 REAPER 7.80、7.81、7.82、7.83、7.84、7.85、7.86。三平台均通过 RGBA 动态画面和 I420 像素校验，Windows 和 macOS 还分别通过 D3D11 和 Metal 原生呈现验收。
 
-安装 ReaWebAPI v0.3.9.54 后，后端会在启动时从已加载的 REAPER 视频模块中定位取帧所需的函数和数据，并校验它们之间的引用和布局。若 REAPER 稍后才加载视频模块，首次请求视频时会补做校验。结果按已加载的模块缓存。
+随附的 Video Preview 启动脚本要求 ReaWebAPI v0.3.10.19 或更高版本。从 v0.3.9.54 起，后端会在启动时从已加载的 REAPER 视频模块中定位取帧所需的函数和数据，并校验它们之间的引用和布局。若 REAPER 稍后才加载视频模块，首次请求视频时会补做校验。结果按已加载的模块缓存。
 
 新版 REAPER 的视频实现和布局仍符合定位规则时，可以直接使用同一扩展。函数定位结果不唯一或布局校验失败时，扩展会停用视频后端。每个新版本的实际出图仍需在目标平台验收。
 
@@ -155,6 +155,6 @@ Windows、Linux 使用原生全屏容器，macOS 使用 WebKit 元素全屏。Li
 
 高分辨率 RGBA 传输增加内存和复制带宽，支持原始 4K 不等于保证 60 FPS。应使用实际素材、输出模式、显示设备和音频设备组合验收。
 
-Demo 提供 EN / CN 语言切换。网页绘制回退路径中，已验证的原始 I420 帧使用单纹理 GPU 上传，保留对应宿主转换器的整数舍入。Windows I420 优先使用 OffscreenCanvas 工作线程，macOS 和 Linux I420 使用主线程 WebGL2。macOS 的 RGBA 路径在可用时保留无压缩 ImageBitmap 呈现。其他 RGBA 路径在支持时使用 OffscreenCanvas 工作线程，并保留主线程 WebGL 或 Canvas 2D 回退。Demo 读取包元数据后将像素所有权交给工作线程，等待工作线程处理的提交最多六帧。诊断区区分传输序号缺口与绘制队列丢帧，帧率仍受硬件及显示刷新率限制。Demo 在 `app.json` 中启用 `videoHighRefreshRate: true`。macOS 在创建视频窗口时，通过可用性检查后的私有特性接口关闭 WebKit 接近 60 Hz 的页面调度偏好。该选项默认为 `false`，其他平台保持原有调度。修改后须重新打开窗口。不支持该接口的 WebKit 保留系统调度，在 144 Hz 屏幕上仍可能限制为约 72 FPS。该设置不改变源帧率，也不保证显示吞吐量。见 [WebKit 调度说明](https://bugs.webkit.org/show_bug.cgi?id=221673)。
+Demo 提供 EN / CN 语言切换。网页绘制回退路径中，已验证的原始 I420 帧使用单纹理 GPU 上传，保留对应宿主转换器的整数舍入。Windows I420 优先使用 OffscreenCanvas 工作线程，macOS 和 Linux I420 使用主线程 WebGL2。macOS 的 RGBA 路径在可用时保留无压缩 ImageBitmap 呈现。其他 RGBA 路径在支持时使用 OffscreenCanvas 工作线程，并保留主线程 WebGL 或 Canvas 2D 回退。Demo 读取包元数据后将像素所有权交给工作线程，等待工作线程处理的提交最多六帧。诊断区区分传输序号缺口与绘制队列丢帧，帧率仍受硬件及显示刷新率限制。Demo 通过 `ReaWeb_OpenEx` 启用 `videoHighRefreshRate: true`。JSFX Web UI 直接在[关联 JSON](jsfx-webui.zh-CN.md#启动设置) 中将 `JSFX_WebUI.videoHighRefreshRate` 设为 `true`。macOS 在创建视频窗口时，通过可用性检查后的私有特性接口关闭 WebKit 接近 60 Hz 的页面调度偏好。该选项默认为 `false`，其他平台保持原有调度。修改后须重新打开窗口。不支持该接口的 WebKit 保留系统调度，在 144 Hz 屏幕上仍可能限制为约 72 FPS。该设置不改变源帧率，也不保证显示吞吐量。见 [WebKit 调度说明](https://bugs.webkit.org/show_bug.cgi?id=221673)。
 
-非可编辑输入区域内，未组合修饰键的空格通过既有 DAW 键盘转发控制 REAPER 播放，由 Demo 清单启用。Windows 退出全屏后恢复浮动窗口与 REAPER 的归属关系。
+非可编辑输入区域内，未组合修饰键的空格通过既有 DAW 键盘转发控制 REAPER 播放，由 Demo 启动参数启用。Windows 退出全屏后恢复浮动窗口与 REAPER 的归属关系。

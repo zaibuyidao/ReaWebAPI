@@ -46,7 +46,7 @@ Identifies a track within one project epoch. The index is only a lookup hint.	�
 Initial dimensions. Dynamic video packets carry the dimensions of their own pixels.	初始尺寸。动态视频包携带各自的像素尺寸。
 JSFX-specific service protocol, when the optional module is registered.	注册可选模块后可用的 JSFX 专用服务协议。
 Last accepted page report. Collection requires matching diagnostic settings and resets on enable/navigation.	最近一次接收的页面报告。采集需要对应的诊断设置，启用或导航时重置。
-Manifest ID or persistent automatic ID for ordinary Apps, fx_ident-derived fallback for JSFX, URL-derived identity in development.	普通 App 使用清单 ID 或持久自动 ID，JSFX 回退到由 fx_ident 派生的 ID，开发模式根据 URL 识别。
+Runtime-managed installation ID, derived from the FX identifier for JSFX and the URL in development.	运行时管理的安装 ID。JSFX 按效果器标识分配，开发模式使用 URL。
 Milliseconds. Repeats skip missed periods. This is not a frame clock.	以毫秒计。重复计时器跳过错过的周期，不适合作为帧时钟。
 Native client-area input policy. A pending pointer gesture retains its current target.	原生客户区输入策略。正在进行的指针手势保留原目标。
 Native copy drag of 1..256 existing regular files. Hold the left mouse button. Relative paths resolve from the entry directory. False means cancelled/rejected.	按住鼠标左键可原生复制拖出 1–256 个已有普通文件。相对路径以入口目录为基准，取消或拒绝时返回 false。
@@ -61,7 +61,7 @@ Observed current-project save; excludes Undo serialization and autosave backups.
 Opens http/https/mailto using the operating system; never navigates the privileged page.	使用操作系统打开 http、https 或 mailto 链接，当前特权页面保留原位置。
 Opens local HTML; relative paths resolve from the calling page's directory.	打开本地 HTML，相对路径以调用页面所在目录为基准。
 Opt-in Main-section shortcut routing outside editable fields. Standalone Apps only. Defaults off, resets on reload. OS-reserved shortcuts remain with the OS.	独立 App 可显式启用非编辑区域的 REAPER Main 快捷键路由。默认关闭，重载后复位，系统保留快捷键仍由操作系统处理。
-Optional override of the JSON initial value for this page only.	仅对当前页面覆盖 JSON 初始值。
+Optional override of the initial value for this page only.	仅对当前页面覆盖初始值。
 Original Lua text, FIFO within this document. No snapshot or replay.	按先进先出顺序接收当前文档的 Lua 原始文本，无快照或重放。
 Override the HTML title for this window, including reloads. Requires 1–256 UTF-8 bytes without NUL.	覆盖窗口 HTML 标题，重载后仍有效。标题须为 1–256 字节的 UTF-8 文本，不能包含 NUL。
 Overrides automatic HTML favicon synchronization for this window session, including reloads. PNG, ICO or SVG from an App-root-relative or absolute local path.	覆盖当前窗口会话的 HTML 图标自动同步，重载后仍有效。支持 PNG、ICO、SVG，使用 App 根目录相对路径或本地绝对路径。
@@ -83,7 +83,7 @@ Resolves after the native protocol handshake. API calls wait for this automatica
 Restore the native title bar on the same window.	在同一窗口恢复原生标题栏。
 Return worker-owned native memory before terminating or reusing the worker.	终止或复用工作线程前，应先归还其持有的原生内存。
 Returns the first selected track in the current project, or null for an empty selection.	返回当前工程第一条选中轨道，未选中时返回 null。
-Route unmodified Space outside editable fields to REAPER for this App or JSFX page. Overrides JSON until navigation/reload, without writing configuration or changing keyboard capture.	将 App 或 JSFX 页面非编辑区域中不带修饰键的空格键交给 REAPER。覆盖 JSON 初始值直到导航或重载，不写入配置，也不改变键盘捕获设置。
+Route unmodified Space outside editable fields to REAPER for this App or JSFX page. Overrides the initial setting until navigation/reload, without writing configuration or changing keyboard capture.	将 App 或 JSFX 页面非编辑区域中不带修饰键的空格键交给 REAPER。覆盖初始值直到导航或重载，不写入配置，也不改变键盘捕获设置。
 Seconds from the beginning of the file.	从文件开头计算的秒数。
 Seconds to cover; defaults to the remainder of the file.	覆盖的时长，以秒计，默认为文件剩余时长。
 Selects an existing local path in the OS file manager. Linux may open its parent instead.	在系统文件管理器中定位已有本地路径。Linux 可能打开其父目录。
@@ -100,8 +100,8 @@ Visibility of the inspector managed by this backend.	当前后端管理的检查
 WebView2 video connection. Pixel ownership stays in the dedicated rendering worker.	WebView2 视频连接。像素由专用渲染工作线程持有。
 Whether this backend can open/hide the native inspector programmatically.	当前后端是否支持通过代码打开或隐藏原生检查器。
 Worker operation. Both paths are entry-relative or absolute filenames. Parent must exist. No overwrite by default. Regular files only, no final symlinks. Cross-volume moves copy then delete. FILE_MOVE_PARTIAL means the complete destination exists but removing the source failed.	在工作线程执行。两个文件名均可使用入口目录相对路径或绝对路径。父目录必须存在，默认禁止覆盖。仅支持普通文件，末级路径不能是符号链接。跨卷移动先复制再删除。FILE_MOVE_PARTIAL 表示目标已完整写入，但删除源文件失败。
-Manifest name, entry HTML title (Web) or first JSFX desc, then entry directory name.	优先使用清单名称，其次使用入口 HTML 标题或 JSFX 的第一条 desc，最后回退到入口目录名。
-app.json version, or null when absent.	读取 app.json 的 version，缺省时返回 null。
+Main HTML application-name or title, or the JSFX desc, falling back to the directory name.	主入口 HTML 的 application-name 或标题，JSFX 使用 desc，最后回退到目录名。
+Version from the reawebapi-version meta tag, or null.	读取 HTML 的 reawebapi-version 元数据，缺省时返回 null。
 dBFS; null represents silence. These are instantaneous host peak readings, not RMS/LUFS.	以 dBFS 计，null 表示静音。值为宿主瞬时峰值读数，不代表 RMS 或 LUFS。
 null means the backend has not been verified.	null 表示该后端尚未验证。
 null until the current document reports its state.	当前文档报告状态前为 null。
@@ -123,3 +123,8 @@ updateRate follows the project by default, or accepts a fixed finite rate from 1
 @deprecated Use `track-state-changed`.	兼容名称，不推荐使用。请使用 `track-state-changed`。
 @deprecated Use `transport-state-changed`.	兼容名称，不推荐使用。请使用 `transport-state-changed`。
 @deprecated Use `window-state-changed`.	兼容名称，不推荐使用。请使用 `window-state-changed`。
+Contents of the same-basename JSON beside a JSFX. No launcher or App ID is required.	与 JSFX 同目录、同主文件名的 JSON 内容。无需启动脚本或应用 ID。
+Required local .html or .htm page inside the JSFX directory.	必填，指向 JSFX 所在目录或子目录内的本地 .html 或 .htm 页面。
+Route Space to REAPER outside editable fields. Defaults to true.	在非编辑区将空格键交给 REAPER。默认开启。
+Defaults to 'off'. Close all editors for this FX before changing it.	默认为 off。更改前请关闭该效果的所有编辑器窗口。
+Request high refresh on supported macOS WebKit versions. Defaults to false.	在支持的 macOS WebKit 版本上请求高刷新率。默认关闭。

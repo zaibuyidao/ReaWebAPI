@@ -17,7 +17,7 @@ localStorage.setItem('executed', String(visits));
   const {webRuntime,version:hostVersion} = await reaper.system.getCapabilities();
   const capabilities = {webRuntime,version:hostVersion};
   await reaper.host.send(JSON.stringify({capabilities, visits,
-    version:await reaper.GetAppVersion()}));
+    version:await reaper.native.run('return GetAppVersion()')}));
 })();
 </script>'''
 
@@ -33,7 +33,7 @@ local co=coroutine.create(function()
   for cycle=0,20 do
     for _,mode in ipairs({'off','required'}) do
       status(mode..':'..cycle)
-      local id=r.ReaWeb_Open(root..'/Scripts/'..mode..'/index.html')
+      local id=r.ReaWeb_OpenEx(root..'/Scripts/'..mode..'/index.html', '{"crossOriginIsolation":"'..mode..'"}')
       assert(id>0,r.ReaWeb_GetLastError())
       local deadline=r.time_precise()+15
       local diagnostic,message
@@ -69,14 +69,14 @@ local co=coroutine.create(function()
     local f=assert(io.open(root..'/multi-window.jsonl','w'))
     local ids={}
     for _,mode in ipairs({'required','required','off'}) do
-      local id=r.ReaWeb_Open(root..'/Scripts/'..mode..'/index.html');ids[#ids+1]=id
+      local id=r.ReaWeb_OpenEx(root..'/Scripts/'..mode..'/index.html', '{"crossOriginIsolation":"'..mode..'"}');ids[#ids+1]=id
       f:write(receive(id)..'\n')
     end
     f:close()
     for _,id in ipairs(ids) do r.ReaWeb_Close(id) end
     for _,name in ipairs({'network','csp'}) do
       status(name)
-      local id=r.ReaWeb_Open(root..'/Scripts/'..name..'/index.html')
+      local id=r.ReaWeb_OpenEx(root..'/Scripts/'..name..'/index.html', '{"crossOriginIsolation":"required"}')
       local f=assert(io.open(root..'/'..name..'.json','w'));f:write(receive(id));f:close()
       r.ReaWeb_Close(id)
     end
@@ -96,8 +96,13 @@ def main():
     parser.add_argument('--reaper', type=Path, required=True)
     parser.add_argument('--extension', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--expect-isolated', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--expect-isolated', action='store_true',
+                       help='Require isolated documents and working shared memory in pages and Workers')
+    modes.add_argument('--expect-isolated-without-sab', action='store_true',
+                       help='Require isolated documents but no SharedArrayBuffer, as in older system WebKitGTK')
     args = parser.parse_args()
+    expect_isolated = args.expect_isolated or args.expect_isolated_without_sab
     root = args.output.resolve()
     assert 'isolation-acceptance' in root.name
     root.mkdir(parents=True, exist_ok=False)
@@ -117,11 +122,9 @@ def main():
     for mode in ('off', 'required'):
         app = root / 'Scripts' / mode
         app.mkdir(parents=True)
-        (app / 'app.json').write_text(json.dumps({'id': 'webkit-acceptance-' + mode,
-            'webRuntime': {'crossOriginIsolation': mode}}))
         (app / 'index.html').write_text(PAGE)
     server = None
-    if args.expect_isolated:
+    if expect_isolated:
         class ResourceHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 body=b'window.remoteLoaded=(window.remoteLoaded||0)+1;'
@@ -148,9 +151,8 @@ def main():
               await reaper.host.send(JSON.stringify({compiled,wasm,browser:(await reaper.system.getCapabilities()).webRuntime.browser}));});</script>'''}
         for name,page in pages.items():
             app=root/'Scripts'/name;app.mkdir()
-            (app/'app.json').write_text(json.dumps({'id':'webkit-acceptance-'+name,'webRuntime':{'crossOriginIsolation':'required'}}))
             (app/'index.html').write_text(page)
-    (root / 'runner.lua').write_text(RUNNER.replace('EXPECT_ISOLATED', str(args.expect_isolated).lower()))
+    (root / 'runner.lua').write_text(RUNNER.replace('EXPECT_ISOLATED', str(expect_isolated).lower()))
     (root / 'EmptyPlugins').mkdir()
     (root / 'reaper.ini').write_text('[reaper]\nverchk=0\nloadlastproj=0\nshowlastproj=0\nsplash=0\n'
         'hasrecentlyopened=1\nnewprojdo=0\nvst_scan=0\nvstfullstate=49989\nvstpath=' + str(root / 'EmptyPlugins') + '\n[audioconfig]\nmode=4\n')
@@ -184,7 +186,7 @@ def main():
             if server: server.shutdown(); server.server_close()
     rows = [json.loads(line) for line in (root / 'result.jsonl').read_text().splitlines()]
     assert len(rows) == 42
-    if args.expect_isolated:
+    if expect_isolated:
         windows=[json.loads(line) for line in (root/'multi-window.jsonl').read_text().splitlines()]
         visits=[row['visits'] for row in windows]
         assert visits==[22,23,22], visits
@@ -196,14 +198,15 @@ def main():
         assert not csp['wasm'] and csp['browser']['worker'] is False and csp['browser']['blobWorker'] is False, csp
     for row in rows:
         web = row['diagnostics']['webRuntime']
-        isolated = args.expect_isolated and row['mode'] == 'required'
+        isolated = expect_isolated and row['mode'] == 'required'
         if isolated:
             assert web['origin'].startswith('http://127.0.0.1:') and web['origin'] == rows[1]['diagnostics']['webRuntime']['origin']
             assert web['mode'] == 'app-loopback' and web['localResources'] is True
-        else: assert web['origin'] == 'reaweb://webkit-acceptance-' + row['mode']
+        else: assert web['origin'] == 'reaweb://' + json.loads((root / 'Scripts' / row['mode'] / '.reawebapi/identity.json').read_bytes())['appId']
         assert web['crossOriginIsolation']['active'] is isolated
-        assert web['browser']['sharedArrayBuffer'] is isolated
-        if row['mode'] == 'required' and not args.expect_isolated:
+        shared = isolated and args.expect_isolated
+        assert web['browser']['sharedArrayBuffer'] is shared, web['browser']
+        if row['mode'] == 'required' and not expect_isolated:
             assert web['crossOriginIsolation']['failureStage'] == 'document-policy'
             assert row['page'] is None
         else:
@@ -211,11 +214,16 @@ def main():
             browser = row['page']['capabilities']['webRuntime']['browser']
             assert browser['worker'] is True and browser['blobWorker'] is True
             if isolated:
-                assert browser['wasmSharedMemory'] is True
-                for worker in browser['workers'].values():
-                    assert worker['crossOriginIsolated'] and worker['sharedRoundTrip']
+                assert browser['crossOriginIsolated'] is True
+                assert browser['sharedArrayBuffer'] is shared and browser['wasmSharedMemory'] is shared
+                for kind in ('worker', 'blobWorker'):
+                    worker = browser['workers'][kind]
+                    assert worker['crossOriginIsolated'] is True
+                    assert worker['sharedArrayBuffer'] is shared and worker['wasmSharedMemory'] is shared
+                    assert worker['sharedRoundTrip'] is (True if shared else None)
     print(json.dumps({'passed': True, 'reopensPerMode': 20, 'reaperVersion': rows[0]['page']['version'],
         'offBrowser': rows[0]['page']['capabilities']['webRuntime']['browser'],
+        'requiredSharedArrayBuffer': rows[1]['diagnostics']['webRuntime']['browser']['sharedArrayBuffer'],
         'requiredIsolation': rows[1]['diagnostics']['webRuntime']['crossOriginIsolation']}))
 
 if __name__ == '__main__': main()

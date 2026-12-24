@@ -34,7 +34,9 @@ elif sys.platform == 'win32':
     config += f'vst_scan=0\nvstpath={effects}\nvstpath64={effects}\nvstfullstate=49989\n'
     config += '[audioconfig]\nmode=4\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_in=0\nwaveout_nch_out=2\n'
 else:
-    config += 'linux_audio_mode=3\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n'
+    # Only track PCM is under test. REAPER's Dummy Audio avoids PulseAudio latency
+    # corrections that can move GetPlayPosition backwards and reset all meters.
+    config += 'linux_audio_mode=2\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n'
 (root / 'reaper.ini').write_text(config, encoding='utf-8')
 target = root / 'UserPlugins' / args.extension.name
 shutil.copy2(args.extension, target)
@@ -49,7 +51,6 @@ for name, amplitude in [('signal', .5), ('own', .25)]:
         second = b''.join(struct.pack('<hh', *([round(32768 * amplitude * math.sin(2 * math.pi * i / 48))] * 2)) for i in range(48000))
         wav.writeframes(second * 120)
 (root / 'index.html').write_text('<!doctype html><title>Aggregate meter acceptance</title><script src="app.js"></script>', encoding='utf-8')
-(root / 'app.json').write_text(json.dumps({'id': 'reawebapi-aggregate-meter-test', 'name': 'Aggregate meter acceptance', 'entry': 'index.html'}), encoding='utf-8')
 (root / 'launch.lua').write_text(r'''
 local root=debug.getinfo(1,'S').source:sub(2):match('^(.*[/\\])')
 local ok,err=xpcall(function()
@@ -93,24 +94,27 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
   await reaper.lifecycle.ready;
   await reaper.fs.writeText('progress.txt','ready',{overwrite:true});
   metrics.extensionVersion=(await reaper.debug.getDiagnostics()).version;
-  metrics.reaperVersion=await reaper.GetAppVersion();
-  const tracks=[];for(let i=0;i<5;i++)tracks.push(await reaper.GetTrack(0,i));
-  const accessor=await reaper.CreateTrackAudioAccessor(tracks[0]);
-  try{
-   metrics.emptyAccessor=[];
-   for(let i=0;i<3;i++)metrics.emptyAccessor.push({changed:await reaper.AudioAccessorValidateState(accessor),
-    start:await reaper.GetAudioAccessorStartTime(accessor),end:await reaper.GetAudioAccessorEndTime(accessor),
-    result:await reaper.GetAudioAccessorSamples(accessor,48000,2,1,256,new Float64Array(512))});
-  }finally{await reaper.DestroyAudioAccessor(accessor);}
+  metrics.reaperVersion=await reaper.native.run('return GetAppVersion()');
+  const tracks=await reaper.native.run('return Array.from({length:5},(_,i)=>GetTrack(0,i))');
+  metrics.emptyAccessor=await reaper.native.run(`
+   const accessor=CreateTrackAudioAccessor(input);
+   try{
+    const samples=[];
+    for(let i=0;i<3;i++)samples.push({changed:AudioAccessorValidateState(accessor),
+     start:GetAudioAccessorStartTime(accessor),end:GetAudioAccessorEndTime(accessor),
+     result:GetAudioAccessorSamples(accessor,48000,2,1,256,null).returnValue});
+    return samples;
+   }finally{DestroyAudioAccessor(accessor);}
+  `,tracks[0]);
   await reaper.fs.writeText('progress.txt','empty accessor checked',{overwrite:true});
   for(const [i,aggregate] of [[0,true],[1,true],[4,true],[2,false]]){
-   const source=i===0?'selected-track':'track:'+await reaper.GetTrackGUID(tracks[i]);
+   const source=i===0?'selected-track':'track:'+await reaper.native.run('return GetTrackGUID(input)',tracks[i]);
    streams.push(await reaper.audio.openStream('meter',{source,aggregate,updateRate:30}));
   }
-  await reaper.OnPlayButton();
+  await reaper.audio.controlTransport('play');
   await reaper.fs.writeText('progress.txt','playing',{overwrite:true});
   await until(()=>values().every(v=>v?.processedSeconds>=1),'meter startup');
-  const revision=await reaper.GetProjectStateChangeCount(0);
+  const revision=await reaper.native.run('return GetProjectStateChangeCount(0)');
   const accumulate=async(name,seconds)=>{
    let previous=values().map(v=>v?.processedSeconds||0);
    await until(()=>{
@@ -127,7 +131,7 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
    check(v.every(m=>fields.slice(0,-1).every(k=>m[k]>-60)),name+' valid RMS/LUFS');
   };
   await accumulate('empty sources',6);
-  check(await reaper.GetProjectStateChangeCount(0)===revision,'empty validation preserves project revision');
+  check(await reaper.native.run('return GetProjectStateChangeCount(0)')===revision,'empty validation preserves project revision');
   const initial=values();
   for(const i of [0,1])for(const k of fields.slice(0,-1))check(Math.abs(initial[i][k]-initial[3][k])<.15,'aggregate/reference '+i+' '+k);
   check(Math.abs(initial[2].rmsMomentary-initial[3].rmsMomentary-20*Math.log10(1.5))<.15,'own media plus upstream RMS');
@@ -140,39 +144,51 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
   };
   let added;
   await reset('add media to empty upstream',async()=>{
-   added=await reaper.AddMediaItemToTrack(tracks[3]);
-   await reaper.SetMediaItemInfo_Value(added,'D_LENGTH',120);
-   await reaper.SetMediaItemInfo_Value(added,'D_FADEINLEN',0);
-   await reaper.SetMediaItemInfo_Value(added,'D_FADEOUTLEN',0);
-   const take=await reaper.AddTakeToMediaItem(added);
-   check(await reaper.SetMediaItemTake_Source(take,await reaper.PCM_Source_CreateFromFile(@OWNPATH@)),'assign new media source');
-   await reaper.UpdateItemInProject(added);
-   await reaper.Undo_OnStateChange('Add upstream media');
-   await reaper.UpdateArrange();
+   const result=await reaper.native.run(`
+    const item=AddMediaItemToTrack(input.track);
+    SetMediaItemInfo_Value(item,'D_LENGTH',120);
+    SetMediaItemInfo_Value(item,'D_FADEINLEN',0);
+    SetMediaItemInfo_Value(item,'D_FADEOUTLEN',0);
+    const assigned=SetMediaItemTake_Source(AddTakeToMediaItem(item),PCM_Source_CreateFromFile(input.path));
+    UpdateItemInProject(item);
+    Undo_OnStateChange('Add upstream media');
+    UpdateArrange();
+    return {item,assigned};
+   `,{track:tracks[3],path:@OWNPATH@});
+   check(result.assigned,'assign new media source');
+   added=result.item;
   });
   check(Math.abs(values()[0].rmsMomentary-initial[0].rmsMomentary-20*Math.log10(1.5))<.15,'new upstream media contributes RMS');
   await reset('remove upstream media',async()=>{
-   check(await reaper.DeleteTrackMediaItem(tracks[3],added),'delete upstream media');
-   await reaper.Undo_OnStateChange('Remove upstream media');
+   const deleted=await reaper.native.run(`
+    if(!DeleteTrackMediaItem(...input))return false;
+    Undo_OnStateChange('Remove upstream media');
+    return true;
+   `,[tracks[3],added]);
+   check(deleted,'delete upstream media');
   });
   check(Math.abs(values()[0].rmsMomentary-initial[0].rmsMomentary)<.15,'empty upstream restores RMS');
   await reset('edit existing media',async()=>{
-   const item=await reaper.GetTrackMediaItem(tracks[2],0);
-   await reaper.SetMediaItemInfo_Value(item,'D_VOL',.5);
-   await reaper.UpdateItemInProject(item);
-   await reaper.Undo_OnStateChange('Edit source volume');
-   await reaper.UpdateArrange();
+   await reaper.native.run(`
+    const item=GetTrackMediaItem(input,0);
+    SetMediaItemInfo_Value(item,'D_VOL',.5);
+    UpdateItemInProject(item);
+    Undo_OnStateChange('Edit source volume');
+    UpdateArrange();
+    return null;
+   `,tracks[2]);
   });
   check(Math.abs(values()[0].rmsMomentary-initial[0].rmsMomentary+20*Math.log10(2))<.15,'existing media edit contributes RMS');
-  await reset('route mute',()=>reaper.SetTrackSendInfo_Value(tracks[2],0,1,'B_MUTE',1),[2]);
+  const muteRoute=value=>reaper.native.run("return SetTrackSendInfo_Value(input.track,0,1,'B_MUTE',input.value)",{track:tracks[2],value});
+  await reset('route mute',()=>muteRoute(1),[2]);
   check(Math.abs(values()[2].rmsMomentary-values()[3].rmsMomentary)<.15,'muted receive removes upstream RMS');
-  await reset('route unmute',()=>reaper.SetTrackSendInfo_Value(tracks[2],0,1,'B_MUTE',0),[2]);
-  await reset('seek',()=>reaper.SetEditCurPos(70,false,true));
-  await reaper.OnStopButton();await sleep(200);
+  await reset('route unmute',()=>muteRoute(0),[2]);
+  await reset('seek',()=>reaper.native.run('return SetEditCurPos(70,false,true)'));
+  await reaper.audio.controlTransport('stop');await sleep(200);
   const stopped=values().map(v=>v.processedSeconds);await sleep(500);
   check(values().every((v,i)=>v.processedSeconds===stopped[i]),'stopped meters hold history');
-  await reset('playback restart',()=>reaper.OnPlayButton());
-  await reaper.OnStopButton();
+  await reset('playback restart',()=>reaper.audio.controlTransport('play'));
+  await reaper.audio.controlTransport('stop');
   await Promise.all(streams.map(s=>s.close()));
   await until(async()=>!(await reaper.stream.getDiagnostics()).streams.length,'stream cleanup');
   check(true,'all meter streams released');

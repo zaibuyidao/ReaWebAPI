@@ -47,7 +47,7 @@ await reaper.window.hide();
 
 返回的 `mode` 区分 `floating` 与 `docked`。Docker 布局由 REAPER 控制，停靠时 `setSize/setPosition` 报 `WINDOW_DOCKED`，不会修改 REAPER 主窗口。隐藏只作用于本页容器，显示时激活对应 Docker 标签。窗口支持标题、聚焦、停靠和位置保存。
 
-Windows、macOS、Linux 的 WebView 右键菜单包含 **Dock <App> in Docker**（停靠时勾选）、**Reload**、**Find**、**Open DevTools** / **Hide DevTools**、**Float DevTools** / **Embed DevTools**、**Open HTML Folder** 和 **Close <App>**。DevTools 隐藏时禁用模式切换。包括 Inspect 在内的浏览器默认菜单项被隐藏，底层能力保持启用。页面的 `contextmenu` 处理和 `preventDefault()` 仍然有效。标题栏与 Docker 页签菜单使用相同操作和停靠状态。应用名称跟随当前窗口标题（`setTitle()` 或 HTML 标题），未设置标题时回退到 `app.json` 名称，再回退到 App 目录名。刷新和关闭沿用现有生命周期。Windows 标题栏系统菜单使用相同的应用名称和停靠状态。所有停靠入口与 `setDocked()` 共用逻辑，切换时保留当前文档。
+Windows、macOS、Linux 的 WebView 右键菜单包含 **Dock <App> in Docker**（停靠时勾选）、**Reload**、**Find**、**Open DevTools** / **Hide DevTools**、**Float DevTools** / **Embed DevTools**、**Open HTML Folder** 和 **Close <App>**。DevTools 隐藏时禁用模式切换。包括 Inspect 在内的浏览器默认菜单项被隐藏，底层能力保持启用。页面的 `contextmenu` 处理和 `preventDefault()` 仍然有效。标题栏与 Docker 页签菜单使用相同操作和停靠状态。菜单使用窗口标题，无标题时使用应用名称。刷新和关闭沿用现有生命周期。Windows 标题栏系统菜单使用相同的应用名称和停靠状态。所有停靠入口与 `setDocked()` 共用逻辑，切换时保留当前文档。
 
 **Open HTML Folder** 打开当前窗口所显示的本地 HTML 所在目录，包括通过 `reaper.window.open(path)` 打开的子页面。开发服务器 URL 没有本地目录映射。Windows/Linux 使用 Ctrl+R 刷新、Ctrl+F 查找，macOS 使用 Command+R、Command+F。DevTools 显示和隐藏菜单项标注 Ctrl+Shift+I，macOS 标注 Option+Command+I。macOS 也支持上述 Ctrl 组合键。Windows 的 Find 菜单项需要支持 Find API 的 WebView2 运行时。
 
@@ -64,7 +64,7 @@ document.title = 'SendFlow — Mixer';
 await reaper.window.setTitle('SendFlow'); // 显式覆盖原生窗口标题。
 ```
 
-优先级为 `setTitle()` 显式设置、非空网页标题、原有 `ReaWebAPI — <入口目录名>` 回退名称。`instanceKey` 和命名窗口 `id` 不参与标题生成。网页标题缺失、移除或为空白时恢复回退名称。自动标题会移除 NUL 和首尾空白，超过 256 UTF-8 字节时在完整字符边界截断。
+优先级为 `setTitle()` 显式设置、非空网页标题、应用名称。`instanceKey` 和命名窗口 `id` 不参与标题生成。网页标题缺失、移除或为空白时恢复回退名称。自动标题会移除 NUL 和首尾空白，超过 256 UTF-8 字节时在完整字符边界截断。
 
 `setTitle()` 保留现有约定，接受 1–256 UTF-8 字节且不含 NUL 的字符串，返回 `Promise<boolean>`。显式设置在窗口存续期间优先于自动同步，重载和实例复用后仍保留，不修改 `document.title`。无效调用不改变标题或自动同步状态。关闭后重新打开会创建新的标题状态。自动更新为异步操作，适用于浮动窗口、Docker 标签和单标签浮动 Docker 标题栏，包括页面加载前已恢复保存的停靠状态的情况。后台标题更新不会切换当前标签。
 
@@ -198,9 +198,28 @@ const meter = track ? await reaper.audio.getTrackMeter(track) : null;
 
 ## App 与系统信息
 
-五个 App getter 都返回 Promise。生产 App 的 `getId()` 返回 `app.json.id`，普通 WebUI 未定义时使用 `.reawebapi/identity.json` 中的持久化随机 ID。JSFX 保留 `fx_ident` 回退规则。该 ID 决定 `reaweb://<appId>` 和 App 数据目录。旧根目录不存在，或已知原入口 HTML 缺失、不再是常规文件时，未被使用的绑定可自动恢复。自动 ID 应用的副本在原绑定有效时获得新 ID。显式 ID 冲突，或旧根目录仍存在但缺少可靠入口元数据时，仍返回 `APP_ID_CONFLICT`。旧 launcher 身份不自动迁移。开发身份仍按受信任 URL 确定。详见 [App 身份](frontend.zh-CN.md#资源来源与存储)。
+v0.3.10.19 新增 `reaper.app.getInfo()`，一次返回整个应用的元数据和路径。`getName()`、`getVersion()`、`getId()`、`getRootPath()` 和 `getDataPath()` 仍可单独调用，均返回 Promise。HTML 头部的所有字段均可省略。
 
-`getRootPath()` 返回本地入口／资源根目录的绝对路径。开发服务器模式返回本地启动目录，Lua 启动器默认是 REAPER 的 Scripts 目录。`getName()` 读取该目录 `app.json` 的可选 name，缺省时从 UTF-8 源文件的前 64 KiB 读取入口 HTML 标题或 JSFX 的第一条 `desc:`，最后回退到目录名。`getVersion()` 读取可选 version，缺省为 null，不使用扩展版本冒充 App 版本。元数据在创建 App 时读取，已有窗口共享快照，全部关闭后重开才重新读取。文件须为不超过 64 KiB 的 JSON 对象；name 非空白且不超过 256 字符，version 使用 schema 的 `N.N.N[-后缀]` 格式。错误元数据以 `APP_MANIFEST_INVALID` 拒绝打开。完整 Manifest 与入口校验仍由独立校验器负责。
+```html
+<head>
+  <meta charset="utf-8">
+  <meta name="application-name" content="My Mixer">
+  <meta name="reawebapi-version" content="1.2.0">
+  <meta name="author" content="Ada">
+  <meta name="description" content="Track controls">
+  <title>My Mixer · Tracks</title>
+</head>
+```
+
+```js
+await reaper.lifecycle.ready
+const { id, name, version, author, description, type, entry, rootPath, dataPath } =
+  await reaper.app.getInfo()
+```
+
+普通应用的 `name` 依次取主入口 `application-name`、静态 `<title>`、目录名。JSFX 使用文件头首条 `desc:` 或目录名。Runtime 读取 UTF-8 文件前 64 KiB，单个文本字段最多 1024 字节。`version` 采用 `N.N.N[-后缀]` 格式，最多 128 字节。缺失或无效的可选字段为 `null`。同一应用的窗口共享创建时的快照，全部关闭再打开后刷新。动态 `document.title` 只更新对应窗口的标题。
+
+`type` 为 `ordinary`、`jsfx` 或 `dev`。`entry` 是相对主入口，开发服务器模式为 `null`。`rootPath` 是本地资源根目录的绝对路径，开发模式使用本地启动目录。Runtime 自动分配 `id`，开发模式按 URL 识别。详见[复制、移动和升级](frontend.zh-CN.md#资源来源与存储)。
 
 `getDataPath()` 返回自动创建的 `<REAPER resource>/ReaWebAPI/Apps/<appId>/Data`，用于配置、缓存和状态，不放在资源目录或浏览器缓存内。返回本机绝对路径，不保证末尾分隔符。例如：`await reaper.fs.writeText((await reaper.app.getDataPath()) + '/settings.json', '{}', {overwrite:true})`。创建目录失败报 `APP_DATA_UNAVAILABLE`，后续读写沿用文件 API 错误。可信 App 仍可访问其他本地路径，这不是权限沙箱。
 
@@ -228,11 +247,9 @@ await dispose(); // off 后仍可安全调用
 
 `events.off(name, callback)` 返回 `Promise<void>`，移除该事件名下原回调引用的全部匹配订阅，包括尚未注册完成的订阅；其他回调不受影响。未订阅时无操作，已在执行的回调不会被中断。`events.on()` 返回的 disposer 可单独取消订阅。`debug.log` 使用 info 日志级别。
 
-## Manifest 校验与示例
+## HTML 入口校验与示例
 
-`SDK/app-manifest.schema.json` 定义最小 Manifest。源码执行 `python tools/validate_app.py examples/runtime-features/runtime-demo/app.json`；独立 SDK 执行 `python tools/validate_app.py runtime-demo/app.json`。校验器只读，检查字段、文件存在及符号链接解析后的目录边界，不启动页面。
-
-本版 Manifest 不参与自动安装或启动；应用继续通过 `reaper.window.open` 打开 HTML。没有 App 管理器、自动更新、安装系统或权限执行机制，未实施的 `permissions` 字段会被校验器拒绝。可信应用仍拥有运行时文件服务能力，不能将 Web 资源根目录限制误认为 Native API 权限沙箱。
+在源码目录运行 `python tools/validate_app.py examples/runtime-features/runtime-demo/index.html`，或在 SDK 内运行 `python tools/validate_app.py runtime-demo/index.html`。工具只读检查本地 HTML 或 HTM 入口与静态元数据，不启动应用。每个字段取首个有效值，合并连续的 ASCII 空白，保留 `&nbsp;` 表示的不间断空格。可选元数据无效时，命令行给出警告并按运行时规则回退。入口无效时检查失败。请只运行可信代码。
 
 运行 [Runtime Studio](../examples/runtime-features/runtime-demo/index.html) 对应目录的 `reawebapi-runtime-demo.lua` 可体验窗口、事件、主题、对话框、音频波形、手动电平、诊断和清理状态保存。示例不需要构建。
 
@@ -290,19 +307,19 @@ if (source && destination) await reaper.fs.moveFile(source, destination);
 
 | 页面类型 | 初始配置 | 未配置默认值 |
 | --- | --- | --- |
-| 普通 App | 入口目录 `app.json` 的 `dawKeyboard` | `false` |
+| 普通 App | 启动选项 `dawKeyboard` | `false` |
 | JSFX Web UI | 关联 JSON 的 `JSFX_WebUI.dawKeyboard` | `true` |
 
-普通 App 可在已有 `app.json` 中添加 `"dawKeyboard": true`。JSFX 始终使用自身关联 JSON，该页面旁的 `app.json.dawKeyboard` 不参与设置。字段必须是布尔值，普通 App 非法值返回 `APP_MANIFEST_INVALID`。
+普通窗口通过 `ReaWeb_OpenEx` 或 `reaper.window.open` 传入 `dawKeyboard: true`。仅接受布尔值。JSFX 在[关联 JSON](jsfx-webui.zh-CN.md#启动设置) 的 `JSFX_WebUI` 下设置 `dawKeyboard`、`crossOriginIsolation` 和 `videoHighRefreshRate`。
 
 ```js
 await reaper.lifecycle.ready;
-// 可选：覆盖 JSON 初始值，仅影响当前页面。
+// 可选：覆盖启动时的初始值，仅影响当前页面。
 await reaper.window.setDawKeyboard(true);
 const enabled = (await reaper.window.getState()).dawKeyboard;
 ```
 
-创建窗口和导航或重载时重新读取 JSON，初始状态在 `lifecycle.ready` 完成前生效。运行时覆盖不回写配置。JSFX 编辑器缓存复用同一页面时保留当前覆盖，页面重载才恢复配置。关联缺失或无效时，JSFX 重载握手返回 `JSFX_ASSOCIATION_INVALID`。
+普通窗口导航或重载时恢复启动选项，JSFX 重新读取关联 JSON。初始状态在 `lifecycle.ready` 完成前生效。运行时覆盖不回写配置。JSFX 编辑器缓存复用同一页面时保留当前覆盖，页面重载才恢复配置。关联缺失或无效时，JSFX 重载握手返回 `JSFX_ASSOCIATION_INVALID`。
 
 启用后，非编辑区域的无修饰 Space 使用 REAPER 主区当前快捷键绑定。输入框、textarea、contenteditable、开放或封闭 Shadow DOM 中的编辑控件及 IME 组合输入保留网页行为。其他按键和带修饰键的新按键保持原有处理。按住 Space 时保持首次按下的归属，失焦或关闭开关会释放宿主按键。
 

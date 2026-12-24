@@ -30,7 +30,7 @@ ReaWebFxTarget	Locates an FX by track, FX identity and chain. A take-chain targe
 ReaWebHostMessage	JSON-compatible payload accepted by the host message and service APIs.	宿主消息和服务接口可接收的 JSON 兼容数据。
 ReaWebHostService	Local proxy for a named service. Dispatch resolves the current native registration.	具名服务的本地代理，实际派发时查找当前原生注册。
 ReaWebLogEntry	A diagnostic log record with source, severity and the originating window and document.	含来源、级别、窗口和页面标识的一条诊断日志。
-ReaWebManifestRuntime	Runtime settings that an app can request in its manifest.	应用可在清单中请求的运行时设置。
+ReaWebAppInfo	Metadata and paths shared by all windows of this App.	同一应用的窗口共享的元数据与路径。
 ReaWebMouseMode	Selects normal pointer input, pass-through or region-based routing.	选择正常鼠标输入、整窗穿透或按区域路由。
 ReaWebMouseRegion	One rectangular input region in viewport CSS pixels.	一个矩形交互区域，以视口 CSS 像素为单位。
 ReaWebNativeInvalidation	Signals that cached host state should be refreshed. The count accompanies the revision.	通知调用方刷新缓存的宿主状态，并提供相应修订号与数量。
@@ -84,6 +84,7 @@ External Clients	Authenticated local WebSocket clients can discover services, ev
 JSFX Web UI SDK	Builds an editor for a bound JSFX instance, including parameters and supported DSP features.	为绑定的 JSFX 实例构建编辑器，访问参数和该效果支持的 DSP 功能。
 Native C/C++ SDK	Registers named native services that WebView applications can call.	注册具名原生服务，供 WebView 应用调用。
 Native Streams	Defines native producers and the packet formats consumed by stream clients.	定义原生生产端及数据流消费端读取的数据包格式。
+reaper.app.getInfo	Returns the App metadata, main entry, identity and storage paths in one call.	一次获取应用元数据、主入口、身份和存储路径。
 reaper.app.getRootPath	Returns the absolute path of the local entry and asset directory.	本地入口／资源根目录的绝对路径
 reaper.audio.applyTrackGain	Sets linear gain for a track in the current project, creates one undo point and reads back the result.	通过当前工程的轨道引用设置线性音量，记录一步撤销并回读结果
 reaper.audio.controlTransport	Controls transport in the current project. Accepts play, pause or stop.	操作当前工程的走带，仅接受 play、pause、stop

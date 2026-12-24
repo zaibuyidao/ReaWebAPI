@@ -34,19 +34,19 @@ setInterval(async()=>{
   if(busy||document.hidden||!document.body.classList.contains('native-window'))return;
   busy=true;
   try{
-    const command=await reaper.GetExtState('SizeAcceptance','scale');
+    const command=await reaper.native.run('return GetExtState(...input)', ['SizeAcceptance','scale']);
     if(command&&command!==last){
       last=command;
       const menu=document.getElementById('ui-zoom');
       menu.value=command.split('|')[1];menu.dispatchEvent(new Event('change'));
     }
     const message=document.getElementById('message');
-    await reaper.SetExtState('SizeAcceptance','page',JSON.stringify({
+    await reaper.native.run('return SetExtState(...input)', ['SizeAcceptance','page',JSON.stringify({
       identity,scale:Number(document.getElementById('ui-zoom').value),
       size:await reaper.window.getSize(),viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,
       error:message.hidden?'':message.textContent
-    }),false);
-  }catch(error){await reaper.SetExtState('SizeAcceptance','page',JSON.stringify({error:error.message}),false);}
+    }),false]);
+  }catch(error){await reaper.native.run('return SetExtState(...input)', ['SizeAcceptance','page',JSON.stringify({error:error.message}),false]);}
   finally{busy=false;}
 },80);
 """, encoding="utf-8")

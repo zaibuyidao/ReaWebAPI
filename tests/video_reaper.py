@@ -13,6 +13,12 @@ import zlib
 
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><canvas></canvas><script>
 (async () => {
+  const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
+  // Switching tabs can invalidate the originating native task. The checks below
+  // verify the actual project transition before continuing.
+  const switchProject = command => sdk('Main_OnCommand',command,0).catch(error=>{
+    if(!['NATIVE_CANCELLED','PROJECT_CHANGED'].includes(error.code))throw error;
+  });
   const result = {checks: [], frames: 0};
   const check = (value, name) => { if (!value) throw Error(name); result.checks.push(name); };
   const wait = async (fn, name) => { for (let i=0;i<200;i++) { if(await fn())return;await new Promise(r=>setTimeout(r,50)); } throw Error('Timeout: '+name); };
@@ -29,33 +35,33 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
       await wait(async()=>await ready(a) && pixel(a.latest()).join(',')==='210,30,60','reloaded page video');
       check(a.info.name!==result.previousStream,'reload releases previous producer');
       await a.close();a=null;result.ok=true;
-      await reaper.SetExtState('VideoAcceptance','result',JSON.stringify(result),false);return;
+      await reaper.host.send(JSON.stringify(result));return;
     }
     result.capabilities = await reaper.video.getCapabilities();
-    if (await reaper.GetExtState('VideoAcceptance','expectUnsupported')==='1') {
+    if (await sdk('GetExtState','VideoAcceptance','expectUnsupported')==='1') {
       check(!result.capabilities.available && result.capabilities.error==='VIDEO_HOST_UNSUPPORTED','backend prerequisites are unavailable');
       let rejected=false;
       try { await reaper.video.openStream(); } catch(e) { rejected=e.code==='VIDEO_HOST_UNSUPPORTED'; }
       check(rejected,'unavailable backend rejects video');
       check((await reaper.window.getSize()).width>0,'window API remains available');
       check(typeof (await reaper.stream.getDiagnostics()).allocatedBytes==='number','stream API remains available');
-      check(await reaper.TrackFX_GetRecCount(await reaper.GetMasterTrack(0))===0,'unsupported host adds no monitoring FX');
-      check(await reaper.GetToggleCommandState(50125)===0,'unsupported host leaves native video window closed');
+      check(await sdk('TrackFX_GetRecCount',await sdk('GetMasterTrack',0))===0,'unsupported host adds no monitoring FX');
+      check(await sdk('GetToggleCommandState',50125)===0,'unsupported host leaves native video window closed');
       result.ok=true;
-      await reaper.SetExtState('VideoAcceptance','result',JSON.stringify(result),false);return;
+      await reaper.host.send(JSON.stringify(result));return;
     }
     check(result.capabilities.available && result.capabilities.backend==='reaper-internal', 'internal backend available');
     check(!result.capabilities.requiresCompanion && !result.capabilities.requiresVideoWindow,'no companion or video-window dependency');
-    check(await reaper.GetToggleCommandState(50125)===0,'native video window never opened');
-    check(await reaper.TrackFX_GetRecCount(await reaper.GetMasterTrack(0))===0,'no monitoring capture FX');
+    check(await sdk('GetToggleCommandState',50125)===0,'native video window never opened');
+    check(await sdk('TrackFX_GetRecCount',await sdk('GetMasterTrack',0))===0,'no monitoring capture FX');
     check(result.capabilities.defaultUpdateRate==='auto' && result.capabilities.autoUpdateRate,'auto is the default update mode');
     a = await reaper.video.openStream({width:320,height:180});
     a.on('data', frame => { result.frames++; });
     await wait(async()=>await ready(a) && pixel(a.latest()).join(',')==='210,30,60', 'initial stopped frame');
     result.initial = {pixel:pixel(a.latest()),timestamp:a.latest().timestamp};
     check(pixel(a.latest()).join(',')==='210,30,60','red source pixels');
-    const [projectFPS] = await reaper.TimeMap_curFrameRate(0);
-    const expectedFPS=Number(await reaper.GetExtState('VideoAcceptance','projectFPS'));
+    const projectFPS = (await sdk('TimeMap_curFrameRate',0,null)).returnValue;
+    const expectedFPS=Number(await sdk('GetExtState','VideoAcceptance','projectFPS'));
     if(expectedFPS>0)check(Math.abs(projectFPS-expectedFPS)<0.001,'requested project frame rate loaded');
     result.projectFPS=projectFPS;
     const autoState=await reaper.video.getState();
@@ -70,100 +76,100 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
     let conflict=false;
     try { await reaper.video.openStream({width:640,height:360}); } catch(e) { conflict=e.code==='VIDEO_PROFILE_CONFLICT'; }
     check(conflict,'bounded resolution policy');
-    await reaper.SetEditCurPos(2.5,false,true);
+    await sdk('SetEditCurPos',2.5,false,true);
     await wait(()=>a.latest()?.timestamp>=2.49 && pixel(a.latest()).join(',')==='30,80,220','stopped seek and decoder refresh');
     result.seek = {pixel:pixel(a.latest()),timestamp:a.latest().timestamp};
     check(pixel(a.latest()).join(',')==='30,80,220','blue source pixels');
-    await reaper.SetEditCurPos(6,false,true);
+    await sdk('SetEditCurPos',6,false,true);
     await wait(async()=>{const state=await reaper.video.getState();return state.sourceWidth===0 && state.status!=='ready' && pixel(a.latest()).join(',')==='0,0,0';},'gap clears stale pixels');
     check(a.latest().discontinuity===true,'gap publishes marked black invalidation and unavailable source');
-    await reaper.SetEditCurPos(2.5,false,true);
+    await sdk('SetEditCurPos',2.5,false,true);
     await wait(async()=>pixel(a.latest()).join(',')==='30,80,220' && (await reaper.video.getState()).status==='ready','source resumes after gap');
     check(a.latest().discontinuity!==true,'valid video resumes after invalidation');
-    await reaper.InsertTrackAtIndex(0,true);
-    const overlayTrack=await reaper.GetTrack(0,0);
-    await reaper.SetOnlyTrackSelected(overlayTrack);
-    await reaper.SetEditCurPos(0,false,true);
-    await reaper.InsertMedia((await reaper.GetResourcePath())+'/red.png',0);
-    const overlayItem=await reaper.GetMediaItem(0,0);
-    await reaper.SetMediaItemInfo_Value(overlayItem,'D_LENGTH',4);
-    await reaper.SetEditCurPos(2.5,false,true);
+    await sdk('InsertTrackAtIndex',0,true);
+    const overlayTrack=await sdk('GetTrack',0,0);
+    await sdk('SetOnlyTrackSelected',overlayTrack);
+    await sdk('SetEditCurPos',0,false,true);
+    await sdk('InsertMedia',(await sdk('GetResourcePath'))+'/red.png',0);
+    const overlayItem=await sdk('GetMediaItem',0,0);
+    await sdk('SetMediaItemInfo_Value',overlayItem,'D_LENGTH',4);
+    await sdk('SetEditCurPos',2.5,false,true);
     await wait(()=>pixel(a.latest()).join(',')==='210,30,60','overlapping upper track');
-    await reaper.SetMediaItemInfo_Value(overlayItem,'D_POSITION',4);
-    await reaper.SetEditCurPos(2.55,false,true);
+    await sdk('SetMediaItemInfo_Value',overlayItem,'D_POSITION',4);
+    await sdk('SetEditCurPos',2.55,false,true);
     await wait(()=>pixel(a.latest()).join(',')==='30,80,220','moved upper item reveals lower track');
-    await reaper.DeleteTrack(overlayTrack);
+    await sdk('DeleteTrack',overlayTrack);
     check(true,'multiple tracks, overlapping items and item move/delete');
-    const master=await reaper.GetMasterTrack(0);
-    const effect=await reaper.TrackFX_AddByName(master,'Video processor',false,-1);
+    const master=await sdk('GetMasterTrack',0);
+    const effect=await sdk('TrackFX_AddByName',master,'Video processor',false,-1);
     check(effect>=0,'master video processor');
-    check(await reaper.TrackFX_SetNamedConfigParm(master,effect,'VIDEO_CODE',
+    check(await sdk('TrackFX_SetNamedConfigParm',master,effect,'VIDEO_CODE',
       'gfx_blit(0); gfx_set(0,1,0,1); gfx_fillrect(0,0,100,100);'), 'set video overlay');
-    await reaper.SetEditCurPos(2.6,false,true);
+    await sdk('SetEditCurPos',2.6,false,true);
     await wait(()=>pixel(a.latest(),10,10).join(',')==='0,255,0','final master video overlay');
     check(pixel(a.latest()).join(',')==='30,80,220','overlay preserves underlying item');
-    await reaper.TrackFX_SetNamedConfigParm(master,effect,'VIDEO_CODE',
+    await sdk('TrackFX_SetNamedConfigParm',master,effect,'VIDEO_CODE',
       'gfx_blit(0); gfx_set(1,1,1,1); gfx_setfont(48,"Arial"); gfx_str_draw("VIDEO",0,0);');
-    await reaper.SetEditCurPos(2.7,false,true);
+    await sdk('SetEditCurPos',2.7,false,true);
     const hasWhite = () => { const p=a.latest().bytes;for(let i=0;i<320*40*4;i+=4)if(p[i]>245&&p[i+1]>245&&p[i+2]>245)return true;return false; };
     await wait(hasWhite,'rendered subtitle');check(true,'subtitle pixels');
-    await reaper.TrackFX_SetNamedConfigParm(master,effect,'VIDEO_CODE',
+    await sdk('TrackFX_SetNamedConfigParm',master,effect,'VIDEO_CODE',
       'gfx_blit(0); gfx_set(0,0,0,0.5); gfx_fillrect(0,0,project_w,project_h);');
-    await reaper.SetEditCurPos(2.8,false,true);
+    await sdk('SetEditCurPos',2.8,false,true);
     await wait(()=>{const p=pixel(a.latest());return p[0]>=13&&p[0]<=17&&p[2]>=107&&p[2]<=113;},'video fade');
     check(true,'fade pixels');
-    await reaper.TrackFX_Delete(master,effect);
-    check(await reaper.TrackFX_GetRecCount(master)===0,'master processing adds no capture FX');
-    const monitor=await reaper.TrackFX_AddByName(master,'Video processor',true,-1);
+    await sdk('TrackFX_Delete',master,effect);
+    check(await sdk('TrackFX_GetRecCount',master)===0,'master processing adds no capture FX');
+    const monitor=await sdk('TrackFX_AddByName',master,'Video processor',true,-1);
     check(monitor>=0,'existing monitoring video effect');
     const monitorIndex=0x1000000+monitor;
-    check(await reaper.TrackFX_SetNamedConfigParm(master,monitorIndex,'VIDEO_CODE',
+    check(await sdk('TrackFX_SetNamedConfigParm',master,monitorIndex,'VIDEO_CODE',
       'gfx_blit(0); gfx_set(0,1,0,1); gfx_fillrect(0,0,100,100);'),'set monitoring video overlay');
-    await reaper.SetEditCurPos(2.65,false,true);
+    await sdk('SetEditCurPos',2.65,false,true);
     await wait(()=>pixel(a.latest(),10,10).join(',')==='0,255,0','final monitoring video overlay');
-    check(await reaper.TrackFX_GetRecCount(master)===1,'existing monitoring effect remains the only monitoring FX');
-    await reaper.TrackFX_Delete(master,monitorIndex);
-    await reaper.SetEditCurPos(0,false,true);
-    await reaper.OnPlayButton();
-    await reaper.GetSet_LoopTimeRange(true,true,0,3,false);
-    await reaper.GetSetRepeat(1);
-    await reaper.CSurf_OnPlayRateChange(1.5);
+    check(await sdk('TrackFX_GetRecCount',master)===1,'existing monitoring effect remains the only monitoring FX');
+    await sdk('TrackFX_Delete',master,monitorIndex);
+    await sdk('SetEditCurPos',0,false,true);
+    await reaper.audio.controlTransport('play');
+    await sdk('GetSet_LoopTimeRange',true,true,0,3,false);
+    await sdk('GetSetRepeat',1);
+    await sdk('CSurf_OnPlayRateChange',1.5);
     let previous=-1,wraps=0;
     const loopListener=b.on('data',f=>{if(previous-f.timestamp>1)++wraps;previous=f.timestamp;});
     await wait(()=>wraps>=2,'loop and 1.5x rate');loopListener();
     check(true,'loop boundary and changed play rate');
-    await reaper.GetSetRepeat(0);await reaper.CSurf_OnPlayRateChange(1);
+    await sdk('GetSetRepeat',0);await sdk('CSurf_OnPlayRateChange',1);
     const before=result.frames;
     await wait(()=>result.frames>before+15,'playback frames');
     await a.close();a=null;
     await wait(()=>b.latest()?.timestamp>1,'second subscriber survives close');
     check((await reaper.video.getState()).subscribers===1,'independent detach');
-    await reaper.OnPauseButton();
-    check((await reaper.GetPlayState() & 2)!==0,'pause');
-    await reaper.OnPlayButton();
+    await reaper.audio.controlTransport('pause');
+    check((await sdk('GetPlayState') & 2)!==0,'pause');
+    await reaper.audio.controlTransport('play');
     await new Promise(r=>setTimeout(r,150));
-    await reaper.OnStopButton();
-    await reaper.SetEditCurPos(2.5,false,true);
+    await reaper.audio.controlTransport('stop');
+    await sdk('SetEditCurPos',2.5,false,true);
     await wait(async()=>await ready(b) && b.latest()?.timestamp>=2.49 && pixel(b.latest()).join(',')==='30,80,220','stop final frame');
     result.diagnostics=await reaper.video.getDiagnostics();
     check(result.diagnostics.transportLatencyMs>0,'measured frame transport acknowledgement');
-    check(await reaper.GetToggleCommandState(50125)===0,'native window stayed closed through playback');
-    await reaper.Main_OnCommand(50125,0);
-    check(await reaper.GetToggleCommandState(50125)===1,'user opens native video window');
-    await reaper.SetEditCurPos(0.5,false,true);
+    check(await sdk('GetToggleCommandState',50125)===0,'native window stayed closed through playback');
+    await sdk('Main_OnCommand',50125,0);
+    check(await sdk('GetToggleCommandState',50125)===1,'user opens native video window');
+    await sdk('SetEditCurPos',0.5,false,true);
     await wait(()=>pixel(b.latest()).join(',')==='210,30,60','preview alongside native video window');
     await b.close();b=null;
     await wait(async()=>!(await reaper.video.getState()).stream,'last consumer releases source');
-    check(await reaper.GetToggleCommandState(50125)===1,'closing stream preserves user video window');
+    check(await sdk('GetToggleCommandState',50125)===1,'closing stream preserves user video window');
     a=await reaper.video.openStream({width:320,height:180});
     await wait(()=>ready(a),'reopen with native video window');
-    await reaper.Main_OnCommand(50125,0);
-    await reaper.SetEditCurPos(2.5,false,true);
+    await sdk('Main_OnCommand',50125,0);
+    await sdk('SetEditCurPos',2.5,false,true);
     await wait(()=>pixel(a.latest()).join(',')==='30,80,220','preview survives user closing native video window');
-    check(await reaper.GetToggleCommandState(50125)===0,'closed native video window stays closed');
+    check(await sdk('GetToggleCommandState',50125)===0,'closed native video window stays closed');
     await a.close();a=null;
     await wait(async()=>!(await reaper.video.getState()).stream,'closed native window cleanup');
-    check(await reaper.TrackFX_GetRecCount(master)===0,'cleanup preserves empty monitoring chain');
+    check(await sdk('TrackFX_GetRecCount',master)===0,'cleanup preserves empty monitoring chain');
     for(let i=0;i<5;i++) {
       a=await reaper.video.openStream({width:320,height:180,updateRate:10});
       await wait(()=>ready(a),'reopened stopped frame');
@@ -171,7 +177,7 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
       await wait(async()=>!(await reaper.video.getState()).stream,'reopen cleanup');
     }
     check(true,'five open/close cycles');
-    const duration=Number(await reaper.GetExtState('VideoAcceptance','duration'));
+    const duration=Number(await sdk('GetExtState','VideoAcceptance','duration'));
     if(duration>0) {
       a=await reaper.video.openStream();
       const canvas=document.querySelector('canvas');canvas.width=1280;canvas.height=720;
@@ -179,20 +185,20 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
       a.on('data',f=>{++frames;let hash=0;for(let i=0;i<f.bytes.length;i+=4093)hash=(hash*31+f.bytes[i])|0;hashes.add(hash);pending=f;if(!raf)raf=requestAnimationFrame(()=>{
         raf=0;ctx.putImageData(new ImageData(new Uint8ClampedArray(pending.bytes.buffer,pending.bytes.byteOffset,pending.bytes.byteLength),1280,720),0,0);++painted;
       });});
-      await reaper.SetEditCurPos(8,false,true);
-      await reaper.GetSet_LoopTimeRange(true,true,8,18,false);await reaper.GetSetRepeat(1);
+      await sdk('SetEditCurPos',8,false,true);
+      await sdk('GetSet_LoopTimeRange',true,true,8,18,false);await sdk('GetSetRepeat',1);
       const cpuBefore=(await reaper.debug.getDiagnostics()).system.processCpuSeconds;
-      const begin=performance.now();await reaper.OnPlayButton();
+      const begin=performance.now();await reaper.audio.controlTransport('play');
       await new Promise(r=>setTimeout(r,duration*1000));
       const elapsed=(performance.now()-begin)/1000;
       const cpuAfter=(await reaper.debug.getDiagnostics()).system.processCpuSeconds;
       result.performance={seconds:elapsed,frames,painted,distinctFrames:hashes.size,receivedFPS:frames/elapsed,hostCpuPercent:100*(cpuAfter-cpuBefore)/elapsed,streamAllocatedBytes:(await reaper.stream.getDiagnostics()).allocatedBytes,diagnostics:await reaper.video.getDiagnostics()};
       check(frames>duration*5&&painted>0&&hashes.size>30,'sustained H.264 decode and Canvas rendering');
-      await reaper.OnStopButton();await reaper.GetSetRepeat(0);await a.close();a=null;
+      await reaper.audio.controlTransport('stop');await sdk('GetSetRepeat',0);await a.close();a=null;
       if(raf)cancelAnimationFrame(raf);
       await wait(async()=>!(await reaper.video.getState()).stream,'sustained playback cleanup');
     }
-    await reaper.SetEditCurPos(0.5,false,true);
+    await sdk('SetEditCurPos',0.5,false,true);
     a=await reaper.video.openStream({width:320,height:180});
     await wait(()=>ready(a),'window lifecycle initial frame');
     await reaper.window.setDocked(true);check(await reaper.window.isDocked(),'docked preview');
@@ -202,7 +208,7 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
     if(a.closed || !(await reaper.video.getState()).stream) {
       await a.close();a=await reaper.video.openStream({width:320,height:180});
     }
-    await reaper.SetEditCurPos(0.5,false,true);
+    await sdk('SetEditCurPos',0.5,false,true);
     await wait(async()=>await ready(a) && a.latest()?.timestamp<1 && pixel(a.latest()).join(',')==='210,30,60','floating resized preview');
     await reaper.window.hide();
     await new Promise(r=>setTimeout(r,250));
@@ -210,15 +216,23 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
     await wait(async()=>!(await reaper.video.getState()).stream,'hidden window releases stream');
     a=await reaper.video.openStream({width:320,height:180});
     await wait(()=>ready(a),'show and reopen');
-    for(let i=await reaper.CountTracks(0)-1;i>=0;i--)await reaper.DeleteTrack(await reaper.GetTrack(0,i));
+    for(let i=await sdk('CountTracks',0)-1;i>=0;i--){
+      const track=await sdk('GetTrack',0,i);
+      try{await sdk('DeleteTrack',track);}
+      catch(error){
+        // Decoder teardown can exceed the native call budget after deletion. Never retry a delete.
+        if(error.code!=='NATIVE_TIMEOUT'||error.details?.api!=='DeleteTrack'||
+           error.details.execution!=='partial'||await sdk('CountTracks',0)!==i)throw error;
+      }
+    }
     await wait(async()=>{const state=await reaper.video.getState();return state.sourceWidth===0 && state.status!=='ready' && pixel(a.latest()).join(',')==='0,0,0';},'deleting all tracks clears stale frame');
     check(true,'empty current project clears cached video');
-    await reaper.SetEditCurPos(0,false,true);
-    await reaper.InsertMedia((await reaper.GetResourcePath())+'/red.png',1);
-    await reaper.SetMediaItemInfo_Value(await reaper.GetMediaItem(0,0),'D_LENGTH',2);
-    await reaper.SetEditCurPos(0.5,false,true);
+    await sdk('SetEditCurPos',0,false,true);
+    await sdk('InsertMedia',(await sdk('GetResourcePath'))+'/red.png',1);
+    await sdk('SetMediaItemInfo_Value',await sdk('GetMediaItem',0,0),'D_LENGTH',2);
+    await sdk('SetEditCurPos',0.5,false,true);
     await wait(()=>pixel(a.latest()).join(',')==='210,30,60','video source restored after deleting all tracks');
-    await reaper.Main_OnCommand(40859,0);
+    await switchProject(40859);
     await wait(async()=>(await reaper.video.getState()).error==='VIDEO_PROJECT_CHANGED','project switch');
     check(true,'project switch closes previous source');
     a=await reaper.video.openStream({width:320,height:180});
@@ -228,16 +242,16 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
     await wait(()=>a.latest() && pixel(a.latest()).join(',')==='0,0,0','new empty project clears page pixels');
     check(true,'project switch cannot expose old source pixels');
     await a.close();a=null;
-    await reaper.CountTracks(0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
-    await reaper.Main_OnCommand(40860,0);
-    await reaper.CountTracks(0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
+    await sdk('CountTracks',0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
+    await switchProject(40860);
+    await sdk('CountTracks',0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
     a=await reaper.video.openStream({width:320,height:180});await wait(()=>ready(a),'before reload');
     result.previousStream=a.info.name;a=null;
     sessionStorage.setItem('video-acceptance-result',JSON.stringify(result));
     reaper.window.reload().catch(()=>{});return;
-  } catch(e) { result.ok=false;result.error=String(e);result.stack=e.stack;result.failureState=await reaper.video.getDiagnostics().catch(()=>null);result.playState=await reaper.GetPlayState().catch(()=>null);result.playPosition=await reaper.GetPlayPosition().catch(()=>null); }
+  } catch(e) { result.ok=false;result.error=String(e);result.code=e.code;result.details=e.details;result.stack=e.stack;result.failureState=await reaper.video.getDiagnostics().catch(()=>null);result.playState=await sdk('GetPlayState').catch(()=>null);result.playPosition=await sdk('GetPlayPosition').catch(()=>null); }
   finally { await a?.close().catch(()=>{});await b?.close().catch(()=>{}); }
-  await reaper.SetExtState('VideoAcceptance','result',JSON.stringify(result),false);
+  await reaper.host.send(JSON.stringify(result));
 })();
 </script>'''
 
@@ -269,7 +283,7 @@ local function main()
  local id=r.ReaWeb_Open(root..'/app/index.html');assert(id>0,r.ReaWeb_GetLastError())
  local begin=r.time_precise()
  local function poll()
-  local result=r.GetExtState('VideoAcceptance','result')
+  local result=r.ReaWeb_Receive(id)
   if result~='' then
    write('result.json',result);write('host.json','{"reaper":"'..r.GetAppVersion()..'","monitorFX":'..r.TrackFX_GetRecCount(r.GetMasterTrack(0))..'}')
    r.ReaWeb_Close(id);return
@@ -329,7 +343,6 @@ def main():
     config+='[reaper_video]\nvisible=0\n'
     (root/'reaper.ini').write_text(config)
     (root/'ReaWebAPI.ini').write_text('[Diagnostics]\nRuntimeDebug=1\nAppDebug=1\n')
-    (root/'app/app.json').write_text('{"id":"video-acceptance","entry":"index.html"}')
     (root/'app/index.html').write_text(PAGE,encoding='utf-8')
     timeout=180+(args.duration if args.media else 0)
     (root/'runner.lua').write_text(RUNNER.replace('__DURATION__',str(args.duration)).replace('__TIMEOUT__',str(timeout-10)).replace('__EXPECT_UNSUPPORTED__','1' if args.expect_unsupported else '0').replace('__PROJECT_FPS__',str(args.project_fps or 0)))

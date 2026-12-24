@@ -94,6 +94,19 @@ class SdkTests(unittest.TestCase):
                 self.assertIn('ReaWebAPI/SDK/web-runtime/modules/空 格#%.js', files)
                 self.assertIn(b'type="module"', files['ReaWebAPI/SDK/web-runtime/index.html'])
                 self.assertIn('ReaWebAPI/SDK/runtime-api.d.ts', files)
+                manual = files['ReaWebAPI/docs/reawebapihelp.html'].decode()
+                data = manual.split('<script type="application/json" id="reference-data">', 1)[1].split('</script>', 1)[0]
+                entries = {entry['id']: entry for entry in json.loads(data)['entries']}
+                guide = entries['guide.jsfx-webui']
+                self.assertIn('type.JSFXWebUIAssociation', guide['related'])
+                association = entries['type.JSFXWebUIAssociation']
+                self.assertIn('guide.jsfx-webui', association['related'])
+                sample = json.loads(guide['examples']['JSON'])['JSFX_WebUI']
+                self.assertEqual(sample['entry'], 'index.html')
+                self.assertEqual(sample['crossOriginIsolation'], 'required')
+                for field in ('dawKeyboard', 'crossOriginIsolation', 'videoHighRefreshRate'):
+                    self.assertIn(field, association['definitions'][0])
+                    self.assertIn(field, sample)
                 self.assertIn('ReaWebAPI/docs/runtime-api-inventory.md', files)
                 self.assertIn('ReaWebAPI/SDK/runtime-demo/app.js', files)
                 self.assertEqual({Path(name).name for name in files if name.startswith('ReaWebAPI/SDK/native-stream/')},
@@ -102,15 +115,28 @@ class SdkTests(unittest.TestCase):
                                  {'index.html', 'reawebapi-native-transport.lua', 'README.md'})
                 self.assertIn('ReaWebAPI/SDK/lua-backend/reawebapi-lua-backend.lua', files)
                 for demo in ('eel-backend', 'eel-mixer'):
-                    for name in (f'reawebapi-{demo}.eel', 'index.html', 'app.js', 'style.css', 'app.json', 'README.md', 'README.zh-CN.md'):
+                    for name in (f'reawebapi-{demo}.eel', 'index.html', 'app.js', 'style.css', 'README.md', 'README.zh-CN.md'):
                         content = (ROOT / 'examples/backends' / demo / name).read_bytes()
                         if name.endswith('.md'):
                             content = content.replace(b'../../../docs/', b'../../docs/')
                         self.assertEqual(files[f'ReaWebAPI/SDK/{demo}/{name}'], content)
+                for demo in ('analyzer', 'curve', 'resource', 'native-api'):
+                    folder = f'ReaWebAPI/SDK/jsfx/examples/{demo}'
+                    self.assertIn(b'JSFXWebUIAssociation', files[f'{folder}/jsfx-webui.d.mts'])
+                    ui = json.loads(files[f'{folder}/{demo}.json'])['JSFX_WebUI']
+                    self.assertIs(ui['dawKeyboard'], True)
+                    self.assertEqual(ui['crossOriginIsolation'], 'off')
+                    self.assertIs(ui['videoHighRefreshRate'], False)
+                preview = 'ReaWebAPI/SDK/video-preview/'
+                for name in ('README.md', 'reawebapi-video-preview.lua'):
+                    self.assertIn(b'v0.3.10.19', files[preview + name])
+                self.assertIn(b'"videoHighRefreshRate":true', files[preview + 'reawebapi-video-preview.lua'])
                 self.assertIn('ReaWebAPI/SDK/tools/validate_app.py', files)
-                for app in ('starter', 'runtime-demo', 'web-runtime', 'modern/public', 'lua-backend', 'eel-backend', 'eel-mixer', 'native-service'):
-                    manifest = json.loads(files[f'ReaWebAPI/SDK/{app}/app.json'])
-                    self.assertRegex(manifest['id'], r'^[a-z0-9-]+$')
+                self.assertFalse(any(name.endswith(('/app.json', '/app-manifest.schema.json')) or '/.reawebapi/' in name for name in files))
+                for app in ('starter', 'runtime-demo', 'web-runtime', 'modern', 'lua-backend', 'eel-backend', 'eel-mixer', 'native-service'):
+                    page = files[f'ReaWebAPI/SDK/{app}/index.html']
+                    self.assertIn(b'name="application-name"', page)
+                    self.assertIn(b'name="reawebapi-version"', page)
                 for name in ('LICENSE.md', 'COPYING', 'COPYING.LESSER', 'THIRD_PARTY.md'):
                     self.assertEqual(files[f'ReaWebAPI/{name}'], (ROOT / name).read_bytes())
                 for line in files['SHA256SUMS.txt'].decode().splitlines():

@@ -369,8 +369,7 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
     return s.capture_keyboard;
   }
   if (method == "ReaWeb_OpenDev") return open_dev(args[0].get<std::string>(), s.entry.parent_path());
-  if (method == "ReaWeb_OpenEx") return open_impl(args[0].get<std::string>(), s.entry.parent_path(), "", s.app->launcher_source,
-    args[1].value("hidden", false), args[1].value("frameless", false), args[1].value("resizable", true), args[1].value("transparent", false), {}, OverlayOptions::parse(args[1]), native_bridge_.access(s));
+  if (method == "ReaWeb_OpenEx") return open_child(s, args[0].get<std::string>(), args[1]);
   if (method == "ReaWeb_BeginUndo" || method == "ReaWeb_EndUndo") return transaction_call(id, method, args);
   if (is_file_method(method) || FileWriters::handles(method) || method == "ReaWeb_SetIcon" || method == "ReaWeb_ClipboardReadText" ||
       method == "ReaWeb_ClipboardWriteText" || method == "ReaWeb_OpenExternal")

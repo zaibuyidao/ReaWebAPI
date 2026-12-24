@@ -60,6 +60,7 @@ struct Host {
   std::function<Json()> project_save_state;
 };
 
+bool has_html_extension(const fs::path& path);
 fs::path resolve_html(const fs::path& base, const std::string& input);
 std::string host_version(const Host& host);
 Json project_summary(const Host& host);

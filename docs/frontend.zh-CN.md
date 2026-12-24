@@ -84,11 +84,11 @@ render(config, track);
 
 ## App 级跨源隔离
 
-在 App 根目录 `app.json` 中设置 `"webRuntime": { "crossOriginIsolation": "required" }`。默认值为 `"off"`。`webRuntime` 未知字段、未知值或错误类型返回 `APP_MANIFEST_INVALID`。首次打开 App 时读取配置，重载及同 App 后续窗口沿用该配置。修改配置后须关闭该 App 的**全部窗口**再重新打开。
+普通应用通过 `ReaWeb_OpenEx` 或 `reaper.window.open` 传入 `crossOriginIsolation: "required"`。JSFX 在[同名关联 JSON](jsfx-webui.zh-CN.md#启动设置) 中设置 `JSFX_WebUI.crossOriginIsolation`。默认 `"off"`。首个窗口决定策略，后续窗口省略时沿用它。显式指定冲突策略会返回 `APP_ISOLATION_CONFLICT`。更改策略前关闭同一应用的全部窗口。
 
-隔离资源返回 `Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Embedder-Policy: require-corp` 和 `Permissions-Policy: cross-origin-isolated=(self)`。Windows 保持 `reaweb://<appId>`。macOS/Linux 的 required App 使用经过认证的 `http://127.0.0.1:<port>` 来源，在 `Apps/<appId>/isolation-origin.json` 中按 App ID 持久绑定端口。已保存端口被占用时返回 `APP_ORIGIN_IN_USE`，不临时切换来源。普通 App 保持自定义协议来源。外部脚本、图片、字体和媒体须提供兼容的 CORS/CORP 响应。App 自有 CSP 继续生效。普通和 Blob Worker 可使用 `worker-src 'self' blob:`，支持相应指令的浏览器可使用 `script-src 'self' 'wasm-unsafe-eval'` 编译 WASM。
+隔离资源返回 `Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Embedder-Policy: require-corp` 和 `Permissions-Policy: cross-origin-isolated=(self)`。Windows 保持 `reaweb://<appId>`。macOS/Linux 的 required App 使用经过认证的 `http://127.0.0.1:<port>` 来源，在 `Apps/<appId>/isolation-origin.json` 中按 App ID 持久绑定端口。已保存端口被占用时返回 `APP_ORIGIN_IN_USE`，不临时切换来源。未启用隔离时保留自定义协议来源。外部脚本、图片、字体和媒体须提供兼容的 CORS/CORP 响应。App 自有 CSP 继续生效。普通和 Blob Worker 可使用 `worker-src 'self' blob:`，支持相应指令的浏览器可使用 `script-src 'self' 'wasm-unsafe-eval'` 编译 WASM。
 
-App ID、私有文件和窗口状态不变。浏览器存储按来源隔离，macOS/Linux 启用 required 后使用独立的 localStorage/IndexedDB，保留旧数据但不自动迁移。如需旧浏览器状态，应在切换前导出。恢复 off 模式即可回到旧来源。请保留 `app.json`，并将来源记录与 App 数据一起备份。Linux 需要支持隔离进程 SharedArrayBuffer 的 WebKitGTK，参见[独立运行库构建](linux-webkit-runtime.zh-CN.md)。required HTTP 页面通过现有流通道接收工程视频，不使用自定义协议帧传输。
+App ID、私有文件和窗口状态不变。浏览器存储按来源隔离，macOS/Linux 启用 required 后使用独立的 localStorage/IndexedDB，保留旧数据但不自动迁移。如需旧浏览器状态，应在切换前导出。恢复 off 模式即可回到旧来源。请保留 `.reawebapi/`，并将来源记录与 App 数据一起备份。在 Linux 上，已隔离的页面也可能没有 `SharedArrayBuffer`。WASM 线程需要 WebKitGTK 在隔离进程中支持共享内存，参见[独立运行库构建](linux-webkit-runtime.zh-CN.md)。required HTTP 页面通过现有流通道接收工程视频，不使用自定义协议帧传输。
 
 文档创建时检查浏览器实际隔离状态。失败后停止加载，并向宿主报告 `CROSS_ORIGIN_ISOLATION_FAILED`。浏览器未提供隔离能力时报告 `CROSS_ORIGIN_ISOLATION_UNSUPPORTED`。宿主关闭失败窗口，错误可从 REAPER Console 和原生 Runtime Diagnostics 获取，不依赖页面完成握手。普通 App 不受影响。
 
@@ -110,29 +110,27 @@ console.log(webRuntime.crossOriginIsolation, webRuntime.browser);
 
 浏览器 File/Blob 播放、原生文件选择及可选下载导出模块见[浏览器媒体接入](browser-media.md)。
 
-`reaper.window.open(path)` 接受本地 HTML 路径，其规范化父目录是 **App Root**。生产页面通常使用 `reaweb://<appId>/<entry>`，macOS/Linux 的 required App 使用上述持久绑定回环来源。两种路径提供相同的只读资源。支持相对 URL、ES modules、本地 fetch、Unicode/空格/#/% 文件名、MIME、HEAD 和单字节范围请求。URL 中的 `#` 和 `%` 必须编码，例如 `file%23%25.js`。拒绝目录列表、写入、目录遍历及指向根目录外的 symlink/junction。
+从 v0.3.10.19 起，直接用 Lua 打开主 HTML。Runtime 以这个文件的规范化父目录为 App Root，自动分配身份。无需声明 ID 或入口。网页通过 `reaper.window.open` 打开同一目录或子目录中的页面时，共享当前应用的身份、元数据和存储。目标位于根目录外或带有独立身份标记的子应用中时，按独立入口打开。
 
-在根目录 `app.json` 中定义稳定且全局唯一的 `id`：
-
-```json
-{ "id": "timefold", "name": "TimeFold", "version": "1.0.5" }
+```lua
+local source = debug.getinfo(1, "S").source
+local folder = source:sub(2):match("^(.*[/\\])")
+local window = reaper.ReaWeb_Open(folder .. "index.html", source)
 ```
 
-对应入口为 `reaweb://timefold/index.html`，`reaper.app.getId()` 返回 `timefold`。ID 仅允许小写 ASCII `a-z`、`0-9` 和 `-`。显示名称与目录名称不参与身份计算。复制模板创建新 App 时应更换 ID。
+`.reawebapi/identity.json` 随普通应用保存在可写的入口目录。首次分配的 ID 形如 `app-<名称片段>-<16 位随机十六进制码>`。`instanceKey` 和命名窗口参数只控制复用。JSFX 使用 `fx_ident` 派生身份，标记保存在 `Apps/.jsfx-identities/`。App 名称与窗口标题可以独立变化。
 
-未定义 `id` 时，普通 WebUI 使用持久化随机 ID，格式为 `app-<名称>-<16 位随机十六进制码>`，保存在 `<App 根目录>/.reawebapi/identity.json`，内容为 `{"schema":1,"appId":"app-…"}`。该目录随 App 移动，不通过 Web 资源响应暴露，解析后的别名路径也受保护。标记创建与绑定检查串行执行。标记无法读取或损坏时返回 `APP_IDENTITY_INVALID`，无法创建或更新时返回 `APP_IDENTITY_UNAVAILABLE`，不回退到临时 ID。不修改 `app.json`。
+| 操作 | 行为 |
+| --- | --- |
+| 首次启动 | 记录显式指定的 `.html` 或 `.htm` 入口，扩展名不区分大小写。移动后即使先打开 `settings.html`，仍然从新目录里有效的原主入口 `index.html` 读取元数据。原主入口失效时才改用本次打开的页面 |
+| 复制整个目录，包括标记 | 原绑定有效时，首次打开副本会写入新 ID，数据目录和浏览器存储独立 |
+| 移动目录或原地更新 | 保留标记。原绑定已失效且无活动窗口时，沿用原 ID。新保存的窗口布局按 App ID、相对入口和槽位恢复 |
+| 分发或构建 | 发布包排除 `.reawebapi/`。在用户本机更新时保留该目录。删除普通自动标记会重新分配 ID |
+| 原路径状态不明或仍在使用且入口失效 | 返回 `APP_ID_CONFLICT`。损坏的标记返回 `APP_IDENTITY_INVALID`，无法写入返回 `APP_IDENTITY_UNAVAILABLE` |
 
-移动目录并保留标记时身份不变。完整复制目录后，若标记中的 ID 已绑定另一个有效安装，副本自动获得新 ID。旧绑定失效时沿用既有恢复规则。文件系统状态不明、绑定损坏，或仍有窗口使用已失效的旧绑定时继续报错。删除标记后，下次打开会初始化新身份。
+**升级**：Runtime 不再读取 `app.json`。先在原目录打开旧安装。未生成标记时，Runtime 仅尝试接管能以同一根目录、入口和应用类型唯一匹配的旧固定 ID 绑定。匹配成功可继续使用旧来源和数据。记录缺失、存在歧义、旧 ID 形似自动 ID 或升级前已经移动时，可能获得新身份。旧数据保留，不会按名称合并。普通应用在启动器中传入原来的隔离、键盘和刷新率设置。JSFX 将这三项直接写在 `JSFX_WebUI` 下。详见[应用信息](runtime-api.zh-CN.md#app-与系统信息)。
 
-Lua source 与 `instanceKey` 保留路径解析和窗口复用职责，不再生成 App ID。JSFX WebUI 继续通过 `fx_ident` 派生回退 ID，包括存在 `app.json` 但未定义 `id` 的情况。两类 WebUI 均优先使用有效的显式 `app.json.id`。`app.json.entry` 声明 HTML 入口，不是 App ID。
-
-新建 JSFX 的自动 ID 为 `jsfx-<名称>-<fx_ident 的 16 位十六进制哈希>`，首次分配的 ID 保存在 `Apps/.jsfx-identities/`。两类应用的数据目录均为 `Apps/<appId>/`。改名后，下次启动时更新 `origin.json.displayName`。既有 `app-<32 位码>` 和 `jsfx-<16 位码>-0` 保留原 ID、来源和数据目录。ID 的名称部分最多 40 个 ASCII 字符，非 ASCII 字符以 `u` 加 Unicode 码点的十六进制表示。
-
-**升级行为：**普通 WebUI 没有显式 ID 和身份标记时，首次打开生成新的随机 ID。不查询、回退或迁移旧 launcher 派生 ID。原有 localStorage、IndexedDB、Data 和 WindowState 保留，但不自动关联到新身份。显式 ID 应用不受影响。
-
-两个有效安装不能绑定同一 ID，即使先前窗口已关闭。第二个目录返回 `APP_ID_CONFLICT`。旧根目录不存在，或记录的原入口 HTML 已缺失、不再是常规文件时，只要没有活动或初始化中窗口使用旧绑定，即可自动恢复绑定。根目录按平台路径规则比较。无法确认文件系统状态时安全失败，冲突诊断包含新旧根目录及身份记录路径。修改 ID 会创建新的 origin 和数据目录。
-
-继续兼容没有 `entry` 的旧 Schema 2 记录。旧根目录不存在且未被使用时可自动恢复。旧根目录仍存在时，可通过其 `app.json.entry` 确定原入口。缺少可靠入口元数据时保留 `APP_ID_CONFLICT`，不根据其他 HTML 文件或新请求猜测原入口。成功正常打开后补齐实际入口。恢复绑定保留 App ID、origin、私有数据、窗口状态文件和共享浏览器 profile。
+生产页面通常使用 `reaweb://<appId>/<entry>`。macOS/Linux 的 required App 使用持久绑定的回环来源。两者均提供只读资源，支持 ES modules、本地 fetch、Unicode、空格、HEAD 和单字节范围请求。URL 中的 `#` 和 `%` 须编码。拒绝目录列表、写入、目录遍历、越界链接及身份目录的 Web 资源请求。
 
 所有 App 继续共享现有浏览器 profile。localStorage 和 IndexedDB 按 App 的实际来源隔离，重启后保留。Cookie 由浏览器原生规则决定，自定义协议可能不支持 Cookie。App 持久状态应使用 localStorage 或 IndexedDB。Bridge 文档仍分别持有 handles 和 subscriptions。
 

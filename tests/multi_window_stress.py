@@ -30,9 +30,9 @@ setInterval(async () => {
   stressBusy = true;
   try {
     await request(stressCount % 2 && backendState?.track ? 'fx' : 'project');
-    await reaper.SetExtState('MultiWindowStress', 'demo', String(++stressCount), false);
+    await reaper.native.run('return SetExtState(...input)', ['MultiWindowStress', 'demo', String(++stressCount), false]);
   } catch (error) {
-    await reaper.SetExtState('MultiWindowStress', 'demo', 'FAIL:' + error.message, false);
+    await reaper.native.run('return SetExtState(...input)', ['MultiWindowStress', 'demo', 'FAIL:' + error.message, false]);
   } finally { stressBusy = false; }
 }, 200);
 '''
@@ -61,7 +61,6 @@ def main():
     if args.no_frames:
         page = '\n'.join(line for line in page.splitlines() if "await reaper.events.on('frame'" not in line)
     (root / 'app/index.html').write_text(page, encoding='utf-8')
-    (root / 'app/app.json').write_text('{"id":"multi-window-stress","width":360,"height":240}')
     demo = root / 'demo'
     demo.mkdir()
     for path in (ROOT / 'examples/main-demo').iterdir():

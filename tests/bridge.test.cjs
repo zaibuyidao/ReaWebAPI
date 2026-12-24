@@ -193,7 +193,7 @@ test('The public SDK excludes the former 730 mirror methods and exposes eighteen
     "writeText"
   ],
   "dragDrop": ["startFiles", "startText"],
-  "app": ["getId", "getName", "getVersion", "getRootPath", "getDataPath"],
+  "app": ["getInfo", "getId", "getName", "getVersion", "getRootPath", "getDataPath"],
   "system": ["getDevices", "getDisplays", "openMIDIInput", "schedule", "getPlatform", "getArchitecture", "revealInFileManager",
     "openExternal",
     "getCapabilities"
@@ -301,6 +301,7 @@ async function answer(t, method, args, value, promise) {
 test('App getters and system/native drag methods preserve native values, cancellation and errors', async () => {
   const t = await connected(), api = t.window.reaper;
   const info = {id:'app-123',name:'SendFlow',version:null,rootPath:'C:/Tools/SendFlow',dataPath:'C:/REAPER/Apps/app-123/Data'};
+  assert.equal(JSON.stringify(await answer(t,'ReaWeb_GetAppInfo',[],info,api.app.getInfo())),JSON.stringify(info));
   for (const [getter, key] of [['getId','id'],['getName','name'],['getVersion','version'],['getRootPath','rootPath'],['getDataPath','dataPath']])
     assert.equal(await answer(t,'ReaWeb_GetAppInfo',[],info,api.app[getter]()),info[key]);
   await answer(t,'ReaWeb_GetPlatform',[],'windows',api.system.getPlatform());

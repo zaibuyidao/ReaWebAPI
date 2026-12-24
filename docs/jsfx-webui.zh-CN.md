@@ -4,7 +4,7 @@
 
 具有有效 Web UI 关联的原生 JSFX 编辑器自动使用网页界面，无需全局首选项或 INI 设置。关联配置的 `enabled` 默认为 `true`。
 
-模块复用现有 WebView2、WKWebView 或 WebKitGTK Runtime、浏览器配置、`reaweb://<appId>` 来源及 Service 桥。JSFX 的 DSP 与参数状态仍由 REAPER 管理，无需 Lua 后端或额外扩展。
+模块复用现有 WebView2、WKWebView 或 WebKitGTK Runtime、浏览器配置及 Service 桥。JSFX 的 DSP 与参数状态仍由 REAPER 管理，无需 Lua 后端或额外扩展。
 
 ## 页面关联
 
@@ -20,14 +20,40 @@ Effects/Author/Utility/
 ```
 
 ```json
-{"schema":1,"JSFX_WebUI":{"entry":"index.html","enabled":true,"width":640,"height":420,"dawKeyboard":true}}
+{
+  "schema": 1,
+  "JSFX_WebUI": {
+    "entry": "index.html",
+    "enabled": true,
+    "width": 640,
+    "height": 420,
+    "dawKeyboard": true,
+    "crossOriginIsolation": "required",
+    "videoHighRefreshRate": true
+  }
+}
 ```
 
-`entry` 必须指向 JSFX 所在目录内的 HTML 文件，JSFX 必须位于 `Effects` 下。关联缺失、禁用或无效时保留原生编辑器。`width`、`height` 指定独立 FX 窗口的初始内容尺寸，范围为 100..2048，默认 640×420。停靠窗口保留宿主尺寸。HTML 目录内可提供遵循普通 App 身份契约的 `app.json`，未定义显式 `app.json.id` 时，新注册使用 `jsfx-<名称>-<fx_ident 的 16 位十六进制哈希>`。缺少清单名称时，显示名称取自 JSFX 文件头的第一条 `desc:`。改名后沿用原 ID 和数据目录。使用下方 helper 时，将 `SDK/jsfx-webui.mjs` 复制到页面旁。
+`entry` 必填，指向 JSFX 所在目录或子目录里的本地 `.html` 或 `.htm` 文件，扩展名不区分大小写。例如把 `index.html` 改为 `ui/main.HTM` 后，在 REAPER 中关闭该效果的所有编辑器窗口，再打开该效果。旧页面可以保留，ID 和数据目录不变。`reaper.app.getInfo()` 的 `rootPath` 指向 `ui` 目录，`entry` 为 `main.HTM`，元数据取自新页面。显示名称仍取自 JSFX。
 
-`dawKeyboard` 是 Windows、macOS 和 Linux 上的初始 Space 路由配置，省略时为 `true`。非布尔值使关联无效。启用后，非编辑区域的无修饰 Space 使用 REAPER 主区当前快捷键绑定，编辑区域与 IME 组合输入保留空格输入。
+JSFX 必须位于 `Effects` 下。关联缺失、禁用或无效时保留原生编辑器。`width`、`height` 指定独立 FX 窗口的初始内容尺寸，范围为 100..2048，默认 640×420。停靠窗口保留宿主尺寸。Runtime 自动分配 `jsfx-<名称>-<fx_ident 的 16 位十六进制哈希>`。显示名称取自 JSFX 文件头的第一条 `desc:`。改名后沿用原 ID 和数据目录。使用下方 helper 时，将 `SDK/jsfx-webui.mjs` 复制到页面旁。
 
-普通 App 和 JSFX 均可通过 [`reaper.window.setDawKeyboard`](runtime-api.zh-CN.md#space-路由) 动态覆盖当前状态，不回写配置。页面重载后重新读取各自 JSON。JSFX 忽略 `app.json.dawKeyboard`，普通 App 的该字段默认 `false`。
+### 启动设置
+
+直接编辑同名 JSON 的 `JSFX_WebUI`，无需启动脚本。上例显式开启隔离与高刷新率。只提供 `entry` 即可使用以下默认值。SDK 的 `jsfx-webui.d.mts` 导出 `JSFXWebUIAssociation` 类型。
+
+| 字段 | 允许的值 | 默认值 | 作用 |
+| --- | --- | --- | --- |
+| `dawKeyboard` | `true` / `false` | `true` | 非编辑区域的无修饰空格键触发 REAPER 主区绑定。编辑区域与 IME 组合输入保留空格输入。 |
+| `crossOriginIsolation` | `"off"` / `"required"` | `"off"` | `"required"` 要求页面建立[跨源隔离](frontend.zh-CN.md#app-级跨源隔离)。失败时恢复原生编辑器，不降级运行网页。 |
+| `videoHighRefreshRate` | `true` / `false` | `false` | 在支持的 macOS WebKit 上请求[较高页面刷新率](video-preview.zh-CN.md)。Windows 和 Linux 沿用系统调度，不改变视频源帧率。 |
+
+三项均与 `native` 同级，已有 DSP 通道配置保持不变。值无效时，REAPER 仍显示原生插件界面。
+
+- 键盘设置在页面重载时重新读取。可用 [`reaper.window.setDawKeyboard`](runtime-api.zh-CN.md#space-路由) 临时覆盖，不回写文件。
+- 高刷新率和跨源隔离在创建网页窗口时生效。改完 JSON 后，关掉 REAPER 中显示该插件界面的浮动窗口或 FX 链窗口，再从 FX 链打开插件界面。单纯刷新网页不会改变这两项设置。
+- 同一个 JSFX 的所有实例共用隔离模式。修改隔离模式时，先关掉这些实例的所有插件界面，再打开任意一个。ReaWebAPI 会自动重建配置不匹配的缓存页面。插件可留在 FX 链里，无需删除插件或重启 REAPER。
+- 默认来源为 `reaweb://<appId>`。启用隔离后，macOS 和 Linux 使用专属回环来源，浏览器存储按来源分开，App ID 保持不变。
 
 ## 参数服务
 

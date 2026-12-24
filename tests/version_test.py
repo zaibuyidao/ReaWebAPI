@@ -58,6 +58,12 @@ class VersionTests(unittest.TestCase):
             binary.write_bytes(b'TEST FIXTURE - NOT A NATIVE EXTENSION')
             shutil.copytree(ROOT / 'examples/main-demo', stage / 'Scripts/ReaWebAPI/Example')
             stage_sdk(stage, version)
+            local_files = ('Scripts/ReaWebAPI/Example/.reawebapi/identity.json',
+                           'Scripts/ReaWebAPI/Example/app.json', 'ReaWebAPI/SDK/native-transport/app.json',
+                           'ReaWebAPI/SDK/app-manifest.schema.json')
+            for name in local_files:
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).write_text('{}', encoding='utf-8')
             # Reusing an old staging directory must not publish local validation notes.
             local_docs = ('VALIDATION.md', 'SMOKE_TEST.md', 'windows-isolation-validation.md',
                           'windows-isolation-validation.zh-CN.md', 'webkit-isolation-validation.md',
@@ -73,6 +79,10 @@ class VersionTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in output.glob('*.zip')),
                              [f'ReaWebAPI-windows-x64-v{version}.zip'])
             with zipfile.ZipFile(output / f'ReaWebAPI-windows-x64-v{version}.zip') as archive:
+                for name in local_files:
+                    self.assertNotIn(name, archive.namelist())
+                    self.assertNotIn(name.encode(), archive.read('SHA256SUMS.txt'))
+                    self.assertTrue((stage / name).exists())
                 for name in local_docs:
                     self.assertNotIn('ReaWebAPI/docs/' + name, archive.namelist())
                     self.assertNotIn(name.encode(), archive.read('SHA256SUMS.txt'))

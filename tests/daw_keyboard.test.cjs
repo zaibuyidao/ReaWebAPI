@@ -1,15 +1,18 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const vm = require('node:vm');
+const runKeyboard = require('./keyboard_bridge.cjs');
 const script = fs.readFileSync(require('node:path').join(__dirname, '../src/platform/shared/daw_keyboard.hpp'), 'utf8').match(/R"JS\(([\s\S]*?)\)JS"/)[1];
-function fixture(enabled = true) {
+function fixture(enabled = true, platform = 'windows') {
   const events = {}, sent = [];
   class Element { attachShadow() { return {activeElement: null}; } }
   const document = {activeElement: null, designMode: 'off'};
-  const window = {chrome: {webview: {postMessage: value => sent.push(value.slice(15))}}};
-  window.top = window;
-  vm.runInNewContext(script, {window, document, Element, addEventListener: (name, fn) => { events[name] = fn; }});
+  const window = {};
+  const addEventListener = (name, fn) => { events[name] = fn; };
+  runKeyboard(script, {window, document, Element, addEventListener}, platform, value => {
+    assert.ok(value.startsWith('__reawebDawKey:'));
+    sent.push(value.slice('__reawebDawKey:'.length));
+  });
   window.__reawebSetDawKeyboard(enabled);
   function key(type, extra = {}) {
     const event = {isTrusted: true, code: 'Space', key: ' ', repeat: false, composedPath: () => [],
@@ -18,6 +21,15 @@ function fixture(enabled = true) {
     return event;
   }
   return {events, sent, document, key, Element, enable: window.__reawebSetDawKeyboard};
+}
+for (const platform of ['linux', 'macos']) {
+  test(platform + ' forwards Space down, repeat and release through the host bridge', () => {
+    const f = fixture(true, platform);
+    assert.ok(f.key('keydown').prevented);
+    assert.ok(f.key('keydown', {repeat: true}).prevented);
+    assert.ok(f.key('keyup').prevented);
+    assert.deepEqual(f.sent, ['d', 'r', 'u']);
+  });
 }
 test('host owns the entire press, including repeats and modifiers changed before release', () => {
   const f = fixture();

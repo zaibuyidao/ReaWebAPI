@@ -11,6 +11,9 @@ import sys
 import time
 import wave
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.version import source_version
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--reaper', type=Path, required=True)
 parser.add_argument('--extension', type=Path, required=True)
@@ -32,7 +35,7 @@ if sys.platform == 'darwin':
 elif sys.platform == 'win32':
     effects = args.reaper.resolve().parent / 'Plugins' / 'FX'
     config += f'vst_scan=0\nvstpath={effects}\nvstpath64={effects}\nvstfullstate=49989\n'
-    config += '[audioconfig]\nmode=4\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_in=0\nwaveout_nch_out=2\n'
+    config += '[audioconfig]\nmode=4\ndummy_srate=48000\ndummy_blocksize=256\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_in=0\nwaveout_nch_out=2\n'
 else:
     config += 'linux_audio_mode=3\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n'
 (root / 'reaper.ini').write_text(config, encoding='utf-8')
@@ -74,24 +77,25 @@ assert(reaper.ReaWeb_Open(root..'index.html')>0,reaper.ReaWeb_GetLastError())
 ''',encoding='utf-8')
 (root / 'app.js').write_text(r'''
 (async()=>{
+ const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
  const sleep=ms=>new Promise(r=>setTimeout(r,ms)),metrics={switchMs:[]},checks=[];let streams=[];
  const check=(ok,name)=>{if(!ok)throw Error(name);checks.push(name);};
  const until=async fn=>{const end=performance.now()+10000;while(performance.now()<end){if(fn())return;await sleep(20);}throw Error('No native audio data within 10 seconds');};
  try{
   await reaper.lifecycle.ready;
   metrics.version=(await reaper.debug.getDiagnostics()).version;
-  check(metrics.version==='0.3.8.3','extension version');
-  const root=await reaper.GetTrack(0,0),child=await reaper.GetTrack(0,1);
-  await reaper.GetSet_LoopTimeRange(true,true,0,3,false);await reaper.GetSetRepeat(1);
-  await reaper.SetEditCurPos(0,false,false);await reaper.OnPlayButton();
-  check((await reaper.GetPlayState()&1)!==0,'playback started');
+  check(metrics.version===@VERSION@,'extension version');
+  const root=await sdk('GetTrack',0,0),child=await sdk('GetTrack',0,1);
+  await sdk('GetSet_LoopTimeRange',true,true,0,3,false);await sdk('GetSetRepeat',1);
+  await sdk('SetEditCurPos',0,false,false);await reaper.audio.controlTransport('play');
+  check((await sdk('GetPlayState')&1)!==0,'playback started');
   for(let i=0;i<60;i++){
-   await reaper.SetOnlyTrackSelected(i%2?child:root);
+   await sdk('SetOnlyTrackSelected',i%2?child:root);
    const start=performance.now();
    streams=await Promise.all(['meter','spectrum','waveform'].map(kind=>reaper.audio.openStream(kind,{source:'selected-track',aggregate:true})));
    await until(()=>streams.every(s=>s.closed||s.latest()));
    check(streams.every(s=>!s.closed&&s.latest()),'three analysis streams connected '+i);
-   metrics.lastMeter=Array.from(streams[0].latest().data);metrics.source=streams[0].info.source;metrics.playState=await reaper.GetPlayState();metrics.position=await reaper.GetPlayPosition();
+   metrics.lastMeter=Array.from(streams[0].latest().data);metrics.source=streams[0].info.source;metrics.playState=await sdk('GetPlayState');metrics.position=await sdk('GetPlayPosition');
    await until(()=>streams[0].closed||streams[0].latest().data[0]>(i%2?.025:.4));
    check(!streams[0].closed,'selected folder includes child PCM '+i);
    metrics.switchMs.push(Math.round(performance.now()-start));
@@ -101,7 +105,7 @@ assert(reaper.ReaWeb_Open(root..'index.html')>0,reaper.ReaWeb_GetLastError())
      await sleep(1000);
      check(streams.every((s,j)=>!s.closed&&s.latest()?.sequence>previous[j]),'continuous parent delivery '+n);
      previous=streams.map(s=>s.latest().sequence);
-     const position=await reaper.GetPlayPosition();if(position<lastPosition)loops++;lastPosition=position;
+     const position=await sdk('GetPlayPosition');if(position<lastPosition)loops++;lastPosition=position;
     }
     metrics.loops=loops;check(loops>=3,'repeated playback crosses loop boundaries');
    }
@@ -119,7 +123,7 @@ assert(reaper.ReaWeb_Open(root..'index.html')>0,reaper.ReaWeb_GetLastError())
   await reaper.fs.writeText('result.json',JSON.stringify({passed:false,error:String(error),checks,metrics}));
  }
 })();
-''',encoding='utf-8')
+'''.replace('@VERSION@',json.dumps(source_version())),encoding='utf-8')
 command = [str(args.reaper.resolve()), '-newinst', '-cfgfile', str(root / 'reaper.ini'), '-new', '-ignoreerrors', '-nosplash', str(root / 'launch.lua')]
 with (root / 'process.log').open('w', encoding='utf-8') as log:
     process = subprocess.Popen(command, stdout=log, stderr=log)

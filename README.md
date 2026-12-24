@@ -39,6 +39,8 @@ Requires REAPER 6.68 or later. Choose a package that matches the **REAPER proces
 2. To build your own tool, copy `ReaWebAPI/SDK/` from the platform ZIP to a writable location, or use the standalone SDK from Releases. Load and run `starter/reawebapi-starter.lua` from that copy. Select a track in REAPER to see its name in the starter window.
 3. Edit `starter/index.html` and `starter/app.js`, then reload the page. The JavaScript starter needs no build step. For Vite and TypeScript, use the `modern/` template.
 
+Open the main HTML file from the launcher and set `<title>` or `application-name` in the page. ReaWebAPI manages IDs automatically, so full copies of an app can run independently. See [app identity and upgrades](docs/frontend.md).
+
 For offline API lookup, open `ReaWebAPI/docs/reawebapihelp.html` from the platform or SDK ZIP. With ReaPack, run `ReaWebAPI - API Reference` from the Action List.
 
 ## Documentation

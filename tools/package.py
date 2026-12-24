@@ -10,7 +10,7 @@ import zipfile
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import api_reference
-from tools.package_sdk import stage_sdk
+from tools.package_sdk import is_distributable, stage_sdk
 from tools.version import source_version
 
 parser = argparse.ArgumentParser()
@@ -58,11 +58,13 @@ metadata = {'version': version, 'platform': args.platform, 'architecture': args.
             'revision': args.revision, 'extension': filename}
 (args.stage / 'ReaWebAPI' / 'BUILD.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
 checksums = args.stage / 'SHA256SUMS.txt'
+# A reused staging directory can contain an old manifest or a developer's local identity.
+files = [file for file in sorted(args.stage.rglob('*'))
+         if file != checksums and is_distributable(file.relative_to(args.stage)) and file.is_file()]
 lines = []
-for file in sorted(args.stage.rglob('*')):
-    if file.is_file() and file != checksums:
-        digest = hashlib.sha256(file.read_bytes()).hexdigest()
-        lines.append(f'{digest}  {file.relative_to(args.stage).as_posix()}')
+for file in files:
+    digest = hashlib.sha256(file.read_bytes()).hexdigest()
+    lines.append(f'{digest}  {file.relative_to(args.stage).as_posix()}')
 checksums.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 archive_path = args.archive
 if args.release_dir:
@@ -73,7 +75,6 @@ if args.release_dir:
 if archive_path:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        for file in sorted(args.stage.rglob('*')):
-            if file.is_file():
-                archive.write(file, file.relative_to(args.stage).as_posix())
+        for file in files + [checksums]:
+            archive.write(file, file.relative_to(args.stage).as_posix())
 print(f'Validated {filename}, version {version}, {len(lines)} files checksummed')

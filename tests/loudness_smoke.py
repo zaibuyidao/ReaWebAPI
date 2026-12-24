@@ -42,6 +42,12 @@ reference = reference.replace('function Reset()\n(', 'function Reset()\n(\n  tes
 reference = reference.replace('@sample', '@sample\n(play_state&1) && test_index >= srate && test_index < 7*srate ? (\n test_index == srate ? Reset();')
 reference = reference.replace('@gfx 300 424', 'test_frames+=1;\n);\ntest_index+=1;\nref_frames=test_frames;\nref_tpclips_l=ch0.clips; ref_tpclips_r=ch1.clips;\nref_tp_l=ch0.hipkval; ref_tp_r=ch1.hipkval;\nref_lra_low=lra_db_lo; ref_lra_high=lra_db_hi;\nref_max_m=lufs_m_sum_max > 0 ? -0.691+log(lufs_m_sum_max)*10/log(10) : -100;\nref_max_s=lufs_s_sum_max > 0 ? -0.691+log(lufs_s_sum_max)*10/log(10) : -100;\n@gfx 300 424')
 (root / 'Effects' / 'analysis' / 'loudness_meter').write_text(reference, encoding='utf-8')
+# The native max LUFS-M samples a 400 ms window every 20 ms. Keep the standard
+# 100 ms Cockos meter for every other metric, including integrated loudness.
+fast_reference = reference.replace('LOUD_METER_UPDATE=0.100;', 'LOUD_METER_UPDATE=0.020;', 1)
+if fast_reference == reference:
+    raise ValueError('Missing Cockos loudness meter update interval')
+(root / 'Effects' / 'analysis' / 'fast_loudness_meter').write_text(fast_reference, encoding='utf-8')
 extension = root / 'UserPlugins' / args.extension.name
 shutil.copy2(args.extension, extension)
 if sys.platform == 'darwin':
@@ -52,7 +58,7 @@ if sys.platform.startswith('linux'):
 config = '[REAPER]\nerrnowarn=5\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\naudioclosestop=0\naudiocloseinactive=0\n'
 config += f'vst_scan=0\nvstfullstate=49989\nvstpath={root / "empty-vst"}\nvstpath64={root / "empty-vst"}\n'
 if sys.platform == 'win32':
-    config += f'[audioconfig]\nmode=4\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate={args.rate}\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_in=0\nwaveout_nch_out=2\n'
+    config += f'[audioconfig]\nmode=4\ndummy_srate={args.rate}\ndummy_blocksize=256\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate={args.rate}\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_in=0\nwaveout_nch_out=2\n'
 elif sys.platform == 'darwin':
     config = config.replace('[REAPER]', '[reaper]')
     if args.audio_config:
@@ -121,7 +127,8 @@ local ok, err = xpcall(function()
     local take = reaper.AddTakeToMediaItem(item)
     reaper.SetMediaItemTake_Source(take,reaper.PCM_Source_CreateFromFile(root..name..'.wav'))
     local fx = reaper.TrackFX_AddByName(t,'JS: analysis/loudness_meter',false,-1)
-    assert(fx >= 0,'Cockos meter missing')
+    local fast = reaper.TrackFX_AddByName(t,'JS: analysis/fast_loudness_meter',false,-1)
+    assert(fx == 0 and fast == 1,'Cockos meters missing')
     local params = {}
     for p=0,reaper.TrackFX_GetNumParams(t,fx)-1 do
       local _,label=reaper.TrackFX_GetParamName(t,fx,p)
@@ -141,6 +148,7 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
 '''.replace('@RATE@', str(args.rate)).replace('@CHANNELS@', str(args.channels)), encoding='utf-8')
 (root / 'app.js').write_text(r'''
 (async()=>{
+ const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
  const C=@CHANNELS@,B=7*C;
  const checks=[],metrics={},sleep=ms=>new Promise(r=>setTimeout(r,ms)),streams=[];
  const check=(value,name)=>{if(!value)throw Error(name);checks.push(name);};
@@ -151,39 +159,46 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
   const mappings=JSON.parse(await reaper.fs.readText('fx-params.json'));
   const tracks=[];
   for(let i=0;i<8;i++){
-   const t=await reaper.GetTrack(0,i);tracks.push(t);
-   streams.push(await reaper.audio.openStream('meter',{source:'track:'+await reaper.GetTrackGUID(t),updateRate:[10,30,60][i%3]}));
+   const t=await sdk('GetTrack',0,i);tracks.push(t);
+   streams.push(await reaper.audio.openStream('meter',{source:'track:'+await sdk('GetTrackGUID',t),updateRate:[10,30,60][i%3]}));
   }
-  await reaper.OnPlayButton();
-  await Promise.all(tracks.map((t,i)=>reaper.TrackFX_SetParam(t,0,mappings[i]['Reset'],1)));
+  await reaper.audio.controlTransport('play');
+  await Promise.all(tracks.map((t,i)=>sdk('TrackFX_SetParam',t,0,mappings[i]['Reset'],1)));
   try { await until(()=>streams.every(s=>s.latest()?.data[B+11]>7.5),'continuous meter history'); }
   catch(error) { metrics.streamHistory=streams.map(s=>({info:s.info,data:Array.from(s.latest()?.data||[])}));throw error; }
   const fields=['Peak/True peak dB (output)','RMS-M (output)','RMS-I (output)','LUFS-M (output)','LUFS-S (output)','LUFS-I (output)','LRA (output)','Reference frames','Reference TP clips L','Reference TP clips R','Reference TP L','Reference TP R','Reference LRA low','Reference LRA high','Reference max LUFS-M','Reference max LUFS-S'];
   const names=['silence','sine','near-zero','impulse','intersample','clipping','pink','levels'];
   const snapshots=streams.map(s=>Array.from(s.latest().data));
-  const references=await Promise.all(tracks.map(async(t,i)=>Object.fromEntries(await Promise.all(fields.map(async name=>[name,(await reaper.TrackFX_GetParam(t,0,mappings[i][name]))[0]])))));
+  const references=await Promise.all(tracks.map((track,i)=>reaper.native.run(`
+    const {track,params,fields}=input;
+    const read=(fx,name)=>TrackFX_GetParam(track,fx,params[name],null,null).returnValue;
+    const result={};
+    for(const name of fields)result[name]=read(name==='Reference max LUFS-M'?1:0,name);
+    result.fastFrames=read(1,'Reference frames');
+    return result;
+  `,{track,params:mappings[i],fields})));
   for(let i=0;i<8;i++){
    const output=references[i],data=snapshots[i],db=value=>value>0?20*Math.log10(value):-150;
    metrics[names[i]]={rate:streams[i].info.sampleRate,native:data,cockos:output};
-   check(output['Reference frames']===6*streams[i].info.sampleRate,'exact Cockos reference frames '+names[i]);
+   check(output.fastFrames===output['Reference frames']&&output['Reference frames']===6*streams[i].info.sampleRate,'exact Cockos reference frames '+names[i]);
    check(data.length===13*C+14,'extended meter layout '+names[i]);
    check(data[B+9]===Math.max(...data.slice(5*C,6*C))&&data[B+10]===Math.max(...data.slice(6*C,7*C)),'channel/global peak consistency '+names[i]);
    check(Math.abs(data[B+6]-(data[B+13]-data[B+12]))<1e-5,'LRA bounds '+names[i]);
   }
-  const before=streams[1].latest().data[B+11];await reaper.OnStopButton();await sleep(300);
+  const before=streams[1].latest().data[B+11];await reaper.audio.controlTransport('stop');await sleep(300);
   const stopped=streams[1].latest().data[B+11];await sleep(250);
   check(stopped>=before&&streams[1].latest().data[B+11]===stopped,'stopped history holds');
   await reaper.audio.resetMeter(streams[1].info.name);
   await until(()=>streams[1].latest().data[B+11]===0,'manual reset');check(streams[1].latest().data[B+9]===0,'maxima reset');
   await Promise.all(streams.map(s=>s.close()));
-  await reaper.SetMediaTrackInfo_Value(tracks[0],'I_NCHAN',2);
-  await reaper.SetMediaTrackInfo_Value(tracks[0],'I_FOLDERDEPTH',1);
-  await reaper.SetMediaTrackInfo_Value(tracks[1],'I_FOLDERDEPTH',-1);
-  const aggregate=await reaper.audio.openStream('meter',{source:'track:'+await reaper.GetTrackGUID(tracks[0]),aggregate:true});
-  const spectrum=await reaper.audio.openStream('spectrum',{source:'track:'+await reaper.GetTrackGUID(tracks[0]),aggregate:true});
+  await sdk('SetMediaTrackInfo_Value',tracks[0],'I_NCHAN',2);
+  await sdk('SetMediaTrackInfo_Value',tracks[0],'I_FOLDERDEPTH',1);
+  await sdk('SetMediaTrackInfo_Value',tracks[1],'I_FOLDERDEPTH',-1);
+  const aggregate=await reaper.audio.openStream('meter',{source:'track:'+await sdk('GetTrackGUID',tracks[0]),aggregate:true});
+  const spectrum=await reaper.audio.openStream('spectrum',{source:'track:'+await sdk('GetTrackGUID',tracks[0]),aggregate:true});
   check(aggregate.info.channels===C,'aggregate preserves upstream channel width');
   check(spectrum.info.channels===2,'other analysis remains stereo');
-  await reaper.SetEditCurPos(1,false,false);await reaper.OnPlayButton();
+  await sdk('SetEditCurPos',1,false,false);await reaper.audio.controlTransport('play');
   await until(()=>aggregate.latest()?.data[B+11]>.5,'multichannel aggregate PCM');
   const decoded=reaper.audio.decodeMeter(aggregate.latest().data,C);
   for(let ch=0;ch<C;ch++){
@@ -191,10 +206,10 @@ if not ok then local f=io.open(root..'launcher-error.txt','w');f:write(err);f:cl
    check(decoded.sampleClipCount[ch]===0n,'exact bigint channel count '+ch);
   }
   let layoutClosed=false;aggregate.on('close',e=>{layoutClosed=e.code==='UNSUPPORTED_FORMAT';});
-  await reaper.SetMediaTrackInfo_Value(tracks[1],'I_NCHAN',C===2?6:2);
+  await sdk('SetMediaTrackInfo_Value',tracks[1],'I_NCHAN',C===2?6:2);
   await until(()=>layoutClosed,'channel change closes immutable descriptor');
   check(layoutClosed,'channel change requires reopening');
-  await spectrum.close();await reaper.OnStopButton();
+  await spectrum.close();await reaper.audio.controlTransport('stop');
   await reaper.fs.writeText('result.json',JSON.stringify({passed:true,checks,metrics}));
  }catch(error){await reaper.fs.writeText('result.json',JSON.stringify({passed:false,checks,metrics,error:String(error),diagnostics:await reaper.debug.getDiagnostics()}));}
 })();

@@ -1,18 +1,34 @@
 const {test}=require('node:test');
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const runKeyboard=require('./keyboard_bridge.cjs');
 const script=fs.readFileSync(path.join(__dirname,'../src/platform/shared/shortcut_keyboard.hpp'),'utf8').match(/R"JS\(([\s\S]*?)\)JS"/)[1];
-function fixture(enabled=true) {
+function fixture(enabled=true,platform='windows') {
   const events={},sent=[];
   class Element {attachShadow(){return {activeElement:null};}}
   const document={activeElement:null,designMode:'off'};
-  const window={chrome:{webview:{postMessage:value=>sent.push(JSON.parse(value.slice(17)))}}};window.top=window;
-  vm.runInNewContext(script,{window,document,Element,addEventListener:(type,fn)=>{events[type]=fn;}});
+  const window={};
+  const addEventListener=(type,fn)=>{events[type]=fn;};
+  runKeyboard(script,{window,document,Element,addEventListener},platform,value=>{
+    assert.ok(value.startsWith('__reawebShortcut:'));
+    sent.push(JSON.parse(value.slice('__reawebShortcut:'.length)));
+  });
   const enable=(value,doc='first')=>window.__reawebSetShortcutRouting(value,doc);enable(enabled);
   const key=(type,extra={})=>{
     const e={code:'KeyA',key:'a',isTrusted:true,repeat:false,composedPath:()=>[],preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;},...extra};
     events[type](e);return e;
   };
   return {events,sent,document,Element,enable,key,release:window.__reawebReleaseShortcut};
+}
+for(const platform of ['linux','macos']) {
+  test(platform+' forwards the original shortcut chord and releases it once on blur',()=>{
+    const f=fixture(true,platform);
+    assert.ok(f.key('keydown',{ctrlKey:true}).prevented);
+    assert.ok(f.key('keydown',{repeat:true,shiftKey:true}).prevented);
+    f.events.blur();
+    assert.ok(f.key('keyup').prevented);
+    assert.deepEqual(f.sent.map(e=>[e.document,e.key,e.modifiers,e.down,e.repeat]),
+      [['first',65,8,true,false],['first',65,8,true,true],['first',65,8,false,false]]);
+  });
 }
 test('routes letters, navigation, function keys, punctuation and modifier chords',()=>{
   for(const [code,key,value] of [['KeyA','a',65],['ArrowLeft','ArrowLeft',37],['F8','F8',119],['Semicolon',':',186],['Digit2','@',50],['Space',' ',32],['Numpad1','1',97]]) {

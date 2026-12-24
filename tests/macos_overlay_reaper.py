@@ -32,12 +32,22 @@ for name in ('reaper-license.rk', 'reaper-install-rev.txt'):
 (root / 'reaper.ini').write_text('[reaper]\nmixwnd_vis=0\nverchk=0\nerrnowarn=5\nloadlastproj=0\nshowlastproj=0\nsplash=0\nhasrecentlyopened=1\nnewprojdo=0\nvst_scan=0\nvstfullstate=49989\nvstpath64=' + str(root / 'EmptyVST') + '\n[audioconfig]\nmode=4\n')
 page = root / 'Scripts/Overlay'
 page.mkdir(parents=True)
-(page / 'app.json').write_text('{"id":"overlay-native-acceptance"}')
 (page / 'index.html').write_text('''<!doctype html><style>html,body{background:transparent;margin:0}button{position:absolute;left:100px;top:100px;width:200px;height:160px;background:#f008}</style><button id="control">Drag</button><script>
 window.inputEvents=[];for(const type of ['pointerdown','pointerup','pointermove','wheel'])addEventListener(type,e=>{inputEvents.push(type);if(type==='pointerdown')e.target.setPointerCapture(e.pointerId)});
 </script>''')
 if a.example:
     example=Path(__file__).resolve().parents[1]/'examples/windows/overlay'
+    shutil.copy2(example/'reawebapi-overlay.lua',page)
+    (root/'start-example.lua').write_text('''local root = reaper.GetResourcePath()
+local directory = root..'/Scripts/Overlay/'
+reaper.InsertTrackAtIndex(0, false)
+reaper.SetOnlyTrackSelected(reaper.GetTrack(0,0))
+dofile(directory..'reawebapi-overlay.lua')
+local id = assert(tonumber(reaper.GetExtState('ReaWebAPI.OverlayDemo',directory)))
+local ready = assert(io.open(root..'/example-id','w'))
+ready:write(id)
+ready:close()
+''')
     for source in example.iterdir():
         if source.suffix in ['.html','.js','.css']: shutil.copy2(source,page/source.name)
     (root/'reaper-kb.ini').write_text(''.join(f'KEY {flags} {key} 40042 0\n' for flags,key in [(1,32),(1,65),(5,65),(9,65),(13,65),(17,65),(1,37),(1,119)]))
@@ -125,7 +135,12 @@ def order(floating=False):
 
 report = []
 with (root / 'process.log').open('w') as log:
-    process = subprocess.Popen(['/Applications/REAPER.app/Contents/MacOS/REAPER', '-newinst', '-cfgfile', str(root / 'reaper.ini'), '-new', '-ignoreerrors', '-nosplash', '-ApplePersistenceIgnoreState', 'YES'], stdout=log, stderr=log)
+    command = ['/Applications/REAPER.app/Contents/MacOS/REAPER', '-newinst', '-cfgfile', str(root / 'reaper.ini'), '-new', '-ignoreerrors', '-nosplash']
+    if a.example:
+        command.append(str(root/'start-example.lua'))
+    # REAPER only processes startup scripts before the macOS defaults arguments.
+    command.extend(['-ApplePersistenceIgnoreState', 'YES'])
+    process = subprocess.Popen(command, stdout=log, stderr=log)
     try:
         wait(lambda: (root / 'overlay-ready').exists(), 120)
         if a.example:

@@ -475,8 +475,16 @@ void Runtime::tick_jsfx() {
         auto& candidate = *entry.second;
         if (!candidate.jsfx || candidate.closing || candidate.window->closed() || candidate.jsfx->editor.host) continue;
         auto& previous = *candidate.jsfx->instance->binding;
-        if (previous.same_instance(*binding) &&
-            candidate.entry == association->entry && candidate.jsfx->daw_keyboard == association->daw_keyboard) { cached = &candidate; break; }
+        if (!previous.same_instance(*binding)) continue;
+        const auto& launch = association->launch;
+        if (candidate.entry != association->entry || candidate.launch.daw_keyboard != launch.daw_keyboard ||
+            candidate.launch.video_high_refresh_rate != launch.video_high_refresh_rate ||
+            candidate.launch.isolation != launch.isolation) {
+          candidate.closing = true;
+          continue;
+        }
+        cached = &candidate;
+        break;
       }
       if (cached) {
         const auto matched = Clock::now();
@@ -490,7 +498,6 @@ void Runtime::tick_jsfx() {
         continue;
       }
       auto ui = std::make_shared<Session::Jsfx>();
-      ui->daw_keyboard = association->daw_keyboard;
       ui->discovered = discovered;
       for (auto identity = jsfx_instances_.begin(); identity != jsfx_instances_.end();) {
         try { (*identity)->binding->resolve(); }
@@ -513,7 +520,8 @@ void Runtime::tick_jsfx() {
         jsfx_instances_.push_back(ui->instance);
       }
       ui->editor = editor;
-      open_impl(association->entry.u8string(), {}, "", "", true, false, true, false, ui);
+      open_impl(association->entry.u8string(), {}, "", "", true, false, true, false, ui,
+        {}, NativeBridge::all_access, association->launch);
     } catch (const std::exception& error) {
       editor.host->restore(); jsfx_blocked_[editor.host->parent()] = editor.host;
       diagnostic_log_.event(Diagnostics::Level::Error, Diagnostics::Scope::Runtime, "jsfx.discovery.fail", {}, 0, "JSFX_ERROR");

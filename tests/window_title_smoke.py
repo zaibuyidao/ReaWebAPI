@@ -9,7 +9,7 @@ SCRIPT = r'''
 (async () => {
   await reaper.lifecycle.ready;
   const pageTitle = document.title;
-  const initial = pageTitle || 'ReaWebAPI — titles';
+  const initial = pageTitle || 'titles';
   const phase = sessionStorage.getItem('titlePhase');
   let resume;
   await reaper.events.on('message', () => { if (resume) { resume(); resume = null; } });
@@ -35,8 +35,8 @@ SCRIPT = r'''
   if (!phase) {
     document.title = '我的工具 🎵'; await check('我的工具 🎵');
     document.querySelector('title').firstChild.data = 'Text node title'; await check('Text node title');
-    document.querySelector('title').remove(); await check('ReaWebAPI — titles');
-    document.title = '   '; await check('ReaWebAPI — titles');
+    document.querySelector('title').remove(); await check(initial);
+    document.title = '   '; await check(initial);
     document.head.innerHTML = '<title>Replacement head title</title>'; await check('Replacement head title');
     document.title = 'a'.repeat(255) + '🎵'; await check('a'.repeat(255));
     await reaper.window.setDocked(true);
@@ -127,9 +127,9 @@ def run_windows(host):
             checked.append(caption.value)
             assert host['host_send'](identifier, b'next')
         host['timer']()
-        initial = declared or 'ReaWebAPI — titles'
-        assert checked == [initial, '我的工具 🎵', 'Text node title', 'ReaWebAPI — titles',
-                           'ReaWebAPI — titles', 'Replacement head title', 'a' * 255,
+        initial = declared or 'titles'
+        assert checked == [initial, '我的工具 🎵', 'Text node title', initial,
+                           initial, 'Replacement head title', 'a' * 255,
                            'Docked 标题', 'Docked 标题', initial, 'Explicit 标题', 'Explicit 标题'], checked
     assert not host['docked'] and not host['dock_failures'], host['dock_failures']
     print('WebView2 titles: HTML, dynamic/Unicode titles, DOM replacement/removal, empty fallback, '

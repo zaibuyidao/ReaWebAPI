@@ -10,6 +10,10 @@ public:
   ~SwellWindow();
   void* handle() const { return window_; }
   bool closed() const;
+  void clear_callbacks() {
+    focus_ = {}; close_ = {}; resize = {}; before_destroy = {};
+    configure_floating = {}; context_menu = {};
+  }
   void prepare_dock();
   void restore_floating(bool show = true);
   void focus();

@@ -9,6 +9,7 @@ TypeScript declarations, templates and examples for the current ReaWebAPI releas
 | `reaper.d.ts` | Web SDK declarations referencing `runtime-api.d.ts` |
 | `runtime-api.d.ts` | Runtime namespaces and data types |
 | `native-transport/` | [Realtime transport](../docs/realtime.md): ordinary Web subscriptions at 60/120 Hz, raw position-change metrics and CSV export |
+| `jsfx-webui.d.mts` | `JSFXWebUIAssociation` describes the JSON beside the JSFX. Search the offline API manual for this type and a complete example. |
 | `jsfx-webui.mjs` | [JSFX Web UI](../docs/jsfx-webui.md): `params`, shared `editor` sizing, Promise-based coalesced writes, grouped gestures, DSP streams, state, commands and binary resources. |
 | `browser-files.mjs` | Opt-in Blob/data URL export through native save dialogs, with `browser-files.d.mts` declarations. See [browser media](../docs/browser-media.md). |
 | [Native Service Demo](../examples/integrations/native-service/README.md) | Native events, services and Lua coexistence. Packaged SDK also includes `native/reaweb_service.h` and `native/test_extension.cpp`. See [integration](../docs/native-services.md). |
@@ -16,13 +17,13 @@ TypeScript declarations, templates and examples for the current ReaWebAPI releas
 | `modern/` | Vite and TypeScript template |
 | `runtime-demo/` | Runtime Studio: windows, events, audio and App services |
 | `web-runtime/` | Modules, resources, storage and browser capability checks |
-| `app-manifest.schema.json` | App metadata schema |
+| `tools/validate_app.py` | Check the HTML entry and its metadata |
 
 Copy the SDK to your workspace and run `starter/reawebapi-starter.lua` from REAPER's Action List. For an existing project, include `reaper.d.ts` in `jsconfig.json` or `tsconfig.json` and keep both declaration files together.
 
 Customize the starter's native window name in `starter/index.html` using `<title>`. Dynamic titles and explicit overrides are described under [window titles](../docs/runtime-api.md#window-titles).
 
-The extension injects the browser runtime. Lua opens the page with `reaper.ReaWeb_Open(path, instanceKey)`. Pass `debug.getinfo(1, "S").source` as `instanceKey` to reuse the launcher's window. Omitting the key creates a new window. Ordinary Apps without `app.json.id` persist a random ID in `.reawebapi/identity.json` under the App root. Moving the marker preserves identity, and copies split into separate identities when the original binding remains valid. Launcher filenames do not define App IDs, and old launcher-derived storage is not automatically migrated. Production pages normally use `reaweb://<appId>/...`. Required macOS/Linux Apps use a persistent authenticated loopback origin, as described in the frontend guide. Explicit IDs remain globally unique. JavaScript uses the Runtime APIs after `reaper.lifecycle.ready` resolves.
+Set `application-name`, `reawebapi-version`, `author` and `description` meta tags in the main HTML head. Missing names fall back to the static title or directory. Launch with `reaper.ReaWeb_Open(path, instanceKey)` and pass `debug.getinfo(1, "S").source` to reuse a launcher window. No App ID is required. Keep `.reawebapi/` during updates and exclude it from distributions. The extension injects the JS runtime. Use `await reaper.app.getInfo()` after `await reaper.lifecycle.ready`. See [identity and storage](../docs/frontend.md#resource-origin-and-storage).
 
 Authenticated external WebSocket clients can discover named services, events and streams through `system.getCapabilities`.
 
@@ -44,7 +45,7 @@ The JSFX helper shares its initialization path across Windows, macOS and Linux. 
 
 The [SVG overlay example](../examples/windows/overlay/README.md) is a bilingual, single-file HTML demo of native layers, SVG parameter controls, mouse routing and REAPER Main shortcuts. Window mode supports background dragging and edge resizing.
 
-The manifest accepts `webRuntime.crossOriginIsolation: "off" | "required"`. See [isolation and browser capabilities](../docs/frontend.md#app-level-cross-origin-isolation) for activation, errors and platform status.
+Ordinary Apps request `crossOriginIsolation` through `ReaWeb_OpenEx`. JSFX sets `dawKeyboard`, `crossOriginIsolation` and `videoHighRefreshRate` under `JSFX_WebUI` in the [association JSON](../docs/jsfx-webui.md#launch-settings). See the `JSFXWebUIAssociation` type and `jsfx/examples/` in the SDK. See the [frontend guide](../docs/frontend.md).
 
 ## Project video
 

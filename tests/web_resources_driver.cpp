@@ -7,13 +7,13 @@ int main(int argc, char** argv) {
     const auto root = reaweb::fs::u8path(argv[1]);
     const auto profile = reaweb::fs::u8path(argv[2]);
     const auto entry = reaweb::fs::u8path(argc == 5 ? argv[4] : "index.html");
-    auto id = reaweb::app_identity(root);
-    reaweb::AppBinding binding;
-    if (id.empty()) {
-      binding = reaweb::open_app_binding(root, profile, entry);
-      id = binding.id;
-    } else binding = {id, reaweb::bind_app_identity(root, profile, id, entry)};
-    reaweb::WebResources resources(root, id, reaweb::app_cross_origin_isolation(root));
+    // Exercise low-level collision/recovery independently of automatic copy allocation.
+    const std::string mode = argc > 3 ? argv[3] : "";
+    const bool bound = mode == "--bound" || mode == "--isolated";
+    auto binding = bound
+      ? reaweb::AppBinding{"timefold", reaweb::bind_app_identity(root, profile, "timefold", entry), {}}
+      : reaweb::open_app_binding(root, profile, entry);
+    reaweb::WebResources resources(root, binding.id, mode == "--isolated");
     std::cout << resources.origin() << std::endl;
     std::string line;
     while (std::getline(std::cin, line) && !line.empty()) {

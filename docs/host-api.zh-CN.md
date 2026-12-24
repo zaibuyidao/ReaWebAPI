@@ -180,7 +180,7 @@ JavaScript 使用 `reaper.window.open(path, options?)` 和 `reaper.lifecycle.rea
 
 ### 窗口实例
 
-`ReaWeb_Open(path, instanceKey?, id?, multiple?)` 使用位置参数，不接收 Lua table。从 v0.3.5 起，非空 `instanceKey` 会复用并聚焦匹配的已打开或初始化中的窗口，返回原有数字窗口 ID。复用保留页面状态，忽略本次传入的 HTML 路径。未传入、nil 或空字符串 key 每次都创建新窗口。`multiple = true` 跳过复用，不替换已有单实例。
+`ReaWeb_Open(path, instanceKey?, id?, multiple?)` 使用位置参数，不接收 Lua table。从 v0.3.5 起，非空 `instanceKey` 会复用并聚焦匹配的已打开或初始化中的窗口，返回原有数字窗口 ID。复用保留页面状态。v0.3.10.19 起，若传入有效 HTML，只有同一入口目录才复用。当 `.html` 或 `.htm` 文件缺失时，只有键和 ID 唯一匹配一个窗口，且只传文件名或明确指向该窗口的目录，才允许聚焦。多个副本共用键和 ID 时必须提供有效路径。路径缺失且匹配多个副本时返回 `0`（`INVALID_PATH`），不聚焦任何窗口。`ReaWeb_OpenEx` 遵循相同规则。未传入、nil 或空字符串 key 每次都创建新窗口。`multiple = true` 跳过复用，不替换已有单实例。
 
 ```lua
 local instanceKey = debug.getinfo(1, "S").source
@@ -190,7 +190,7 @@ local settings = reaper.ReaWeb_Open(directory .. "settings.html", instanceKey, "
 local extra = reaper.ReaWeb_Open(directory .. "index.html", instanceKey, nil, true)
 ```
 
-Runtime 对 `(instanceKey, id)` 两个字符串分别进行区分大小写的精确匹配。nil 或空字符串 `id` 表示默认窗口。实例匹配将 key 作为不透明标识，不做路径规范化，也不移除 source 的 `@` 前缀。App 身份独立于 `instanceKey`，普通 WebUI 缺少 `app.json.id` 时使用 `.reawebapi/identity.json` 中的持久化随机 ID。不读取 Lua 调用栈。在启动脚本中获取 source，再传给需要的辅助函数。后续调用应保持相同写法。复制到不同目录的启动脚本具有不同 key。正在关闭或初始化失败的窗口不参与复用，会话销毁时释放实例身份。
+Runtime 对 `(instanceKey, id)` 两个字符串分别进行区分大小写的精确匹配。nil 或空字符串 `id` 表示默认窗口。实例匹配将 key 作为不透明标识，不做路径规范化，也不移除 source 的 `@` 前缀。App 身份独立于 `instanceKey`，普通 WebUI 使用 `.reawebapi/identity.json` 中的持久化随机 ID。不读取 Lua 调用栈。在启动脚本中获取 source，再传给需要的辅助函数。后续调用应保持相同写法。复制到不同目录的启动脚本具有不同 key。正在关闭或初始化失败的窗口不参与复用，会话销毁时释放实例身份。
 
 JavaScript 的 `reaper.window.open(path, options?)` 和 `ReaWeb_OpenDev(url)` 行为不变。原生 C/C++ 调用方须使用 v0.3.5 签名 `int ReaWeb_Open(const char* path, const char* instanceKey, const char* id, const bool* multiple)`，省略的选项传 `nullptr`。单参数 Lua 调用也支持自动 App ID。需要复用窗口时，将启动脚本 source 作为 `instanceKey`。
 
@@ -228,6 +228,18 @@ loop()
 ### 隐藏启动
 
 v0.3.8.15 起，`ReaWeb_OpenEx(path, optionsJson)` 接收 JSON 对象字符串，可选字段为 `instanceKey:string`、`id:string`、`multiple:boolean`、`hidden:boolean`、`frameless:boolean` 、`resizable:boolean` 和 `transparent:boolean`。默认值沿用 `ReaWeb_Open`，`hidden` 和 `frameless` 默认为 `false`，`resizable` 默认为 `true`。`frameless` 和 `resizable` 要求 v0.3.8.16，`transparent` 要求 v0.3.8.18，默认 `false`。未知字段、类型错误、null、空字符串或无效 JSON 返回 `0`，通过 `ReaWeb_GetLastError()` 获取错误。缺省或空身份字符串沿用原有实例规则。
+
+v0.3.10.19 起，`ReaWeb_OpenEx` 和 JS 的 `reaper.window.open` 支持以下启动选项。普通窗口重载后恢复启动设置。`id` 仅用于区分命名窗口，应用身份由 Runtime 分配。
+
+| 选项 | 类型和默认值 | 作用 |
+| --- | --- | --- |
+| `dawKeyboard` | 布尔值，默认 `false` | 非编辑区域的空格键转发给 REAPER |
+| `videoHighRefreshRate` | 布尔值，默认 `false` | macOS 上请求较高的视频刷新率 |
+| `crossOriginIsolation` | `"off"` 或 `"required"`，首次默认 `"off"` | 整个应用共用。其他窗口省略时沿用已有策略，冲突时返回 `APP_ISOLATION_CONFLICT` |
+
+```lua
+local window = reaper.ReaWeb_OpenEx(path, '{"dawKeyboard":true,"crossOriginIsolation":"required"}')
+```
 
 ```lua
 assert(reaper.APIExists("ReaWeb_OpenEx") and reaper.APIExists("ReaWeb_Show"), "ReaWebAPI v0.3.8.15 required")

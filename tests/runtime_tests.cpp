@@ -195,10 +195,9 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
       const auto end = Clock::now() + std::chrono::milliseconds(milliseconds);
       do { runtime.tick(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } while (Clock::now() < end);
     };
-    const auto target = "test-" + state_key(entry.parent_path().u8string(), 0);
+    const auto target = Json::parse(std::ifstream(entry.parent_path() / ".reawebapi/identity.json")).at("appId").get<std::string>();
     const auto other_entry = profile / "Other" / "index.html";
     fs::create_directories(other_entry.parent_path()); std::ofstream(other_entry) << "<html></html>";
-    std::ofstream(other_entry.parent_path() / "app.json") << "{\"id\":\"diagnostic-other\"}";
     const auto other_id = runtime.open(other_entry.u8string()); auto other = windows.back().lock();
     result(runtime, *other, other->send("__reawebHello", {1}));
     pump(5100);
@@ -246,7 +245,7 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
     CHECK(runtime.diagnostics(other_id)["bridgeHealth"]["enabled"] == true);
     CHECK(other->diagnostic_modes.back());
     result(runtime, *window, window->send("ReaWeb_TransportControl", {"stop"}));
-    runtime.configure_diagnostics({true, false, "diagnostic-other"});
+    runtime.configure_diagnostics({true, false, runtime.diagnostics(other_id)["webRuntime"]["appId"].get<std::string>()});
     CHECK(!window->diagnostic_modes.back() && runtime.diagnostics(id)["bridgeHealth"]["enabled"] == false);
     CHECK(!runtime.diagnostics(id)["bridgeHealth"].contains("callbackErrors"));
     runtime.configure_diagnostics({});
@@ -282,7 +281,6 @@ int main() {
     auto root = fs::current_path() / ("runtime-test-" + std::to_string(Clock::now().time_since_epoch().count()));
     auto entry = root / "Scripts" / "Tool" / "index.html";
     fs::create_directories(entry.parent_path()); std::ofstream(entry) << "<html></html>";
-    std::ofstream(entry.parent_path() / "app.json") << Json{{"id", "test-" + state_key(entry.parent_path().u8string(), 0)}};
     int storage = 0, other = 0, track = 0, calls = 0, changes = 0;
     int selected_count = 1, selected_reads = 0, selection_checks = 0;
     uint64_t selection_signal = 0;
@@ -319,11 +317,9 @@ int main() {
     {
       const auto isolated_entry = root / "Scripts" / "Isolation" / "index.html";
       fs::create_directories(isolated_entry.parent_path()); std::ofstream(isolated_entry) << "<!doctype html>";
-      const auto manifest = isolated_entry.parent_path() / "app.json";
-      const Json required{{"id", "isolation-native"}, {"webRuntime", {{"crossOriginIsolation", "required"}}}};
-      std::ofstream(manifest) << required;
+      const Json required{{"crossOriginIsolation", "required"}};
       Runtime runtime(host, root, [](const std::string&) {});
-      const auto id = runtime.open(isolated_entry.u8string()); auto window = windows.back().lock();
+      const auto id = runtime.open_ex(isolated_entry.u8string(), required.dump()); auto window = windows.back().lock();
       CHECK(window->options.resources->isolation_required());
       CHECK(runtime.diagnostics(id)["webRuntime"]["browser"]["worker"].is_null());
       window->options.on_message(Json{{"id", ++window->sequence}, {"document", window->document}, {"method", "__reawebHello"},
@@ -333,7 +329,10 @@ int main() {
       CHECK(runtime.diagnostics(id)["webRuntime"]["browser"]["worker"].is_null());
       window->options.on_message("__reawebBrowser:" + Json{{"document", window->document}, {"browser", {{"worker", false}, {"blobWorker", nullptr}, {"errors", {{"blobWorker", "PROBE_TIMEOUT"}}}}}}.dump());
       CHECK(runtime.diagnostics(id)["webRuntime"]["browser"]["worker"] == false);
-      std::ofstream(manifest) << Json{{"id", "isolation-native"}, {"webRuntime", {{"crossOriginIsolation", "off"}}}};
+      bool conflict = false;
+      try { runtime.open_ex(isolated_entry.u8string(), R"({"crossOriginIsolation":"off"})"); }
+      catch (const Error& e) { conflict = e.code == "APP_ISOLATION_CONFLICT"; }
+      CHECK(conflict);
       const auto second_id = runtime.open(isolated_entry.u8string()); auto second = windows.back().lock();
       CHECK(second->options.resources->isolation_required());
       window->reload();
@@ -351,10 +350,10 @@ int main() {
       CHECK(!off->options.resources->isolation_required());
       CHECK(result(runtime, *off, off->send("__reawebHello", {1})).contains("result"));
       runtime.close(off_id); runtime.tick(); off.reset();
-      for (const auto& config : Json::array({nullptr, true, Json::array(), {{"crossOriginIsolation", "auto"}}, {{"extra", true}}})) {
-        std::ofstream(manifest) << Json{{"id", "isolation-native"}, {"webRuntime", config}};
+      for (const auto& config : Json::array({nullptr, true, Json::array(), "auto", Json::object()})) {
         bool invalid = false;
-        try { runtime.open(isolated_entry.u8string()); } catch (const Error& error) { invalid = error.code == "APP_MANIFEST_INVALID"; }
+        try { runtime.open_ex(isolated_entry.u8string(), Json{{"crossOriginIsolation", config}}.dump()); }
+        catch (const Error& error) { invalid = error.code == "INVALID_ARGUMENT"; }
         CHECK(invalid);
       }
     }
@@ -426,10 +425,9 @@ int main() {
     {
       const auto directory = root / "Scripts" / "VideoRefreshConfig";
       fs::create_directories(directory);
-      const auto page = directory / "index.html", manifest = directory / "app.json";
+      const auto page = directory / "index.html";
       std::ofstream(page) << "<!doctype html>";
-      Json config{{"id", "video-refresh-config"}};
-      std::ofstream(manifest) << config;
+      Json config = Json::object();
       Runtime runtime(host, root, [](const std::string&) {}, docks);
       auto id = runtime.open(page.u8string());
       CHECK(!windows.back().lock()->options.video_high_refresh_rate);
@@ -442,47 +440,43 @@ int main() {
       CHECK(result(runtime, *video_window, video_window->send("ReaWeb_VideoSurfaceDiagnostics", {"missing"}))["result"] == Json({{"closed", true}}));
       CHECK(result(runtime, *video_window, video_window->send("ReaWeb_VideoSurfaceClose", {"missing"}))["result"] == true);
       runtime.close(id); runtime.tick();
-      config["videoHighRefreshRate"] = true; std::ofstream(manifest) << config;
-      id = runtime.open(page.u8string());
+      config["videoHighRefreshRate"] = true;
+      id = runtime.open_ex(page.u8string(), config.dump());
       CHECK(windows.back().lock()->options.video_high_refresh_rate);
       runtime.close(id); runtime.tick();
-      config["videoHighRefreshRate"] = "true"; std::ofstream(manifest) << config;
+      config["videoHighRefreshRate"] = "true";
       bool rejected = false;
-      try { runtime.open(page.u8string()); } catch (const Error& error) { rejected = error.code == "APP_MANIFEST_INVALID"; }
+      try { runtime.open_ex(page.u8string(), config.dump()); } catch (const Error& error) { rejected = error.code == "INVALID_ARGUMENT"; }
       CHECK(rejected);
     }
     {
       const auto directory = root / "Scripts" / "KeyboardConfig";
       fs::create_directories(directory);
-      const auto page = directory / "index.html", manifest = directory / "app.json";
+      const auto page = directory / "index.html";
       std::ofstream(page) << "<!doctype html>";
-      const Json config{{"id", "keyboard-config"}, {"dawKeyboard", true}};
-      std::ofstream(manifest) << config;
+      Json config{{"dawKeyboard", true}};
       auto keyboard_docks = docks;
       keyboard_docks.daw_space = [](bool, bool) {};
       Runtime runtime(host, root, [](const std::string&) {}, keyboard_docks);
-      const auto id = runtime.open(page.u8string()); auto window = windows.back().lock();
+      const auto id = runtime.open_ex(page.u8string(), config.dump()); auto window = windows.back().lock();
       result(runtime, *window, window->send("__reawebHello", {1}));
       CHECK(window->daw_keyboard && runtime.diagnostics(id)["window"]["dawKeyboard"] == true);
       result(runtime, *window, window->send("ReaWeb_SetDawKeyboard", {false}));
-      CHECK(!window->daw_keyboard && Json::parse(std::ifstream(manifest)) == config);
-      const auto second_id = runtime.open(page.u8string()); auto second = windows.back().lock();
+      CHECK(!window->daw_keyboard);
+      const auto second_id = runtime.open_ex(page.u8string(), config.dump()); auto second = windows.back().lock();
       result(runtime, *second, second->send("__reawebHello", {1}));
       CHECK(second->daw_keyboard && !window->daw_keyboard);
       window->reload(); window->document = "configured-reload";
       result(runtime, *window, window->send("__reawebHello", {1}));
       CHECK(window->daw_keyboard);
-      auto changed = config; changed["dawKeyboard"] = false;
-      std::ofstream(manifest) << changed;
-      window->reload(); window->document = "changed-config";
-      result(runtime, *window, window->send("__reawebHello", {1}));
-      CHECK(!window->daw_keyboard && second->daw_keyboard);
-      changed["dawKeyboard"] = "true"; std::ofstream(manifest) << changed;
-      window->reload(); window->document = "invalid-config";
-      CHECK(result(runtime, *window, window->send("__reawebHello", {1}))["error"]["code"] == "APP_MANIFEST_INVALID");
-      CHECK(!runtime.is_ready(id));
+      const auto plain = runtime.open(page.u8string());
+      auto third = windows.back().lock();
+      result(runtime, *third, third->send("__reawebHello", {1}));
+      CHECK(!third->daw_keyboard && window->daw_keyboard && second->daw_keyboard);
+      runtime.close(plain);
+      config["dawKeyboard"] = "true";
       bool rejected = false;
-      try { runtime.open(page.u8string()); } catch (const Error& error) { rejected = error.code == "APP_MANIFEST_INVALID"; }
+      try { runtime.open_ex(page.u8string(), config.dump()); } catch (const Error& error) { rejected = error.code == "INVALID_ARGUMENT"; }
       CHECK(rejected);
       runtime.close(id); runtime.close(second_id); runtime.tick();
     }
@@ -556,6 +550,7 @@ int main() {
       runtime.tick(); CHECK(keys == "dru");
       CHECK(result(runtime, *window, window->send("ReaWeb_SetDawKeyboard", {false}))["result"] == false);
       CHECK(!window->daw_keyboard && !runtime.diagnostics(id)["window"]["dawKeyboard"].get<bool>());
+      CHECK(!window->options.resources->isolation_required() && !window->options.video_high_refresh_rate);
       const auto association_path = directory / "test.json";
       const auto original_association = Json::parse(std::ifstream(association_path));
       auto disabled_association = original_association;
@@ -670,8 +665,81 @@ int main() {
       CHECK(!window->visible() && runtime.diagnostics(id)["jsfx"]["cached"] == true);
       CHECK(!runtime.captures_keyboard(window.get(), [](void*, void*) { return false; }, true));
       CHECK(call("present", {{"sessionId", session_id}, {"activation", fresh["activation"]}})["result"]["data"]["presented"] == false);
-      CHECK(window->options.url == "reaweb://jsfx-keyboard-config/index.html");
+      const auto profile_id = "jsfx-test-" + state_key("Test/test.jsfx", 0).substr(0, 16);
+      CHECK(window->options.url == "reaweb://" + profile_id + "/index.html");
       CHECK(!fs::exists(directory / ".reawebapi"));
+      // Reopening a parked editor must apply the sidecar without waiting for cache expiry.
+      const auto reopen = [&](const Json& settings) {
+        std::ofstream(association_path) << settings;
+        editor->alive = true;
+        discovery->found = false;
+        const auto count = windows.size();
+        until(runtime, [&] { return discovery->found; });
+        CHECK(windows.size() == count + 1);
+        return windows.back().lock();
+      };
+      auto configured = disabled_association;
+      configured["JSFX_WebUI"]["crossOriginIsolation"] = "required";
+      configured["JSFX_WebUI"]["videoHighRefreshRate"] = true;
+      auto isolated = reopen(configured);
+      CHECK(!runtime.is_open(id) && isolated->options.resources->isolation_required());
+      CHECK(isolated->options.video_high_refresh_rate);
+      CHECK(runtime.diagnostics(2)["webRuntime"]["appId"] == profile_id);
+      isolated->options.on_message(Json{{"id", ++isolated->sequence}, {"document", isolated->document},
+        {"method", "__reawebHello"}, {"args", {1}}, {"browser", {{"crossOriginIsolated", true}}}}.dump());
+      CHECK(result(runtime, *isolated, isolated->sequence).contains("result"));
+      CHECK(!isolated->daw_keyboard && runtime.diagnostics(2)["window"]["dawKeyboard"] == false);
+
+      // Refresh is a per-WebView setting. Changing it alone must invalidate the cache.
+      editor->alive = false; runtime.tick();
+      configured["JSFX_WebUI"]["videoHighRefreshRate"] = false;
+      auto normal_rate = reopen(configured);
+      CHECK(!runtime.is_open(2) && !normal_rate->options.video_high_refresh_rate);
+      CHECK(normal_rate->options.resources->isolation_required());
+
+      // A second editor cannot override an active editor's isolation policy.
+      std::ofstream(association_path) << disabled_association;
+      auto other_editor = std::make_shared<Editor>();
+      discovery->editor = {&track, 0, false, other_editor.get(), other_editor};
+      discovery->found = false;
+      const auto prior_errors = errors.size();
+      until(runtime, [&] { return discovery->found; });
+      CHECK(errors.size() == prior_errors + 1 && errors.back().find("crossOriginIsolation") != std::string::npos);
+      errors.pop_back();
+      CHECK(runtime.is_open(3) && normal_rate->options.resources->isolation_required());
+      discovery->editor = {&track, 0, false, editor.get(), editor};
+      editor->alive = false; runtime.tick();
+      auto ordinary = reopen(disabled_association);
+      CHECK(!runtime.is_open(3) && !ordinary->options.resources->isolation_required());
+      CHECK(ordinary->options.url == "reaweb://" + profile_id + "/index.html");
+      editor->alive = false; runtime.tick();
+      // The association owns the entry. A parked WebView must not pin the old
+      // metadata, root, active lease or (on WebKit) isolated loopback origin.
+      fs::create_directories(directory / "ui");
+      std::ofstream(directory / "changed.HTM") << R"(<meta name="reawebapi-version" content="2.0.0">)";
+      std::ofstream(directory / "ui/new.html") << R"(<meta name="author" content="Ada">)";
+      auto changed = original_association;
+      changed["JSFX_WebUI"]["entry"] = "changed.HTM";
+      auto updated = reopen(changed);
+      CHECK(result(runtime, *updated, updated->send("__reawebHello", {1})).contains("result"));
+      const auto updated_info = result(runtime, *updated, updated->send("ReaWeb_GetAppInfo"))["result"];
+      CHECK(updated_info["id"] == profile_id && updated_info["entry"] == "changed.HTM" && updated_info["version"] == "2.0.0");
+      CHECK(updated_info["name"] == "Test" && updated_info["type"] == "jsfx");
+      editor->alive = false; runtime.tick();
+      changed["JSFX_WebUI"]["entry"] = "ui/new.html";
+      auto relocated = reopen(changed);
+      CHECK(result(runtime, *relocated, relocated->send("__reawebHello", {1})).contains("result"));
+      const auto relocated_info = result(runtime, *relocated, relocated->send("ReaWeb_GetAppInfo"))["result"];
+      CHECK(relocated_info["id"] == profile_id && relocated_info["entry"] == "new.html");
+      CHECK(relocated_info["author"] == "Ada" && relocated_info["version"].is_null());
+      CHECK(relocated_info["dataPath"] == updated_info["dataPath"]);
+      CHECK(fs::equivalent(fs::u8path(relocated_info["rootPath"].get<std::string>()), directory / "ui"));
+      CHECK(relocated->options.url == "reaweb://" + profile_id + "/new.html");
+      editor->alive = false; runtime.tick();
+      auto restored = reopen(original_association);
+      CHECK(restored->options.url == "reaweb://" + profile_id + "/index.html");
+      editor->alive = false; runtime.tick();
+      std::ofstream(association_path) << original_association;
       for (bool with_manifest : {true, false}) {
         if (with_manifest) std::ofstream(directory / "app.json") << R"({"name":"JSFX without explicit ID"})";
         else fs::remove(directory / "app.json");
@@ -682,11 +750,10 @@ int main() {
         const auto count = windows.size();
         jsfx_runtime->initialize_jsfx(auto_discovery);
         until(*jsfx_runtime, [&] { return windows.size() > count; });
-        const auto profile_id = "jsfx-jsfx-without-explicit-id-" + state_key("Test/test.jsfx", 0).substr(0, 16);
         CHECK(windows.back().lock()->options.url == "reaweb://" + profile_id + "/index.html");
         const auto profile = resource / "ReaWebAPI" / "Apps" / profile_id;
         CHECK(fs::is_directory(profile / "Data"));
-        CHECK(Json::parse(std::ifstream(profile / "origin.json")).at("displayName") == (with_manifest ? "JSFX without explicit ID" : "Test"));
+        CHECK(Json::parse(std::ifstream(profile / "origin.json")).at("displayName") == "Test");
         CHECK(!fs::exists(directory / ".reawebapi"));
       }
     }
@@ -1382,7 +1449,6 @@ int main() {
         return std::make_pair(id, window);
       };
       fs::create_directories(root / "Scripts" / "Other"); std::ofstream(root / "Scripts" / "Other" / "index.html") << "<html></html>";
-      std::ofstream(root / "Scripts" / "Other" / "app.json") << R"({"id":"other"})";
       auto [id, a] = open("Tool/index.html"); auto [other_id, b] = open("Other/index.html");
       const auto info_a = result(runtime, *a, a->send("ReaWeb_GetAppInfo"))["result"];
       const auto info_b = result(runtime, *b, b->send("ReaWeb_GetAppInfo"))["result"];
@@ -1726,7 +1792,7 @@ int main() {
       const auto id = runtime.open_instance("Tool/index.html", "@private/launcher.lua");
       auto window = windows.back().lock();
       const auto fallback = window->options.title;
-      CHECK(fallback == "ReaWebAPI — Tool");
+      CHECK(fallback == "Tool");
       result(runtime, *window, window->send("__reawebHello", {1}));
       const auto title = [&](const std::string& text) {
         auto reply = result(runtime, *window, window->send("ReaWeb_DocumentTitle", {text}));
@@ -1782,9 +1848,7 @@ int main() {
       for (const auto& name : {"AppA", "AppB"}) {
         auto entry = resource / "Scripts" / name / "index.html";
         fs::create_directories(entry.parent_path()); std::ofstream(entry) << "<html></html>";
-        std::ofstream(entry.parent_path() / "app.json") << Json{{"id", "test-" + state_key(entry.parent_path().u8string(), 0)}};
         entries.push_back(entry);
-        records.push_back(resource / "ReaWebAPI" / "Apps" / app_identity(entry.parent_path()));
       }
       {
         Runtime runtime(host, resource, [&](const std::string& error) { errors.push_back(error); });
@@ -1793,6 +1857,7 @@ int main() {
           auto window = windows.back().lock();
           result(runtime, *window, window->send("__reawebHello", {1}));
           origins.push_back(result(runtime, *window, window->send("ReaWeb_GetCapabilities"))["result"]["webRuntime"]["origin"]);
+          records.push_back(resource / "ReaWebAPI" / "Apps" / origins.back().substr(9));
           CHECK(fs::is_regular_file(records[i] / "origin.json"));
           const auto app = result(runtime, *window, window->send("ReaWeb_GetAppInfo"))["result"];
           CHECK(fs::u8path(app["dataPath"].get<std::string>()) == records[i] / "Data");
@@ -1810,10 +1875,13 @@ int main() {
         CHECK(platform_pumps == pumps_before + 1);
       }
       CHECK(!fs::exists(resource / "ReaWebAPI" / "WindowState"));
+      const auto moved = resource / "Scripts" / "Moved";
+      fs::rename(entries[0].parent_path(), moved);
+      entries[0] = moved / "index.html";
       {
         Runtime runtime(host, resource, [&](const std::string& error) { errors.push_back(error); });
         for (size_t i = 0; i < entries.size(); ++i) {
-          const auto state = records[i] / "WindowState" / (state_key(entries[i].generic_u8string(), 0) + ".json");
+          const auto state = records[i] / "WindowState" / (state_key(records[i].filename().u8string() + "/index.html", 0) + ".json");
           CHECK(fs::is_regular_file(state));
           runtime.open(entries[i].u8string());
           auto window = windows.back().lock();
@@ -1843,7 +1911,7 @@ int main() {
       std::ofstream(fallback_root / "index.html") << "<html></html>";
       std::ofstream(fallback_root / "Unrelated.lua") << "-- This filename must not define identity";
       Runtime runtime(host, root, [](const std::string&) {}, docks);
-      const auto id = runtime.open_instance((fallback_root / "index.html").u8string(), "@/Scripts/zaibuyidao_ReaGBA.lua", "", true);
+      const auto id = runtime.open_instance((fallback_root / "index.html").u8string(), "@/Scripts/zaibuyidao_ReaGBA.lua");
       auto window = windows.back().lock();
       const auto marker = fallback_root / ".reawebapi" / "identity.json";
       const auto automatic_id = Json::parse(std::ifstream(marker))["appId"].get<std::string>();
@@ -1857,6 +1925,23 @@ int main() {
       fs::create_directories(duplicate); std::ofstream(duplicate / "index.html") << "<html></html>";
       fs::create_directories(duplicate / ".reawebapi");
       fs::copy_file(marker, duplicate / ".reawebapi" / "identity.json");
+      const std::string shared_key = "@/Scripts/zaibuyidao_ReaGBA.lua";
+      const auto rejects_reuse = [&](const std::string& path) {
+        try { runtime.open_instance(path, shared_key); }
+        catch (const Error& error) { return error.code == "INVALID_PATH"; }
+        return false;
+      };
+      CHECK(rejects_reuse((duplicate / "missing.html").u8string()));
+      CHECK(rejects_reuse("https://example.com/index.html") && rejects_reuse("invalid.js"));
+      CHECK(runtime.open_instance("missing.html", shared_key) == id);
+      const auto same_key = runtime.open_instance((duplicate / "index.html").u8string(), "@/Scripts/zaibuyidao_ReaGBA.lua");
+      CHECK(same_key != id && windows.back().lock()->options.url != window->options.url);
+      auto second_copy = windows.back().lock();
+      const auto original_focus = window->focuses, copy_focus = second_copy->focuses;
+      CHECK(rejects_reuse("missing.html") && rejects_reuse((duplicate / "missing.html").u8string()));
+      CHECK(window->focuses == original_focus && second_copy->focuses == copy_focus);
+      CHECK(runtime.open_instance((duplicate / "index.html").u8string(), shared_key) == same_key);
+      CHECK(runtime.open_instance((fallback_root / "index.html").u8string(), shared_key) == id);
       const auto copied = runtime.open_instance((duplicate / "index.html").u8string(), "@/Other/zaibuyidao_ReaGBA.lua");
       CHECK(runtime.is_open(copied) && runtime.is_open(id));
       CHECK(windows.back().lock()->options.url != window->options.url);
@@ -1873,7 +1958,7 @@ int main() {
       CHECK(runtime.open_instance((fallback_root / "index.html").u8string(), "pending-auto") == pending);
       std::ofstream(duplicate / "app.json") << R"({"id":"manifest-wins","name":"Display only"})";
       runtime.open_instance((duplicate / "index.html").u8string(), "opaque key", "", true);
-      CHECK(windows.back().lock()->options.url == "reaweb://manifest-wins/index.html");
+      CHECK(windows.back().lock()->options.url == runtime.diagnostics(copied)["webRuntime"]["origin"].get<std::string>() + "/index.html");
     }
     {
       const auto resource = root / "BindingRecovery";
@@ -1882,9 +1967,10 @@ int main() {
       for (const auto& folder : {old_root, new_root}) {
         fs::create_directories(folder);
         std::ofstream(folder / "launch.htm") << "<html></html>";
-        std::ofstream(folder / "app.json") << R"({"id":"binding-recovery","entry":"launch.htm"})";
       }
-      const auto record = resource / "ReaWebAPI" / "Apps" / "binding-recovery" / "origin.json";
+      const auto binding_id = open_app_binding(old_root, resource / "ReaWebAPI" / "Apps", "launch.htm").id;
+      fs::copy(old_root / ".reawebapi", new_root / ".reawebapi", fs::copy_options::recursive);
+      const auto record = resource / "ReaWebAPI" / "Apps" / binding_id / "origin.json";
       auto read_binding = [&] { std::ifstream input(record); return Json::parse(input); };
       {
         Runtime runtime(host, resource, [](const std::string&) {});
@@ -1909,7 +1995,7 @@ int main() {
         CHECK(runtime.is_open(opened));
         CHECK(read_binding()["entry"] == "launch.htm" && read_binding()["schema"] == 2);
         CHECK(fs::equivalent(fs::u8path(read_binding()["root"].get<std::string>()), new_root));
-        CHECK(windows.back().lock()->options.url == "reaweb://binding-recovery/launch.htm");
+        CHECK(windows.back().lock()->options.url == "reaweb://" + binding_id + "/launch.htm");
       }
       {
         Runtime restarted(host, resource, [](const std::string&) {});
@@ -1917,20 +2003,37 @@ int main() {
       }
     }
     fs::create_directories(metadata_root);
-    std::ofstream(metadata_root / "app.json") << R"({"id":"sendflow","name":"SendFlow","version":"1.2.3-beta.1"})";
-    const auto metadata = app_info(metadata_root, root / "MetadataData", "stable-id");
-    CHECK(metadata["name"] == "SendFlow" && metadata["version"] == "1.2.3-beta.1" && metadata["id"] == "stable-id");
-    std::ofstream(metadata_root / "index.html") << "<title>Different page title</title>";
+    std::ofstream(metadata_root / "index.html") << R"(<title>Different page title</title>
+      <meta name=application-name content=SendFlow><meta content="1.2.3-beta.1" name="reawebapi-version">
+      <meta name=author content="Tom &amp; Jin"><meta name=description content='Track > mixer'>)";
+    fs::create_directories(metadata_root / "pages");
+    std::ofstream(metadata_root / "pages/settings.html") << "<title>Settings</title>";
+    std::ofstream(metadata_root / "other.html") << "<title>Other</title>";
     {
       Runtime runtime(host, root, [](const std::string&) {}, docks);
       runtime.open((metadata_root / "index.html").u8string());
+      auto main = windows.back().lock();
+      CHECK(main->options.app_name() == "SendFlow");
+      result(runtime, *main, main->send("__reawebHello", {1}));
+      const auto metadata = result(runtime, *main, main->send("ReaWeb_GetAppInfo"))["result"];
+      CHECK(metadata["name"] == "SendFlow" && metadata["version"] == "1.2.3-beta.1");
+      CHECK(metadata["author"] == "Tom & Jin" && metadata["description"] == "Track > mixer");
+      CHECK(metadata["type"] == "ordinary" && metadata["entry"] == "index.html");
+      CHECK(result(runtime, *main, main->send("ReaWeb_Open", {"pages/settings.html"})).contains("result"));
+      auto child = windows.back().lock();
+      result(runtime, *child, child->send("__reawebHello", {1}));
+      CHECK(result(runtime, *child, child->send("ReaWeb_GetAppInfo"))["result"] == metadata);
+      CHECK(!fs::exists(metadata_root / "pages/.reawebapi"));
+    }
+    {
+      Runtime runtime(host, root, [](const std::string&) {}, docks);
+      runtime.open((metadata_root / "other.html").u8string());
       CHECK(windows.back().lock()->options.app_name() == "SendFlow");
     }
     {
       const auto entry = root / "ReaGBA" / "web" / "index.html";
       fs::create_directories(entry.parent_path());
       std::ofstream(entry) << "<title>ReaGBA</title>";
-      std::ofstream(entry.parent_path() / "app.json") << R"({"id":"reagba"})";
       Runtime runtime(host, root, [](const std::string&) {}, docks);
       const auto id = runtime.open(entry.u8string());
       auto window = windows.back().lock();
@@ -1999,16 +2102,9 @@ int main() {
       CHECK(runtime.streams().info()["streams"].empty());
       adapter::host = &host;
     }
-    for (const auto& content : {"not json", "[]", R"({"name":4})", R"({"name":"   "})", R"({"version":"bad"})"}) {
-      std::ofstream(metadata_root / "app.json") << content;
-      bool rejected = false;
-      try { app_info(metadata_root, root / "MetadataData", "stable-id"); }
-      catch (const Error& error) { rejected = error.code == "APP_MANIFEST_INVALID"; }
-      CHECK(rejected);
-    }
     {
       const auto diagnostic_root = root / "diagnostic-profile";
-      const auto target = "test-" + state_key(entry.parent_path().u8string(), 0);
+      const auto target = Json::parse(std::ifstream(entry.parent_path() / ".reawebapi/identity.json")).at("appId").get<std::string>();
       write_diagnostic_settings(diagnostic_root / "ReaWebAPI.ini", {true, false, target});
       Runtime runtime(host, diagnostic_root, [](const std::string&) {}, docks);
       const auto first = runtime.open(entry.u8string()); auto a = windows.back().lock();

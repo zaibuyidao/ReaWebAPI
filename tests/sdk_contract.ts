@@ -1,13 +1,13 @@
 /// <reference path="../runtime/reaper.d.ts" />
 async function browserIsolation() {
-  const config: ReaWebManifestRuntime = {crossOriginIsolation: 'required'};
+  const config: ReaWebWindowOpenOptions = {crossOriginIsolation: 'required'};
   const web = (await reaper.system.getCapabilities()).webRuntime;
   const support: boolean | null = web.crossOriginIsolation.supported;
   const worker: boolean | null = web.browser.worker;
   const reason: string | null = web.crossOriginIsolation.reason;
   void config; void support; void worker; void reason;
   // @ts-expect-error Only explicit off/required modes are supported.
-  const invalid: ReaWebManifestRuntime = {crossOriginIsolation: 'auto'};
+  const invalid: ReaWebWindowOpenOptions = {crossOriginIsolation: 'auto'};
 }
 async function projectVideo() {
   const caps: ReaWebVideoCapabilities = await reaper.video.getCapabilities();
@@ -79,7 +79,7 @@ type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' |
 type audioSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['audio'], 'getFileInfo' | 'getWaveform' | 'getTrackMeter' | 'getSelectedTrackRef' | 'getTrackMix' | 'applyTrackGain' | 'controlTransport' | 'getFxRef' | 'setFxParameterLatest' | 'setTrackValueLatest' | 'openStream' | 'resetMeter' | 'decodeMeter'>>;
 type clipboardSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['clipboard'], 'readText' | 'writeText' | 'readBinary' | 'writeBinary'>>;
 type dragDropSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['dragDrop'], 'startFiles' | 'startText'>>;
-type appSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['app'], 'getId' | 'getName' | 'getVersion' | 'getRootPath' | 'getDataPath'>>;
+type appSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['app'], 'getInfo' | 'getId' | 'getName' | 'getVersion' | 'getRootPath' | 'getDataPath'>>;
 type systemSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['system'], 'getPlatform' | 'getArchitecture' | 'revealInFileManager' | 'openExternal' | 'getCapabilities' | 'getDevices' | 'getDisplays' | 'openMIDIInput' | 'schedule'>>;
 type transactionSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['transaction'], 'beginUndo' | 'endUndo' | 'withUndo'>>;
 
@@ -167,8 +167,8 @@ async function runtimeContract(track: ReaWebTrackRef, take: { type: "MediaItem_T
   reaper.window.openExternal('https://example.com');
   // @ts-expect-error Capability discovery belongs to system.
   reaper.debug.getCapabilities();
-  // @ts-expect-error There is no generic App getter; use the five named methods.
-  reaper.app.getInfo();
+  // @ts-expect-error Installation identity is read-only.
+  reaper.app.setId('my-app');
   // @ts-expect-error Choose startFiles or startText explicitly.
   reaper.dragDrop.start();
   // @ts-expect-error The agreed namespace is transaction, not edit.
@@ -223,6 +223,7 @@ async function mediaContract() {
 }
 
 async function appContract() {
+  const info: ReaWebAppInfo = await reaper.app.getInfo(); void info;
   const id: string = await reaper.app.getId();
   const name: string = await reaper.app.getName();
   const version: string | null = await reaper.app.getVersion();
@@ -267,6 +268,18 @@ const exactTrueClips: bigint = meterSnapshot.truePeakClipCount[0];
 void exactSampleClips; void exactTrueClips;
 
 async function jsfxContract() {
+  const association: import('../runtime/jsfx-webui.mjs').JSFXWebUIAssociation = {
+    schema: 1, JSFX_WebUI: { entry: 'index.html', dawKeyboard: false, crossOriginIsolation: 'required', videoHighRefreshRate: true }
+  };
+  // @ts-expect-error The association must identify the local entry.
+  const missingEntry: typeof association = { schema: 1, JSFX_WebUI: {} };
+  void missingEntry;
+  // @ts-expect-error Isolation uses a mode, not a boolean.
+  association.JSFX_WebUI.crossOriginIsolation = true;
+  // @ts-expect-error The refresh preference is a boolean.
+  association.JSFX_WebUI.videoHighRefreshRate = 'true';
+  // @ts-expect-error The keyboard preference is a boolean.
+  association.JSFX_WebUI.dawKeyboard = 1;
   const { connectJSFX } = await import('../runtime/jsfx-webui.mjs');
   const jsfx = await connectJSFX(reaper);
   const size = await jsfx.editor.setSize(1035, 239);

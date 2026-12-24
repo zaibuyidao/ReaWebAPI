@@ -18,6 +18,7 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Dynamic video acceptance<
 <style>html,body{margin:0;background:transparent;color:white}#label{position:absolute;z-index:2;background:#222;padding:8px}canvas{display:block;width:640px;height:480px;object-fit:contain}</style>
 <div id="label">Preparing</div><div id="stage"></div><script type="module">
 import { createCanvasRenderer, createVideoRenderer } from './video-preview.js';
+const sdk=(name,...args)=>reaper.native.run(`return ${name}(...input)`,args);
 const modes=__MODES__,sizes=__SIZES__,order=__ORDER__,clipSeconds=__SECONDS__;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const check=(condition,message)=>{if(!condition)throw Error(message);};
@@ -31,8 +32,8 @@ try {
  result.capabilities=await reaper.video.getCapabilities();
  for(const mode of modes){
   document.querySelector('#label').textContent=mode;
-  await reaper.SetExtState('VideoDynamic','progress',mode,false);
-  await reaper.OnStopButton();await reaper.SetEditCurPos(0.2,false,true);
+  await sdk('SetExtState','VideoDynamic','progress',mode,false);
+  await reaper.audio.controlTransport('stop');await sdk('SetEditCurPos',0.2,false,true);
   await wait(async()=>{const s=await reaper.video.getSourceInfo();result.initialSource=s;return s.available&&s.width===sizes[0][0];},'initial source');
   const native=mode.startsWith('native-'),custom=mode==='custom',workerMode=mode.startsWith('worker-'),i420=mode.endsWith('i420');
   const format=i420?'i420':'rgba8';
@@ -71,12 +72,12 @@ try {
   });
   const connectionsBefore=await connectionCount();phase.connectionsBefore=connectionsBefore;
   const names=new Set(),sourceSizes=new Set();
-  await reaper.OnPlayButton();const begin=performance.now();
+  await reaper.audio.controlTransport('play');const begin=performance.now();
   while(performance.now()-begin<(order.length*clipSeconds+4)*1000){
    await sleep(90);
    const state=await reaper.video.getDiagnostics();names.add(state.stream);
    check(state.stream===phase.name,'Stream identity changed during playback');check(!consumer.closed,'Consumer closed during playback');
-   const position=await reaper.GetPlayPosition();
+   const position=await sdk('GetPlayPosition');
    if(state.sourceWidth>0)sourceSizes.add(state.sourceWidth+'x'+state.sourceHeight);
    const sample={position,width:state.width,height:state.height,sourceWidth:state.sourceWidth,sourceHeight:state.sourceHeight,captured:state.capturedFrames,produced:state.producedFrames,format:state.format,colorConversion:state.colorConversion};
    if(native){
@@ -87,7 +88,7 @@ try {
    phase.samples.push(sample);
    if(position>=order.length*clipSeconds-0.25)break;
   }
-  await reaper.OnStopButton();await sleep(150);
+  await reaper.audio.controlTransport('stop');await sleep(150);
   phase.connectionsAfter=await connectionCount();phase.sourceSizes=[...sourceSizes];phase.names=[...names];
   check(phase.errors.length===0,'Consumer/render errors: '+phase.errors.join(','));check(phase.closed.length===0,'Unexpected stream close');
   check(phase.connectionsAfter===connectionsBefore,'Socket connection count changed during playback');
@@ -133,13 +134,13 @@ try {
   for(const plan of plans){
    const {index,offset,kind}=plan,[width,height]=targetDimensions(index),state=await reaper.video.getDiagnostics(),nativeBefore=native?await consumer.getDiagnostics():null;
    seek={kind,position:index*clipSeconds+offset,width,height,sourceWidth:sizes[index][0],sourceHeight:sizes[index][1],verifySource:custom||mode==='fit',clearPackets:0,stalePackets:0,emptySamples:0,clearsBefore:state.clearedFrames,captureBefore:{captureMs:state.captureMs,produced:state.producedFrames,dropped:state.droppedFrames,transportLatencyMs:state.transportLatencyMs},nativeBefore,started:performance.now()};
-   await reaper.SetEditCurPos(seek.position,false,true);seek.commandMs=performance.now()-seek.started;await settle();
+   await sdk('SetEditCurPos',seek.position,false,true);seek.commandMs=performance.now()-seek.started;await settle();
   }
   const burstBegin=performance.now();
-  for(let n=0;n<24;++n){await reaper.SetEditCurPos((n%4)*clipSeconds+0.3,false,true);await sleep(15);}
+  for(let n=0;n<24;++n){await sdk('SetEditCurPos',(n%4)*clipSeconds+0.3,false,true);await sleep(15);}
   const [bw,bh]=targetDimensions(0),beforeBurst=await reaper.video.getDiagnostics();
   seek={position:0.55,width:bw,height:bh,sourceWidth:sizes[0][0],sourceHeight:sizes[0][1],verifySource:custom||mode==='fit',burstCommands:24,burstDurationMs:performance.now()-burstBegin,clearPackets:0,stalePackets:0,emptySamples:0,clearsBefore:beforeBurst.clearedFrames,started:performance.now()};
-  await reaper.SetEditCurPos(seek.position,false,true);seek.commandMs=performance.now()-seek.started;await settle();
+  await sdk('SetEditCurPos',seek.position,false,true);seek.commandMs=performance.now()-seek.started;await settle();
   phase.connectionsAfterSeeks=await connectionCount();
   check(phase.connectionsAfterSeeks===connectionsBefore,'Socket connection count changed during rapid seeking');
   check(phase.closed.length===0&&phase.errors.length===0,'Consumer/render error during seeking');
@@ -152,7 +153,7 @@ try {
  result.ok=true;
 }catch(e){result.error=String(e);result.stack=e.stack;result.state=await reaper.video.getDiagnostics().catch(()=>null);}
 finally{await consumer?.close().catch(()=>{});painter?.dispose();worker?.dispose();}
-await reaper.SetExtState('VideoDynamic','result',JSON.stringify(result),false);
+await reaper.host.send(JSON.stringify(result));
 </script>'''
 
 RUNNER = r'''
@@ -175,13 +176,13 @@ local function main()
  end
  r.GetSetRepeat(0);r.SetEditCurPos(0.2,false,true);r.Audio_Init()
  r.Main_SaveProjectEx(0,root..'/fixture.rpp',0)
- local id=r.ReaWeb_Open(root..'/app/index.html');assert(id>0,r.ReaWeb_GetLastError())
+ local id=r.ReaWeb_OpenEx(root..'/app/index.html','{"videoHighRefreshRate":true}');assert(id>0,r.ReaWeb_GetLastError())
  local begin=r.time_precise()
  local lastProgress=''
  local function poll()
   local progress=r.GetExtState('VideoDynamic','progress')
   if progress~=lastProgress then lastProgress=progress;write('progress.txt',progress)end
-  local result=r.GetExtState('VideoDynamic','result')
+  local result=r.ReaWeb_Receive(id)
   if result~=''then write('result.json',result);write('diagnostics.json',r.ReaWeb_GetDiagnostics(id));r.ReaWeb_Close(id);r.OnStopButton();return end
   if r.time_precise()-begin>__TIMEOUT__ then write('error.txt','Page timeout\n'..r.ReaWeb_GetDiagnostics(id));return end
   r.defer(poll)
@@ -235,8 +236,6 @@ def main():
                         '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
                         '-movflags', '+faststart', str(root / 'media' / f'{index}.mp4')], check=True)
     stage_video_preview_renderers(root / 'app')
-    (root / 'app/app.json').write_text(json.dumps({'id': 'video-dynamic-acceptance', 'entry': 'index.html',
-                                                'videoHighRefreshRate': True}), encoding='utf-8')
     page = PAGE.replace('__MODES__', json.dumps(args.modes)).replace('__SIZES__', json.dumps(SIZES))
     page = page.replace('__ORDER__', json.dumps(ORDER)).replace('__SECONDS__', str(args.seconds))
     (root / 'app/index.html').write_text(page, encoding='utf-8')

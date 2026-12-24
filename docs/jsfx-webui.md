@@ -4,7 +4,7 @@
 
 Native JSFX editors with a valid Web UI association are hosted automatically. No global preference or INI setting is required. The association's `enabled` field defaults to `true`.
 
-The module uses the existing WebView2, WKWebView or WebKitGTK runtime, browser profile, `reaweb://<appId>` origin and Service bridge. REAPER continues to own the JSFX DSP and parameter state. No Lua backend or additional extension is required.
+The module uses the existing WebView2, WKWebView or WebKitGTK runtime, browser profile and Service bridge. REAPER continues to own the JSFX DSP and parameter state. No Lua backend or additional extension is required.
 
 ## Association
 
@@ -20,14 +20,40 @@ Effects/Author/Utility/
 ```
 
 ```json
-{"schema":1,"JSFX_WebUI":{"entry":"index.html","enabled":true,"width":640,"height":420,"dawKeyboard":true}}
+{
+  "schema": 1,
+  "JSFX_WebUI": {
+    "entry": "index.html",
+    "enabled": true,
+    "width": 640,
+    "height": 420,
+    "dawKeyboard": true,
+    "crossOriginIsolation": "required",
+    "videoHighRefreshRate": true
+  }
+}
 ```
 
-`entry` must resolve to an HTML file beneath the JSFX directory. The JSFX must resolve beneath `Effects`. Missing, disabled or invalid associations leave the native editor intact. `width` and `height` request the initial editor area (100..2048, defaults 640×420) for standalone FX windows. Docked windows retain host geometry. An optional `app.json` in the HTML directory follows the normal App identity contract. Without an explicit `app.json.id`, a new registration uses `jsfx-<name>-<16 hex digits from fx_ident>`. The display name defaults to the first `desc:` in the JSFX header. Changing it preserves the assigned ID and data directory. Copy `SDK/jsfx-webui.mjs` beside the page to use the helper below.
+`entry` is required. Use a local `.html` or `.htm` file (extension case is ignored) in the JSFX directory or a subdirectory. For example, after changing `index.html` to `ui/main.HTM`, close all editor windows for this effect in REAPER and reopen the effect. You can keep the old file. The ID and data directory stay the same. `reaper.app.getInfo()` reports the `ui` directory as `rootPath`, `main.HTM` as `entry` and the new page’s metadata.
 
-`dawKeyboard` is the initial Space routing setting on Windows, macOS and Linux, defaulting to `true`. Non-boolean values invalidate the association. When enabled, unmodified Space outside editable fields uses REAPER’s current main-section shortcut binding while editable fields and IME composition retain Space.
+The JSFX must resolve beneath `Effects`. Missing, disabled or invalid associations leave the native editor intact. `width` and `height` request the initial editor area (100..2048, defaults 640×420) for standalone FX windows. Docked windows retain host geometry. The Runtime assigns `jsfx-<name>-<16 hex digits from fx_ident>`. The display name defaults to the first `desc:` in the JSFX header. Changing it preserves the assigned ID and data directory. Copy `SDK/jsfx-webui.mjs` beside the page to use the helper below.
 
-Both ordinary Apps and JSFX can override the current state with [`reaper.window.setDawKeyboard`](runtime-api.md#space-routing), without writing configuration. Page reload rereads the respective JSON. JSFX ignores `app.json.dawKeyboard`, whose default for ordinary Apps is `false`.
+### Launch settings
+
+Edit `JSFX_WebUI` in the JSON beside the effect. No launcher is required. The example opts into isolation and high refresh. Providing only `entry` uses the defaults below. The SDK exports `JSFXWebUIAssociation` from `jsfx-webui.d.mts`.
+
+| Field | Accepted values | Default | Behavior |
+| --- | --- | --- | --- |
+| `dawKeyboard` | `true` / `false` | `true` | Route unmodified Space to the REAPER main section. Editable fields and IME composition retain Space. |
+| `crossOriginIsolation` | `"off"` / `"required"` | `"off"` | `"required"` requires [cross-origin isolation](frontend.md#app-level-cross-origin-isolation). A failed check restores the native editor without opening an unisolated page. |
+| `videoHighRefreshRate` | `true` / `false` | `false` | Request [higher page refresh](video-preview.md) on supported macOS WebKit versions. Windows and Linux retain system scheduling. Source FPS is unchanged. |
+
+Invalid values leave the native editor intact. All three fields are siblings of `native` and leave DSP channel declarations unchanged.
+
+- Reloading the page rereads the keyboard setting. [`reaper.window.setDawKeyboard`](runtime-api.md#space-routing) temporarily overrides it without writing the file.
+- Refresh and isolation are applied when the WebView is created. After editing the JSON, close the floating FX window or the FX chain window displaying this effect in REAPER. Open the effect again from the FX chain. Reloading the page alone leaves both settings unchanged.
+- All instances of the same JSFX share one isolation mode. Close their UI windows before reopening any of them to apply a new mode. ReaWebAPI recreates incompatible cached pages automatically. Leave the effect in the chain and keep REAPER running.
+- The default origin is `reaweb://<appId>`. Isolation on macOS and Linux uses a dedicated loopback origin with separate browser storage. The App ID stays the same.
 
 ## Parameter service
 

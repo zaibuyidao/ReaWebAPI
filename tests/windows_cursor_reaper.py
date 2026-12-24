@@ -68,7 +68,6 @@ root=args.output.resolve(); root.mkdir(parents=True,exist_ok=False)
 (root/'UserPlugins').mkdir(); shutil.copy2(args.extension,root/'UserPlugins'/args.extension.name)
 (root/'EmptyVST').mkdir()
 (root/'reaper.ini').write_text('[REAPER]\nerrnowarn=5\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nvstfullstate=49989\nvst_scan=0\nvstpath64='+str(root/'EmptyVST')+'\n[audioconfig]\nmode=4\nwaveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\nwaveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_out=2\n')
-(root/'app.json').write_text('{"id":"cursor-acceptance"}')
 (root/'index.html').write_text('<!doctype html><title>Cursor acceptance</title><input autofocus id="field"><script>field.oninput=()=>document.title="cursor-typed-"+field.value.length;</script>')
 (root/'launch.lua').write_text("local root=debug.getinfo(1,'S').source:sub(2):match('^(.*[/\\\\])')\nlocal ok,err=pcall(function() reaper.InsertTrackAtIndex(0,false); reaper.UpdateArrange(); assert(reaper.ReaWeb_Open(root..'index.html')>0,reaper.ReaWeb_GetLastError()) end)\nif not ok then local f=io.open(root..'error.txt','w'); f:write(tostring(err)); f:close() end")
 process=None

@@ -10,6 +10,7 @@ import sys
 import shutil
 import socket
 import subprocess
+import urllib.parse
 import urllib.request
 import threading
 import time
@@ -20,7 +21,7 @@ parser.add_argument('--dll', type=Path, required=True)
 parser.add_argument('--webview', action='store_true')
 parser.add_argument('--latency', action='store_true', help='Measure startup and API round-trips with real WebView2 and a 30 ms mock host tick')
 parser.add_argument('--startup', action='store_true', help='Measure idle startup, window creation, reuse and reopen in WebView2')
-parser.add_argument('--demo', action='store_true', help='Exercise the shipped demo UI in the real WebView')
+parser.add_argument('--demo', action='store_true', help='Exercise the shipped demo UI and launcher in WebView2 (requires lua 5.3+ on PATH)')
 parser.add_argument('--starter', action='store_true', help='Exercise the SDK starter in the real WebView')
 parser.add_argument('--dev', action='store_true', help='Exercise Vite modules, Worker, fetch and CSS HMR through OpenDev')
 parser.add_argument('--modern', action='store_true', help='Exercise the built TypeScript template')
@@ -43,6 +44,7 @@ parser.add_argument('--idle-webviews', type=int, choices=range(33), help='Set th
 args = parser.parse_args()
 if args.dev: args.modern = True
 server_process = None
+demo_backend = None
 window_count = 1 if args.demo or args.starter or args.modern or args.studio else 2
 if args.webview and sys.platform != 'win32':
     raise SystemExit('--webview requires Windows; the ABI test supports all platforms')
@@ -134,6 +136,19 @@ def gen_guid(p): C.memmove(p,guid,16)
 @api('stringToGuid', None, C.c_char_p, C.c_void_p)
 def string_guid(text,p): C.memmove(p,uuid.UUID(text.decode()).bytes_le,16)
 
+@api('guidToString', None, C.c_void_p, C.c_void_p)
+def guid_string(pointer, destination):
+    value = uuid.UUID(bytes_le=C.string_at(pointer, 16))
+    C.memmove(destination, ('{' + str(value).upper() + '}').encode() + b'\0', 39)
+
+@api('GetSetMediaItemInfo_String', C.c_bool, C.c_void_p, C.c_char_p, C.c_void_p, C.c_bool)
+@api('GetSetMediaItemTakeInfo_String', C.c_bool, C.c_void_p, C.c_char_p, C.c_void_p, C.c_bool)
+def media_guid(pointer, key, destination, write):
+    if write or key != b'GUID' or pointer not in (item, take):
+        return False
+    guid_string(uuid.UUID(int=pointer).bytes_le, destination)
+    return True
+
 @api('EnsureNotCompletelyOffscreen', None, C.c_void_p)
 def rect(r): pass
 
@@ -159,17 +174,23 @@ def register_buffer(pointer,size):
 def clear_buffer(token):
     del buffers[token:]
 
+@api('realloc_cmd_ptr', C.c_bool, C.POINTER(C.c_void_p), C.POINTER(C.c_int), C.c_int)
+def resize_buffer(pointer, size, requested):
+    for record in buffers:
+        if C.addressof(record[0].contents) == C.addressof(pointer.contents):
+            data = C.create_string_buffer(requested)
+            C.memmove(data, pointer[0], min(size[0], requested))
+            record[2] = data
+            pointer[0], size[0] = C.addressof(data), requested
+            extra_calls.add('binary-resize')
+            return True
+    return False
+
 midi_bytes=bytes(range(256))*300
 @api('MIDI_GetAllEvts', C.c_bool, C.c_void_p, C.c_void_p, C.POINTER(C.c_int))
 def all_events(t,buffer,size):
-    if size[0]<len(midi_bytes):
-        for record in buffers:
-            if record[0][0]==buffer:
-                record[2]=C.create_string_buffer(midi_bytes)
-                record[0][0]=C.addressof(record[2])
-                record[1][0]=len(midi_bytes)
-                extra_calls.add('binary-resize')
-                return True
+    if size[0] < len(midi_bytes):
+        size[0] = len(midi_bytes)
         return False
     C.memmove(buffer,midi_bytes,len(midi_bytes));size[0]=len(midi_bytes);return True
 
@@ -202,13 +223,14 @@ def get_name(pointer, buffer, size):
     C.memmove(buffer, name, min(size, len(name)))
     return True
 
-pan_value, project_changes = 0.0, 0
+pan_value, volume_value, project_changes = 0.0, 1.0, 0
 
 @api('GetMediaTrackInfo_Value', C.c_double, C.c_void_p, C.c_char_p)
 def get_value(pointer, key):
     if key == b'I_CUSTOMCOLOR': return color_value
     if key == b'I_NCHAN': return 2.0
     if key == b'D_PAN': return pan_value
+    if key == b'D_VOL': return volume_value
     return 1.0
 
 @api('Track_GetPeakInfo', C.c_double, C.c_void_p, C.c_int)
@@ -218,10 +240,13 @@ def track_peak(pointer, channel):
 
 @api('SetMediaTrackInfo_Value', C.c_bool, C.c_void_p, C.c_char_p, C.c_double)
 def set_value(pointer, key, value):
-    global color_value, pan_value, project_changes
+    global color_value, pan_value, volume_value, project_changes
     if key == b'I_CUSTOMCOLOR': color_value = int(value)
     if key == b'D_PAN' and value != pan_value:
         pan_value = value
+        project_changes += 1
+    if key == b'D_VOL' and value != volume_value:
+        volume_value = value
         project_changes += 1
     return True
 
@@ -340,6 +365,106 @@ def remember_dock(identifier, index):
 @api('UpdateArrange', None)
 def update():
     pass
+
+
+def run_demo_backend(launcher, windows):
+    """Advance one Lua defer per host tick, sharing the native mock's state."""
+    lua = shutil.which('lua')
+    if not lua:
+        raise SystemExit('--demo requires a Lua 5.3+ interpreter (lua on PATH)')
+
+    def launch(path, key):
+        assert Path(path) == launcher.with_name('index.html') and key == '@' + str(launcher)
+        window = open_window(path.encode(), key.encode())
+        windows.append(window)
+        return window
+
+    def read_text(fn, *args):
+        buf = C.create_string_buffer(1024)
+        ok = fn(*args, buf, len(buf))
+        return (ok, buf.value) if ok is not None else buf.value
+
+    def outputs(fn, *types):
+        def invoke(*args):
+            out = [C.pointer(t()) for t in types]
+            result = fn(*args, *out)
+            return (() if result is None else (result,)) + tuple(p[0] for p in out)
+        return invoke
+
+    def marker(proj, index):
+        result, region, start, end, name, number, color = outputs(
+            enum_markers, C.c_bool, C.c_double, C.c_double, C.c_void_p, C.c_int, C.c_int)(proj, index)
+        return result, region, start, end, C.string_at(name) if name else b'', number, color
+
+    calls = {
+        'APIExists': lambda name: b'API_' + name.encode() in registrations,
+        'ReaWeb_Open': launch, 'ReaWeb_Close': close_window, 'ReaWeb_IsOpen': is_open,
+        'ReaWeb_IsReady': C.CFUNCTYPE(C.c_bool, C.c_int)(registrations[b'API_ReaWeb_IsReady']),
+        'ReaWeb_Send': lambda window, data: host_send(window, data.encode()),
+        'ReaWeb_SetFrame': lambda window, data: set_frame(window, data.encode()),
+        'ReaWeb_Receive': host_receive, 'ReaWeb_GetLastError': get_error,
+        'ReaWeb_GetDiagnostics': C.CFUNCTYPE(C.c_char_p, C.c_int)(registrations[b'API_ReaWeb_GetDiagnostics']),
+        'ShowConsoleMsg': lambda message: console(message.encode()),
+        'EnumProjects': lambda index: enum_projects(index, None, 0),
+        'GetMasterTrack': lambda proj: 0x1234b000,
+        'GetTrackGUID': lambda ptr: str(uuid.UUID(bytes_le=guid.raw)) if ptr == track else str(uuid.UUID(int=0)),
+        'GetSelectedTrack': get_track, 'CountTracks': count_tracks,
+        'GetProjectStateChangeCount': change_count, 'GetAppVersion': lambda: version.value,
+        'GetTrackName': lambda ptr: read_text(get_name, ptr),
+        'GetTrackColor': get_color, 'SetTrackColor': set_color, 'ColorToNative': color_to_native,
+        'ColorFromNative': outputs(color_from_native, C.c_int, C.c_int, C.c_int),
+        'GetMediaTrackInfo_Value': lambda ptr, key: get_value(ptr, key.encode()),
+        'SetMediaTrackInfo_Value': lambda ptr, key, val: set_value(ptr, key.encode(), val),
+        'ValidatePtr2': lambda proj, ptr, kind: valid(proj, ptr, kind.encode()),
+        'GetProjectName': lambda proj: read_text(project_name, proj),
+        'GetCursorPositionEx': lambda proj: cursor_position(),
+        'SetEditCurPos2': lambda proj, *args: set_cursor(*args),
+        'TimeMap2_timeToBeats': outputs(beats, C.c_int, C.c_int, C.c_double, C.c_int),
+        'CountProjectMarkers': outputs(count_markers, C.c_int, C.c_int),
+        'EnumProjectMarkers3': marker, 'Master_GetTempo': tempo,
+        'GetPlayPositionEx': lambda proj: play_position(), 'GetPlayStateEx': lambda proj: play_state(),
+        'TrackFX_GetCount': fx_count, 'TrackFX_GetNumParams': fx_num_params,
+        'TrackFX_GetFXName': lambda ptr, index: read_text(fx_name, ptr, index),
+        'TrackFX_GetParam': outputs(fx_param, C.c_double, C.c_double),
+        'Undo_BeginBlock2': begin_undo, 'Undo_EndBlock2': end_undo, 'UpdateArrange': update,
+    }
+
+    def encode(value):
+        if isinstance(value, bytes):
+            value = value.decode()
+        if isinstance(value, str):
+            return 's' + value.replace('%', '%25').replace('\t', '%09').replace('\n', '%0A').replace('\r', '%0D')
+        return 'nil' if value is None else json.dumps(value)
+
+    def decode(token):
+        if token.startswith('s'):
+            return urllib.parse.unquote(token[1:])
+        return None if token == 'nil' else json.loads(token)
+
+    with subprocess.Popen([lua, str(Path(__file__).resolve().with_name('demo_host.lua'))],
+                          cwd=launcher.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding='utf-8', bufsize=1) as proc:
+        # Bound blocking reads even if the launcher never yields to reaper.defer.
+        watchdog = threading.Timer(45, proc.kill)
+        watchdog.start()
+        try:
+            print(launcher, file=proc.stdin)
+            for line in proc.stdout:
+                name, arguments = line.rstrip('\n').split('\t', 1)
+                if name == 'tick':
+                    yield
+                    result = None
+                else:
+                    params = [decode(arg) for arg in arguments.split('\t')] if arguments else []
+                    result = calls[name](*params)
+                values = result if isinstance(result, tuple) else (result,)
+                print('\t'.join(map(encode, values)), file=proc.stdin)
+            code = proc.wait(timeout=3)
+            assert code == 0 and windows and not is_open(windows[0]), f'Demo backend exited early ({code})'
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
 
 @api('DockWindowAddEx', None, C.c_void_p, C.c_char_p, C.c_char_p, C.c_bool)
 def dock_add(window, title, identifier, show):
@@ -552,7 +677,6 @@ try:
     if args.webview:
         folder = root / 'Scripts' / ('development' if args.dev else '空 格#%')
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'app.json').write_text(json.dumps({'id': 'plugin-smoke'}), encoding='utf-8')
         page = folder / 'index.html'
         page.write_text('<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '
                         'content="default-src &#39;none&#39;; script-src &#39;self&#39;"><script src="app.js" defer></script>'
@@ -670,7 +794,7 @@ try:
                 stream.write(driver)
         if args.demo:
             source = Path(__file__).resolve().parents[1] / 'examples/main-demo'
-            for name in ('index.html', 'app.js', 'style.css', 'logo.svg'):
+            for name in ('index.html', 'app.js', 'style.css', 'logo.svg', 'ReaWebAPI_Demo.lua'):
                 shutil.copyfile(source / name, folder / name)
             driver = r'''
 (async () => {
@@ -683,7 +807,11 @@ try:
   };
   const el = id => document.getElementById(id);
   const click = id => { if (el(id).disabled) throw new Error('Disabled: ' + id); el(id).click(); };
-  await until(() => el('project-name').textContent === 'API 工程.rpp' && (EMPTY_PROJECT || !el('apply-color').disabled));
+  await until(() => el('status').textContent === 'Lua connected' && el('project-name').textContent === 'API 工程.rpp');
+  const selected = EMPTY_PROJECT ? 'No track selected.' : 'Guitar 吉他 "A"';
+  const selectionLog = EMPTY_PROJECT ? selected : 'Track ' + JSON.stringify(selected) + ' · Volume 0.0 dB · Pan 0.000 (center)';
+  if (el('track-name').textContent !== selected || !el('activity').textContent.includes('[SELECT] ' + selectionLog))
+    throw new Error('Track snapshot: ' + el('activity').textContent);
   const iconStep = async step => {
     await reaper.window.setTitle('FAVICON:' + step);
     const deadline = Date.now() + 5000;
@@ -700,8 +828,11 @@ try:
     await reaper.window.setTitle('DEMO PASS');
     await reaper.window.close(); return;
   }
+  // Run the SDK's optional blob Worker probe before measuring DevTools CSP.
+  // The shipped page deliberately permits only same-origin scripts.
+  await reaper.system.getCapabilities();
   const cspViolations = [];
-  const recordCsp = event => cspViolations.push(event.blockedURI);
+  const recordCsp = event => cspViolations.push(event.effectiveDirective + ' ' + event.blockedURI);
   document.addEventListener('securitypolicyviolation', recordCsp);
   await reaper.debug.openDevTools();
   const settings = await fetch('/.well-known/appspecific/com.chrome.devtools.json');
@@ -722,22 +853,26 @@ try:
   click('clear-log');
   if (el('activity').textContent || !el('copy-log').disabled) throw new Error('Clear log failed');
   el('log-reaper').checked = true; el('log-reaper').dispatchEvent(new Event('change'));
-  click('read-track');
-  await until(() => !el('read-track').disabled);
-  const readLog = el('activity').textContent;
-  if (EMPTY_PROJECT ? !readLog.includes('[READ] No track selected.') :
-      !readLog.includes('[READ] Track ' + JSON.stringify('Guitar 吉他 "A"') + ' · Pan 0.000 (center)')) throw new Error('Track snapshot log: ' + readLog);
-  if (!el('read-track-result').textContent.startsWith('Logged:')) throw new Error('Missing button feedback');
-  if (!(await reaper.debug.getLogs()).some(entry => entry.message.includes('[READ]'))) throw new Error('REAPER debug log mirror');
+  click('read-project');
+  await until(() => !el('read-project').disabled && el('activity').textContent.includes('[PROJECT] "API 工程.rpp"'));
   el('log-reaper').checked = false; el('log-reaper').dispatchEvent(new Event('change'));
   if (!EMPTY_PROJECT) {
-    el('pan').value = '0.5'; el('pan').dispatchEvent(new Event('input')); el('pan').dispatchEvent(new Event('change'));
-    await until(() => el('activity').textContent.includes('→ +0.500 (50.0% R) · REAPER readback'));
-    // A host-side change arrives through project events, without touching the slider.
+    const slide = (key, value) => {
+      if (el(key).disabled) throw new Error('Disabled: ' + key);
+      el(key).value = value;
+      el(key).dispatchEvent(new Event('input')); el(key).dispatchEvent(new Event('change'));
+    };
+    slide('volume', '-6');
+    await until(() => el('activity').textContent.includes('→ -6.0 dB · Lua readback'));
+    click('reset-volume');
+    await until(() => el('activity').textContent.includes('→ 0.0 dB · Lua readback'));
+    slide('pan', '0.5');
+    await until(() => el('activity').textContent.includes('→ +0.500 (50.0% R) · Lua readback'));
+    // A change outside the Demo arrives through the Lua frame stream.
     await reaper.audio.setTrackValueLatest(await reaper.audio.getSelectedTrackRef(), 'D_PAN', -0.25);
     await until(() => el('activity').textContent.includes('→ -0.250 (25.0% L) · Lua readback'));
     click('center-pan');
-    await until(() => el('activity').textContent.includes('→ 0.000 (center) · REAPER readback'));
+    await until(() => el('activity').textContent.includes('→ 0.000 (center) · Lua readback'));
   }
   if (el('activity').getBoundingClientRect().height > 210) throw new Error('Unbounded debug log');
   const logo = document.querySelector('.mark');
@@ -750,28 +885,58 @@ try:
   await until(() => el('diagnostic-backend').textContent === 'WebView2' && !el('refresh-diagnostics').disabled);
   if (el('diagnostic-panel').hidden || el('diagnostic-details').open || el('diagnostics').getAttribute('aria-expanded') !== 'true') throw new Error('Diagnostic disclosure state');
   const snapshot = JSON.parse(el('diagnostic-output').textContent);
-  if (!snapshot.backend || !snapshot.runtime || 'api' in snapshot) throw new Error('Diagnostic snapshot contains redundant API dump');
+  if (!(snapshot.backend.frameWrites > 0) || snapshot.backend.frameError || snapshot.backend.lastSendError ||
+      snapshot.runtime.backend !== 'WebView2' || 'api' in snapshot) throw new Error('Lua diagnostics: ' + JSON.stringify(snapshot.backend));
   el('diagnostic-details').open = true;
   if (el('diagnostic-output').getBoundingClientRect().height > 261) throw new Error('Diagnostic JSON is not bounded');
   click('refresh-diagnostics'); await until(() => !el('refresh-diagnostics').disabled);
   click('diagnostics');
   if (!el('diagnostic-panel').hidden || el('diagnostic-details').open) throw new Error('Diagnostics did not fold back');
   click('read-project'); await until(() => !el('read-project').disabled);
+  if (el('cursor-position').textContent !== '1.250 s' || el('tempo').textContent !== '120.00 BPM' ||
+      el('beat-position').textContent !== '1 / 3.50 (4/4)' || el('play-state').textContent !== 'Playing · 2.50 s')
+    throw new Error('Project position, tempo or beat display');
+  // These native ABI probes used to live in the Demo's removed self-test panel.
+  const native = (name, ...args) => reaper.native.run('return ' + name + '(...input)', args);
+  const guid = (await native('genGuid', null)).out.g;
+  if (!/^\{[0-9A-F-]{36}\}$/i.test(guid) || (await native('stringToGuid', guid, null)).out.g !== guid)
+    throw new Error('GUID round trip');
+  const rect = [10, 20, 210, 320];
+  if (JSON.stringify((await native('EnsureNotCompletelyOffscreen', rect)).out.rInOut) !== JSON.stringify(rect))
+    throw new Error('RECT round trip');
   if (EMPTY_PROJECT) {
     if (!el('read-fx').disabled || !el('apply-color').disabled || !el('marker-list').textContent.includes('No markers')) throw new Error('Empty project controls');
   } else {
     if (!el('marker-list').textContent.includes('段落 A')) throw new Error('Marker display');
     click('read-fx'); await until(() => !el('read-fx').disabled);
     if (!el('fx-list').textContent.includes('EQ') || !el('fx-list').textContent.includes('0.500')) throw new Error('FX display');
-  }
-  click('run-checks'); await until(() => !el('run-checks').disabled);
-  if (el('check-results').querySelectorAll('.pass').length !== (EMPTY_PROJECT ? 7 : 10) || el('check-results').querySelector('.fail')) throw new Error(el('check-results').textContent);
-  if (EMPTY_PROJECT && el('check-results').querySelectorAll('.skip').length !== 3) throw new Error('Empty project should skip track checks');
-  if (!EMPTY_PROJECT) {
-  el('track-color').value = '#2595d3'; click('apply-color'); await until(() => !el('apply-color').disabled);
-  if (!el('activity').textContent.includes('#2595d3')) throw new Error('Apply color');
-  click('reset-color'); await until(() => !el('reset-color').disabled);
-  if (!el('activity').textContent.includes('Default color')) throw new Error('Default color');
+    const track = await native('GetSelectedTrack', 0, 0);
+    const take = await native('GetActiveTake', await native('GetTrackMediaItem', track, 0));
+    if (!await native('TakeIsMIDI', take)) throw new Error('MIDI take');
+    const small = await native('MIDI_GetAllEvts', take, null, 4096);
+    const size = small.out.bufOutNeedBig_sz;
+    if (small.returnValue || size !== 76800) throw new Error('MIDI buffer size: ' + size);
+    const storage = await native('realloc_cmd_register_buf', [], 4096);
+    try {
+      if (!await native('realloc_cmd_ptr', storage, 4096, size)) throw new Error('MIDI resize');
+      const read = await native('MIDI_GetAllEvts', take, storage, size);
+      if (!read.returnValue || read.out.bufOutNeedBig_sz !== size) throw new Error('MIDI read');
+      for (let offset = 0; offset < size; offset += 8192) {
+        const count = Math.min(8192, size - offset);
+        const bytes = await native('method', storage, 'ReadBytes', offset, count);
+        if (bytes.length !== count || !bytes.every((v, i) => v === ((offset + i) & 255))) throw new Error('MIDI data at ' + offset);
+      }
+    } finally { await native('realloc_cmd_clear', storage); }
+    const accessor = await native('CreateTrackAudioAccessor', track);
+    try {
+      const block = await native('GetAudioAccessorSamples', accessor, 48000, 2, 0, 16, null);
+      if (block.returnValue !== 1 || block.out.samplebuffer.length !== 32 ||
+          !block.out.samplebuffer.every((v, i) => v === (i % 2 ? -0.25 : 0.25))) throw new Error('Audio samples');
+    } finally { await native('DestroyAudioAccessor', accessor); }
+    el('track-color').value = '#2595d3'; click('apply-color'); await until(() => !el('apply-color').disabled);
+    if (!el('activity').textContent.includes('#2595d3') || el('color-state').textContent !== 'Custom track color') throw new Error('Apply color');
+    click('reset-color'); await until(() => !el('reset-color').disabled);
+    if (!el('activity').textContent.includes('Default color') || el('color-state').textContent !== 'Default track color') throw new Error('Default color');
   }
   el('cursor-target').value = '7.25'; click('move-cursor'); await until(() => !el('move-cursor').disabled);
   if (el('cursor-position').textContent !== '7.250 s') throw new Error('Move cursor display');
@@ -920,18 +1085,22 @@ try:
             identity = ''.join(chr(ord(c) + 32) if 'A' <= c <= 'Z' else c for c in identity)
         app_hash = 14695981039346656037
         for byte in identity.encode('utf-8'): app_hash = ((app_hash ^ byte) * 1099511628211) & ((1 << 64) - 1)
-        app_id = 'dev-' + f'{app_hash:016x}-0' if args.dev else 'plugin-smoke'
+        app_id = 'dev-' + f'{app_hash:016x}-0' if args.dev else 'app-smoke-0123456789abcdef'
+        if not args.dev:
+            marker = page.parent / '.reawebapi' / 'identity.json'
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_text(json.dumps({'schema': 1, 'appId': app_id}))
         state_folder = root / 'ReaWebAPI' / 'Apps' / app_id / 'WindowState'
         state_folder.mkdir(parents=True, exist_ok=True)
         state_files = []
         for slot in range(window_count):
-            entry_path = page.resolve().as_posix()
+            entry_path = page.name
             if args.dev:
                 url_hash = 14695981039346656037
                 for byte in dev_url.encode(): url_hash = ((url_hash ^ byte) * 1099511628211) & ((1 << 64) - 1)
                 entry_path = (root / 'Scripts' / f'.reaweb-dev-{url_hash:016x}-0.html').resolve().as_posix()
             hashed = 14695981039346656037
-            for byte in entry_path.encode('utf-8'): hashed = ((hashed ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            for byte in (app_id + '/' + entry_path).encode('utf-8'): hashed = ((hashed ^ byte) * 1099511628211) & ((1 << 64) - 1)
             file = state_folder / f'{hashed:016x}-{slot}.json'
             file.write_text(json.dumps(dict(schema=1, entry=entry_path, docked=False, dockId=0,
                 placement=dict(x=900000, y=900000, width=860, height=640, maximized=slot == 0))), encoding='utf-8')
@@ -939,8 +1108,16 @@ try:
         messages.clear()
         page_bytes = str(page).encode('utf-8')
         instance_key = b'@native-smoke/Open.lua'
-        ids = [dev_open(dev_url.encode()) if args.dev else open_window(page_bytes, instance_key, str(i).encode() if i else None)
-               for i in range(window_count)]
+        if args.demo:
+            launcher = folder / 'ReaWebAPI_Demo.lua'
+            instance_key = ('@' + str(launcher)).encode()
+            ids = []
+            demo_backend = run_demo_backend(launcher, ids)
+            next(demo_backend)
+            assert len(ids) == 1
+        else:
+            ids = [dev_open(dev_url.encode()) if args.dev else open_window(page_bytes, instance_key, str(i).encode() if i else None)
+                   for i in range(window_count)]
         assert all(ids), get_error()
         if not args.dev:
             for i, id in enumerate(ids):
@@ -980,6 +1157,11 @@ try:
         user32.IsWindowVisible.argtypes = [W.HWND]
         user32.SendMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
         user32.SendMessageW.restype = C.c_ssize_t
+        if args.demo:
+            user32.LoadIconW.argtypes = [W.HINSTANCE, C.c_void_p]
+            user32.LoadIconW.restype = W.HICON
+            default_icon = user32.LoadIconW(None, 32512)  # IDI_APPLICATION
+            assert default_icon
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             msg = W.MSG()
@@ -989,6 +1171,8 @@ try:
                 user32.TranslateMessage(C.byref(msg))
                 user32.DispatchMessageW(C.byref(msg))
             timer()
+            if demo_backend:
+                next(demo_backend, None)
             user32.SetForegroundWindow(owner_window)
             # Owned floating windows must remain above their owner in the Z order.
             handles = []
@@ -1007,17 +1191,29 @@ try:
                     assert handles.index(handle) < handles.index(owner_window), 'App fell behind REAPER after focus changed'
             if args.demo or args.starter:
                 for handle in set(handles) | docked.copy():
+                    process_id = W.DWORD()
+                    user32.GetWindowThreadProcessId(handle, C.byref(process_id))
+                    if process_id.value != os.getpid():
+                        continue
                     title = C.create_unicode_buffer(256)
                     user32.GetWindowTextW(handle, title, 256)
+                    if title.value.startswith(('DEMO FAIL:', 'STARTER FAIL:')):
+                        raise AssertionError(title.value)
                     if args.demo and title.value.startswith('FAVICON:') and int(title.value.split(':')[1]) not in favicon_icons:
                         step = int(title.value.split(':')[1])
                         small = user32.SendMessageW(handle, 0x7F, 0, 0)
                         large = user32.SendMessageW(handle, 0x7F, 1, 0)
                         previous = favicon_icons.get(step - 1)
                         hidden = step in (7, 8, 10)
-                        correct = (not small and not large) if step == 3 or hidden else bool(small and large)
+                        if step == 3:
+                            correct = small == large == default_icon
+                        elif hidden:
+                            correct = not small and not large
+                        else:
+                            correct = bool(small and large and default_icon not in (small, large))
                         if hidden or step in (9, 11):
-                            correct = correct and bool(user32.GetWindowLongPtrW(handle, -20) & 1) == hidden
+                            # WinIcon keeps the floating caption frame stable even when visible.
+                            correct = correct and bool(user32.GetWindowLongPtrW(handle, -20) & 1)
                             assert user32.GetWindowLongPtrW(handle, -16) & 0x80000, 'System menu was removed'
                         if step in (2, 5):
                             correct = correct and small != previous
@@ -1060,10 +1256,12 @@ try:
             assert json.loads(diagnostics(ids[0]))['window']['title'] == 'DEMO PASS'
             assert set(favicon_icons) == set(range(1, 12)), favicon_icons
             print('Window icons: favicon sync, explicit override, hidden replacement, docking restoration and reload persistence passed')
-            assert any('[READ]' in message and '[ReaWebAPI]' in message for message in messages), 'Native console mirror missing'
-            print('Demo debug log: explicit track snapshot, REAPER console mirror and clear passed' + ('' if args.empty else ', including confirmed Pan changes'))
+            assert cursor_value == 7.25 and pan_value == 0 and volume_value == 1 and color_value == 0
+            assert not buffers, 'Leaked a registered native buffer'
+            print('Demo debug log: Lua selection snapshot, console mirror and clear passed' + ('' if args.empty else ', including confirmed volume and pan changes'))
             print('Shipped demo: managed DevTools layout opened, project settings returned 200 and no CSP violations')
-            print('Shipped demo: empty project, 7 checks passed and 3 track checks skipped, cursor and docking passed' if args.empty else 'Shipped demo: 10 checks passed (including binary resize, GUID/RECT and audio array), project/marker/FX display, color write/read/reset, cursor write, native icons and title-bar docking passed')
+            print('Shipped demo: Lua backend, project, cursor, GUID/RECT and docking passed' +
+                  (' (empty project)' if args.empty else ', including markers, FX, color, binary resize and audio array'))
         if args.studio:
             assert json.loads(diagnostics(ids[0]))['window']['title'] == 'STUDIO PASS'
             assert extra_calls == set(), extra_calls
@@ -1077,16 +1275,21 @@ try:
             assert json.loads(diagnostics(ids[0]))['window']['title'] == 'STARTER PASS'
             assert extra_calls == set(), extra_calls
             print('SDK starter: capability handshake, selected/empty track, refresh, docking, layout and close passed')
+        elif args.demo:
+            expected = {'project', 'cursor', 'beats'}
+            if not args.empty:
+                expected.update({'markers', 'color', 'fx', 'binary-resize', 'array-write', 'accessor-release'})
+            assert extra_calls == expected, extra_calls
         else:
-            assert extra_calls == ({'project', 'cursor', 'beats', 'markers'} if args.empty else ({'project', 'cursor', 'beats', 'markers', 'color', 'fx'} | ({'binary-resize','array-write','accessor-release'} if args.demo else set()))), extra_calls
+            assert extra_calls == {'project'}, extra_calls
         timer()
         assert not docked and not dock_failures and dock_events.count('dock') == window_count * (3 if args.demo else 2), (docked, dock_events, dock_failures)
         if not (args.demo or args.starter or args.modern or args.studio):
             assert sorted(messages) == [f'[ReaWebAPI] [App {id}] [info] Runtime log smoke\n' for id in ids], messages
             assert get_error() == saved_error, 'Runtime logs overwrote the last host error'
         elif args.demo:
-            assert len(messages) == 2 and all(f'[ReaWebAPI] [App {ids[0]}] [info]' in text for text in messages), messages
-            assert '[LOG]' in messages[0] and '[READ]' in messages[1], messages
+            assert len(messages) == 2 and '[LOG] REAPER console output enabled.' in messages[0], messages
+            assert '[PROJECT] "API 工程.rpp" · Cursor 1.250 s' in messages[1], messages
             assert get_error() == saved_error, 'Demo logs overwrote the last host error'
         else:
             assert not messages, messages
@@ -1106,6 +1309,8 @@ try:
         print('WebView2: JS round-trip, Unicode, multi-window, shared UDF, dock/undock, owner restoration and close cleanup passed')
     print('Plugin ABI: exports, API registration, vararg wrapper, error retention and unload passed')
 finally:
+    if demo_backend:
+        demo_backend.close()
     if server_process:
         server_process.terminate()
         server_process.wait(timeout=10)

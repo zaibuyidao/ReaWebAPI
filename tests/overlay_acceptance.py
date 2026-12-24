@@ -41,14 +41,20 @@ def window_mode(ev, mouse, wait, refresh=lambda: None):
 
 def run(context):
     ev,cmd,wait,activate,key,codes,report=[context[k] for k in ('evaluate','command','wait','activate','native_key','codes','report')]
-    cmd('open');wait(lambda:int(cmd('ready'))>0)
+    cmd('overlay');wait(lambda:int(cmd('ready'))>0)
     wait(lambda:ev('document.querySelector("#pan").hasAttribute("aria-valuenow")'))
     wait(lambda:ev('reaper.window.getState().then(s=>s.shortcutRouting && s.mouseModeActive)'))
     state=ev('reaper.window.getState()');assert state['layer']=='overlay' and state['layerActive'],state
-    activate();cmd('focus');wait(lambda:ev('document.hasFocus()'))
+    def focus_for_typing():
+        # On X11, reactivating a focused overlay can move focus to its parent.
+        if sys.platform=='win32' or not ev('document.hasFocus()'):
+            activate();cmd('focus')
+        wait(lambda:ev('document.hasFocus()'))
+    focus_for_typing()
     ev("window.shortcutPackets=[];const stringify=JSON.stringify;JSON.stringify=function(value,...args){if(value?.__reawebDragRegions)window.dragLayout=value.__reawebDragRegions;if(value && typeof value.down==='boolean' && value.document)shortcutPackets.push({...value});return stringify.call(this,value,...args)};true")
     for name,mods in [('space',[]),('a',[]),('a',['shift']),('a',['ctrl']),('a',['ctrl','shift']),('a',['alt']),('left',[]),('f8',[])]:
-        activate();cmd('focus');wait(lambda:ev('document.hasFocus()'));ev("document.querySelector('#pan').focus();keys=[];true");cmd('cursor',12)
+        focus_for_typing()
+        ev("document.querySelector('#pan').focus();keys=[];true");cmd('cursor',12)
         for mod in mods:key(codes[mod],True);time.sleep(.04)
         key(codes[name],True);time.sleep(.1);key(codes[name],False)
         for mod in reversed(mods):key(codes[mod],False);time.sleep(.04)
@@ -56,7 +62,8 @@ def run(context):
         assert float(cmd('state'))==0,(name,mods,cmd('state'),ev('keys'),ev('shortcutPackets'))
         report.append(dict(shortcut=name,modifiers=mods,passed=True))
     for target in ["document.querySelector('#note')",'openInput','closedInput']:
-        activate();cmd('focus');wait(lambda:ev('document.hasFocus()'));ev(f'{target}.focus();{target}.value="";true');cmd('cursor',12)
+        focus_for_typing()
+        ev(f'{target}.focus();{target}.value="";true');cmd('cursor',12)
         key(codes['a'],True);key(codes['a'],False);time.sleep(.3)
         assert float(cmd('state'))==12 and ev(f'{target}.value')=='a',(target,ev('keys'))
     report.append(dict(textAndShadowInputs=True,passed=True))
@@ -102,16 +109,16 @@ def run(context):
     rect=ev('(()=>{const r=document.querySelector("#pan").getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})()')
     x,y=rect['x']+rect['width']/2,rect['y']+rect['height']/2
     activate();cmd('focus');time.sleep(.3)
-    before=ev('reaper.GetMasterTrack(0).then(t=>reaper.GetMediaTrackInfo_Value(t,"D_PAN"))')
+    before=ev('reaper.native.run(`return GetMediaTrackInfo_Value(GetSelectedTrack(0,0), "D_PAN")`)')
     ev("window.gestureLog=[];for(const t of ['mousemove','pointermove','pointerlockchange','blur'])addEventListener(t,e=>gestureLog.push([t,e.movementY,document.pointerLockElement?.id]));true")
     mouse('move',x,y);origin=cursor_position();mouse('down',x,y)
     wait(lambda:ev('document.pointerLockElement?.id === "pan"'))
     mouse('move',x-180,y-20);mouse('up',x-180,y-20)
     wait(lambda:ev('document.pointerLockElement === null'))
     restored=cursor_position();assert all(abs(a-b)<=1 for a,b in zip(origin,restored)),(origin,restored)
-    after=ev('reaper.GetMasterTrack(0).then(t=>reaper.GetMediaTrackInfo_Value(t,"D_PAN"))')
+    after=ev('reaper.native.run(`return GetMediaTrackInfo_Value(GetSelectedTrack(0,0), "D_PAN")`)')
     assert before!=after and ['pointerup',True] in ev('pointerLog'),(before,after,ev('pointerLog'),ev('gestureLog'),rect,position,size,width,ev('reaper.system.getDisplays()'),window_hits if sys.platform=='win32' else [])
-    report.append(dict(svgDragOutside=True,actualMasterPanChanged=True,pointerLockAndCursorRestored=True,passed=True))
+    report.append(dict(svgDragOutside=True,actualSelectedTrackPanChanged=True,pointerLockAndCursorRestored=True,passed=True))
     activate();cmd('focus');ev('pointerLog=[];true');mouse('down',rect['x']+1,rect['y']+1);mouse('up',rect['x']+1,rect['y']+1)
     assert not any(row[0]=='pointerdown' for row in ev('pointerLog')),ev('pointerLog')
     report.append(dict(svgBoundingCornerPassesThrough=True,passed=True))
@@ -157,12 +164,12 @@ def run(context):
             activate();mouse('down',x,y);mouse('up',x,y);time.sleep(.3)
             main=stacking('Keyboard acceptance');user.SetForegroundWindow(main);time.sleep(.3);stacking('Keyboard acceptance')
         report.append(dict(realFloatingFXAndMainActivation=True,passed=True))
-        cmd('closefx');ev('(async()=>{const t=await reaper.GetTrack(0,0),item=await reaper.CreateNewMIDIItemInProj(t,0,4,false);await reaper.SetMediaItemSelected(item,true);await reaper.Main_OnCommand(40153,0);return true})()');time.sleep(.5)
+        cmd('closefx');ev('reaper.native.run("const item=CreateNewMIDIItemInProj(GetTrack(0,0),0,4,false); SetMediaItemSelected(item,true); Main_OnCommand(40153,0); return true")');time.sleep(.5)
         activate();mouse('down',x,y);mouse('up',x,y);time.sleep(.3);main=stacking('MIDI')
         user.SetForegroundWindow(main);time.sleep(.3);stacking('MIDI')
         report.append(dict(realFloatingMidiAndMainActivation=True,passed=True))
-        assert 'toolbar 1' in ev('reaper.kbd_getTextFromCmd(41679,0)').lower()
-        ev('reaper.Main_OnCommand(41679,0)');time.sleep(.5)
+        assert 'toolbar 1' in ev('reaper.native.run("return kbd_getTextFromCmd(41679,SectionFromUniqueID(0))")').lower()
+        ev('reaper.native.run("return Main_OnCommand(41679,0)")');time.sleep(.5)
         activate();mouse('down',x,y);mouse('up',x,y);time.sleep(.3);main=stacking('oolbar')
         user.SetForegroundWindow(main);time.sleep(.3);stacking('oolbar')
         report.append(dict(realFloatingToolbarAndMainActivation=True,passed=True))
@@ -181,12 +188,12 @@ def run(context):
         cmd('focus');time.sleep(.3);main=stacking('Keyboard acceptance')
         subprocess.run(['xdotool','windowactivate','--sync',main],check=True);time.sleep(.4);stacking('Keyboard acceptance')
         report.append(dict(realFloatingFXAndMainActivation=True,passed=True))
-        cmd('closefx');ev('(async()=>{const t=await reaper.GetTrack(0,0),item=await reaper.CreateNewMIDIItemInProj(t,0,4,false);await reaper.SetMediaItemSelected(item,true);await reaper.Main_OnCommand(40153,0);return true})()');time.sleep(.7)
+        cmd('closefx');ev('reaper.native.run("const item=CreateNewMIDIItemInProj(GetTrack(0,0),0,4,false); SetMediaItemSelected(item,true); Main_OnCommand(40153,0); return true")');time.sleep(.7)
         cmd('focus');time.sleep(.3);main=stacking('MIDI')
         subprocess.run(['xdotool','windowactivate','--sync',main],check=True);time.sleep(.4);stacking('MIDI')
         report.append(dict(realFloatingMidiAndMainActivation=True,passed=True))
-        assert 'toolbar 1' in ev('reaper.kbd_getTextFromCmd(41679,0)').lower()
-        ev('reaper.Main_OnCommand(41679,0)');time.sleep(.7)
+        assert 'toolbar 1' in ev('reaper.native.run("return kbd_getTextFromCmd(41679,SectionFromUniqueID(0))")').lower()
+        ev('reaper.native.run("return Main_OnCommand(41679,0)")');time.sleep(.7)
         cmd('focus');time.sleep(.3);main=stacking('oolbar')
         subprocess.run(['xdotool','windowactivate','--sync',main],check=True);time.sleep(.4);stacking('oolbar')
         report.append(dict(realFloatingToolbarAndMainActivation=True,passed=True))
@@ -195,7 +202,11 @@ def run(context):
 def run_macos(context):
     cmd,raw,wait,mouse,click,report=[context[k] for k in ('cmd','ev','wait','mouse','click','report')]
     def ev(source):return raw('return await ('+source+');')
-    cmd('open',options=dict(layer='overlay',mouseMode='regions',frameless=True,transparent=True))
+    # Register the launcher-owned instance with the macOS focus and input probe.
+    marker=context['root']/'example-id'
+    wait(lambda:marker.exists() and marker.stat().st_size)
+    overlay=cmd('open',options=dict(instanceKey='reawebapi-overlay-demo',layer='overlay',mouseMode='regions',frameless=True,transparent=True,resizable=True))
+    assert overlay==int(marker.read_text()),'Expected the window created by the example launcher'
     wait(lambda:cmd('select'))
     cmd('fit-main')
     wait(lambda:ev('document.querySelector("#pan").hasAttribute("aria-valuenow")'))
@@ -203,27 +214,27 @@ def run_macos(context):
     cmd('focus');time.sleep(.5)
     for name,key,flags in [('space',49,0),('a',0,0),('shift-a',0,1<<17),('command-a',0,1<<20),('command-shift-a',0,(1<<20)|(1<<17)),('option-a',0,1<<19),('left',123,0),('f8',100,0)]:
         cmd('focus');time.sleep(.15)
-        raw("document.querySelector('#pan').focus(); await reaper.SetEditCurPos(12,false,false);return true")
+        raw("document.querySelector('#pan').focus(); await reaper.native.run('return SetEditCurPos(12,false,false)');return true")
         cmd('key',key=key,flags=flags,down=True);time.sleep(.1);cmd('key',key=key,flags=flags,down=False);time.sleep(.3)
-        assert ev('reaper.GetCursorPosition()')==0,(name,ev('reaper.GetCursorPosition()'),cmd('state'))
+        assert ev('reaper.native.run("return GetCursorPosition()")')==0,(name,ev('reaper.native.run("return GetCursorPosition()")'),cmd('state'))
         report.append('Main shortcut '+name)
     cmd('focus');time.sleep(.15)
-    raw("document.querySelector('#note').focus();document.querySelector('#note').value='';await reaper.SetEditCurPos(12,false,false);return true")
+    raw("document.querySelector('#note').focus();document.querySelector('#note').value='';await reaper.native.run('return SetEditCurPos(12,false,false)');return true")
     cmd('key',key=0,down=True);cmd('key',key=0,down=False);time.sleep(.3)
-    assert ev('reaper.GetCursorPosition()')==12 and ev('document.querySelector("#note").value')=='a'
+    assert ev('reaper.native.run("return GetCursorPosition()")')==12 and ev('document.querySelector("#note").value')=='a'
     report.append('Text input retains focus and does not trigger Main shortcuts')
     raw("document.activeElement.blur();window.pointerLog=[];for(const type of ['pointerdown','pointerup'])addEventListener(type,e=>pointerLog.push([type,e.isTrusted]));return true")
     rect=ev('(()=>{const r=document.querySelector("#pan").getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})()')
     x,y=rect['x']+rect['width']/2,rect['y']+rect['height']/2
-    before=ev('reaper.GetMasterTrack(0).then(t=>reaper.GetMediaTrackInfo_Value(t,"D_PAN"))')
+    before=ev('reaper.native.run(`return GetMediaTrackInfo_Value(GetSelectedTrack(0,0), "D_PAN")`)')
     mouse('move',x,y);origin=context['cursor_position']();mouse('down',x,y)
     wait(lambda:ev('document.pointerLockElement?.id === "pan"'))
     mouse('drag',x-180,y-20);mouse('up',x-180,y-20)
     wait(lambda:ev('document.pointerLockElement === null'))
     restored=context['cursor_position']();assert all(abs(a-b)<=1 for a,b in zip(origin,restored)),(origin,restored)
-    after=ev('reaper.GetMasterTrack(0).then(t=>reaper.GetMediaTrackInfo_Value(t,"D_PAN"))')
+    after=ev('reaper.native.run(`return GetMediaTrackInfo_Value(GetSelectedTrack(0,0), "D_PAN")`)')
     assert before!=after and ['pointerup',True] in ev('pointerLog'),(before,after,ev('pointerLog'))
-    report.append('SVG knob changes actual master pan and releases outside its region')
+    report.append('SVG knob changes pan on the selected track and releases outside its region')
     cmd('state');click(rect['x']+1,rect['y']+1)
     state=cmd('state');assert any(e['window']=='main' and e['type']==1 for e in state['events']),state
     report.append('SVG bounding-box corner reaches the native main window')
@@ -239,7 +250,7 @@ def run_macos(context):
     rect=ev('(()=>{const r=document.querySelector("#pan").getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})()')
     x,y=rect['x']+rect['width']/2,rect['y']+rect['height']/2
     report.append('English/Chinese switching and native move/resize on a transparent background')
-    raw("await reaper.InsertTrackAtIndex(0,false);window.track=await reaper.GetTrack(0,0);window.fx=await reaper.TrackFX_AddByName(track,'overlay/probe.jsfx',false,-1);await reaper.TrackFX_Show(track,fx,3);return fx")
+    raw("window.probeFX=await reaper.native.run(`InsertTrackAtIndex(0,false); const track=GetTrack(0,0),fx=TrackFX_AddByName(track,'overlay/probe.jsfx',false,-1); TrackFX_Show(track,fx,3); return {track,fx}`);return window.probeFX.fx")
     time.sleep(.5)
     for target in ['overlay','main','overlay']:
         cmd('focus',target=target);time.sleep(.3);state=cmd('state')
@@ -248,17 +259,17 @@ def run_macos(context):
     click(x,y);state=cmd('state')
     assert all(i<state['overlay']<state['main'] for i,w in enumerate(state['windows']) if 'Overlay native FX' in w['title']),state
     report.append('Real floating JSFX stays above the interactive SVG overlay after overlay/main activation')
-    description=ev('reaper.kbd_getTextFromCmd(40153,0)')
+    description=ev('reaper.native.run("return kbd_getTextFromCmd(40153,SectionFromUniqueID(0))")')
     assert 'MIDI' in description,description
-    raw('await reaper.TrackFX_Show(track,fx,2);window.item=await reaper.CreateNewMIDIItemInProj(track,0,4,false);await reaper.SetMediaItemSelected(item,true);await reaper.Main_OnCommand(40153,0);return true')
+    raw('return await reaper.native.run("TrackFX_Show(input.track,input.fx,2); const item=CreateNewMIDIItemInProj(input.track,0,4,false); SetMediaItemSelected(item,true); Main_OnCommand(40153,0); return true",window.probeFX)')
     time.sleep(.5)
     for target in ['overlay','main']:
         cmd('focus',target=target);time.sleep(.3);state=cmd('state')
         floats=[i for i,w in enumerate(state['windows']) if 'MIDI' in w['title']]
         assert floats and all(i<state['overlay']<state['main'] for i in floats),state
     report.append('Real floating MIDI editor stays above the overlay')
-    assert 'toolbar 1' in ev('reaper.kbd_getTextFromCmd(41679,0)').lower()
-    ev('reaper.Main_OnCommand(41679,0)');time.sleep(.5)
+    assert 'toolbar 1' in ev('reaper.native.run("return kbd_getTextFromCmd(41679,SectionFromUniqueID(0))")').lower()
+    ev('reaper.native.run("return Main_OnCommand(41679,0)")');time.sleep(.5)
     for target in ['overlay','main']:
         cmd('focus',target=target);time.sleep(.3);state=cmd('state')
         floats=[i for i,w in enumerate(state['windows']) if 'oolbar' in w['title']]

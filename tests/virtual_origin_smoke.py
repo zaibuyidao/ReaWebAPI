@@ -30,18 +30,12 @@ else:
     (root / 'reaper.ini').write_text('[REAPER]\naudiomode=4\nnewprojdo=0\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nhasrecentlyopened=1\n'
         f'vstpath64={root / "EmptyPlugins"}\nvstfullstate=49989\n', encoding='utf-8')
 source = Path(__file__).resolve().parents[1] / 'examples/runtime-features/web-runtime'
-identities = {'A': 'timefold', 'B': 'reagba', 'Fallback': None}
+identities = dict.fromkeys(('A', 'B', 'Fallback'))
 folders = {name: root / name for name in identities}
 for name, folder in folders.items():
     shutil.copytree(source, folder)
-    if name == 'Fallback':
-        (folder / 'app.json').unlink()
-    else:
-        (folder / 'app.json').write_text(json.dumps({'id': identities[name], 'name': name, 'version': '1.0.0'}))
     page = folder / 'index.html'
     page.write_text(page.read_text(encoding='utf-8').replace('<title>', '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'; style-src \'self\'; connect-src \'self\'; worker-src \'self\' blob:"><title>'), encoding='utf-8')
-duplicate = root / 'Duplicate'
-shutil.copytree(folders['A'], duplicate)
 launcher = root / 'zaibuyidao_ReaGBA.lua'
 reports = []
 visits = {}
@@ -94,16 +88,13 @@ for phase in phases:
 local ids = {}
 local source = debug.getinfo(1, "S").source
 for _, path in ipairs(PATHS) do
-  local id = reaper.ReaWeb_Open(path, source, path)
+  local id = reaper.ReaWeb_Open(path, source)
   if id == 0 then
     local f = assert(io.open(ERROR, 'w')); f:write(reaper.ReaWeb_GetLastError()); f:close()
     reaper.defer(function() reaper.Main_OnCommand(40004, 0) end); return
   end
   ids[#ids + 1] = id
 end
-local duplicate = reaper.ReaWeb_Open(DUPLICATE, '@duplicate.lua')
-local f = assert(io.open(CONFLICT, 'w'))
-f:write(tostring(duplicate)..' '..reaper.ReaWeb_GetLastError()); f:close()
 local started = reaper.time_precise()
 local function tick()
   local count = 0
@@ -120,9 +111,7 @@ if not ok then
   reaper.defer(function() reaper.Main_OnCommand(40004, 0) end)
 end
 '''.replace('PATHS', paths).replace('RESULTS', results)
-        .replace('ERROR', json.dumps((root / f'error-{phase}.txt').as_posix()))
-        .replace('DUPLICATE', json.dumps((duplicate / 'index.html').as_posix()))
-        .replace('CONFLICT', json.dumps((root / f'conflict-{phase}.txt').as_posix())), encoding='utf-8')
+        .replace('ERROR', json.dumps((root / f'error-{phase}.txt').as_posix())), encoding='utf-8')
     with (root / f'process-{phase}.log').open('w') as log:
         process = subprocess.Popen([str(args.reaper.resolve()), '-newinst', '-cfgfile', str(root / 'reaper.ini'),
             '-new', '-ignoreerrors', '-nosplash', str(launcher)], stdout=log, stderr=log)
@@ -132,23 +121,20 @@ end
             process.terminate(); process.wait(timeout=10); raise
     error = root / f'error-{phase}.txt'
     assert not error.exists(), error.read_text(encoding='utf-8')
-    conflict = (root / f'conflict-{phase}.txt').read_text()
-    assert conflict.startswith('0 ') and 'APP_ID_CONFLICT' in conflict, conflict
     for name, result in zip(identities, expected):
         report = json.loads(result.read_text(encoding='utf-8'))
-        if name in ('Fallback', 'Copy'):
-            marker = json.loads((folders[name] / '.reawebapi/identity.json').read_text())
-            assert marker['schema'] == 1 and marker['appId'].startswith('app-'), marker
-            if identities[name] is None:
-                identities[name] = marker['appId']
-            assert marker['appId'] == identities[name], marker
-        if name == 'Copy':
-            assert identities[name] != identities['Fallback']
+        marker = json.loads((folders[name] / '.reawebapi/identity.json').read_text())
+        assert marker['schema'] == 1 and marker['appId'].startswith('app-'), marker
+        if identities[name] is None:
+            assert marker['appId'] not in identities.values(), identities
+            identities[name] = marker['appId']
+        assert marker['appId'] == identities[name], marker
         skipped = ['Timers / requestAnimationFrame'] if args.allow_hidden and report.get('visibility') == 'hidden' else []
         assert all(check['ok'] for check in report['checks'] if check['name'] not in skipped and not check['name'].startswith(('Cookies', 'WebGL'))), report
         report['skippedChecks'] = skipped
         assert report['origin'] == 'reaweb://' + identities[name], report
         assert report['appId'] == identities[name], report
+        assert Path(report['dataPath']).samefile(root / 'ReaWebAPI/Apps' / identities[name] / 'Data')
         assert report['runtime']['mode'] == 'app-virtual' and report['runtime']['localResources'], report
         visits[name] = visits.get(name, 0) + 1
         assert report['storageVisits'] == report['indexedDBVisits'] == visits[name], report
@@ -156,6 +142,6 @@ end
         record = json.loads((root / 'ReaWebAPI/Apps' / identities[name] / 'origin.json').read_text())
         assert record['schema'] == 2 and record['entry'] == 'index.html' and 'port' not in record, record
         reports.append({'phase': phase, 'app': name, **report})
-    print(phase + ': origins, automatic identity, conflict, storage, modules, Workers, CSP and source URLs passed'
+    print(phase + ': origins, automatic identity, copies, storage, modules, Workers, CSP and source URLs passed'
         + (' (animation frames skipped in hidden host session)' if any(row['skippedChecks'] for row in reports[-3:]) else ''), flush=True)
 (root / 'report.json').write_text(json.dumps(reports, ensure_ascii=False, indent=2), encoding='utf-8')

@@ -55,7 +55,6 @@ for frameless in (True, False):
     for name in ('reaper_reawebapi-x86_64.so', 'reawebapi-webview-x86_64'):
         shutil.copy2(build/name, plugins/name)
     app = profile/'Scripts/Alpha'; app.mkdir(parents=True)
-    (app/'app.json').write_text('{"id":"transparent-pixel-acceptance"}')
     (app/'index.html').write_text('''<!doctype html><title>Alpha REAPER acceptance</title>
 <style>html,body{background:transparent;margin:0}div{position:absolute;left:100px;top:100px;width:200px;height:160px;background:rgba(255,0,0,.5);border-radius:20px;box-shadow:0 8px 15px #0008}</style><div></div>
 <script>reaper.lifecycle.ready.then(async()=>{await reaper.window.setSize(600,420); document.addEventListener('mousedown',()=>reaper.host.send('click')); await reaper.host.send('ready');});</script>''')

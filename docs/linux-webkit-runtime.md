@@ -1,6 +1,8 @@
 # Linux isolated WebKit runtime
 
-Required Apps need both an isolated HTTP document and SharedArrayBuffer support in that isolated Web process. The private runtime builds WebKitGTK 2.54.2 with the four production lines from [upstream fix 104506cd](https://github.com/WebKit/WebKit/commit/104506cdb2c45aa547db1eb50313abc15473b815). It enables shared memory only for GTK/WPE isolated processes. A local relocation patch honors `WEBKIT_EXEC_PATH` in release builds without enabling developer mode. It does not set `JSC_useSharedArrayBuffer` globally or disable the WebKit sandbox.
+`crossOriginIsolation: "required"` checks whether the document is isolated. Some system WebKitGTK builds can isolate a document while leaving shared memory disabled. Before starting WASM threads, check `webRuntime.browser.sharedArrayBuffer` and `webRuntime.browser.wasmSharedMemory` from `reaper.system.getCapabilities()`, even when `webRuntime.crossOriginIsolation.active` is true.
+
+The private runtime builds WebKitGTK 2.54.2 with the four production lines from [upstream fix 104506cd](https://github.com/WebKit/WebKit/commit/104506cdb2c45aa547db1eb50313abc15473b815). It enables shared memory only for GTK/WPE isolated processes. A local relocation patch honors `WEBKIT_EXEC_PATH` in release builds without enabling developer mode. It does not set `JSC_useSharedArrayBuffer` globally or disable the WebKit sandbox.
 
 Build on Linux with Clang 18, CMake, Ninja, Python 3.12+, Ruby, Bison, Flex, gperf and WebKitGTK's GTK 3 / libsoup 3 development dependencies. The source archive checksum and exact backport are pinned in the build script. Allow substantial build time and memory.
 

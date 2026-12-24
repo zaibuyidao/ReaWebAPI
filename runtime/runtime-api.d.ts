@@ -246,7 +246,21 @@ interface ReaWebOverlayCapabilities {
   floatingOnly: boolean;
   backend: string;
 }
+interface ReaWebAppInfo {
+  id: string;
+  name: string;
+  version: string | null;
+  author: string | null;
+  description: string | null;
+  type: 'ordinary' | 'jsfx' | 'dev';
+  entry: string | null;
+  rootPath: string;
+  dataPath: string;
+}
 interface ReaWebWindowOpenOptions {
+  crossOriginIsolation?: 'off' | 'required';
+  dawKeyboard?: boolean;
+  videoHighRefreshRate?: boolean;
   hidden?: boolean; frameless?: boolean; resizable?: boolean; transparent?: boolean;
   layer?: ReaWebWindowLayer; mouseMode?: ReaWebMouseMode; mouseRegions?: ReaWebMouseRegion[];
 }
@@ -463,11 +477,12 @@ interface ReaWebAPI {
     startText(text: string): Promise<boolean>;
   };
   readonly app: {
-    /** Manifest ID or persistent automatic ID for ordinary Apps, fx_ident-derived fallback for JSFX, URL-derived identity in development. */
+    getInfo(): Promise<ReaWebAppInfo>;
+    /** Runtime-managed installation ID, derived from the FX identifier for JSFX and the URL in development. */
     getId(): Promise<string>;
-    /** Manifest name, entry HTML title (Web) or first JSFX desc, then entry directory name. */
+    /** Main HTML application-name or title, or the JSFX desc, falling back to the directory name. */
     getName(): Promise<string>;
-    /** app.json version, or null when absent. */
+    /** Version from the reawebapi-version meta tag, or null. */
     getVersion(): Promise<string | null>;
     getRootPath(): Promise<string>;
     /** App-specific writable directory under REAPER's resource directory. */
@@ -489,7 +504,7 @@ interface ReaWebAPI {
      * Defaults off, resets on reload. OS-reserved shortcuts remain with the OS. */
     setShortcutRouting(enabled: boolean): Promise<boolean>;
     /** Route unmodified Space outside editable fields to REAPER for this App or JSFX page.
-     * Overrides JSON until navigation/reload, without writing configuration or changing keyboard capture. */
+     * Overrides the initial setting until navigation/reload, without writing configuration or changing keyboard capture. */
     setDawKeyboard(enabled: boolean): Promise<boolean>;
     /** Explicitly trust a loopback HTTP server; regular window.open stays local-file only. */
     openDev(url: string): Promise<number>;

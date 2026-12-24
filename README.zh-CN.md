@@ -39,6 +39,8 @@ ReaScript 启动脚本通过 `ReaWeb_Open` 打开本地 HTML 入口。扩展负�
 2. 开发自己的工具时，将平台包中的 `ReaWebAPI/SDK/` 复制到可写目录，或使用发布页提供的独立 SDK。在动作列表中加载并运行该副本中的 `starter/reawebapi-starter.lua`。在 REAPER 中选择一条轨道，即可在示例窗口看到轨道名称。
 3. 编辑 `starter/index.html` 和 `starter/app.js` 后重新加载页面。JavaScript 模板无需构建。使用 Vite 和 TypeScript 开发时，请选用 `modern/` 模板。
 
+启动脚本直接打开主 HTML，在页面中设置 `<title>` 或 `application-name` 即可命名。ReaWebAPI 自动管理 ID，复制整个应用目录后可分别运行。详见[应用身份与升级说明](docs/frontend.zh-CN.md)。
+
 离线查阅 API 时，可直接打开平台包或 SDK 包中的 `ReaWebAPI/docs/reawebapihelp.html`。通过 ReaPack 安装后，可在动作列表中运行 `ReaWebAPI - API Reference`。
 
 ## 开发文档

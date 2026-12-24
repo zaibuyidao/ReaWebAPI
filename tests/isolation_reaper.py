@@ -36,7 +36,7 @@ shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/runtime-features
 with (app / 'app.js').open('a', encoding='utf-8') as stream:
     stream.write('''
 window.isolationCheck.then(async report => {
-  report.reaperVersion = await reaper.GetAppVersion();
+  report.reaperVersion = await reaper.native.run('return GetAppVersion()');
   await reaper.host.send(JSON.stringify(report));
   if (!sessionStorage.getItem('reloaded')) {
     sessionStorage.setItem('reloaded', '1');
@@ -48,7 +48,7 @@ window.isolationCheck.then(async report => {
 local r = reaper
 local root = r.GetResourcePath():gsub('\\\\','/')
 local out = assert(io.open(root..'/result.jsonl','w'))
-local id = r.ReaWeb_Open(root..'/Scripts/Isolation/index.html')
+local id = r.ReaWeb_OpenEx(root..'/Scripts/Isolation/index.html', '{"crossOriginIsolation":"required"}')
 assert(id > 0, r.ReaWeb_GetLastError())
 local count, ticks, last, maxGap, start = 0, 0, r.time_precise(), 0, r.time_precise()
 local function step()

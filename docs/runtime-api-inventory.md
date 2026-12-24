@@ -10,7 +10,7 @@ Lua 通过原生函数 `reaper.ReaWeb_Open(path)` 启动页面。JavaScript 使�
 
 全部 18 个命名空间已有具体能力。`capabilities.runtime.reservedNamespaces` 现在为空数组。`app` 提供当前应用信息，`dragDrop` 提供原生文件／文本拖放。大小写统一为 `dragDrop`，没有 `dragdrop` 别名。
 
-All eighteen namespaces have implemented members. App identity is shared with browser storage. Manifest metadata is read at App creation, and the validator checks complete manifests.
+All eighteen namespaces have implemented members. App identity is shared with browser storage. The Runtime reads the main HTML header when creating an App.
 
 ## reaper.host
 
@@ -174,13 +174,14 @@ REAPER 工程、对象、播放及窗口状态通知。Host state notifications;
 
 ## reaper.app
 
-当前应用的身份、Manifest 元数据和数据目录。Current App identity, metadata and data paths.
+当前应用的身份、HTML 元数据和数据目录。Current App identity, metadata and data paths.
 
 | API | 返回 / Result | 用途 |
 | --- | --- | --- |
+| `reaper.app.getInfo()` | `Promise<ReaWebAppInfo>` | 一次获取应用身份、元数据、主入口与路径 |
 | `reaper.app.getId()` | `Promise<string>` | 与现有存储隔离相同的稳定 App ID |
-| `reaper.app.getName()` | `Promise<string>` | app.json 的 name；缺省为入口目录名 |
-| `reaper.app.getVersion()` | `Promise<string or null>` | app.json 的 version；缺省为 null |
+| `reaper.app.getName()` | `Promise<string>` | 主入口 application-name、标题或 JSFX desc，最后回退到目录名 |
+| `reaper.app.getVersion()` | `Promise<string or null>` | HTML 的 reawebapi-version，缺省为 null |
 | `reaper.app.getRootPath()` | `Promise<string>` | 本地入口／资源根目录的绝对路径 |
 | `reaper.app.getDataPath()` | `Promise<string>` | 当前 App 专属数据目录，位于 REAPER 资源目录内 |
 

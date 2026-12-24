@@ -50,8 +50,8 @@ try {
   await jsfx.params.set(1,2/3);
   document.getElementById('gain').onchange=event=>jsfx.params.set(0,Number(event.target.value));
   document.getElementById('ratio').onclick=()=>jsfx.params.set(1,1);
-  await reaper.SetExtState('JSFXFocusRegression','ready','ready',false);
-}catch(error){await reaper.SetExtState('JSFXFocusRegression','ready','error: '+error.message,false);}
+  await reaper.native.run('return SetExtState(...input)', ['JSFXFocusRegression','ready','ready',false]);
+}catch(error){await reaper.native.run('return SetExtState(...input)', ['JSFXFocusRegression','ready','error: '+error.message,false]);}
 </script>''', encoding='utf-8')
 (root / 'launch.lua').write_text('''local root = ROOT
 local function write(name,value)

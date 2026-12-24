@@ -77,8 +77,12 @@ probe = r'''
   const results = [], checks = {}, audioDevice = {};
   try {
     await window.demoReady;
-    audioDevice.sampleRate = await reaper.GetAudioDeviceInfo('SRATE');
-    audioDevice.blockSize = await reaper.GetAudioDeviceInfo('BSIZE');
+    const deviceInfo = async key => {
+      const result = await reaper.native.run('return GetAudioDeviceInfo(input, null, 512)', key);
+      return result.returnValue ? result.out.descOut : null;
+    };
+    audioDevice.sampleRate = await deviceInfo('SRATE');
+    audioDevice.blockSize = await deviceInfo('BSIZE');
     await reaper.window.setSize(1050, 1000);
     await wait(1000);
     const initial = await reaper.realtime.getDiagnostics();
@@ -92,45 +96,54 @@ probe = r'''
     el('language').value = 'en'; el('language').onchange();
     checks.englishSwitch = document.documentElement.lang === 'en' && el('pause').textContent === 'Pause / Resume' && total === beforeSwitch.total && (await reaper.realtime.getDiagnostics()).subscriptions[0].id === beforeSwitch.id;
     checks.csvTransportOnly = csv(samples).split('\n')[0] === 'received_page_ms,arrival_interval_ms,sampled_host_seconds,sample_interval_ms,sequence,position_seconds,play_state,sequence_gap,project_epoch,play_rate,tempo_bpm,qn_position,time_signature_numerator,time_signature_denominator';
-    await reaper.SetTempoTimeSigMarker(0, -1, 0, -1, -1, 90, 4, 4, true);
-    await reaper.SetTempoTimeSigMarker(0, -1, 2, -1, -1, 150, 7, 8, false);
-    await reaper.SetTempoTimeSigMarker(0, -1, 4, -1, -1, 110, 3, 4, false);
+    await reaper.native.run(`
+      SetTempoTimeSigMarker(0, -1, 0, -1, -1, 90, 4, 4, true);
+      SetTempoTimeSigMarker(0, -1, 2, -1, -1, 150, 7, 8, false);
+      return SetTempoTimeSigMarker(0, -1, 4, -1, -1, 110, 3, 4, false);
+    `);
     const musical = await reaper.realtime.subscribe('transport', {updateRate:120});
     const musicResults = [];
     async function checkMusic(phase) {
       await wait(100);
       const v = musical.latest();
-      const sig = await reaper.TimeMap_GetTimeSigAtTime(0, v.position);
-      const qn = await reaper.TimeMap_timeToQN_abs(0, v.position);
-      const rate = await reaper.Master_GetPlayRateAtTime(v.position, 0);
+      const {sig, qn, rate} = await reaper.native.run(`
+        const {out} = TimeMap_GetTimeSigAtTime(0, input, null, null, null);
+        return {sig: [out.timesig_numOut, out.timesig_denomOut, out.tempoOut],
+          qn: TimeMap_timeToQN_abs(0, input), rate: Master_GetPlayRateAtTime(input, 0)};
+      `, v.position);
       const passed = Math.abs(v.tempo - sig[2]) < 1e-8 && v.timeSignature.numerator === sig[0] &&
         v.timeSignature.denominator === sig[1] && Math.abs(v.beatPosition - qn) < 1e-8 && Math.abs(v.playRate-rate) < 1e-8;
       musicResults.push({phase, position:v.position, tempo:v.tempo, sig, qn, rate, passed});
       if (!passed) throw new Error('Musical snapshot mismatch: '+JSON.stringify(musicResults.at(-1)));
     }
-    await reaper.OnPlayButton();
+    await reaper.audio.controlTransport('play');
     for (const pos of [0.5, 1.25, 2, 2.75, 4.25]) {
-      await reaper.SetEditCurPos(pos, false, true); await checkMusic('seek-'+pos);
+      await reaper.native.run('return SetEditCurPos(input, false, true)', pos); await checkMusic('seek-'+pos);
     }
-    await reaper.CSurf_OnPlayRateChange(1.25); await checkMusic('rate-change');
-    await reaper.OnPauseButton(); await checkMusic('pause');
-    await reaper.OnStopButton(); await checkMusic('stop');
-    await reaper.GetSet_LoopTimeRange(true, true, 1, 3, false);
-    await reaper.GetSetRepeat(1); await reaper.SetEditCurPos(1, false, true); await reaper.OnPlayButton();
+    await reaper.native.run('return CSurf_OnPlayRateChange(1.25)'); await checkMusic('rate-change');
+    await reaper.audio.controlTransport('pause'); await checkMusic('pause');
+    await reaper.audio.controlTransport('stop'); await checkMusic('stop');
+    await reaper.native.run(`
+      GetSet_LoopTimeRange(true, true, 1, 3, false);
+      GetSetRepeat(1);
+      return SetEditCurPos(1, false, true);
+    `);
+    await reaper.audio.controlTransport('play');
     let wrapped = false, last = -1;
     for (let i=0;i<35;i++) { await checkMusic('loop'); const pos=musical.latest().position; if(pos<last)wrapped=true; last=pos; }
     if (!wrapped) throw new Error('Loop did not wrap');
-    await reaper.OnStopButton(); await reaper.GetSetRepeat(0); await reaper.CSurf_OnPlayRateChange(1);
+    await reaper.audio.controlTransport('stop');
+    await reaper.native.run('GetSetRepeat(0); return CSurf_OnPlayRateChange(1)');
     await musical.close(); checks.musical = musicResults; checks.loopWrapped = wrapped;
     let frames = 0;
     const frameOff = await reaper.events.on('frame', () => frames++);
     for (const [name, selected, command, duration] of [
-      ['frame-playing', 'frame', () => reaper.OnPlayButton(), DURATION],
-      ['60-playing', '60', () => reaper.OnPlayButton(), DURATION],
-      ['120-playing', '120', () => reaper.OnPlayButton(), DURATION],
-      ['120-paused', '120', () => reaper.OnPauseButton(), 3000],
-      ['120-stopped', '120', () => reaper.OnStopButton(), 3000],
-      ['120-device-closed', '120', () => reaper.Audio_Quit(), 3000]]) {
+      ['frame-playing', 'frame', () => reaper.audio.controlTransport('play'), DURATION],
+      ['60-playing', '60', () => reaper.audio.controlTransport('play'), DURATION],
+      ['120-playing', '120', () => reaper.audio.controlTransport('play'), DURATION],
+      ['120-paused', '120', () => reaper.audio.controlTransport('pause'), 3000],
+      ['120-stopped', '120', () => reaper.audio.controlTransport('stop'), 3000],
+      ['120-device-closed', '120', () => reaper.native.run('return Audio_Quit()'), 3000]]) {
       if(mode!==selected)await switchMode(selected); await command(); await wait(500); reset(); await wait(duration);
       const rows = samples.slice(), arrival = metrics(rows,'receivedMs');
       const native = metrics(rows.filter(r=>r.sampledAt!==null).map(r=>({...r,t:r.sampledAt*1000})),'t');
@@ -142,7 +155,7 @@ probe = r'''
         diagnostics:await reaper.realtime.getDiagnostics()});
       await reaper.fs.writeText(name+'.csv',csv(rows),{overwrite:true});
     }
-    await reaper.Audio_Init();
+    await reaper.native.run('return Audio_Init()');
     const before = frames; await wait(250); checks.frameContinues = frames>before;
     checks.luaWrites = (await reaper.debug.getDiagnostics()).frames.luaWrites;
     const first = await reaper.realtime.subscribe('transport',{updateRate:60});
@@ -161,7 +174,7 @@ probe = r'''
       results.filter(r=>r.phase==='120-stopped'||r.phase==='120-device-closed').every(r=>r.frames>100&&r.states.every(s=>s===0)) &&
       checks.frameContinues && checks.luaWrites===0 && checks.secondContinues && checks.cleaned &&
       checks.transportPayloadClean && checks.basicDiagnosticsOnly && checks.englishDefault && checks.chineseSwitch && checks.englishSwitch && checks.csvTransportOnly;
-    await reaper.fs.writeText('result.json',JSON.stringify({passed,scope:'native-sampling-and-web-delivery',version:await reaper.GetAppVersion(),audioDevice,results,checks},null,2),{overwrite:true});
+    await reaper.fs.writeText('result.json',JSON.stringify({passed,scope:'native-sampling-and-web-delivery',version:await reaper.native.run('return GetAppVersion()'),audioDevice,results,checks},null,2),{overwrite:true});
   } catch(error) {
     await reaper.fs.writeText('result.json',JSON.stringify({passed:false,error:String(error),stack:error.stack,results,checks},null,2),{overwrite:true});
   }

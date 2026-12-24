@@ -22,7 +22,6 @@ def run_windows(host):
     psp_program = host['args'].isolation_psp_program or source / 'cube.elf'
     shutil.copyfile(psp_program, app / psp_program.name)
     shutil.copyfile(Path(__file__).with_suffix('.js'), app / 'test.js')
-    (app / 'app.json').write_text(json.dumps({'id': 'emulator-isolation-test', 'webRuntime': {'crossOriginIsolation': 'required'}}))
     (app / 'test.com').write_bytes(dos_program())
     (app / 'palette.nes').write_bytes(nes_program())
     user32 = host['user32']
@@ -85,19 +84,22 @@ def run_windows(host):
             'window.acceptanceSoakSeconds=' + str(soak_seconds) + ';' +
             'window.EJS_defaultOptions=' + json.dumps(options) + ';' +
             '</script><script src="test.js"></script><script src="vendor/emulatorjs/data/loader.js"></script>')
-        host['messages'].clear()
+        report = None
         opened = time.monotonic()
-        identifier = host['dev_open'](f'http://127.0.0.1:{server.server_port}/index.html'.encode()) if server else host['open_window'](str(app / 'index.html').encode())
+        identifier = host['dev_open'](f'http://127.0.0.1:{server.server_port}/index.html'.encode()) if server else host['open_ex'](str(app / 'index.html').encode(), b'{"crossOriginIsolation":"required"}')
         assert identifier, host['get_error']()
         deadline = time.monotonic() + 100 + soak_seconds
-        message_index = 0
-        while time.monotonic() < deadline and not any(m.startswith('CORE_REPORT:') for m in host['messages']):
+        while time.monotonic() < deadline and report is None:
             msg = W.MSG()
             for _ in range(100):
                 if not user32.PeekMessageW(C.byref(msg), None, 0, 0, 1): break
                 user32.TranslateMessage(C.byref(msg)); user32.DispatchMessageW(C.byref(msg))
             host['timer'](); time.sleep(.005)
-            for message in host['messages'][message_index:]:
+            while packet := host['host_receive'](identifier):
+                message = packet.decode('utf-8')
+                if message.startswith('CORE_REPORT:'):
+                    report = json.loads(message.split(':', 1)[1])
+                    break
                 if message.startswith('CORE_KEY:'):
                     key, pressed = map(int, message.split(':', 1)[1].split(','))
                     keyboard_message(key, pressed)
@@ -105,9 +107,8 @@ def run_windows(host):
                     _, label, data = message.strip().split(':', 2)
                     assert label in ('psp-pressed', 'psp-alternate', 'psp-restored')
                     (host['root'] / (label + '.png')).write_bytes(base64.b64decode(data, validate=True))
-            message_index = len(host['messages'])
-        matches = [m for m in host['messages'] if m.startswith('CORE_REPORT:')]
-        report = json.loads(matches[-1].split(':', 1)[1]) if matches else {'core': core, 'passed': False, 'error': 'No report'}
+        if report is None:
+            report = {'core': core, 'passed': False, 'error': 'No report'}
         report['cycle'] = cycle
         archive = app / 'vendor/emulatorjs/data/cores' / (core + ('-thread' if threads else '') + '-wasm.data')
         report['coreArchiveSha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()

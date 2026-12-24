@@ -37,6 +37,7 @@ struct NativeMidiAttachment;
 // the first frames after a stall. 8 ms is below every period in all 25 runs, so
 // it drops nothing the timer delivered, and it still bounds a faster burst.
 constexpr auto frame_interval = std::chrono::milliseconds(8);
+
 class Runtime {
 public:
   Runtime(Host host, fs::path resource, std::function<void(const std::string&)> log, DockApi dock = {});
@@ -46,7 +47,7 @@ public:
   int open(const std::string& path, const fs::path& base = {});
   bool grant_native(const std::string& path, int access);
   bool handle_project_save_action(int command);
-  int open_instance(const std::string& path, const std::string& instance_key, const std::string& name = {}, bool multiple = false, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, OverlayOptions overlay = {});
+  int open_instance(const std::string& path, const std::string& instance_key, const std::string& name = {}, bool multiple = false, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, OverlayOptions overlay = {}, AppLaunchOptions launch = {});
   int open_ex(const std::string& path, const std::string& options);
   int open_dev(const std::string& url, const fs::path& base = {});
   bool is_open(int id) const;
@@ -156,6 +157,8 @@ private:
     int id = 0, slot = 0;
     fs::path entry;
     fs::path state_path;
+    std::string state_entry;
+    AppLaunchOptions launch;
     std::string ident, document, title, default_title, last_error;
     NativeBridge::State native;
     bool title_explicit = false;
@@ -226,7 +229,6 @@ private:
       std::vector<int> editing;
       std::string gesture_id;
       bool group_edit = false;
-      bool daw_keyboard = true;
       uint64_t host_revision = 0, activation = 1;
       bool initialized = false, presented = false;
       double presentation_ms = 0;
@@ -340,7 +342,9 @@ private:
   void enqueue_message(Session& session, const std::string& message, bool to_web);
   void clear_messages(Session& session);
   void flush_messages(Session& session, Clock::time_point deadline);
-  int open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source = {}, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, std::shared_ptr<Session::Jsfx> jsfx = {}, OverlayOptions overlay = {}, int native_limit = NativeBridge::all_access);
+  int open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source = {}, bool hidden = false, bool frameless = false, bool resizable = true, bool transparent = false, std::shared_ptr<Session::Jsfx> jsfx = {}, OverlayOptions overlay = {}, int native_limit = NativeBridge::all_access,
+    AppLaunchOptions launch = {}, std::shared_ptr<App> parent = {});
+  int open_child(Session& parent, const std::string& path, const Json& options);
   void attach_pending_dock(Session& session);
   bool start_async(Session& session, const Work& request);
   void refresh_icon(Session& session);

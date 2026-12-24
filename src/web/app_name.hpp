@@ -5,6 +5,7 @@
 #include <charconv>
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include <string_view>
 
 namespace reaweb {
@@ -53,12 +54,18 @@ inline size_t decode_reference(std::string_view input, std::string& out) {
   return 0;
 }
 
-inline std::string title_text(std::string_view text) {
+inline std::string title_text(std::string_view text, bool attribute = false) {
   std::string decoded;
   for (size_t i = 0; i < text.size();) {
     const char c = text[i++];
     if (c == '&') {
-      const auto consumed = decode_reference(text.substr(i), decoded);
+      const auto before = decoded.size();
+      auto consumed = decode_reference(text.substr(i), decoded);
+      // In attributes, ambiguous ampersands without a semicolon stay literal.
+      if (attribute && consumed && text[i] != '#' && text[i + consumed - 1] != ';' && i + consumed < text.size()) {
+        const char next = text[i + consumed];
+        if (ascii_letter(next) || ascii_digit(next) || next == '=') { decoded.resize(before); consumed = 0; }
+      }
       if (consumed) { i += consumed; continue; }
     }
     decoded += c;
@@ -86,8 +93,52 @@ inline size_t tag_end(std::string_view html, size_t pos) {
   return std::string_view::npos;
 }
 
+// Parse actual attributes, including quoted '>' and unquoted values. Keep the first duplicate.
+inline void meta_tag(std::string_view attrs, Json& info) {
+  const std::string_view spaces = " \t\r\n\f";
+  size_t pos = 0;
+  std::string name, content;
+  bool has_name = false, has_content = false;
+  while (pos < attrs.size()) {
+    const auto start = attrs.find_first_not_of(" \t\r\n\f/", pos);
+    if (start == attrs.npos) break;
+    pos = attrs.find_first_of(" \t\r\n\f/=", start + 1);
+    if (pos == attrs.npos) break;
+    std::string key(attrs.substr(start, pos - start));
+    std::transform(key.begin(), key.end(), key.begin(), lower);
+    pos = attrs.find_first_not_of(spaces, pos);
+    if (pos == attrs.npos || attrs[pos] != '=') continue;
+    pos = attrs.find_first_not_of(spaces, pos + 1);
+    if (pos == attrs.npos) break;
+    const char quote = attrs[pos];
+    const bool quoted = quote == '"' || quote == '\'';
+    if (quoted) ++pos;
+    const auto end = quoted ? attrs.find(quote, pos) : attrs.find_first_of(spaces, pos);
+    const auto value = attrs.substr(pos, end - pos);
+    pos = end == attrs.npos ? attrs.size() : end + quoted;
+    if (key == "name" && !has_name) {
+      name = title_text(value, true);
+      std::transform(name.begin(), name.end(), name.begin(), lower);
+      has_name = true;
+    } else if (key == "content" && !has_content) {
+      content = title_text(value, true);
+      has_content = true;
+    }
+  }
+  if (content.empty()) return;
+  if (name == "application-name") name = "name";
+  else if (name == "reawebapi-version") {
+    static const std::regex version("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?");
+    if (content.size() > 128 || !std::regex_match(content, version)) return;
+    name = "version";
+  } else if (name != "author" && name != "description") return;
+  if (!info.contains(name)) info[name] = content;
+}
+
 // Read only the document header. Template contents do not belong to the document.
-inline std::string html_title(const fs::path& entry) {
+inline Json html_metadata(const fs::path& entry) {
+  Json info = Json::object();
+  std::string title;
   std::ifstream input(entry, std::ios::binary);
   std::string html(65536, '\0');
   input.read(html.data(), static_cast<std::streamsize>(html.size()));
@@ -122,23 +173,29 @@ inline std::string html_title(const fs::path& entry) {
     }
     if (!template_depth && ((closing && tag == "head") || (!closing && tag == "body"))) break;
     if (closing) continue;
+    if (!template_depth && tag == "meta") {
+      meta_tag(std::string_view(html).substr(end, pos - end - 1), info);
+      continue;
+    }
     if (tag == "title" || tag == "script" || tag == "style" || tag == "noscript" ||
         tag == "textarea" || tag == "iframe" || tag == "xmp" || tag == "noembed" || tag == "noframes") {
       const auto closing_tag = "</" + tag;
       auto close = pos;
       do {
         close = folded.find(closing_tag, close);
-        if (close == std::string::npos) return {};
+        if (close == std::string::npos) break;
         close += closing_tag.size();
       } while (close < folded.size() && delimiters.find(folded[close]) == std::string_view::npos);
+      if (close == std::string::npos) break;
       const auto end_tag = tag_end(folded, close);
       if (end_tag == std::string::npos) break;
-      if (!template_depth && tag == "title")
-        return title_text(std::string_view(html).substr(pos, close - closing_tag.size() - pos));
+      if (!template_depth && tag == "title" && title.empty())
+        title = title_text(std::string_view(html).substr(pos, close - closing_tag.size() - pos));
       pos = end_tag + 1;
     }
   }
-  return {};
+  if (!info.contains("name") && !title.empty()) info["name"] = title;
+  return info;
 }
 
 inline std::string slug(const std::string& name) {

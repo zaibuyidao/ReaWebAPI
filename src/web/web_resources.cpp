@@ -115,10 +115,8 @@ fs::path binding_entry(const Json& value) {
   if (!value.is_string()) throw std::runtime_error("Identity entry must be a relative HTML path");
   const auto text = value.get<std::string>();
   const auto path = fs::u8path(text);
-  auto extension = path.extension().u8string();
-  std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   if (text.empty() || text.find_first_of(":\\") != std::string::npos || text.find('\0') != std::string::npos ||
-      path.has_root_path() || (extension != ".html" && extension != ".htm"))
+      path.has_root_path() || !has_html_extension(path))
     throw std::runtime_error("Identity entry must be a relative HTML path");
   for (const auto& part : path) if (part == "..") throw std::runtime_error("Identity entry escapes App root");
   return path.lexically_normal();
@@ -179,7 +177,42 @@ void write_identity_record(const fs::path& record, const Json& data, const char*
     throw Error(code, record.u8string() + ": " + error.what());
   }
 }
-std::string read_auto_identity(const fs::path& record, const std::string& jsfx_code) {
+// Only adopt an unambiguous, pre-upgrade binding at this exact root and entry.
+// New and previously automatic profiles must not resurrect a deleted identity marker.
+std::string legacy_profile(const fs::path& apps, const fs::path& root, const fs::path& html, bool jsfx) {
+  if (!fs::is_directory(apps)) return {};
+  std::string found;
+  static const std::regex automatic("(app-[0-9a-f]{32}|(app|jsfx)-[a-z0-9-]{1,40}-[0-9a-f]{16}|jsfx-[0-9a-f]{16}-0)");
+  const auto identity = root_identity(root);
+  const auto entry = fs::relative(html, root).generic_u8string();
+  for (const auto& item : fs::directory_iterator(apps)) {
+    const auto id = item.path().filename().u8string();
+    if (!valid_id(id) || std::regex_match(id, automatic)) continue;
+    try {
+      const auto record = item.path() / "origin.json";
+      if (!fs::is_directory(item.symlink_status()) || !fs::is_regular_file(fs::symlink_status(record))) continue;
+      const auto data = read_record(record);
+      if (data.value("schema", 0) != 2 || data.contains("managed") ||
+          data.at("appId") != id || data.at("origin") != "reaweb://" + id ||
+          data.at("root") != identity || data.at("entry") != entry ||
+          data.value("appType", "ordinary") != (jsfx ? "jsfx" : "ordinary")) continue;
+    } catch (const std::exception&) { continue; } // unrelated, malformed profile
+    if (!found.empty()) return {};
+    found = id;
+  }
+  return found;
+}
+
+Json entry_metadata(const fs::path& root, const fs::path& entry, bool jsfx, const std::string& jsfx_name) {
+  auto info = app_names::html_metadata(entry);
+  if (jsfx || !info.contains("name"))
+    info["name"] = jsfx && !jsfx_name.empty() ? jsfx_name : root.filename().u8string();
+  info["entry"] = fs::relative(entry, root).generic_u8string();
+  info["type"] = jsfx ? "jsfx" : "ordinary";
+  return info;
+}
+
+std::string read_auto_identity(const fs::path& record, const std::string& jsfx_code, const fs::path& apps) {
   try {
     const auto status = fs::symlink_status(record);
     if (!fs::exists(status)) return {};
@@ -193,6 +226,19 @@ std::string read_auto_identity(const fs::path& record, const std::string& jsfx_c
         throw std::runtime_error("Duplicate identity marker field");
       return true;
     });
+    // Only the Runtime may grandfather an old fixed ID, backed by an existing profile.
+    if (data.is_object() && data.size() == 3 && data.value("schema", Json()) == 2 &&
+        data.at("migrated") == true && data.at("appId").is_string()) {
+      const auto id = data.at("appId").get<std::string>();
+      if (!valid_id(id)) throw std::runtime_error("Invalid migrated App ID");
+      const auto origin = apps / id / "origin.json";
+      if (!fs::exists(origin)) return {}; // copied to a different REAPER resource directory
+      const auto old = read_record(origin);
+      if (old.at("appId") != id || old.at("origin") != "reaweb://" + id ||
+          old.value("appType", "ordinary") != (jsfx_code.empty() ? "ordinary" : "jsfx"))
+        throw std::runtime_error("Migrated profile does not match this App");
+      return id;
+    }
     if (!data.is_object() || data.size() != 2 || !data.at("schema").is_number_integer() ||
         data["schema"] != 1 || !data.at("appId").is_string())
       throw std::runtime_error("Invalid identity marker schema");
@@ -212,37 +258,20 @@ std::string read_auto_identity(const fs::path& record, const std::string& jsfx_c
 }
 }
 
-std::string app_identity(const fs::path& root, std::string* name) {
-  const auto manifest = root / "app.json";
-  if (fs::exists(manifest)) {
-    Json value;
-    try { value = read_record(manifest); }
-    catch (const std::exception& error) { throw Error("APP_MANIFEST_INVALID", error.what()); }
-    if (!value.is_object()) throw Error("APP_MANIFEST_INVALID", "app.json must contain a JSON object");
-    if (name && value.value("name", Json()).is_string()) *name = value.at("name").get<std::string>();
-    if (value.contains("id")) {
-      if (!value["id"].is_string() || !valid_id(value["id"].get<std::string>()))
-        throw Error("APP_MANIFEST_INVALID", "app.json.id must contain only lowercase a-z, 0-9 and -");
-      return value["id"].get<std::string>();
-    }
-  }
-  return {};
-}
-
 AppBinding open_app_binding(const fs::path& root, const fs::path& apps, const fs::path& entry,
     const std::string& fallback_id, const std::function<void(const std::string&)>& prepare,
     const std::string& jsfx_name) {
   const auto canonical_root = fs::canonical(root);
   const auto html = resolve_html(canonical_root, entry.u8string());
   if (!binding_contains(canonical_root, html)) throw Error("INVALID_PATH", "HTML entry escapes App root");
-  std::string name;
-  auto id = app_identity(canonical_root, &name);
   const bool jsfx = !fallback_id.empty();
-  if (name.empty()) name = jsfx ? jsfx_name : app_names::html_title(html);
-  if (name.empty()) name = canonical_root.filename().u8string();
+  std::string id;
+  Json metadata;
   const auto bind = [&](bool* duplicate = nullptr) -> AppBinding {
-    return {id, bind_app_identity(canonical_root, apps / id, id, html, duplicate, name, jsfx ? "jsfx" : "ordinary"), name};
+    auto lease = bind_app_identity(canonical_root, apps / id, id, html, duplicate, &metadata, jsfx_name);
+    return {id, std::move(lease), std::move(metadata)};
   };
+  if (jsfx) metadata = entry_metadata(canonical_root, html, true, jsfx_name);
   const auto code = jsfx ? fallback_id.substr(5, 16) : std::string();
   const auto directory = jsfx ? apps / ".jsfx-identities" : canonical_root / ".reawebapi";
   const auto marker = directory / (jsfx ? code + ".json" : "identity.json");
@@ -268,10 +297,16 @@ AppBinding open_app_binding(const fs::path& root, const fs::path& apps, const fs
   } catch (const std::exception& error) {
     throw Error("APP_IDENTITY_UNAVAILABLE", "Cannot persist App identity at " + marker.u8string() + ": " + error.what());
   }
-  id = read_auto_identity(marker, code);
+  id = read_auto_identity(marker, code, apps);
+  if (id.empty() && !fs::exists(marker)) {
+    id = legacy_profile(apps, canonical_root, html, jsfx);
+    if (!id.empty())
+      write_identity_record(marker, {{"schema", 2}, {"appId", id}, {"migrated", true}}, "APP_IDENTITY_UNAVAILABLE");
+  }
   bool save = id.empty();
   for (int attempt = 0; attempt < 8; ++attempt) {
-    if (save) id = (jsfx ? "jsfx-" : "app-") + app_names::slug(name) + "-" +
+    if (save && metadata.is_null()) metadata = entry_metadata(canonical_root, html, jsfx, jsfx_name);
+    if (save) id = (jsfx ? "jsfx-" : "app-") + app_names::slug(metadata.at("name").get<std::string>()) + "-" +
       (jsfx ? code : external_token().substr(0, 16));
     if (prepare) prepare(id);
     // Persist before binding/navigation. A retry after interruption uses the same ID.
@@ -288,13 +323,15 @@ AppBinding open_app_binding(const fs::path& root, const fs::path& apps, const fs
 
 std::shared_ptr<void> bind_app_identity(const fs::path& root, const fs::path& profile,
     const std::string& app_id, const fs::path& entry, bool* valid_root_conflict,
-    const std::string& name, const std::string& type) {
+    Json* metadata, const std::string& jsfx_name) {
   if (valid_root_conflict) *valid_root_conflict = false;
-  if (!valid_id(app_id)) throw Error("APP_MANIFEST_INVALID", "Invalid App ID");
+  if (!valid_id(app_id)) throw Error("APP_IDENTITY_INVALID", "Invalid App ID");
   const auto canonical_root = fs::canonical(root);
   const auto html = resolve_html(canonical_root, entry.u8string());
   if (!binding_contains(canonical_root, html)) throw Error("INVALID_PATH", "HTML entry escapes App root");
-  const auto relative_entry = fs::relative(html, canonical_root).generic_u8string();
+  auto relative_entry = fs::relative(html, canonical_root).generic_u8string();
+  auto primary = html;
+  const bool jsfx = metadata && metadata->is_object() && metadata->value("type", "") == "jsfx";
   fs::create_directories(profile);
   IdentityLock lock(profile / ".identity.lock");
   const auto record = profile / "origin.json";
@@ -321,42 +358,41 @@ std::shared_ptr<void> bind_app_identity(const fs::path& root, const fs::path& pr
       const auto conflict = [&](const std::string& reason) {
         return Error("APP_ID_CONFLICT", "APP_ID_CONFLICT: App ID '" + app_id + "', bound Root '" + previous +
           "', requested Root '" + identity + "', " + state + ". " + reason + ". Identity record: " +
-          fs::absolute(record).u8string() + ". After confirming the old installation is no longer in use, remove its directory and retry.");
+          fs::absolute(record).u8string() + ". Check the original entry and close any active windows before retrying. Keep both installations and their data.");
       };
       bool same = false;
       try {
-        const auto status = binding_status(old_root);
-        const bool exists = fs::exists(status);
-        state = exists ? "old Root exists, original entry status unconfirmed" : "old Root is missing, original entry is unavailable";
-        const auto normalized = exists ? fs::canonical(old_root) : old_root.lexically_normal();
-        same = exists && (same_binding_path(normalized, canonical_root) || fs::equivalent(old_root, canonical_root));
-        if (!same && exists && old_entry.empty()) {
-          const auto manifest_path = normalized / "app.json";
-          if (fs::exists(binding_status(manifest_path))) {
-            if (!binding_contains(normalized, fs::canonical(manifest_path)))
-              throw conflict("Cannot confirm original entry: manifest escapes old Root");
-            try {
-              const auto manifest = read_record(manifest_path);
-              if (!manifest.is_object() || (manifest.contains("id") && manifest["id"] != app_id) ||
-                  (manifest.contains("schemaVersion") && (!manifest["schemaVersion"].is_number_integer() || manifest["schemaVersion"] != 1)))
-                throw std::runtime_error("Manifest identity or schema does not match");
-              if (manifest.contains("entry")) old_entry = binding_entry(manifest["entry"]);
-            } catch (const fs::filesystem_error&) { throw; }
-            catch (const std::exception& error) { throw conflict(std::string("Cannot confirm original entry from app.json: ") + error.what()); }
+        if (jsfx) {
+          // The FX association selects the entry, even if the previous HTML still exists.
+          // Never rebind an ordinary installation as a JSFX.
+          if (data.value("appType", "jsfx") != "jsfx") throw conflict("Unexpected App type");
+          // Stored roots use generic separators, while Windows canonical paths use native ones.
+          same = same_binding_path(old_root.lexically_normal(), canonical_root.lexically_normal());
+          state = "JSFX association changed";
+        } else {
+          const auto status = binding_status(old_root);
+          const bool exists = fs::exists(status);
+          state = exists ? "old Root exists, original entry status unconfirmed" : "old Root is missing, original entry is unavailable";
+          const auto normalized = exists ? fs::canonical(old_root) : old_root.lexically_normal();
+          same = exists && (same_binding_path(normalized, canonical_root) || fs::equivalent(old_root, canonical_root));
+          if (!same && exists) {
+            if (old_entry.empty())
+              throw conflict("Missing entry metadata, cannot safely determine the original entry");
+            if (binding_entry_valid(normalized, old_entry)) {
+              state = "old Root exists, original entry is valid";
+              if (valid_root_conflict) *valid_root_conflict = true;
+              throw conflict("The old binding is still valid");
+            }
+            state = "old Root exists, original entry is missing or not a regular file";
+          }
+          // After a move, look for the recorded main page at the destination.
+          if (!old_entry.empty() && !same_binding_path(old_entry, fs::u8path(relative_entry)) &&
+              binding_entry_valid(canonical_root, old_entry)) {
+            primary = resolve_html(canonical_root, old_entry.u8string());
+            relative_entry = fs::relative(primary, canonical_root).generic_u8string();
           }
         }
-        bool entry_valid = false;
-        if (exists && !old_entry.empty()) {
-          entry_valid = binding_entry_valid(normalized, old_entry);
-          state = entry_valid ? "old Root exists, original entry is valid" : "old Root exists, original entry is missing or not a regular file";
-        }
-        if (!same) {
-          if (exists && old_entry.empty())
-            throw conflict("Missing entry metadata, cannot safely determine the original entry. app.json does not define an authoritative entry");
-          if (exists && entry_valid) {
-            if (valid_root_conflict) *valid_root_conflict = true;
-            throw conflict("The old binding is still valid");
-          }
+        if (!same || (jsfx && !same_binding_path(old_entry, fs::u8path(relative_entry)))) {
           try { replacement = std::make_shared<IdentityLock>(active, true, false); }
           catch (const Error& error) {
             if (error.code == "APP_ID_CONFLICT") throw conflict(error.what());
@@ -367,17 +403,24 @@ std::shared_ptr<void> bind_app_identity(const fs::path& root, const fs::path& pr
       if (schema == 1) {
         data["schema"] = 2; data["appId"] = app_id; data["origin"] = "reaweb://" + app_id; data.erase("port");
       }
-      // Keep the original entry when opening another document in the same App.
-      if (same && schema == 2 && !old_entry.empty() &&
-          (!same_binding_path(old_entry, fs::u8path(relative_entry)) || name.empty() ||
-           (data.value("displayName", Json()) == name && data.value("appType", Json()) == type)))
+      if (!metadata && same && schema == 2 && !old_entry.empty() && old_entry.generic_u8string() == relative_entry)
         return std::make_shared<IdentityLock>(active, false);
     }
   } catch (const Error&) { throw; }
   catch (const std::exception& error) { throw Error("APP_ORIGIN_INVALID", error.what()); }
+  if (metadata) {
+    if (metadata->is_null() || primary != html)
+      *metadata = entry_metadata(canonical_root, primary, jsfx, jsfx_name);
+    if (!replacement && data.value("managed", Json()) == true && data.value("root", Json()) == identity &&
+        data.value("entry", Json()) == relative_entry && data.value("displayName", Json()) == metadata->at("name") &&
+        data.value("appType", Json()) == metadata->at("type"))
+      return std::make_shared<IdentityLock>(active, false);
+    data["displayName"] = metadata->at("name");
+    data["appType"] = metadata->at("type");
+    data["managed"] = true;
+  }
   data["root"] = identity;
   data["entry"] = relative_entry;
-  if (!name.empty()) { data["displayName"] = name; data["appType"] = type; }
   write_identity_record(record, data, "APP_DATA_UNAVAILABLE");
   replacement.reset();
   return std::make_shared<IdentityLock>(active, false);
@@ -385,7 +428,7 @@ std::shared_ptr<void> bind_app_identity(const fs::path& root, const fs::path& pr
 
 WebResources::WebResources(const fs::path& root, const std::string& app_id, bool isolation_required)
   : root_(fs::canonical(root)), origin_("reaweb://" + app_id), isolation_required_(isolation_required) {
-  if (!valid_id(app_id)) throw Error("APP_MANIFEST_INVALID", "Invalid App ID");
+  if (!valid_id(app_id)) throw Error("APP_IDENTITY_INVALID", "Invalid App ID");
 }
 WebResources::~WebResources() { clear_media(); }
 
@@ -622,7 +665,8 @@ ResourceResponse WebResources::request(const std::string& uri, const std::string
       modified = httplib::detail::FileStat(resolved.u8string()).mtime();
       response.headers["Last-Modified"] = httplib::detail::file_mtime_to_http_date(modified);
     }
-    response.headers["Content-Type"] = httplib::detail::find_content_type(path,
+    // httplib looks up extensions case-sensitively, unlike the entry resolver.
+    response.headers["Content-Type"] = has_html_extension(relative) ? "text/html" : httplib::detail::find_content_type(path,
       {{"js", "text/javascript; charset=utf-8"}, {"mjs", "text/javascript; charset=utf-8"},
        {"json", "application/json; charset=utf-8"}, {"wasm", "application/wasm"}}, "application/octet-stream");
     response.headers["Accept-Ranges"] = "bytes";

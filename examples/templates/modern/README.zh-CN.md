@@ -6,7 +6,7 @@
 
 仓库源码中的模板从 `../../../runtime/` 读取类型声明；SDK 安装包中的模板仍放在声明文件旁边，包内类型配置使用 `../`。运行 `npm ci` 和 `npm run dev`，再在 REAPER 中运行 `reawebapi-modern-dev.lua`。生成正式构建时，运行 `npm run build`，通过 `reawebapi-modern.lua` 启动。分发时包含 `reawebapi-modern.lua` 和 `dist/`。
 
-使用此模板创建 App 时，在 `public/app.json` 中设置唯一的 `id`。Vite 将清单复制到 `dist/`，用于确定生产 App 的虚拟 origin。
+在 `index.html` 中编辑 `application-name` 和 `reawebapi-version`。构建会保留 `dist/.reawebapi/`，发布时排除该目录。构建不再清空 `dist/`，发布前检查旧资源。
 
 音量按钮通过当前工程的轨道引用修改选中轨道，记录一步撤销，并回读轨道名和实际音量。Read transport 按钮通过 runtime 服务一次读取播放位置、状态和速度。保存按钮将数据写入应用文件基准目录下的 `snapshot.json`。
 

@@ -58,7 +58,6 @@ chosen.mkdir()
 config=root/'reaper.ini'
 config.write_text(config.read_text(encoding='utf-8').replace('hasrecentlyopened=1', 'hasrecentlyopened=1\nlastcwd='+str(chosen)), encoding='utf-8')
 (chosen/'existing.bin').write_bytes(b'original keep me')
-(app/'app.json').write_text(json.dumps({'name':'Native Save Dialog Acceptance','webRuntime':{'crossOriginIsolation':args.mode}}))
 (app/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Native Save Dialog Acceptance</title><pre id="stage"></pre><script type="module" src="app.js"></script>')
 shutil.copyfile(Path(__file__).resolve().parents[1]/'runtime/browser-files.mjs',app/'browser-files.mjs')
 (app/'paths.json').write_text(json.dumps({'existing':str(chosen/'existing.bin'),'new':str(chosen/'new output.bin')}),encoding='utf-8')
@@ -86,7 +85,7 @@ try {
 local r=reaper
 local root=r.GetResourcePath():gsub('\\','/')
 local out=assert(io.open(root..'/result.jsonl','w'))
-local id=r.ReaWeb_Open(root..'/Scripts/Dialog/index.html')
+local id=r.ReaWeb_OpenEx(root..'/Scripts/Dialog/index.html', '{"crossOriginIsolation":"MODE"}')
 assert(id>0,r.ReaWeb_GetLastError())
 local start=r.time_precise()
 local function step()
@@ -97,7 +96,7 @@ local function step()
  else r.defer(step) end
 end
 r.defer(step)
-''',encoding='utf-8')
+'''.replace('MODE', args.mode),encoding='utf-8')
 if args.prepare_only:
     (root/'reaper-kb.ini').write_text('SCR 4 0 RS1111111111111111111111111111111111111111 "Custom: Native dialog acceptance" "runner.lua"\nKEY 1 119 _RS1111111111111111111111111111111111111111 0\n')
     print(str(root));sys.exit(0)

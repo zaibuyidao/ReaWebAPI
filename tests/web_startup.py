@@ -8,7 +8,6 @@ import time
 def run_windows(host):
     folder = host['root'] / 'Scripts/startup'
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'app.json').write_text('{"id":"startup-probe"}', encoding='utf-8')
     page = folder / 'index.html'
     page.write_text('''<!doctype html><meta charset="utf-8"><style>html{background:#182838;color:white}</style>
 <p id="name">Loading</p><script>

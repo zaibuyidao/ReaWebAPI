@@ -57,7 +57,11 @@ void tick() {
     const std::string op = input.at("op");
     std::ofstream(resource / "keyboard-stage.txt") << op;
     if (op == "open") {
-      window_id = api<int(*)(const char*, const char*)>("ReaWeb_OpenEx")((resource / "Scripts/Keyboard/index.html").c_str(), "{\"hidden\":true}");
+      if (window_id) api<bool(*)(int)>("ReaWeb_Close")(window_id);
+      view = nil;
+      auto options = input.value("options", Json::object());
+      options["hidden"] = true;
+      window_id = api<int(*)(const char*, const char*)>("ReaWeb_OpenEx")((resource / "Scripts/Keyboard/index.html").c_str(), options.dump().c_str());
       std::ofstream(resource / "keyboard-stage.txt") << "opened " << window_id;
       if (!window_id) throw std::runtime_error(api<const char*(*)()>("ReaWeb_GetLastError")());
       api<bool(*)(int)>("ReaWeb_Show")(window_id);
