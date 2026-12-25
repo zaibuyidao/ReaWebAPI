@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from example_html import append_demo_script
 import shutil
 import sys
 import time
@@ -66,8 +67,7 @@ def main():
     for path in (ROOT / 'examples/main-demo').iterdir():
         if path.is_file():
             shutil.copy2(path, demo / path.name)
-    with (demo / 'app.js').open('a', encoding='utf-8') as stream:
-        stream.write(DEMO_PROBE)
+    append_demo_script(demo, DEMO_PROBE)
     effects = root / 'Effects'
     effects.mkdir(exist_ok=True)
     (effects / 'stress-load').write_text('''desc:Multi-window test load

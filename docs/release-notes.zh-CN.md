@@ -1,5 +1,6 @@
 # ReaWebAPI
 
+- 演示页面将 CSS、HTML、JavaScript 和 SVG 标志分区放在 `index.html` 中。Vite 模板在构建时内嵌编译后的脚本。
 - [External Clients](external-clients.zh-CN.md) 新增局域网接入和 HTTP，两项默认关闭。通过 Token 认证后即可用 WebSocket 或 HTTP 直接调用 C++ Native API Bridge，包括文件操作和动作。SDK 包含[通信协议](external-native-protocol.zh-CN.md)、Rust/WASM 浏览器示例和 C++ 无界面客户端。
 - Runtime 统一管理应用身份。保留有效原安装时，完整复制的应用首次启动会获得独立 ID 和存储。移动目录时保留身份标记即可继续使用新版本保存的窗口布局。
 - 弃用 `app.json`。应用名称、版本、作者与描述改用主入口 HTML 中的 `application-name`、`reawebapi-version`、`author`、`description` 元数据。新增 `reaper.app.getInfo()`。

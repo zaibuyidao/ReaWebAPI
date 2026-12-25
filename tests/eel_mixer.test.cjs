@@ -3,7 +3,8 @@ const {test} = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '../examples/backends/eel-mixer/app.js'), 'utf8');
+const { demoScript } = require('./example_html.cjs');
+const source = demoScript('backends/eel-mixer');
 const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 
 async function fixture(demo = 'eel-mixer') {
@@ -27,7 +28,7 @@ async function fixture(demo = 'eel-mixer') {
     cancelAnimationFrame: id => frames.delete(id),
     reaper: {events: {on: async (name, fn) => { events[name] = fn; }}, host: {send: text => { sent.push(text.split(' ')); return transport(); }}},
   });
-  vm.runInContext(demo === 'eel-mixer' ? source : fs.readFileSync(path.join(__dirname, '../examples/backends/eel-backend/app.js'), 'utf8'), context);
+  vm.runInContext(demo === 'eel-mixer' ? source : demoScript('backends/eel-backend'), context);
   await settle();
   const receive = text => events.message(text);
   const draw = () => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(fn => fn()); };

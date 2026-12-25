@@ -88,12 +88,9 @@ def check_browser(executable, root, port, token, count, controls=False):
     prefix = '/' + secrets.token_hex(16) + '/'
     result = []
     ready = threading.Event()
-    types = {'': 'text/html', 'app.js': 'application/javascript', 'style.css': 'text/css',
-             'reaweb_remote.wasm': 'application/wasm', 'setup': 'application/json'}
-
-    if controls:
-        types.pop('reaweb_remote.wasm')
-        types['control.js'] = 'application/javascript'
+    types = {'': 'text/html', 'setup': 'application/json'}
+    if not controls:
+        types['reaweb_remote.wasm'] = 'application/wasm'
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):

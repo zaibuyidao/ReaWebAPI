@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import json
 from pathlib import Path
+from example_html import append_demo_script
 import shutil
 import time
 
@@ -26,8 +27,7 @@ def run_checks(host, endpoints):
         web_runtime_network.configure(folder, endpoints)
         # Native bridge output is only a transport for the report. The checks
         # themselves execute in the browser using unmodified native Web APIs.
-        with (folder / 'app.js').open('a', encoding='utf-8') as stream:
-            stream.write("\nwindow.runtimeCheck.then(async report => reaper.host.send(JSON.stringify({...report, info:await reaper.app.getInfo()})));\n")
+        append_demo_script(folder, "\nwindow.runtimeCheck.then(async report => reaper.host.send(JSON.stringify({...report, info:await reaper.app.getInfo()})));\n")
     user32.PeekMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
     user32.TranslateMessage.argtypes = [C.POINTER(W.MSG)]
     user32.DispatchMessageW.argtypes = [C.POINTER(W.MSG)]

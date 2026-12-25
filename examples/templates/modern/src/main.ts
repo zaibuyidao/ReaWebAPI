@@ -1,4 +1,3 @@
-import './style.css';
 import ComputeWorker from './worker?worker&inline';
 
 const el = (id: string) => document.getElementById(id)!;

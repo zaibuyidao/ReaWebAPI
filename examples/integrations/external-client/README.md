@@ -8,13 +8,13 @@ Open `index.html` in a browser. Enable **Preferences → Plug-ins → ReaWebAPI 
 
 Keep **REAPER host** at `127.0.0.1` on the same computer. For another device, enable **Allow LAN access** in ReaWebAPI v0.3.10.20 or later, apply, and open a copy of the demo folder on that device. Enter the REAPER computer’s private IPv4 address (e.g. `192.168.1.10`), port and token, then click **Connect**. Use a trusted network because `ws://` is unencrypted.
 
-Every authenticated client can control playback, song selection, track gain, mute and FX parameters, and access host files and actions. Use a trusted rehearsal project. Click **Load or refresh controls** and choose regions or project tabs as songs. Refresh after external changes. The [SDK controls](../../../docs/external-clients.md#direct-sdk-controls) in `control.js` use `native.call`, `native.batch` and `native.run` directly. HTTP is optional.
+Every authenticated client can control playback, song selection, track gain, mute and FX parameters, and access host files and actions. Use a trusted rehearsal project. Click **Load or refresh controls** and choose regions or project tabs as songs. Refresh after external changes. The [SDK controls](../../../docs/external-clients.md#direct-sdk-controls) in the `sdk-controls` section of `index.html` use `native.call`, `native.batch` and `native.run` directly. HTTP is optional.
 
 The browser connects over WebSocket. For clients migrating from the retired mirror, the project buttons invoke `runtime.getProjectSummary` to read the track count and playback state. The other buttons query capabilities, subscribe to events and open binary streams. A producer must register the stream name before **Open stream** can succeed. The token stays in memory.
 
 Disconnect closes this session's subscriptions, pending invokes and stream consumers. Other clients and existing WebView apps remain connected.
 
-认证后可操作播放、切歌、轨道音量、静音和 FX 参数，也能访问宿主文件和动作。建议在可信环境和排练工程中试用。点击 **Load or refresh controls**，选择 Region 或工程标签作为歌曲。工程发生外部变更后请刷新。示例中 `control.js` 直接使用 `native.call`、`native.batch` 和 `native.run`，无需开启 HTTP。详见[直接用 SDK 控制 REAPER](../../../docs/external-clients.zh-CN.md#直接用-sdk-控制-reaper)。
+认证后可操作播放、切歌、轨道音量、静音和 FX 参数，也能访问宿主文件和动作。建议在可信环境和排练工程中试用。点击 **Load or refresh controls**，选择 Region 或工程标签作为歌曲。工程发生外部变更后请刷新。示例 `index.html` 的 `sdk-controls` 区块直接使用 `native.call`、`native.batch` 和 `native.run`，无需开启 HTTP。详见[直接用 SDK 控制 REAPER](../../../docs/external-clients.zh-CN.md#直接用-sdk-控制-reaper)。
 
 直接在浏览器打开 `index.html`。在 REAPER 的 **Preferences → Plug-ins → ReaWebAPI → External Clients** 中启用服务并应用设置，将 Token 复制到 Demo。
 

@@ -6,10 +6,42 @@
   <meta name="application-name" content="Transparent Window">
   <meta name="reawebapi-version" content="1.0.0">
   <title>Transparent Window</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root { color-scheme: dark; font: 14px/1.5 system-ui, sans-serif; color: #edf4ff; --panel-alpha: .72; }
+    html, body { background: transparent; margin: 0; }
+    body { padding: 32px; }
+    main {
+      max-width: 600px;
+      margin: auto;
+      overflow: hidden;
+      border-radius: 24px;
+      background: rgb(18 32 54 / var(--panel-alpha));
+    }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; user-select: none; }
+    section { padding: 24px; }
+    h1 { margin: 0 0 12px; font-size: 28px; }
+    p { color: #d1dceb; }
+    label { display: grid; gap: 8px; margin: 20px 0; }
+    input, button { font: inherit; }
+    input[type=text] { padding: 8px 12px; border: 1px solid #ffffff50; border-radius: 8px; background: #0003; color: inherit; }
+    button {
+      padding: 8px 12px;
+      border: 1px solid #ffffff50;
+      border-radius: 8px;
+      color: inherit;
+      background: #ffffff16;
+      cursor: pointer;
+    }
+    button:hover { background: #ffffff30; }
+    #close { padding: 0 10px; font-size: 22px; border: 0; background: transparent; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    output { display: block; margin-top: 20px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+  </style>
 </head>
 <body>
+  <!-- HTML / 透明窗口与交互控件 -->
   <main>
     <header data-reaweb-drag><strong>Transparent Window</strong><button id="close" aria-label="Close">×</button></header>
     <section>
@@ -18,9 +50,33 @@
       <p>透明留白透出 REAPER。移动窗口，观察底层内容与半透明面板的混合。</p>
       <label>Panel opacity / 面板不透明度 <input id="opacity" type="range" min="0.1" max="1" step="0.05" value="0.72"></label>
       <label>Input / 输入 <input type="text" placeholder="Keyboard and IME"></label>
-      <div class="actions"><button id="reload">Reload / 重新加载</button><button id="dock">Test Dock rejection / 测试停靠拒绝</button></div>
+      <div class="actions">
+        <button id="reload">Reload / 重新加载</button>
+        <button id="dock">Test Dock rejection / 测试停靠拒绝</button>
+      </div>
       <output id="status" aria-live="polite">Connecting…</output>
     </section>
   </main>
+
+  <!-- JavaScript / 透明度与窗口操作 -->
+  <script id="demo-js">
+    'use strict';
+    const status = document.querySelector('#status');
+    const report = error => { status.textContent = `${error.code || 'ERROR'}: ${error.message}`; };
+    const showState = state => {
+      status.textContent = `transparent: ${state.transparent}\ntransparentActive: ${state.transparentActive}\nframelessActive: ${state.framelessActive}`;
+    };
+    document.querySelector('#opacity').addEventListener('input', event => {
+      document.documentElement.style.setProperty('--panel-alpha', event.target.value);
+    });
+    document.querySelector('#close').onclick = () => reaper.window.close().catch(report);
+    document.querySelector('#reload').onclick = () => reaper.window.reload().catch(report);
+    document.querySelector('#dock').onclick = () => reaper.window.setDocked(true).catch(report);
+    (async () => {
+      await reaper.lifecycle.ready;
+      await reaper.events.on('window-state-changed', showState);
+      showState(await reaper.window.getState());
+    })().catch(report);
+  </script>
 </body>
 </html>

@@ -97,7 +97,7 @@ class SdkTests(unittest.TestCase):
                 self.assertIn('ReaWebAPI/SDK/web-runtime/modules/空 格#%.js', files)
                 self.assertIn(b'type="module"', files['ReaWebAPI/SDK/web-runtime/index.html'])
                 self.assertIn('ReaWebAPI/SDK/runtime-api.d.ts', files)
-                for path in ('external-client/control.js', 'browser-rust-wasm/src/lib.rs',
+                for path in ('external-client/index.html', 'browser-rust-wasm/src/lib.rs',
                              'browser-rust-wasm/Cargo.toml', 'native-http-client/main.cpp',
                              'native-http-client/CMakeLists.txt'):
                     self.assertIn('ReaWebAPI/SDK/' + path, files)
@@ -118,14 +118,14 @@ class SdkTests(unittest.TestCase):
                     self.assertIn(field, association['definitions'][0])
                     self.assertIn(field, sample)
                 self.assertIn('ReaWebAPI/docs/runtime-api-inventory.md', files)
-                self.assertIn('ReaWebAPI/SDK/runtime-demo/app.js', files)
+                self.assertIn('ReaWebAPI/SDK/runtime-demo/index.html', files)
                 self.assertEqual({Path(name).name for name in files if name.startswith('ReaWebAPI/SDK/native-stream/')},
                                  {'index.html', 'reawebapi-native-stream.lua', 'README.md'})
                 self.assertEqual({Path(name).name for name in files if name.startswith('ReaWebAPI/SDK/native-transport/')},
                                  {'index.html', 'reawebapi-native-transport.lua', 'README.md'})
                 self.assertIn('ReaWebAPI/SDK/lua-backend/reawebapi-lua-backend.lua', files)
                 for demo in ('eel-backend', 'eel-mixer'):
-                    for name in (f'reawebapi-{demo}.eel', 'index.html', 'app.js', 'style.css', 'README.md', 'README.zh-CN.md'):
+                    for name in (f'reawebapi-{demo}.eel', 'index.html', 'README.md', 'README.zh-CN.md'):
                         content = (ROOT / 'examples/backends' / demo / name).read_bytes()
                         if name.endswith('.md'):
                             content = content.replace(b'../../../docs/', b'../../docs/')
@@ -153,12 +153,19 @@ class SdkTests(unittest.TestCase):
                     digest, name = line.split('  ', 1)
                     self.assertEqual(hashlib.sha256(files[name]).hexdigest(), digest)
                 check_links(files)
-                self.assertEqual(files['ReaWebAPI/SDK/starter/app.js'], (ROOT / 'examples/templates/starter/app.js').read_bytes())
-                config = json.loads(files['ReaWebAPI/SDK/starter/jsconfig.json'])
-                self.assertIn('../*.d.ts', config['include'])
+                for app in ('eel-backend', 'eel-mixer', 'lua-backend', 'browser-rust-wasm', 'external-client',
+                            'native-service', 'isolation', 'runtime-demo', 'web-runtime', 'starter', 'frameless', 'transparent'):
+                    prefix = f'ReaWebAPI/SDK/{app}/'
+                    page = files[prefix + 'index.html']
+                    for title in (b'<!-- CSS /', b'<!-- HTML /', b'<!-- JavaScript /'):
+                        self.assertIn(title, page)
+                    self.assertNotRegex(page, rb'<script[^>]+src=|<link[^>]+stylesheet')
+                    self.assertFalse(any(prefix + old in files for old in ('app.js', 'ui.js', 'control.js', 'style.css')))
+                self.assertIn(b'native.run', files['ReaWebAPI/SDK/external-client/index.html'])
+                self.assertEqual(files['ReaWebAPI/SDK/starter/index.html'], (ROOT / 'examples/templates/starter/index.html').read_bytes())
                 modern = json.loads(files['ReaWebAPI/SDK/modern/tsconfig.json'])
                 self.assertIn('../*.d.ts', modern['include'])
-                self.assertIn(b'path="../reaper.d.ts"', files['ReaWebAPI/SDK/runtime-demo/app.js'])
+                self.assertIn(b'path="../reaper.d.ts"', files['ReaWebAPI/SDK/runtime-demo/index.html'])
 
 
 if __name__ == '__main__':

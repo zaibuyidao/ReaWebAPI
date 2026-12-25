@@ -91,7 +91,7 @@ def main():
     page = demo / 'index.html'
     html = page.read_text(encoding='utf-8')
     if args.demo == 'eel-mixer':
-        html = html.replace('<script src="app.js" defer>', '<script src="probe.js" defer></script>\n<script src="app.js" defer>')
+        html = html.replace('<script id="demo-js">', '<script src="probe.js"></script>\n<script id="demo-js">')
     else:
         html += '<script src="probe.js" defer></script>\n'
     page.write_text(html, encoding='utf-8')

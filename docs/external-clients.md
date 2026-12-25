@@ -95,7 +95,7 @@ if (track) {
 | Track gain and mute | Pass a `GetTrack` handle to `SetMediaTrackInfo_Value` with `D_VOL` or `B_MUTE`. The demo accepts linear gain from 0 to 4, with 1 at 0 dB |
 | FX parameters | Verify the target with `TrackFX_GetFXGUID`, call `TrackFX_SetParamNormalized` with a value from 0 to 1 and `TrackFX_EndParamEdit`, then read the result back |
 
-The demo’s `control.js` implements this behavior. Refresh `projectEpoch` and handles after switching or reloading projects. Only registered native services appear in service discovery. See the [SDK and HTTP protocol](external-native-protocol.md).
+See the `sdk-controls` script in the demo’s `index.html`. Refresh `projectEpoch` and handles after switching or reloading projects. Only registered native services appear in service discovery. See the [SDK and HTTP protocol](external-native-protocol.md).
 
 ## Services and events
 

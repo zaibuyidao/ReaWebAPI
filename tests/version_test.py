@@ -64,6 +64,10 @@ class VersionTests(unittest.TestCase):
             for name in local_files:
                 (stage / name).parent.mkdir(parents=True, exist_ok=True)
                 (stage / name).write_text('{}', encoding='utf-8')
+            old_assets = ('Scripts/ReaWebAPI/Example/logo.svg', 'Scripts/ReaWebAPI/Example/app.js',
+                          'ReaWebAPI/SDK/starter/style.css', 'ReaWebAPI/SDK/external-client/control.js')
+            for name in old_assets:
+                (stage / name).write_text('OLD DEMO FILE', encoding='utf-8')
             # Reusing an old staging directory must not publish local validation notes.
             local_docs = ('VALIDATION.md', 'SMOKE_TEST.md', 'windows-isolation-validation.md',
                           'windows-isolation-validation.zh-CN.md', 'webkit-isolation-validation.md',
@@ -83,7 +87,7 @@ class VersionTests(unittest.TestCase):
                     self.assertNotIn(name, archive.namelist())
                     self.assertNotIn(name.encode(), archive.read('SHA256SUMS.txt'))
                     self.assertTrue((stage / name).exists())
-                for name in local_docs:
+                for name in (*local_docs, *old_assets):
                     self.assertNotIn('ReaWebAPI/docs/' + name, archive.namelist())
                     self.assertNotIn(name.encode(), archive.read('SHA256SUMS.txt'))
                 for name in ('ReaWebAPI/BUILD.json', 'ReaWebAPI/SDK/BUILD.json'):

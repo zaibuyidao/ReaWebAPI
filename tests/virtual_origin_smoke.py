@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from example_html import append_demo_script
 import shutil
 import subprocess
 import sys
@@ -34,8 +35,6 @@ identities = dict.fromkeys(('A', 'B', 'Fallback'))
 folders = {name: root / name for name in identities}
 for name, folder in folders.items():
     shutil.copytree(source, folder)
-    page = folder / 'index.html'
-    page.write_text(page.read_text(encoding='utf-8').replace('<title>', '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'; style-src \'self\'; connect-src \'self\'; worker-src \'self\' blob:"><title>'), encoding='utf-8')
 launcher = root / 'zaibuyidao_ReaGBA.lua'
 reports = []
 visits = {}
@@ -72,16 +71,22 @@ for phase in phases:
     for index, (name, folder) in enumerate(folders.items()):
         output = root / f'{phase}-{name}.json'
         expected.append(output)
-        with (folder / 'app.js').open('w', encoding='utf-8') as stream:
-            stream.write((source / 'app.js').read_text(encoding='utf-8').replace('window.runtimeCheck = run();',
-                'window.runtimeCheck = reaper.lifecycle.ready.then(async () => {'
-                ' await reaper.window.show(); await reaper.window.setSize(440, 500);'
-                f' await reaper.window.setPosition({40 + index * 460}, 70);'
-                ' await reaper.window.focus(); return run(); });'))
-            stream.write('\nwindow.runtimeCheck.then(async report => {\n')
-            stream.write("report.appId = await reaper.app.getId(); report.dataPath = await reaper.app.getDataPath();\n")
-            stream.write("report.sourceLocation = new Error('source-location').stack;\n")
-            stream.write('await reaper.fs.writeText(' + json.dumps(output.as_posix()) + ', JSON.stringify(report), {overwrite:true});\n});\n')
+        # Always start with a fresh page so a moved or copied App cannot retain the previous probe.
+        html = (source / 'index.html').read_text(encoding='utf-8')
+        policy = "default-src 'self'; script-src 'self' 'nonce-cHJvYmU='; style-src 'nonce-cHJvYmU='; connect-src 'self'; worker-src 'self' blob:"
+        html = html.replace('<title>', f'<meta http-equiv="Content-Security-Policy" content="{policy}"><title>')
+        html = html.replace('<style>', '<style nonce="cHJvYmU=">').replace('<script ', '<script nonce="cHJvYmU=" ')
+        html = html.replace('window.runtimeCheck = run();',
+            'window.runtimeCheck = reaper.lifecycle.ready.then(async () => {'
+            ' await reaper.window.show(); await reaper.window.setSize(440, 500);'
+            f' await reaper.window.setPosition({40 + index * 460}, 70);'
+            ' await reaper.window.focus(); return run(); });')
+        (folder / 'index.html').write_text(html, encoding='utf-8')
+        append_demo_script(folder,
+            'window.runtimeCheck.then(async report => {\n'
+            'report.appId = await reaper.app.getId(); report.dataPath = await reaper.app.getDataPath();\n'
+            "report.sourceLocation = new Error('source-location').stack;\n"
+            'await reaper.fs.writeText(' + json.dumps(output.as_posix()) + ', JSON.stringify(report), {overwrite:true});\n});\n')
     paths = '{' + ','.join(json.dumps((folder / 'index.html').as_posix(), ensure_ascii=False) for folder in folders.values()) + '}'
     results = '{' + ','.join(json.dumps(path.as_posix()) for path in expected) + '}'
     launcher.write_text('''local ok, err = xpcall(function()
@@ -138,7 +143,7 @@ end
         assert report['runtime']['mode'] == 'app-virtual' and report['runtime']['localResources'], report
         visits[name] = visits.get(name, 0) + 1
         assert report['storageVisits'] == report['indexedDBVisits'] == visits[name], report
-        assert report['origin'] + '/app.js' in report['sourceLocation'], report
+        assert report['origin'] + '/index.html' in report['sourceLocation'], report
         record = json.loads((root / 'ReaWebAPI/Apps' / identities[name] / 'origin.json').read_text())
         assert record['schema'] == 2 and record['entry'] == 'index.html' and 'port' not in record, record
         reports.append({'phase': phase, 'app': name, **report})

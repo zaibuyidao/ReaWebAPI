@@ -1,18 +1,29 @@
 import { build } from 'vite';
-import { readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+
 const root = fileURLToPath(new URL('.', import.meta.url));
-await build({
+const output = await build({
   root,
   build: {
-    // Keep the Runtime's .reawebapi/identity.json between local builds.
-    emptyOutDir: false,
+    write: false,
+    minify: false,
     target: 'es2022',
-    lib: { entry: fileURLToPath(new URL('src/main.ts', import.meta.url)), name: 'ReaWebStarter', formats: ['iife'], fileName: () => 'app.js', cssFileName: 'style' },
-    cssCodeSplit: false
+    lib: { entry: fileURLToPath(new URL('src/main.ts', import.meta.url)), name: 'ReaWebStarter', formats: ['iife'] }
   }
 });
-const source = await readFile(new URL('index.html', import.meta.url), 'utf8');
-await writeFile(new URL('dist/index.html', import.meta.url), source
-  .replace('<script type="module" src="/src/main.ts"></script>', '<script defer src="./app.js"></script>')
-  .replace('</head>', '<link rel="stylesheet" href="./style.css"></head>'));
+
+// Vite serves the TypeScript entry in development. Ship its compiled code inside the page.
+const bundle = Array.isArray(output) ? output[0] : output;
+const entry = bundle.output.find(file => file.type === 'chunk' && file.isEntry);
+const html = await readFile(new URL('index.html', import.meta.url), 'utf8');
+const tag = '<script type="module" src="/src/main.ts"></script>';
+if (!entry || !html.includes(tag)) throw new Error('Missing modern starter entry');
+const script = entry.code.replace(/<\/script/gi, '<\\/script');
+const page = html.replace(tag, () => '<script id="demo-js">\n' + script + '\n  </script>');
+
+// Preserve the Runtime's dist/.reawebapi/identity.json across builds.
+const dist = new URL('dist/', import.meta.url);
+await mkdir(dist, { recursive: true });
+await cp(new URL('public/', import.meta.url), dist, { recursive: true });
+await writeFile(new URL('index.html', dist), page);

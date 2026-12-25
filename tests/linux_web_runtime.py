@@ -3,6 +3,7 @@ import ctypes as C
 import json
 import os
 from pathlib import Path
+from example_html import append_demo_script
 import select
 import shutil
 import signal
@@ -21,8 +22,7 @@ network, endpoints = web_runtime_network.start()
 for app in apps:
     shutil.copytree(root / 'examples/runtime-features/web-runtime', app)
     web_runtime_network.configure(app, endpoints)
-    with (app / 'app.js').open('a', encoding='utf-8') as stream:
-        stream.write("\nwindow.runtimeCheck.then(report => reaper.host.send('RUNTIME_REPORT:' + JSON.stringify(report)));\n")
+    append_demo_script(app, "\nwindow.runtimeCheck.then(report => reaper.host.send('RUNTIME_REPORT:' + JSON.stringify(report)));\n")
 x = C.CDLL('libX11.so.6')
 x.XOpenDisplay.argtypes = [C.c_char_p]; x.XOpenDisplay.restype = C.c_void_p
 x.XDefaultRootWindow.argtypes = [C.c_void_p]; x.XDefaultRootWindow.restype = C.c_ulong

@@ -1,10 +1,35 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="application-name" content="Frameless Window">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="application-name" content="Frameless Window">
   <meta name="reawebapi-version" content="1.0.0">
-  <title>Frameless Window</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+  <title>Frameless Window</title>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root { font: 14px system-ui, sans-serif; color: #e8edf4; background: #18212c; color-scheme: dark; }
+    body { margin: 0; }
+    header { display: flex; align-items: center; gap: 16px; min-height: 48px; padding: 6px 16px; background: #243345; }
+    header span { flex: 1; color: #aabbd0; }
+    main { padding: 20px; }
+    button, input { font: inherit; }
+    button { padding: 6px 12px; cursor: pointer; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 20px; background: #243345; }
+    label { display: flex; align-items: center; gap: 8px; }
+    pre { white-space: pre-wrap; overflow: auto; }
+    #error { color: #ffb0a9; }
+  </style>
+</head>
 <body>
-  <header data-reaweb-drag><strong>Frameless Window</strong><span>Drag here / 拖动此处</span><button id="dock">Dock / 停靠</button><button id="close" aria-label="Close / 关闭">×</button></header>
+  <!-- HTML / 无边框窗口与拖动区域 -->
+  <header data-reaweb-drag>
+    <strong>Frameless Window</strong>
+    <span>Drag here / 拖动此处</span>
+    <button id="dock">Dock / 停靠</button>
+    <button id="close" aria-label="Close / 关闭">×</button>
+  </header>
   <main>
     <p>Native window movement and eight resize edges. Controls remain interactive.</p>
     <p>原生窗口拖动与四边四角缩放，交互控件保留原有操作。</p>
@@ -16,10 +41,38 @@
     </div>
     <p>Counter and input values survive Dock/Undock. Fixed Size still allows programmatic resizing.</p>
     <p>停靠和浮动切换保留计数及输入内容。固定尺寸模式仍支持程序化调整。</p>
-    <button id="size">setSize(640, 420)</button><button id="devtools">DevTools</button>
+    <button id="size">setSize(640, 420)</button>
+    <button id="devtools">DevTools</button>
     <button id="frame">Show title bar / 显示标题栏</button>
     <label>Corner radius / 圆角半径 <input id="radius" type="number" min="0" max="64" value="0"></label>
-    <pre id="state" data-reaweb-no-drag></pre><p id="error" role="alert"></p>
+    <pre id="state" data-reaweb-no-drag></pre>
+    <p id="error" role="alert"></p>
   </main>
+
+  <!-- JavaScript / 窗口移动、缩放与停靠 -->
+  <script id="demo-js">
+    const element = id => document.getElementById(id);
+    const run = action => Promise.resolve().then(action).catch(error => { element('error').textContent = `${error.code || 'ERROR'}: ${error.message}`; });
+    let state, count = 0;
+    const render = value => {
+      state = value;
+      element('state').textContent = JSON.stringify(value, null, 2);
+      element('dock').textContent = value.docked ? 'Undock / 浮动' : 'Dock / 停靠';
+      element('frame').textContent = value.frameless ? 'Show title bar / 显示标题栏' : 'Hide title bar / 隐藏标题栏';
+      if (document.activeElement !== element('radius')) element('radius').value = value.cornerRadius;
+    };
+    element('count').onclick = () => { element('count').textContent = `Count / 计数: ${++count}`; };
+    element('close').onclick = () => run(() => reaper.window.close());
+    element('dock').onclick = () => run(() => reaper.window.setDocked(!state.docked));
+    element('size').onclick = () => run(() => reaper.window.setSize(640, 420));
+    element('devtools').onclick = () => run(() => reaper.debug.openDevTools());
+    element('frame').onclick = () => run(async () => render(await reaper.window.setFrameless(!state.frameless)));
+    element('radius').onchange = () => run(async () => render(await reaper.window.setCornerRadius(Number(element('radius').value))));
+    run(async () => {
+      await reaper.lifecycle.ready;
+      render(await reaper.window.getState());
+      await reaper.events.on('window-state-changed', render);
+    });
+  </script>
 </body>
 </html>

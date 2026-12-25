@@ -3,25 +3,113 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; script-src-elem 'unsafe-inline'; style-src 'self'; style-src-elem 'unsafe-inline'; base-uri 'none'">
   <meta name="application-name" content="Native Service">
   <meta name="reawebapi-version" content="1.0.0">
   <title>ReaWebAPI — Native Events and Host Service</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #171a20; color: #e9edf3; }
+    body { margin: 0; }
+    main { max-width: 1000px; margin: 36px auto; padding: 0 24px; }
+    h1 { font-size: 26px; }
+    p { color: #b8c4d1; }
+    #controls { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      padding: 9px 14px;
+      border: 1px solid #43546b;
+      border-radius: 6px;
+      background: #253247;
+      color: inherit;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .5; cursor: default; }
+    pre {
+      min-height: 280px;
+      max-height: 480px;
+      overflow: auto;
+      white-space: pre-wrap;
+      padding: 16px;
+      background: #0f1319;
+      border-radius: 8px;
+    }
+  </style>
 </head>
-<body><main>
-  <h1>Native Events and Host Service</h1>
-  <p>reawebapi-native-service.lua returns immediately. Native subscriptions and services stay active until this window closes.</p>
-  <p id="status" role="status">Connecting…</p>
-  <div id="controls">
-    <button id="subscribe">Subscribe</button><button id="unsubscribe">Unsubscribe</button>
-    <button id="ping">Test service: ping</button><button id="send">Test service: send</button>
-    <button id="pending">Test service: pending</button><button id="unregister">Test service: unregister</button>
-    <button id="lua">Lua echo (reawebapi-native-service-coexist.lua)</button><button id="dock">Dock / undock</button>
-    <button id="clear">Clear log</button>
-  </div>
-  <p>The optional test extension registers <code>test</code>. Its pending method times out after 30 seconds, or rejects when unregistered. Run reawebapi-native-service-coexist.lua to also enable Lua echo.</p>
-  <pre id="log" role="log" aria-live="off"></pre>
-</main></body>
+<body>
+  <!-- HTML / 原生服务与事件面板 -->
+  <main>
+    <h1>Native Events and Host Service</h1>
+    <p>reawebapi-native-service.lua returns immediately. Native subscriptions and services stay active until this window closes.</p>
+    <p id="status" role="status">Connecting…</p>
+    <div id="controls">
+      <button id="subscribe">Subscribe</button>
+      <button id="unsubscribe">Unsubscribe</button>
+      <button id="ping">Test service: ping</button>
+      <button id="send">Test service: send</button>
+      <button id="pending">Test service: pending</button>
+      <button id="unregister">Test service: unregister</button>
+      <button id="lua">Lua echo (reawebapi-native-service-coexist.lua)</button>
+      <button id="dock">Dock / undock</button>
+      <button id="clear">Clear log</button>
+    </div>
+    <p>The optional test extension registers <code>test</code>. Its pending method times out after 30 seconds, or rejects when unregistered. Run reawebapi-native-service-coexist.lua to also enable Lua echo.</p>
+    <pre id="log" role="log" aria-live="off"></pre>
+  </main>
+
+  <!-- JavaScript / 调用原生服务与订阅事件 -->
+  <script id="demo-js">
+    'use strict';
+    const log = document.querySelector('#log');
+    const write = (name, data) => {
+      const lines = log.textContent.split('\n').filter(Boolean);
+      lines.push(`${name}: ${JSON.stringify(data)}`);
+      log.textContent = lines.slice(-100).join('\n'); log.scrollTop = log.scrollHeight;
+    };
+    const names = ['track-selection-changed','track-state-changed','transport-state-changed','projects-state-changed',
+      'marker-list-changed','region-list-changed','current-region-changed','loop-points-changed','time-selection-changed'];
+    let disposers = [], serviceDisposers = [], busy = false;
+    const run = async action => {
+      try { await action(); } catch (error) { write(error.code || 'ERROR', error.message); }
+    };
+    const unsubscribe = async () => {
+      const all = [...disposers, ...serviceDisposers]; disposers = []; serviceDisposers = [];
+      await Promise.all(all.map(dispose => dispose()));
+    };
+    const subscribe = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        await unsubscribe();
+        for (const name of names) disposers.push(await reaper.events.on(name, data => write(name, data)));
+        disposers.push(await reaper.events.on('message', data => write('Lua echo', data)));
+        const service = reaper.host.service('test');
+        try {
+          serviceDisposers.push(await service.on('changed', data => write('test.changed', data)));
+          serviceDisposers.push(await service.on('unloaded', data => write('test.unloaded', data)));
+        } catch (error) { write(error.code, 'Optional test extension is not registered'); }
+      } finally { busy = false; }
+    };
+    for (const button of document.querySelectorAll('button')) button.disabled = true;
+    run(async () => {
+      await reaper.lifecycle.ready;
+      const info = await reaper.host.service('runtime').invoke('getInfo');
+      document.querySelector('#status').textContent = `Connected · v${info.version} · Native runtime active`;
+      for (const button of document.querySelectorAll('button')) button.disabled = false;
+      const actions = {
+        subscribe, unsubscribe,
+        ping: async () => write('test.ping', await reaper.host.service('test').invoke('ping')),
+        send: () => reaper.host.service('test').send('message', {text:'Hello from WebView'}),
+        pending: async () => write('test.pending', await reaper.host.service('test').invoke('pending')),
+        unregister: () => reaper.host.service('test').send('unregister'),
+        lua: () => reaper.host.send({method:'echo',payload:'Lua and Native coexist'}),
+        dock: async () => reaper.window.setDocked(!await reaper.window.isDocked()),
+        clear: () => { log.textContent = ''; }
+      };
+      for (const [id, action] of Object.entries(actions)) document.getElementById(id).onclick = () => run(action);
+      await reaper.lifecycle.on('cleanup', unsubscribe);
+      await subscribe();
+    });
+  </script>
+</body>
 </html>

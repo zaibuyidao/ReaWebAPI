@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from example_html import append_demo_script
 import shutil
 import subprocess
 import sys
@@ -33,8 +34,7 @@ else:
 (root / 'ReaWebAPI.ini').write_text('[ReaWebAPI]\nIdleWebViews=0\n')
 app = root / 'Scripts/Isolation'
 shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/runtime-features/isolation', app)
-with (app / 'app.js').open('a', encoding='utf-8') as stream:
-    stream.write('''
+append_demo_script(app, '''
 window.isolationCheck.then(async report => {
   report.reaperVersion = await reaper.native.run('return GetAppVersion()');
   await reaper.host.send(JSON.stringify(report));

@@ -1,19 +1,198 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="application-name" content="ReaWebAPI Runtime Studio">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="application-name" content="ReaWebAPI Runtime Studio">
   <meta name="reawebapi-version" content="0.1.8">
   <title>ReaWebAPI Runtime Studio</title>
-<link rel="stylesheet" href="style.css">
-<header><span>REAWEBAPI / 0.1.8</span><h1>Runtime Studio</h1><p>Explore an audio file and the current REAPER session.</p></header>
-<main>
-  <section><h2>Audio file</h2><div class="buttons"><button id="open">Open audio</button><button id="export" disabled>Export waveform JSON</button></div>
-    <p id="file">Choose a file to read its metadata and waveform.</p><canvas id="wave" width="1200" height="240" aria-label="Audio waveform"></canvas></section>
-  <section><h2>REAPER session</h2><p id="track">No track selected</p><button id="meter">Read track meter</button><pre id="levels">Peak readings appear here.</pre><p id="event">Waiting for host events…</p></section>
-  <section><h2>App and native drag/drop</h2><pre id="app-info">Reading App information…</pre><div class="buttons"><button id="data-folder">Show data folder</button><button id="drag-file" disabled>Drag selected audio out</button><button id="drag-text">Drag App name out</button></div><p>Hold and drag a button to another application. Drop files or text anywhere in this window to inspect them.</p><pre id="drop">No native drop yet.</pre></section>
-  <section><h2>Window and diagnostics</h2><div class="buttons"><button id="resize">Resize to 900 × 760</button><button id="dock">Toggle Docker</button><button id="reload">Reload</button><button id="diagnostics">Diagnostics</button></div><p><label><input id="daw-keyboard" type="checkbox" disabled> Route Space to REAPER outside editable fields</label></p><input aria-label="Space input test" placeholder="Space stays in this input"><p>This switch affects the current page only. Reload restores the launch setting for Space routing.</p><p>For background preloading, run the SDK hidden-start/reawebapi-hidden-start.lua example. It shows the window after the App sends ui-ready.</p><pre id="status" role="status">Connecting to REAPER…</pre></section>
-</main>
-<footer>Uses native REAPER APIs. File analysis does not edit your project.</footer>
-<script type="module" src="app.js"></script>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root {
+      color-scheme: dark;
+      --reaper-background:#25272b;
+      --reaper-text:#e8e9ed;
+      --reaper-highlight:#487ca5;
+      --reaper-panel:#30333a;
+      --reaper-border:#454a55;
+      font:15px/1.5 system-ui,sans-serif;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--reaper-background); color:var(--reaper-text); }
+    header,main,footer { max-width:1100px; margin:auto; padding:24px; }
+    header span { font-size:11px; letter-spacing:.2em; opacity:.7; }
+    h1 { font-size:32px; margin:8px 0; }
+    h2 { font-size:18px; margin-top:0; }
+    header p,footer { opacity:.75; }
+    main { display:grid; gap:16px; padding-top:0; }
+    section { padding:20px; border:1px solid var(--reaper-border); border-radius:10px; background:var(--reaper-panel); }
+    .buttons { display:flex; flex-wrap:wrap; gap:8px; }
+    button {
+      font:inherit;
+      color:inherit;
+      border:1px solid var(--reaper-border);
+      border-radius:6px;
+      padding:8px 14px;
+      background:var(--reaper-background);
+      cursor:pointer;
+    }
+    button:hover { border-color:var(--reaper-highlight); }
+    button:disabled { opacity:.4; cursor:default; }
+    button:focus-visible { outline:2px solid var(--reaper-highlight); outline-offset:3px; }
+    canvas { display:block; width:100%; height:160px; border-radius:6px; background:var(--reaper-background); }
+    pre { white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; font-size:12px; }
+    #file { overflow-wrap:anywhere; }
+    footer { padding-top:0; font-size:12px; }
+  </style>
+</head>
+<body>
+  <!-- HTML / 音频、工程与窗口工具 -->
+  <header>
+    <span>REAWEBAPI / 0.1.8</span>
+    <h1>Runtime Studio</h1>
+    <p>Explore an audio file and the current REAPER session.</p>
+  </header>
+  <main>
+    <section>
+      <h2>Audio file</h2>
+      <div class="buttons">
+        <button id="open">Open audio</button>
+        <button id="export" disabled>Export waveform JSON</button>
+      </div>
+      <p id="file">Choose a file to read its metadata and waveform.</p>
+      <canvas id="wave" width="1200" height="240" aria-label="Audio waveform"></canvas>
+    </section>
+    <section>
+      <h2>REAPER session</h2>
+      <p id="track">No track selected</p>
+      <button id="meter">Read track meter</button>
+      <pre id="levels">Peak readings appear here.</pre>
+      <p id="event">Waiting for host events…</p>
+    </section>
+    <section>
+      <h2>App and native drag/drop</h2>
+      <pre id="app-info">Reading App information…</pre>
+      <div class="buttons">
+        <button id="data-folder">Show data folder</button>
+        <button id="drag-file" disabled>Drag selected audio out</button>
+        <button id="drag-text">Drag App name out</button>
+      </div>
+      <p>Hold and drag a button to another application. Drop files or text anywhere in this window to inspect them.</p>
+      <pre id="drop">No native drop yet.</pre>
+    </section>
+    <section>
+      <h2>Window and diagnostics</h2>
+      <div class="buttons">
+        <button id="resize">Resize to 900 × 760</button>
+        <button id="dock">Toggle Docker</button>
+        <button id="reload">Reload</button>
+        <button id="diagnostics">Diagnostics</button>
+      </div>
+      <p><label><input id="daw-keyboard" type="checkbox" disabled> Route Space to REAPER outside editable fields</label></p>
+      <input aria-label="Space input test" placeholder="Space stays in this input">
+      <p>This switch affects the current page only. Reload restores the launch setting for Space routing.</p>
+      <p>For background preloading, run the SDK hidden-start/reawebapi-hidden-start.lua example. It shows the window after the App sends ui-ready.</p>
+      <pre id="status" role="status">Connecting to REAPER…</pre>
+    </section>
+  </main>
+  <footer>Uses native REAPER APIs. File analysis does not edit your project.</footer>
+
+  <!-- JavaScript / 音频分析、轨道操作与诊断 -->
+  <script type="module" id="demo-js">
+    /// <reference path="../../../runtime/reaper.d.ts" />
+    const el = id => document.getElementById(id);
+    let waveform = null;
+    let selectedAudioPath = null, appName = 'Runtime Studio';
+    let trackRevision = 0;
+    const showError = error => { el('status').textContent = `${error.code || 'ERROR'}: ${error.message}`; };
+    const action = (id, fn) => el(id).addEventListener('click', () => Promise.resolve().then(fn).catch(showError));
+    function draw() {
+      const canvas = el('wave'), context = canvas.getContext('2d');
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      if (!waveform) return;
+      context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--reaper-highlight').trim();
+      const height = canvas.height / waveform.channels;
+      for (let channel = 0; channel < waveform.channels; ++channel) {
+        const { min, max } = waveform.data[channel];
+        context.beginPath();
+        for (let i = 0; i < waveform.points; ++i) {
+          const x = i * canvas.width / waveform.points, center = height * (channel + 0.5);
+          context.moveTo(x, center - max[i] * height * 0.45); context.lineTo(x, center - min[i] * height * 0.45);
+        }
+        context.stroke();
+      }
+    }
+    async function selectedTrack() {
+      const revision = ++trackRevision;
+      const track = await reaper.audio.getSelectedTrackRef();
+      const name = track ? (await reaper.audio.getTrackMix(track)).name : 'No track selected';
+      if (revision === trackRevision) el('track').textContent = name;
+      return track;
+    }
+    action('open', async () => {
+      const path = await reaper.dialog.openFile({title:'Choose audio',filters:[{name:'Audio',extensions:['wav','aiff','flac','mp3','ogg']},{name:'All files',extensions:['*']}]});
+      if (!path) return;
+      el('open').disabled = true;
+      try {
+        const info = await reaper.audio.getFileInfo(path);
+        selectedAudioPath = info.path; el('drag-file').disabled = false;
+        el('file').textContent = `${info.path}\n${info.sampleRate} Hz · ${info.channels} channels · ${info.bitDepth ?? 'unknown'} bit · ${info.duration.toFixed(2)} seconds`;
+        el('status').textContent = 'Reading waveform…';
+        waveform = await reaper.audio.getWaveform(path, {points:1200}); draw();
+        el('export').disabled = false; el('status').textContent = `Read ${waveform.points} peak frames per channel.`;
+      } finally { el('open').disabled = false; }
+    });
+    action('export', async () => {
+      if (!waveform) return;
+      const path = await reaper.dialog.saveFile({title:'Export waveform',initialPath:'waveform.json',filters:[{name:'JSON',extensions:['json']}]});
+      if (path) { await reaper.fs.writeFile(path, JSON.stringify(waveform), {overwrite:true}); el('status').textContent = `Saved ${path}`; }
+    });
+    action('meter', async () => {
+      const track = await selectedTrack();
+      el('levels').textContent = track ? JSON.stringify(await reaper.audio.getTrackMeter(track), null, 2) : 'Select a track first.';
+    });
+    action('resize', () => reaper.window.setSize(900,760));
+    action('dock', async () => reaper.window.setDocked(!(await reaper.window.getState()).docked));
+    el('daw-keyboard').addEventListener('change', async event => {
+      const input = event.target;
+      input.disabled = true;
+      try { input.checked = await reaper.window.setDawKeyboard(input.checked); }
+      catch (error) { input.checked = !input.checked; showError(error); }
+      finally { input.disabled = false; }
+    });
+    action('reload', () => reaper.window.reload());
+    action('diagnostics', async () => { el('status').textContent = JSON.stringify(await reaper.debug.getDiagnostics(),null,2); });
+    action('data-folder', async () => reaper.system.revealInFileManager(await reaper.app.getDataPath()));
+    for (const [id, start] of [['drag-file', () => reaper.dragDrop.startFiles([selectedAudioPath])],
+      ['drag-text', () => reaper.dragDrop.startText(appName)]]) {
+      el(id).addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        start().then(accepted => { el('drop').textContent = accepted ? 'Copy accepted by the target.' : 'Drag cancelled or rejected.'; }).catch(showError);
+      });
+    }
+    try {
+      const capabilities = await reaper.lifecycle.ready;
+      el('daw-keyboard').checked = (await reaper.window.getState()).dawKeyboard;
+      el('daw-keyboard').disabled = false;
+      const infoStarted = performance.now();
+      const [app, platform, architecture] = await Promise.all([
+        reaper.app.getInfo(), reaper.system.getPlatform(), reaper.system.getArchitecture()
+      ]);
+      appName = app.name;
+      el('app-info').textContent = JSON.stringify({...app, platform, architecture}, null, 2);
+      try { performance.measure('reaweb.demo.appInfo', { start: infoStarted, end: performance.now() }); } catch {}
+      await reaper.events.on('native-drop', payload => { el('drop').textContent = JSON.stringify(payload,null,2); });
+      await reaper.theme.apply();
+      await reaper.events.on('theme-changed', draw);
+      await selectedTrack();
+      await reaper.events.on('track-selection-changed', async () => { await selectedTrack(); });
+      for (const name of ['track-added','track-deleted','project-changed','playback-state-changed','tempo-changed','marker-changed','fx-changed','project-loaded','project-saved'])
+        await reaper.events.on(name, event => { el('event').textContent = `${name}: ${JSON.stringify(event)}`; });
+      await reaper.lifecycle.on('cleanup', event => { localStorage.setItem('lastCleanup', JSON.stringify({reason:event.reason,time:Date.now()})); });
+      el('status').textContent = `Connected to ReaWebAPI ${capabilities.version}. Previous cleanup: ${localStorage.getItem('lastCleanup') || 'none'}`;
+    } catch (error) { showError(error); }
+  </script>
+</body>
 </html>

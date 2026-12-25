@@ -5,10 +5,30 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>REAPER transport · Rust + WebAssembly</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root { color-scheme: dark; font: 16px/1.45 system-ui, sans-serif; background: #121619; color: #eee; }
+    main { max-width: 36rem; padding: 2rem 1rem; margin: auto; }
+    header, .meter, fieldset { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+    header, .meter { color: #83dfbd; text-transform: uppercase; font: 600 .8rem monospace; letter-spacing: .08em; }
+    h1 { font-size: 2.6rem; margin-bottom: 0; }
+    p, label { color: #b9c5cb; }
+    form { display: grid; grid-template-columns: 2fr 1fr; gap: .8rem; }
+    label { min-width: 0; }
+    .wide { grid-column: 1 / -1; }
+    section { background: #1c2429; padding: 1.3rem; border-radius: .8rem; }
+    input, button { box-sizing: border-box; font: inherit; border-radius: .4rem; padding: .6rem; }
+    input { display: block; width: 100%; margin-top: .3rem; background: #131a1e; border: 1px solid #45515a; }
+    button { background: #364650; border: none; cursor: pointer; flex: 1; }
+    button:disabled { opacity: .55; cursor: default; }
+    #play, #connect { background: #83dfbd; color: #0c2521; font-weight: bold; }
+    fieldset { margin: 0; padding: 0; border: none; }
+    output { display: block; font: clamp(2rem,9vw,4.4rem)/1.7 monospace; }
+  </style>
 </head>
 <body>
+  <!-- HTML / 连接、播放与工程状态 -->
   <main>
     <header><span>ReaWebAPI</span><span>Rust / WASM</span></header>
     <h1>Transport</h1>
@@ -32,5 +52,97 @@
       </fieldset>
     </section>
   </main>
+
+  <!-- JavaScript / WebSocket 连接与 Rust/WASM 调用 -->
+  <script id="demo-js">
+    'use strict';
+    const el = id => document.getElementById(id);
+    const statusText = text => { el('status').textContent = text; };
+    let wasm, socket, timer, pending, nextId = 2;
+    const decoder = new TextDecoder();
+    function send(ptr, length) {
+      socket.send(decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, length)));
+    }
+    function close(message) {
+      clearInterval(timer);
+      if (socket) socket.close();
+      socket = null;
+      pending = null;
+      el('connect').disabled = !wasm;
+      el('disconnect').disabled = el('actions').disabled = true;
+      el('state').textContent = 'Offline';
+      statusText(message);
+    }
+    function request(action) {
+      if (pending || !socket || socket.readyState !== WebSocket.OPEN) return;
+      const id = ++nextId;
+      pending = {id, action, time: performance.now()};
+      if (!wasm.request(id, action)) close('WebAssembly rejected the request.');
+    }
+    function render([count, state, play, cursor]) {
+      el('count').textContent = count + ' tracks';
+      el('state').textContent = state & 4 ? 'Recording' : state & 2 ? 'Paused' : state & 1 ? 'Playing' : 'Stopped';
+      const ms = Math.round(1000 * (state & 3 ? play : cursor));
+      const abs = Math.abs(ms);
+      el('position').textContent = (ms < 0 ? '−' : '') + String(Math.floor(abs / 60000)).padStart(2, '0') +
+        ':' + String(Math.floor(abs / 1000) % 60).padStart(2, '0') + '.' + String(abs % 1000).padStart(3, '0');
+    }
+    function receive(event) {
+      if (event.target !== socket) return;
+      const {id, result, error} = JSON.parse(event.data);
+      if (error) return close(error.code + ' · ' + error.message);
+      if (id === 1 && result.authenticated) {
+        socket.send(JSON.stringify({type: 'request', id: 2, method: 'system.getCapabilities', params: {}}));
+      } else if (id === 2) {
+        if (!['native.call', 'native.batch'].every(name => result.methods.includes(name)))
+          return close('This server does not support the required SDK methods.');
+        statusText('Connected · reading the current project');
+        el('actions').disabled = false;
+        request(0);
+        timer = setInterval(() => {
+          if (pending && performance.now() - pending.time > 10000) return close('Timed out. Check the project before retrying.');
+          request(0);
+        }, 500);
+      } else if (pending && id === pending.id) {
+        const action = pending.action;
+        pending = null;
+        if (action === 0) render(result);
+        else request(0);
+      }
+    }
+    el('connection').onsubmit = event => {
+      event.preventDefault();
+      const host = el('host').value.trim(), token = el('token').value.trim();
+      const parts = host.split('.'), [a, b] = parts.map(Number);
+      if (parts.length !== 4 || !parts.every(s => /^(0|[1-9]\d{0,2})$/.test(s) && +s < 256) ||
+          !(host === '127.0.0.1' || a === 10 || a === 172 && b >= 16 && b <= 31 ||
+            a === 192 && b === 168 || a === 169 && b === 254)) return statusText('Use a loopback or private IPv4 address.');
+      if (!/^[a-f0-9]{64}$/.test(token)) return statusText('Check the access token.');
+      const connection = socket = new WebSocket('ws://' + host + ':' + el('port').value);
+      el('connect').disabled = true;
+      el('disconnect').disabled = false;
+      statusText('Connecting…');
+      connection.onopen = () => {
+        if (socket !== connection) return;
+        el('token').value = '';
+        connection.send(JSON.stringify({type: 'request', id: 1, method: 'auth.authenticate', params: {token, protocolVersion: 1}}));
+      };
+      connection.onmessage = receive;
+      connection.onclose = () => { if (socket === connection) close('Disconnected. Check the server settings and network.'); };
+    };
+    el('disconnect').onclick = () => close('Disconnected.');
+    ['read','play','pause','stop'].forEach((id, action) => {
+      el(id).onclick = () => {
+        if (pending?.action === 0) pending = null; // A manual command supersedes a pending display refresh.
+        request(action);
+      };
+    });
+    fetch('reaweb_remote.wasm').then(async response => {
+      if (!response.ok) throw Error('Build the Rust example first.');
+      const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {browser: {send}});
+      wasm = instance.exports;
+      close('WebAssembly ready.');
+    }).catch(error => statusText('Serve this folder over local HTTP. ' + error.message));
+  </script>
 </body>
 </html>

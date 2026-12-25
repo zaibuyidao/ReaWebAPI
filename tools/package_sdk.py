@@ -66,8 +66,8 @@ def payload(root, version, revision, reference=None):
                  'external-native-protocol.md', 'external-native-protocol.zh-CN.md'):
         paths[f'ReaWebAPI/docs/{name}'] = root / 'docs' / name
     for demo, names in {
-        'external-client': ('index.html', 'app.js', 'control.js', 'style.css', 'README.md'),
-        'browser-rust-wasm': ('index.html', 'app.js', 'style.css', 'Cargo.toml', 'src/lib.rs',
+        'external-client': ('index.html', 'README.md'),
+        'browser-rust-wasm': ('index.html', 'Cargo.toml', 'src/lib.rs',
                               'reaweb_remote.wasm', 'README.md'),
         'native-http-client': ('CMakeLists.txt', 'main.cpp', 'README.md'),
     }.items():
@@ -75,33 +75,33 @@ def payload(root, version, revision, reference=None):
             paths[f'ReaWebAPI/SDK/{demo}/{name}'] = root / 'examples/integrations' / demo / name
     paths['ReaWebAPI/docs/native-services.md'] = root / 'docs/native-services.md'
     paths['ReaWebAPI/docs/native-services.zh-CN.md'] = root / 'docs/native-services.zh-CN.md'
-    for name in ('reawebapi-native-service.lua', 'reawebapi-native-service-coexist.lua', 'index.html', 'app.js', 'style.css', 'README.md'):
+    for name in ('reawebapi-native-service.lua', 'reawebapi-native-service-coexist.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/native-service/{name}'] = root / 'examples/integrations/native-service' / name
-    for name in ('reawebapi-lua-backend.lua', 'index.html', 'app.js', 'style.css', 'README.md'):
+    for name in ('reawebapi-lua-backend.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/lua-backend/{name}'] = root / 'examples/backends/lua-backend' / name
     for demo in ('eel-backend', 'eel-mixer'):
-        for name in (f'reawebapi-{demo}.eel', 'index.html', 'app.js', 'style.css', 'README.md', 'README.zh-CN.md'):
+        for name in (f'reawebapi-{demo}.eel', 'index.html', 'README.md', 'README.zh-CN.md'):
             paths[f'ReaWebAPI/SDK/{demo}/{name}'] = root / 'examples/backends' / demo / name
-    for name in ('reawebapi-runtime-demo.lua', 'index.html', 'app.js', 'style.css'):
+    for name in ('reawebapi-runtime-demo.lua', 'index.html'):
         paths[f'ReaWebAPI/SDK/runtime-demo/{name}'] = root / 'examples/runtime-features/runtime-demo' / name
     for name in ('reawebapi-hidden-start.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/hidden-start/{name}'] = root / 'examples/runtime-features/hidden-start' / name
-    for name in ('reawebapi-isolation.lua', 'index.html', 'app.js', 'worker.js', 'dependency.js', 'atomic.wasm', 'atomic.wat', 'README.md', 'README.zh-CN.md'):
+    for name in ('reawebapi-isolation.lua', 'index.html', 'worker.js', 'dependency.js', 'atomic.wasm', 'atomic.wat', 'README.md', 'README.zh-CN.md'):
         paths[f'ReaWebAPI/SDK/isolation/{name}'] = root / 'examples/runtime-features/isolation' / name
-    for name in ('reawebapi-frameless-resizable.lua', 'reawebapi-frameless-fixed.lua', 'launch.lua', 'index.html', 'app.js', 'style.css', 'README.md'):
+    for name in ('reawebapi-frameless-resizable.lua', 'reawebapi-frameless-fixed.lua', 'launch.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/frameless/{name}'] = root / 'examples/windows/frameless' / name
     for name in ('reawebapi-overlay.lua', 'restore-interaction.lua', 'close-overlay.lua', 'index.html', 'README.md', 'README.zh-CN.md'):
         paths[f'ReaWebAPI/SDK/overlay/{name}'] = root / 'examples/windows/overlay' / name
-    for name in ('reawebapi-transparent.lua', 'index.html', 'app.js', 'style.css', 'README.md'):
+    for name in ('reawebapi-transparent.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/transparent/{name}'] = root / 'examples/windows/transparent' / name
-    for name in ('reawebapi-starter.lua', 'index.html', 'app.js', 'style.css', 'jsconfig.json'):
+    for name in ('reawebapi-starter.lua', 'index.html'):
         paths[f'ReaWebAPI/SDK/starter/{name}'] = root / 'examples/templates/starter' / name
-    for name in ('reawebapi-web-runtime.lua', 'index.html', 'app.js', 'ui.js', 'style.css', 'README.md', 'README.zh-CN.md',
+    for name in ('reawebapi-web-runtime.lua', 'index.html', 'README.md', 'README.zh-CN.md',
                  'data/config.json', 'modules/空 格#%.js', 'workers/classic.js', 'workers/module.js'):
         paths[f'ReaWebAPI/SDK/web-runtime/{name}'] = root / 'examples/runtime-features/web-runtime' / name
     for name in ('README.md', 'README.zh-CN.md', 'reawebapi-modern.lua', 'reawebapi-modern-dev.lua', 'index.html',
                  'package.json', 'package-lock.json', 'tsconfig.json', 'build.mjs',
-                 'src/main.ts', 'src/worker.ts', 'src/style.css', 'public/data.json'):
+                 'src/main.ts', 'src/worker.ts', 'public/data.json'):
         paths[f'ReaWebAPI/SDK/modern/{name}'] = root / 'examples/templates/modern' / name
     for name in ('README.md', 'README.zh-CN.md', 'development.md', 'development.zh-CN.md', 'linux-webkit-runtime.md', 'linux-webkit-runtime.zh-CN.md', 'eel-backend-compatibility.md', 'eel-backend-compatibility.zh-CN.md', 'release-notes.zh-CN.md',
                  'devtools.md', 'devtools.zh-CN.md', 'diagnostics.md', 'diagnostics.zh-CN.md',
@@ -133,8 +133,7 @@ def payload(root, version, revision, reference=None):
             if name in ('ReaWebAPI/docs/release-notes.md', 'ReaWebAPI/docs/release-notes.zh-CN.md'):
                 text = re.sub(r'\A# ReaWebAPI[ \t]*\r?\n', f'# ReaWebAPI v{version}\n', text, count=1)
             content = text.encode('utf-8')
-        elif name in ('ReaWebAPI/SDK/starter/jsconfig.json', 'ReaWebAPI/SDK/modern/tsconfig.json',
-                      'ReaWebAPI/SDK/runtime-demo/app.js'):
+        elif name in ('ReaWebAPI/SDK/modern/tsconfig.json', 'ReaWebAPI/SDK/runtime-demo/index.html'):
             # Source examples are nested; packaged examples remain beside the SDK declarations.
             content = content.replace(b'../../../runtime/', b'../')
         files[name] = content
@@ -155,8 +154,21 @@ def stage_sdk(stage, version, revision='local', root=ROOT, reference=None):
         raise ValueError(f"Unexpected retired paths in staging tree: {kept}")
     for directory in ('ReaWebAPI/SDK/video-preview', 'Scripts/ReaWebAPI/Example/video-preview'):
         (stage / directory / 'ReaWebAPI_VideoPreview.lua').unlink(missing_ok=True)
-    for name in ('app.js', 'style.css'):
-        (stage / 'ReaWebAPI/SDK/native-transport' / name).unlink(missing_ok=True)
+    # Remove only previously packaged assets when reusing a staging directory.
+    demos = stage / 'Scripts/ReaWebAPI/Example'
+    sdk = stage / 'ReaWebAPI/SDK'
+    for directory in (demos, sdk):
+        for name in ('eel-backend', 'eel-mixer', 'lua-backend', 'browser-rust-wasm',
+                     'external-client', 'native-service', 'native-transport', 'frameless', 'transparent'):
+            for asset in ('app.js', 'style.css'):
+                (directory / name / asset).unlink(missing_ok=True)
+        (directory / 'external-client/control.js').unlink(missing_ok=True)
+    for name in ('app.js', 'style.css', 'logo.svg'):
+        (demos / name).unlink(missing_ok=True)
+    for name in ('starter/app.js', 'starter/style.css', 'starter/jsconfig.json', 'modern/src/style.css',
+                 'runtime-demo/app.js', 'runtime-demo/style.css', 'isolation/app.js',
+                 'web-runtime/app.js', 'web-runtime/style.css', 'web-runtime/ui.js'):
+        (sdk / name).unlink(missing_ok=True)
     for name, content in files.items():
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -5,6 +5,7 @@ DLL and DSP. Observes existing diagnostics: reveal is NOT compositor visibility.
 Run with --prepare, then --run NAME --suite smoke|warm|cold-app|cold-jsfx.
 """
 from pathlib import Path
+from example_html import append_demo_script
 import argparse, json, shutil, subprocess, time, hashlib, os
 import psutil
 
@@ -68,13 +69,11 @@ def prepare():
     dest=PORT/'Scripts/starter';shutil.copytree(ROOT/'examples/templates/starter',dest,dirs_exist_ok=True)
     (dest/'probe.js').write_text(PROBE,encoding='utf-8')
     p=dest/'index.html';p.write_text(p.read_text(encoding='utf-8').replace('<head>','<head><script src="probe.js"></script>'),encoding='utf-8')
-    with (dest/'app.js').open('a',encoding='utf-8') as f:
-        f.write("\n{const b=document.getElementById('refresh');const ob=new MutationObserver(()=>{if(!b.disabled){ob.disconnect();window.__latencyDone();}});ob.observe(b,{attributes:true,attributeFilter:['disabled']});}\n")
+    append_demo_script(dest, "\n{const b=document.getElementById('refresh');const ob=new MutationObserver(()=>{if(!b.disabled){ob.disconnect();window.__latencyDone();}});ob.observe(b,{attributes:true,attributeFilter:['disabled']});}\n")
     dest=PORT/'Scripts/demo';shutil.copytree(ROOT/'examples/main-demo',dest,dirs_exist_ok=True)
     (dest/'probe.js').write_text(PROBE,encoding='utf-8')
     p=dest/'index.html';p.write_text(p.read_text(encoding='utf-8').replace('<head>','<head><script src="probe.js"></script>'),encoding='utf-8')
-    with (dest/'app.js').open('a',encoding='utf-8') as f:
-        f.write("\n{const b=document.getElementById('read-project');const ob=new MutationObserver(()=>{if(!b.disabled){ob.disconnect();window.__latencyDone();}});ob.observe(b,{attributes:true,attributeFilter:['disabled']});}\n")
+    append_demo_script(dest, "\n{const b=document.getElementById('read-project');const ob=new MutationObserver(()=>{if(!b.disabled){ob.disconnect();window.__latencyDone();}});ob.observe(b,{attributes:true,attributeFilter:['disabled']});}\n")
     hashes={str(p.relative_to(FX)):hashlib.sha256(p.read_bytes()).hexdigest() for p in FX.rglob('*') if p.is_file()}
     (BASE/'input-hashes.json').write_text(json.dumps({'fx':hashes,'dll':hashlib.sha256((PORT/'UserPlugins/reaper_reawebapi-x64.dll').read_bytes()).hexdigest()},indent=2),encoding='utf-8')
 

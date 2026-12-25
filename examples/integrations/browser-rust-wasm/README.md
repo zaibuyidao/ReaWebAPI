@@ -21,7 +21,7 @@ The page shows track count, state and position every 500 ms. Try Play, Pause and
 
 ## Rebuild · 重新编译
 
-The included `reaweb_remote.wasm` runs as shipped. Rust in [src/lib.rs](src/lib.rs) builds the `native.batch` snapshot and `native.call` transport requests. The [browser adapter](app.js) handles authentication, copies the imported UTF-8 buffer synchronously, sends WebSocket messages and renders responses. No npm packages or Rust crates are required.
+The included `reaweb_remote.wasm` runs as shipped. Rust in [src/lib.rs](src/lib.rs) builds the `native.batch` snapshot and `native.call` transport requests. The [JavaScript block in index.html](index.html) handles authentication, copies the imported UTF-8 buffer synchronously, sends WebSocket messages and renders responses. No npm packages or Rust crates are required.
 
 目录内附可直接加载的 WASM。修改 Rust 源码后可在本目录执行以下命令。`browser.send(ptr,len)` 在函数返回前复制消息。浏览器负责认证、WebSocket、界面和错误处理，Rust 生成实际 SDK 请求。
 

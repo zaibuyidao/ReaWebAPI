@@ -37,16 +37,13 @@ SDK/
   starter/
     reawebapi-starter.lua
     index.html
-    app.js
-    style.css
-    jsconfig.json
 ```
 
 No web server, npm install or build step is needed for this JavaScript template. The Lua action can finish immediately after `reaper.ReaWeb_Open`: the extension owns the window. The starter passes its launcher source as `instanceKey`, so rerunning it focuses the existing page. See [window instances](host-api.md#window-instances) for named windows and explicit multiple instances. The page runs in a browser environment, not Node.js. Ordinary browsers do not provide `reaper.window.reaper`.
 
-Use relative paths for bundled assets and a deferred classic script (`<script src="app.js" defer></script>`). If using a bundler, emit files suitable for a local HTML entry point. Test asset loading, module loading and any network requests on each target WebView. A development server URL cannot be passed to `reaper.window.open`, which accepts local `.html` or `.htm` files.
+Open `starter/index.html` to edit the labeled CSS, HTML and JavaScript sections. The script follows the markup so it can access the page elements directly. Use relative paths for additional assets. If using a bundler, emit files suitable for a local HTML entry point. Test asset loading, module loading and any network requests on each target WebView. A development server URL cannot be passed to `reaper.window.open`, which accepts local `.html` or `.htm` files.
 
-The starter's `jsconfig.json` enables JavaScript type checking without compilation. See the [TypeScript checkJs documentation](https://www.typescriptlang.org/tsconfig/checkJs.html). For TypeScript, include all three `.d.ts` files and compile your `.ts` files to browser JavaScript. The SDK declares a global object, so do not `import reaper`.
+If you move scripts into separate `.js` files, you can enable [checkJs](https://www.typescriptlang.org/tsconfig/checkJs.html) in `jsconfig.json`. For TypeScript, include all three `.d.ts` files and compile your `.ts` files to browser JavaScript. The SDK declares a global object, so do not `import reaper`.
 
 ## EEL2 backend
 

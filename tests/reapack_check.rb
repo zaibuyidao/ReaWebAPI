@@ -8,7 +8,7 @@ items = ReaPack::Index::Provides.parse_each(header[:provides]).to_a
 native, scripts = items.partition { |item| item.type == :extension }
 abort 'Expected nine native files' unless native.size == 9 && native.all?(&:platform)
 demo_root = File.expand_path('../examples/main-demo', __dir__)
-demo_files = %w[ReaWebAPI_Demo.lua app.js index.html logo.svg style.css]
+demo_files = %w[ReaWebAPI_Demo.lua index.html]
 help_launcher = 'api-reference/ReaWebAPI - API Reference.lua'
 reference_files = ['api-reference/reawebapihelp.html', 'api-reference/native-api.json', help_launcher]
 expected = (demo_files.map { |name| "web/#{name}" } + reference_files).sort

@@ -6,10 +6,22 @@
   <meta name="application-name" content="Lua Backend">
   <meta name="reawebapi-version" content="1.0.0">
   <title>Lua Backend · ReaWebAPI</title>
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js" defer></script>
+
+  <!-- CSS / 页面样式 -->
+  <style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #e6ece7; background: #17201b; color-scheme: dark; }
+    body { margin: 0; padding: 32px; }
+    main { max-width: 560px; margin: auto; }
+    .eyebrow { color: #b7f58a; letter-spacing: .12em; font-size: 12px; }
+    h1 { font-size: 32px; margin-bottom: 8px; }
+    #name { overflow-wrap: anywhere; font-size: 22px; }
+    label { display: flex; justify-content: space-between; margin-top: 32px; }
+    input { width: 100%; accent-color: #b7f58a; }
+    #status { color: #b7f58a; }
+  </style>
 </head>
 <body>
+  <!-- HTML / Lua 消息面板 -->
   <main>
     <p class="eyebrow">REAWEBAPI · LUA BACKEND</p>
     <h1>Selected track</h1>
@@ -19,5 +31,32 @@
     <p>Lua reads and updates REAPER. This page sends commands and displays track state.</p>
     <p id="status" role="status">Launch reawebapi-lua-backend.lua from REAPER.</p>
   </main>
+
+  <!-- JavaScript / 发送请求与显示 Lua 响应 -->
+  <script id="demo-js">
+    'use strict';
+    (async () => {
+      const name = document.querySelector('#name');
+      const volume = document.querySelector('#volume');
+      const value = document.querySelector('#value');
+      const status = document.querySelector('#status');
+      const report = error => { status.textContent = error.message; };
+      try {
+        if (!window.reaper?.host) throw new Error('Launch reawebapi-lua-backend.lua with a ReaWebAPI version that supports host messages.');
+        await reaper.events.on('message', text => {
+          const data = JSON.parse(text);
+          if (data.type !== 'state') return;
+          name.textContent = data.track?.name || 'No track selected';
+          volume.disabled = !data.track;
+          volume.value = data.track?.volume ?? 0;
+          value.textContent = data.track ? `${Math.round(data.track.volume * 100)}%` : '—';
+          status.textContent = 'Connected to Lua';
+        });
+        volume.addEventListener('input', () => { value.textContent = `${Math.round(Number(volume.value) * 100)}%`; });
+        volume.addEventListener('change', () => reaper.host.send(`volume ${volume.value}`).catch(report));
+        await reaper.host.send('ready');
+      } catch (error) { report(error); }
+    })();
+  </script>
 </body>
 </html>

@@ -39,16 +39,13 @@ SDK/
   starter/
     reawebapi-starter.lua
     index.html
-    app.js
-    style.css
-    jsconfig.json
 ```
 
 这个 JavaScript 模板无需服务器、npm 安装或构建步骤。Lua 调用 `reaper.ReaWeb_Open` 后即可结束，窗口由扩展管理。Starter 将启动脚本 source 作为 `instanceKey`，重复运行时聚焦已有页面。命名窗口和显式多实例见[窗口实例](host-api.zh-CN.md#窗口实例)。页面运行于浏览器环境，不是 Node.js。普通浏览器不提供 `reaper.window.reaper`。
 
-资源使用相对路径，入口采用延迟执行的普通脚本 `<script src="app.js" defer></script>`。使用打包器时，应输出适合本地 HTML 入口的文件，并在各平台 WebView 中验证资源、模块及网络请求。`reaper.window.open` 只接受本地 `.html` 或 `.htm` 文件，不能直接打开开发服务器网址。
+打开 `starter/index.html`，按区块标题找到 CSS、HTML 和 JavaScript。脚本位于页面结构之后，可以直接访问界面元素。其他资源使用相对路径。使用打包器时，应输出适合本地 HTML 入口的文件，并在各平台 WebView 中验证资源、模块及网络请求。`reaper.window.open` 只接受本地 `.html` 或 `.htm` 文件，不能直接打开开发服务器网址。
 
-模板的 `jsconfig.json` 开启 JavaScript 类型检查，不生成编译产物，配置含义见 [TypeScript checkJs 文档](https://www.typescriptlang.org/tsconfig/checkJs.html)。使用 TypeScript 时，包含全部三个 `.d.ts` 文件，并先将 `.ts` 编译为浏览器 JavaScript。SDK 声明的是全局对象，不需要 `import reaper`。
+如果将脚本拆分为独立的 `.js` 文件，可在 `jsconfig.json` 中启用 [checkJs](https://www.typescriptlang.org/tsconfig/checkJs.html)。使用 TypeScript 时，包含全部三个 `.d.ts` 文件，并先将 `.ts` 编译为浏览器 JavaScript。SDK 声明的是全局对象，不需要 `import reaper`。
 
 ## EEL2 Backend
 

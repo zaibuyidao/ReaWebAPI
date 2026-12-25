@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import json
 from pathlib import Path
+from example_html import append_demo_script
 import shutil
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,8 +15,7 @@ def run_windows(host):
     source = Path(__file__).resolve().parents[1] / 'examples/runtime-features/isolation'
     app = root / 'Scripts/Isolation'
     shutil.copytree(source, app, dirs_exist_ok=True)
-    with (app / 'app.js').open('a') as out:
-        out.write("\nwindow.isolationCheck.then(report=>reaper.host.send('ISOLATION:' + JSON.stringify(report) + '\\n'),error=>reaper.host.send('ISOLATION_ERROR:' + String(error) + '\\n'));\n")
+    append_demo_script(app, "\nwindow.isolationCheck.then(report=>reaper.host.send('ISOLATION:' + JSON.stringify(report) + '\\n'),error=>reaper.host.send('ISOLATION_ERROR:' + String(error) + '\\n'));\n")
     diagnostics = C.CFUNCTYPE(C.c_char_p, C.c_int)(host['registrations'][b'API_ReaWeb_GetDiagnostics'])
     user32.PeekMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
     user32.TranslateMessage.argtypes = [C.POINTER(W.MSG)]

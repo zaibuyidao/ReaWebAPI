@@ -6,6 +6,7 @@ from ctypes import wintypes as W
 import json
 import os
 from pathlib import Path
+from example_html import append_demo_script
 import sys
 import shutil
 import socket
@@ -755,8 +756,7 @@ try:
 '''.replace('EXPECTED', expected_name), encoding='utf-8')
         if args.studio:
             source = Path(__file__).resolve().parents[1] / 'examples/runtime-features/runtime-demo'
-            for name in ('index.html', 'app.js', 'style.css'):
-                shutil.copyfile(source / name, folder / name)
+            shutil.copyfile(source / 'index.html', folder / 'index.html')
             driver = r'''
 (async () => {
   const until = async predicate => {
@@ -790,11 +790,10 @@ try:
   await reaper.window.close();
 })().catch(async error => { await reaper.debug.error(error); });
 '''
-            with (folder / 'app.js').open('a', encoding='utf-8') as stream:
-                stream.write(driver)
+            append_demo_script(folder, driver)
         if args.demo:
             source = Path(__file__).resolve().parents[1] / 'examples/main-demo'
-            for name in ('index.html', 'app.js', 'style.css', 'logo.svg', 'ReaWebAPI_Demo.lua'):
+            for name in ('index.html', 'ReaWebAPI_Demo.lua'):
                 shutil.copyfile(source / name, folder / name)
             driver = r'''
 (async () => {
@@ -875,8 +874,9 @@ try:
     await until(() => el('activity').textContent.includes('→ 0.000 (center) · Lua readback'));
   }
   if (el('activity').getBoundingClientRect().height > 210) throw new Error('Unbounded debug log');
-  const logo = document.querySelector('.mark');
-  await until(() => logo.complete && logo.naturalWidth > 0);
+  const logo = document.querySelector('svg.mark');
+  if (!logo || !logo.querySelector('path') || !logo.getBBox().width || !logo.getBoundingClientRect().width)
+    throw new Error('Inline SVG logo is missing or has no visible geometry');
   if (!el('diagnostic-panel').hidden || el('diagnostics').getAttribute('aria-expanded') !== 'false') throw new Error('Diagnostics should start collapsed');
   click('diagnostics'); click('diagnostics');
   await new Promise(resolve => setTimeout(resolve, 200));
@@ -944,12 +944,13 @@ try:
   if (document.documentElement.scrollWidth > innerWidth) throw new Error('Horizontal overflow');
   if (el('dock')) throw new Error('Demo should use the native docking menu');
   const favicon = document.querySelector('link[rel="icon"]');
-  if (!favicon) throw new Error('Demo favicon declaration is missing');
+  if (!favicon?.href.startsWith('data:image/svg+xml')) throw new Error('Demo favicon is missing');
+  const originalIcon = favicon.href;
   await iconStep(1);
   await reaper.fs.writeText('alternate.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="blue"/></svg>', {overwrite:true});
   favicon.href = 'alternate.svg'; await iconStep(2);
   favicon.remove(); await iconStep(3);
-  favicon.href = 'logo.svg'; document.head.append(favicon); await iconStep(4);
+  favicon.href = originalIcon; document.head.append(favicon); await iconStep(4);
   await reaper.window.setIcon('alternate.svg'); await iconStep(5);
   favicon.remove(); await new Promise(resolve => setTimeout(resolve, 200)); await iconStep(6);
   for (const step of [1, 2, 3]) {
@@ -965,19 +966,18 @@ try:
   }
   await reaper.window.setIconVisible(false);
   await reaper.window.setDocked(false); await iconStep(7);
-  await reaper.window.setIcon('logo.svg'); await iconStep(8);
+  await reaper.fs.writeText('test-logo.svg', logo.outerHTML, {overwrite:true});
+  await reaper.window.setIcon('test-logo.svg'); await iconStep(8);
   await reaper.window.setIconVisible(true); await iconStep(9);
   await reaper.window.setIconVisible(false);
   sessionStorage.setItem('icon-reload', 'true');
   await reaper.window.reload();
 })().catch(async error => { await reaper.window.setTitle('DEMO FAIL: ' + error.message.slice(0, 160)); });
 '''
-            with (folder / 'app.js').open('a', encoding='utf-8') as stream:
-                stream.write(driver.replace('EMPTY_PROJECT', 'true' if args.empty else 'false'))
+            append_demo_script(folder, driver.replace('EMPTY_PROJECT', 'true' if args.empty else 'false'))
         if args.starter:
             source = Path(__file__).resolve().parents[1] / 'examples/templates/starter'
-            for name in ('index.html', 'app.js', 'style.css'):
-                shutil.copyfile(source / name, folder / name)
+            shutil.copyfile(source / 'index.html', folder / 'index.html')
             driver = r'''
 (async () => {
   const until = async predicate => {
@@ -1010,11 +1010,10 @@ try:
   await reaper.window.close();
 })().catch(async error => { await reaper.window.setTitle('STARTER FAIL: ' + error.message.slice(0, 160)); });
 '''
-            with (folder / 'app.js').open('a', encoding='utf-8') as stream:
-                stream.write(driver.replace('EXPECTED', json.dumps('No track selected') if args.empty else expected_name))
+            append_demo_script(folder, driver.replace('EXPECTED', json.dumps('No track selected') if args.empty else expected_name))
         if args.modern:
             source = Path(__file__).resolve().parents[1] / 'examples/templates/modern/dist'
-            for name in ('index.html', 'app.js', 'style.css', 'data.json'):
+            for name in ('index.html', 'data.json'):
                 shutil.copyfile(source / name, folder / name)
             driver = r'''
 (async () => {
@@ -1060,8 +1059,9 @@ try:
   await reaper.fs.writeFile(cssPath, css + '\\n:root{--hmr-smoke:updated}', {overwrite:true});
   await until(() => getComputedStyle(document.documentElement).getPropertyValue('--hmr-smoke') === 'updated');
 """
-                driver = driver.replace("  if (!el('project')", hmr.replace('STYLE_PATH', json.dumps(str(folder / 'src/style.css'))) + "  if (!el('project')")
-                (folder / 'smoke-driver.ts').write_text(driver, encoding='utf-8')
+                driver = driver.replace("  if (!el('project')", hmr.replace('STYLE_PATH', json.dumps(str(folder / 'smoke.css'))) + "  if (!el('project')")
+                (folder / 'smoke.css').write_text(':root{--hmr-smoke:initial}', encoding='utf-8')
+                (folder / 'smoke-driver.ts').write_text("import './smoke.css';\n" + driver, encoding='utf-8')
                 with socket.socket() as sock:
                     sock.bind(('127.0.0.1', 0))
                     port = sock.getsockname()[1]
@@ -1078,8 +1078,7 @@ try:
                         assert server_process.poll() is None and time.monotonic() < deadline, (folder / 'vite.log').read_text(encoding='utf-8', errors='replace')
                         time.sleep(.1)
             else:
-                with (folder / 'app.js').open('a', encoding='utf-8') as stream:
-                    stream.write(driver)
+                append_demo_script(folder, driver)
         identity = dev_url if args.dev else page.parent.resolve().as_posix()
         if not args.dev and sys.platform == 'win32':
             identity = ''.join(chr(ord(c) + 32) if 'A' <= c <= 'Z' else c for c in identity)

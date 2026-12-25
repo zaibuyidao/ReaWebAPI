@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { demoScript } = require('./example_html.cjs');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const html = fs.readFileSync(path.join(__dirname, '../examples/main-demo/index.html'), 'utf8');
 const state = (track = {}, overrides = {}) => ({
@@ -38,7 +39,14 @@ async function fixture(connect = true) {
     elements.set(id, entry);
   }
   const element = id => elements.get(id);
+  const logo = html.match(/<svg class="mark"[\s\S]*?<\/svg>/)[0];
+  const favicon = {};
   const document = { getElementById: element, createElement: node, activeElement: null,
+    querySelector(selector) {
+      if (selector === 'svg.mark') return { outerHTML: logo };
+      assert.equal(selector, 'link[rel="icon"]');
+      return favicon;
+    },
     querySelectorAll(selector) { assert.equal(selector, '[id]'); return [...elements.values()]; } };
   // The demo uses Lua messages for commands and the frame event for display.
   const reaper = {
@@ -62,7 +70,8 @@ async function fixture(connect = true) {
     // The page draws from its own refresh loop. Run it on demand so a test can
     // decide exactly when a frame becomes visible.
     requestAnimationFrame: fn => { frameCallback = fn; return 1; } });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../examples/main-demo/app.js'), 'utf8'), context);
+  vm.runInContext(demoScript('main-demo'), context);
+  assert.equal(favicon.href, 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(logo));
   await flush();
   const reply = (request, payload = {}) => receive(JSON.stringify({ type: 'response', session: request.session,
     id: request.id, ok: true, ...payload }));
@@ -94,7 +103,7 @@ test('startup subscribes before ready and waits for Lua confirmation before enab
   assert.equal(ready.command, 'ready');
   assert.equal(ready.epoch, 0); assert.equal(ready.selection, 0);
   assert.equal(f.element('pan').disabled, true);
-  assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="logo\.svg" sizes="any">/);
+  assert.match(html, /<link rel="icon" type="image\/svg\+xml" sizes="any">/);
   assert.equal([...html.matchAll(/<link\s+rel="icon"/g)].length, 1);
   f.reply(ready, { state: state({ pan: 0.25 }), data: { project } }); await flush();
   assert.equal(f.element('status').textContent, 'Lua connected');
@@ -144,7 +153,7 @@ test('Runtime Studio keeps the latest selection when name responses arrive out o
       }
     }
   });
-  const source = fs.readFileSync(path.join(__dirname, '../examples/runtime-features/runtime-demo/app.js'), 'utf8');
+  const source = demoScript('runtime-features/runtime-demo');
   vm.runInContext(source.slice(0, source.indexOf("action('open'")), context);
   const first = context.selectedTrack(); await flush();
   const second = context.selectedTrack(); await flush();
@@ -173,9 +182,9 @@ test('external demo connects and both project buttons work with mirror RPC disab
       queueMicrotask(() => this.onmessage({ data: JSON.stringify(reply) }));
     }
   }
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../examples/integrations/external-client/app.js'), 'utf8'),
+  vm.runInNewContext(demoScript('integrations/external-client'),
     { document: { getElementById: element }, WebSocket: Socket, setTimeout, clearTimeout });
-  element('port').value = '9123'; element('token').value = 'fixture';
+  element('host').value = '127.0.0.1'; element('port').value = '9123'; element('token').value = 'fixture';
   await element('connect').onclick();
   assert.equal(element('status').textContent, 'Connected');
   await element('count').onclick(); await element('project').onclick();

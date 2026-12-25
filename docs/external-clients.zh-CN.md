@@ -95,7 +95,7 @@ if (track) {
 | 轨道音量、静音 | `GetTrack` 获取句柄，`SetMediaTrackInfo_Value` 写入 `D_VOL` 或 `B_MUTE`。示例音量为 0–4，1 为 0 dB |
 | FX 参数 | 使用 `TrackFX_GetFXGUID` 核对目标，`TrackFX_SetParamNormalized` 设置 0–1 的归一化值，`TrackFX_EndParamEdit` 结束编辑，随后读回 |
 
-组合逻辑位于示例的 `control.js`。切换或重载工程后须刷新 `projectEpoch` 和对象句柄。服务列表来自原生 Service 注册表。详见 [SDK 调用与 HTTP 协议](external-native-protocol.zh-CN.md)。
+组合逻辑位于示例 `index.html` 中的 `sdk-controls` 脚本区块。切换或重载工程后须刷新 `projectEpoch` 和对象句柄。服务列表来自原生 Service 注册表。详见 [SDK 调用与 HTTP 协议](external-native-protocol.zh-CN.md)。
 
 ## Service 与 Event
 
