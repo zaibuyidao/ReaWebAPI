@@ -25,7 +25,7 @@ void Runtime::observe(Clock::time_point deadline) {
     project_changes_ = -1;
     selection_index_ = 0; selection_count_ = -1; last_selection_hash_ = 0;
     selection_event_ = nullptr;
-    if (loaded) for (auto& item : external_sessions_) item.second->project_ids.clear();
+    if (loaded && external_) external_->project_loaded();
     if (loaded) for (auto& item : sessions_) emit(*item.second, "project-loaded", {{"projectEpoch", project_epoch_}});
     next_observation_ = Clock::now();
   }

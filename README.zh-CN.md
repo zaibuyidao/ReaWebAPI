@@ -18,7 +18,7 @@ ReaWebAPI 是 REAPER 的原生扩展，可用 HTML、CSS 和 JavaScript 开发�
 
 ReaScript 启动脚本通过 `ReaWeb_Open` 打开本地 HTML 入口。扩展负责管理窗口，并向页面注入 JavaScript 运行时。`reaper.lifecycle.ready` 就绪后，页面可直接调用运行时 API。如果工程逻辑保留在 Lua 或 EEL2 中，脚本可通过消息与页面通信。对于 JSFX 编辑器，DSP 和参数状态仍由 REAPER 管理。
 
-其他原生扩展可通过 C/C++ SDK 注册具名服务和二进制数据流。外部客户端可通过本机 WebSocket 访问服务、事件和数据流。该服务默认关闭，启用后需要身份验证。
+其他原生扩展可通过 C/C++ SDK 注册具名服务和二进制数据流。[外部客户端](docs/external-clients.zh-CN.md)通过 Token 认证后即可使用 WebSocket 或 HTTP 访问服务、事件和流，直接调用 [C++ SDK Bridge](docs/external-native-protocol.zh-CN.md)，包括文件操作和动作。服务器、HTTP 和局域网接入均默认关闭。
 
 ## 安装
 

@@ -3,34 +3,9 @@
 #include <sstream>
 #ifdef _WIN32
 #include <windows.h>
-#include <bcrypt.h>
-#elif defined(__APPLE__)
-#include <stdlib.h>
-#else
-#include <sys/random.h>
-#include <cerrno>
 #endif
 
 namespace reaweb {
-std::string external_token() {
-  unsigned char bytes[32];
-#ifdef _WIN32
-  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
-    throw Error("TOKEN_UNAVAILABLE", "Cannot generate an access token");
-#elif defined(__APPLE__)
-  arc4random_buf(bytes, sizeof(bytes));
-#else
-  for (size_t offset = 0; offset < sizeof(bytes);) {
-    auto n = getrandom(bytes + offset, sizeof(bytes) - offset, 0);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) throw Error("TOKEN_UNAVAILABLE", "Cannot generate an access token");
-    offset += size_t(n);
-  }
-#endif
-  std::string token;
-  for (auto byte : bytes) { token += "0123456789abcdef"[byte >> 4]; token += "0123456789abcdef"[byte & 15]; }
-  return token;
-}
 namespace {
 std::string read(const fs::path& file) {
   if (!fs::exists(file)) return {};
@@ -58,6 +33,8 @@ ExternalSettings read_external_settings(const fs::path& file) {
     if (equals == std::string::npos) continue;
     const auto key = trim(line.substr(0, equals)), value = trim(line.substr(equals + 1));
     if (key == "Enabled") settings.enabled = value == "1";
+    if (key == "AllowLAN") settings.allow_lan = value == "1";
+    if (key == "AllowHTTP") settings.allow_http = value == "1";
     if (key == "Port") {
       if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
           std::stoul(value) == 0 || std::stoul(value) > 65535) throw Error("SETTINGS_INVALID", "External Client port must be 1..65535");
@@ -78,6 +55,8 @@ void write_external_settings(const fs::path& file, const ExternalSettings& setti
     if (!section) output += line + "\n";
   }
   output += "[ExternalClients]\nEnabled=" + std::string(settings.enabled ? "1" : "0") +
+    "\nAllowLAN=" + (settings.allow_lan ? "1" : "0") +
+    "\nAllowHTTP=" + (settings.allow_http ? "1" : "0") +
     "\nPort=" + std::to_string(settings.port) + "\nAccessToken=" + settings.token + "\n";
   auto temporary = file; temporary += ".external-" + external_token().substr(0, 16) + ".tmp";
   try {

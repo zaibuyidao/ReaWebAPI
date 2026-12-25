@@ -6,6 +6,7 @@
   <title>ReaWebAPI External Client</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
+  <script src="control.js" defer></script>
 </head>
 <body>
   <main>
@@ -13,9 +14,33 @@
     <p>Enable External Clients in REAPER Preferences > Plug-ins > ReaWebAPI, then copy the access token.</p>
     <fieldset>
       <legend>Connection</legend>
+      <label>REAPER host (IPv4) <input id="host" value="127.0.0.1" inputmode="decimal" autocomplete="off" spellcheck="false"></label>
+      <p>On another device, enable Allow LAN access and enter the REAPER computer’s private IPv4 address. Only use a trusted network. WebSocket traffic is unencrypted.</p>
       <label>Port <input id="port" type="number" min="1" max="65535" value="9123"></label>
       <label>Access token <input id="token" type="password" autocomplete="off" spellcheck="false"></label>
       <div><button id="connect">Connect</button> <button id="disconnect" disabled>Disconnect</button> <span id="status" role="status">Disconnected</span></div>
+    </fieldset>
+    <fieldset id="remote" disabled>
+      <legend>SDK controls</legend>
+      <p>All authenticated clients can access files and actions. Changes affect the active project.</p>
+      <div class="buttons"><button id="load-controls">Load or refresh controls</button><span id="control-status" role="status"></span></div>
+      <fieldset id="transport" disabled>
+        <legend>Playback</legend>
+        <div class="buttons"><button id="play">Play</button><button id="pause">Pause</button><button id="stop">Stop</button></div>
+        <label>Song source<select id="source"><option value="regions">Regions</option><option value="projects">Project tabs</option></select></label>
+        <label>Song<select id="song"></select></label>
+        <div class="buttons"><button id="previous">Previous</button><button id="switch">Go to song</button><button id="next">Next</button></div>
+      </fieldset>
+      <fieldset id="mixer" disabled>
+        <legend>Track and FX</legend>
+        <label>Track<select id="track"></select></label>
+        <label>Linear volume (1 = unity)<input type="number" id="volume" min="0" max="4" step="0.01"></label>
+        <div class="buttons"><button id="set-volume">Set volume</button><button id="mute">Mute</button><button id="unmute">Unmute</button></div>
+        <label>Track FX<select id="fx"></select></label>
+        <label>Parameter<select id="parameter"></select></label>
+        <label>Normalized value (0–1)<input id="value" type="number" min="0" max="1" step="0.01"></label>
+        <button id="set-fx" disabled>Set FX parameter</button>
+      </fieldset>
     </fieldset>
     <fieldset id="commands" disabled>
       <legend>Native capabilities</legend>

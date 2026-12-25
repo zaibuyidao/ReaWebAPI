@@ -40,6 +40,9 @@ class SdkTests(unittest.TestCase):
                  and 'node_modules' not in p.parts and 'dist' not in p.parts and p.is_file() and p.suffix in ('.md', '.ts', '.mts', '.js', '.mjs', '.json', '.lua', '.html', '.css')}
         files.update({n: (ROOT / n).read_bytes() for n in ('README.md', 'README.zh-CN.md', 'THIRD_PARTY.md', 'LICENSE.md', 'COPYING', 'COPYING.LESSER')})
         files.update({n: (ROOT / n).read_bytes() for n in ('src/public/reaweb_service.h', 'src/public/reaweb_stream.h', 'src/public/reaweb_tasks.h', 'tests/native_service_extension.cpp', 'tests/native_stream_extension.cpp')})
+        for name in ('browser-rust-wasm/src/lib.rs', 'native-http-client/main.cpp'):
+            path = 'examples/integrations/' + name
+            files[path] = (ROOT / path).read_bytes()
         check_links(files)
 
     def test_sdk_does_not_require_local_validation(self):
@@ -94,6 +97,13 @@ class SdkTests(unittest.TestCase):
                 self.assertIn('ReaWebAPI/SDK/web-runtime/modules/空 格#%.js', files)
                 self.assertIn(b'type="module"', files['ReaWebAPI/SDK/web-runtime/index.html'])
                 self.assertIn('ReaWebAPI/SDK/runtime-api.d.ts', files)
+                for path in ('external-client/control.js', 'browser-rust-wasm/src/lib.rs',
+                             'browser-rust-wasm/Cargo.toml', 'native-http-client/main.cpp',
+                             'native-http-client/CMakeLists.txt'):
+                    self.assertIn('ReaWebAPI/SDK/' + path, files)
+                self.assertTrue(files['ReaWebAPI/SDK/browser-rust-wasm/reaweb_remote.wasm'].startswith(b'\0asm'))
+                for suffix in ('', '.zh-CN'):
+                    self.assertIn(b'native.batch', files[f'ReaWebAPI/docs/external-native-protocol{suffix}.md'])
                 manual = files['ReaWebAPI/docs/reawebapihelp.html'].decode()
                 data = manual.split('<script type="application/json" id="reference-data">', 1)[1].split('</script>', 1)[0]
                 entries = {entry['id']: entry for entry in json.loads(data)['entries']}

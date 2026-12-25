@@ -18,7 +18,7 @@ ReaWebAPI is a native REAPER extension for building dockable tools and JSFX edit
 
 A ReaScript launcher opens a local HTML entry point with `ReaWeb_Open`. The extension owns the window and injects the JavaScript runtime. Once `reaper.lifecycle.ready` resolves, the page can call the runtime directly. A tool that keeps its project logic in Lua or EEL2 can exchange messages with the page instead. In a JSFX editor, REAPER continues to own the DSP and parameter state.
 
-Other native extensions can register named services and binary streams through the C/C++ SDK. An optional authenticated localhost WebSocket server exposes services, events and streams to external clients. It is disabled by default.
+Other native extensions can register named services and binary streams through the C/C++ SDK. Authenticated [external clients](docs/external-clients.md) can use services, events, streams and the [C++ SDK Bridge](docs/external-native-protocol.md) over WebSocket or HTTP. The token grants access to files and actions. The server, HTTP and LAN access default to off.
 
 ## Installation
 

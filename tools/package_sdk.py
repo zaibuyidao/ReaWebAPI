@@ -62,10 +62,17 @@ def payload(root, version, revision, reference=None):
     for name in ('reawebapi-native-stream.lua', 'index.html', 'README.md'):
         paths[f'ReaWebAPI/SDK/native-stream/{name}'] = root / 'examples/integrations/native-stream' / name
     paths['ReaWebAPI/SDK/native/test_extension.cpp'] = root / 'tests/native_service_extension.cpp'
-    for name in ('external-clients.md', 'external-clients.zh-CN.md'):
+    for name in ('external-clients.md', 'external-clients.zh-CN.md',
+                 'external-native-protocol.md', 'external-native-protocol.zh-CN.md'):
         paths[f'ReaWebAPI/docs/{name}'] = root / 'docs' / name
-    for name in ('index.html', 'app.js', 'style.css', 'README.md'):
-        paths[f'ReaWebAPI/SDK/external-client/{name}'] = root / 'examples/integrations/external-client' / name
+    for demo, names in {
+        'external-client': ('index.html', 'app.js', 'control.js', 'style.css', 'README.md'),
+        'browser-rust-wasm': ('index.html', 'app.js', 'style.css', 'Cargo.toml', 'src/lib.rs',
+                              'reaweb_remote.wasm', 'README.md'),
+        'native-http-client': ('CMakeLists.txt', 'main.cpp', 'README.md'),
+    }.items():
+        for name in names:
+            paths[f'ReaWebAPI/SDK/{demo}/{name}'] = root / 'examples/integrations' / demo / name
     paths['ReaWebAPI/docs/native-services.md'] = root / 'docs/native-services.md'
     paths['ReaWebAPI/docs/native-services.zh-CN.md'] = root / 'docs/native-services.zh-CN.md'
     for name in ('reawebapi-native-service.lua', 'reawebapi-native-service-coexist.lua', 'index.html', 'app.js', 'style.css', 'README.md'):

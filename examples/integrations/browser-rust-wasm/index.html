@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>REAPER transport · Rust + WebAssembly</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><span>ReaWebAPI</span><span>Rust / WASM</span></header>
+    <h1>Transport</h1>
+    <p>Enable External Client Server and copy the token. Keep it private. It grants access to files and actions. Playback controls affect the current project.</p>
+    <form id="connection">
+      <label>REAPER IPv4 address<input id="host" required value="127.0.0.1" autocomplete="off"></label>
+      <label>Port<input id="port" required type="number" min="1" max="65535" value="9123"></label>
+      <label class="wide">Access token<input id="token" type="password" required autocomplete="off" maxlength="64"></label>
+      <button id="connect" disabled>Connect</button>
+      <button type="button" id="disconnect" disabled>Disconnect</button>
+    </form>
+    <p id="status" role="status">Loading WebAssembly…</p>
+    <section>
+      <div class="meter"><span id="state">Offline</span><span id="count">— tracks</span></div>
+      <output id="position">00:00.000</output>
+      <fieldset id="actions" disabled>
+        <button type="button" id="read">Refresh</button>
+        <button type="button" id="play">Play</button>
+        <button type="button" id="pause">Pause</button>
+        <button type="button" id="stop">Stop</button>
+      </fieldset>
+    </section>
+  </main>
+</body>
+</html>

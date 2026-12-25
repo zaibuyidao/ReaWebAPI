@@ -10,12 +10,21 @@ src/
 │  ├─ core.cpp / core.hpp
 │  ├─ runtime_calls.cpp / binary.cpp
 │  ├─ worker.cpp / worker.hpp
+│  ├─ token.cpp
 │  └─ file_time.hpp
-├─ runtime/
-│  ├─ runtime.cpp / runtime.hpp
+├─ external_clients/
+│  ├─ CMakeLists.txt
 │  ├─ external_client.cpp
 │  ├─ external_transport.cpp / external_transport.hpp
-│  ├─ external_settings.cpp / external_settings.hpp
+│  ├─ http.cpp / http.hpp
+│  ├─ lan.cpp / lan.hpp
+│  ├─ native.cpp / native.hpp
+│  ├─ protocol.hpp
+│  ├─ settings.cpp / settings.hpp
+│  └─ controls.inc / preferences.inc
+├─ runtime/
+│  ├─ runtime.cpp / runtime.hpp
+│  ├─ external_settings.hpp
 │  ├─ events.cpp
 │  ├─ native_bridge.cpp
 │  ├─ native_api.cpp / native_api.hpp / native_run.cpp
@@ -74,7 +83,7 @@ App examples live under `examples/`, separate from the SDK in `runtime/` and the
 | `examples/templates/` | `starter`, `modern`: development templates / 开发模板 |
 | `examples/runtime-features/` | `runtime-demo`, `web-runtime`, `hidden-start`: runtime APIs, browser capabilities and hidden startup / 运行时接口、浏览器能力和隐藏启动 |
 | `examples/backends/` | `lua-backend`, `eel-backend`, `eel-mixer`: Lua/EEL integration / Lua 与 EEL 后端接入 |
-| `examples/integrations/` | `native-service`, `native-stream`, `native-transport`, `external-client`: native services, high-rate subscriptions and external clients / 原生服务、高频订阅及外部客户端接入 |
+| `examples/integrations/` | `native-service`, `native-stream`, `native-transport`, `external-client`, `browser-rust-wasm`, `native-http-client`: native services, high-rate subscriptions and external clients / 原生服务、高频订阅及外部客户端接入 |
 | `examples/windows/` | `frameless`, `transparent`: window appearance and behavior / 窗口样式和行为 |
 
 Release installation paths remain unchanged. ReaPack packages only the six main Demo files under `web/`. SDK examples retain their individual directories under `ReaWebAPI/SDK/`; platform packages retain `Scripts/ReaWebAPI/Example/`. The JSFX helper examples remain with the helper under `runtime/jsfx/examples/`.
@@ -109,9 +118,9 @@ Windows uses JPEG for Hosted JSFX readiness captures and PNG for ordinary Apps. 
 
 Windows 的托管 JSFX 就绪截图使用 JPEG，普通 App 使用 PNG。编码图像不用于显示，自动首次展示仍需等待截图完成并通过导航代次校验。
 
-External Clients add an optional localhost protocol inside the same extension. `Runtime` schedules windows and External Sessions using the same service registry, monitor manager and stream hub. The External transport handles sockets and JSON only. See [External Clients](external-clients.md).
+The optional `src/external_clients/` module owns preferences, listeners, WebSocket and HTTP protocols, SDK access, sessions and LAN stream forwarding. `Runtime` schedules the module through `ClientModule` and releases it when the server is disabled. The service registry, monitors, stream hub and token generator remain available in builds with `-DREAWEB_EXTERNAL_CLIENTS=OFF`. See [External Clients](external-clients.md).
 
-External Client 在同一扩展内增加可选本机协议。`Runtime` 管理窗口与 External Session 的调度，复用同一 Service Registry、Monitor Manager 和 Stream Hub。External Transport 仅处理 socket 与 JSON。参见 [External Client](external-clients.zh-CN.md)。
+可选模块 `src/external_clients/` 集中管理设置、监听、WebSocket 与 HTTP 协议、SDK 接入、会话和局域网流转发。`Runtime` 通过 `ClientModule` 调度，关闭服务时释放模块。构建时指定 `-DREAWEB_EXTERNAL_CLIENTS=OFF` 即可移除该模块，共用的服务注册表、监视器、流服务和令牌生成器仍可使用。参见 [External Client](external-clients.zh-CN.md)。
 
 The WebView exposes runtime namespaces. External WebSocket sessions use named services, events and streams.
 

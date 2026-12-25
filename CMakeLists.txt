@@ -2,12 +2,13 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(ReaWebAPI VERSION 0.3.10.19 LANGUAGES C CXX)
+project(ReaWebAPI VERSION 0.3.10.20 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(REAWEB_BUILD_EXTENSION "Build the REAPER extension" ON)
+option(REAWEB_EXTERNAL_CLIENTS "Include the optional External Clients module" ON)
 option(BUILD_TESTING "Build regression tests (included in source)" OFF)
 include(FetchContent)
 
@@ -125,7 +126,7 @@ add_library(reaweb_core STATIC
   src/core/runtime_calls.cpp
   src/core/worker.cpp
   src/runtime/services.cpp
-  src/runtime/external_settings.cpp
+  src/core/token.cpp
   src/runtime/diagnostics.cpp
   src/runtime/app.cpp
   src/runtime/audio.cpp
@@ -175,8 +176,6 @@ add_library(reaweb_runtime STATIC
   src/runtime/native_registration.cpp
   src/runtime/native_menu_adapter.cpp src/runtime/native_peak_adapter.cpp
   src/runtime/native_run.cpp
-  src/runtime/external_transport.cpp
-  src/runtime/external_client.cpp
   src/runtime/native_stream.cpp
   src/runtime/native_tasks.cpp
   src/runtime/audio_analysis.cpp
@@ -232,6 +231,10 @@ target_include_directories(reaweb_runtime SYSTEM PRIVATE "${reaper_sdk_SOURCE_DI
 if(WIN32)
   target_sources(reaweb_runtime PRIVATE src/runtime/native_track_mixer_win.cpp src/video/layout_win.cpp)
   target_link_libraries(reaweb_runtime PRIVATE ws2_32)
+endif()
+if(REAWEB_EXTERNAL_CLIENTS)
+  add_subdirectory(src/external_clients)
+  target_link_libraries(reaweb_runtime PUBLIC reaweb_external_clients)
 endif()
 
 if(REAWEB_BUILD_EXTENSION)

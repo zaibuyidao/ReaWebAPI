@@ -70,7 +70,7 @@ Runtime::~Runtime() {
   jsfx_discovery_.reset();
   for (auto& item : sessions_) release_jsfx(*item.second);
   jsfx_blocked_.clear();
-  stop_external();
+  external_.reset();
   services_.shutdown();
   try { finish_undo(); } catch (...) {}
   for (const auto& item : sessions_) {
@@ -627,7 +627,7 @@ void Runtime::tick() {
 #endif
     try { prepare_platform(); } catch (const std::exception&) {}
   }
-  sync_external();
+  if (external_) external_->sync();
   tick_daw_keyboard();
   tick_jsfx();
   if (auto platform = platform_.lock()) platform->pump();
@@ -725,7 +725,7 @@ void Runtime::tick() {
     try { flush_messages(*session, message_deadline); }
     catch (const std::exception& error) { fail(*session, error.what()); }
   }
-  flush_external_events();
+  if (external_) external_->flush();
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     auto& s = *it->second;
     try {
@@ -832,10 +832,10 @@ void Runtime::tick() {
 
 void Runtime::dispatch_requests(Clock::time_point deadline) {
   // One request per window per pass. The next tick resumes after the last serviced window.
-  for (int n = 0, idle = 0; n < 64 && (!sessions_.empty() || !external_sessions_.empty()) && Clock::now() < deadline; ++n) {
+  for (int n = 0, idle = 0; n < 64 && (!sessions_.empty() || external_) && Clock::now() < deadline; ++n) {
     if (external_turn_ || sessions_.empty()) {
       external_turn_ = false;
-      if (dispatch_external()) continue;
+      if (external_ && external_->dispatch()) continue;
     }
     if (sessions_.empty()) break;
     auto it = sessions_.upper_bound(cursor_);
@@ -843,7 +843,7 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
     cursor_ = it->first;
     auto s = it->second;
     if (s->closing || s->window->closed() || s->queue.empty()) {
-      if (++idle >= static_cast<int>(sessions_.size()) && !dispatch_external()) break;
+      if (++idle >= static_cast<int>(sessions_.size()) && !(external_ && external_->dispatch())) break;
       continue;
     }
     idle = 0;

@@ -14,7 +14,8 @@
 | [Native Service](native-services.zh-CN.md) | 原生事件、监测数据与 C/C++ 服务接入 |
 | [Native SDK 验收](https://github.com/zaibuyidao/ReaWebAPI/tree/main/docs/native-api/validation) | Windows、macOS 和 Linux 验收结果、宿主行为及桥接限制 |
 | [JSFX Web UI](jsfx-webui.md) | Native JSFX editor hosting and bound parameter service / 原生 JSFX 编辑器托管与参数服务 |
-| [External Client](external-clients.zh-CN.md) | 带认证的本机具名服务、事件和流接入 |
+| [External Client](external-clients.zh-CN.md) | 通过本机或局域网认证接入服务、事件和流，示例通过 SDK 实现播放、切歌、轨道及 FX 控制 |
+| [外部 SDK 与 HTTP 协议](external-native-protocol.zh-CN.md) | WebSocket 和 HTTP 请求、会话句柄、批处理、脚本、Rust/WASM 与 C++ 示例 |
 | [接口清单](runtime-api-inventory.md) | Runtime 命名空间和方法索引 |
 | [EEL2 后端](eel-backend-compatibility.zh-CN.md) | 调用约定、可选参数、限制和示例 |
 | [宿主 API](host-api.zh-CN.md) | Lua 入口、原生桥接行为和错误码 |

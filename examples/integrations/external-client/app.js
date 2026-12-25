@@ -17,6 +17,8 @@ function call(method, params = {}) {
   });
 }
 function disconnected() {
+  $('remote').disabled = $('transport').disabled = $('mixer').disabled = true;
+  $('control-status').textContent = '';
   $('commands').disabled = true;
   $('connect').disabled = false;
   $('disconnect').disabled = true;
@@ -27,11 +29,18 @@ function disconnected() {
   streams.clear();
 }
 async function connect() {
+  const host = $('host').value.trim();
+  const octets = host.split('.');
+  const [a, b] = octets.map(Number);
+  if (octets.length !== 4 || !octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255) ||
+      !(host === '127.0.0.1' || a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || (a === 169 && b === 254)))
+    throw new Error('Enter 127.0.0.1 or the private IPv4 address of the REAPER computer.');
   const port = Number($('port').value), token = $('token').value.trim();
   if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) throw new Error('Enter a valid port and access token.');
+  const connection = socket = new WebSocket(`ws://${host}:${port}`);
   $('connect').disabled = true;
   $('status').textContent = 'Connecting';
-  const connection = socket = new WebSocket(`ws://127.0.0.1:${port}`);
   connection.onmessage = event => {
     const message = JSON.parse(event.data);
     if (message.type === 'event') { log(message.service ? `${message.service}.${message.event}` : message.event, message); return; }
@@ -42,8 +51,9 @@ async function connect() {
     else entry.resolve(message.result);
   };
   connection.onclose = () => { if (socket === connection) { socket = null; disconnected(); log('Disconnected. Session resources released by the server.'); } };
-  await new Promise((resolve, reject) => { connection.onopen = resolve; connection.onerror = () => reject(new Error('Connection failed. Check REAPER Preferences and the port.')); });
+  await new Promise((resolve, reject) => { connection.onopen = resolve; connection.onerror = () => reject(new Error('Connection failed. Check REAPER Preferences, the host address, port and firewall.')); });
   log('Authenticated', await call('auth.authenticate', {token, protocolVersion: 1}));
+  $('remote').disabled = false;
   $('commands').disabled = false; $('disconnect').disabled = false; $('status').textContent = 'Connected';
   log('system.getInfo', await call('system.getInfo'));
 }

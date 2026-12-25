@@ -2,7 +2,7 @@
 
 从 REAPER 调用 `reaper.ReaWeb_Open(path)` 打开本地 HTML。本地 Web 和 JSFX WebUI 默认获得全部 Native 权限，包括宿主文件和动作权限。页面通过 `reaper.native.run()` 调用 SDK。
 
-`ReaWeb_GrantNative(path, access)` 可限制规范路径对应的本地入口，设置持续至 REAPER 退出。读取、写入和执行 JavaScript 的权限位分别为 1、2、4。非零授权必须包含读取。传 0 禁用 Native，传 32767 恢复默认权限。页面打开的新窗口以调用方当时的权限为上限。重载保留窗口权限，旧文档的句柄失效。开发服务器页面和外部客户端无法使用此接口。
+`ReaWeb_GrantNative(path, access)` 可限制规范路径对应的本地入口，设置持续至 REAPER 退出。读取、写入和执行 JavaScript 的权限位分别为 1、2、4。非零授权必须包含读取。传 0 禁用 Native，传 32767 恢复默认权限。页面打开的新窗口以调用方当时的权限为上限。重载保留窗口权限，旧文档的句柄失效。开发服务器页面无法使用页面内的 Native 接口。外部客户端通过 Token 认证后，通过独立的 [WebSocket 或 HTTP 协议](external-native-protocol.zh-CN.md) 调用同一个 C++ Bridge。
 
 本地 Web 和 JSFX WebUI 支持通过 `iframe` 和 `object` 嵌入同一应用内的文件。同源子页面可通过 `parent.reaper.native` 调用接口，共用父窗口的权限和句柄。跨源 HTTP(S) 子页面无法访问桥接。能否显示嵌入内容仍取决于页面自身的内容安全策略、目标站点的嵌入政策和平台 WebView。PDF 等文档需要 WebView 提供对应的渲染能力。
 

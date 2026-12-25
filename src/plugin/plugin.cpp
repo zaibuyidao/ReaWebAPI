@@ -473,7 +473,9 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     console = load<void (*)(const char*)>(rec, "ShowConsoleMsg");
     auto resource = load<const char* (*)()>(rec, "GetResourcePath");
     add_registration("prefpage", initialize_preferences(instance, fs::u8path(resource()), [](const ExternalSettings& settings) {
+#ifdef REAWEB_EXTERNAL_CLIENTS
       if (runtime) runtime->configure_external(settings);
+#endif
     }, [](unsigned count) {
       if (runtime) runtime->configure_webviews(count);
     }, [](const DiagnosticSettings& settings) {
@@ -767,8 +769,10 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     runtime->schedule_webview_warmup();
     runtime->configure_webviews(idle_webview_preferences());
     runtime->initialize_jsfx(make_jsfx_editor_discovery());
+#ifdef REAWEB_EXTERNAL_CLIENTS
     try { runtime->configure_external(external_preferences()); }
     catch (const std::exception& error) { log_error(std::string("External Client: ") + error.what()); }
+#endif
     register_audio_hook = reinterpret_cast<int (*)(bool, audio_hook_register_t*)>(rec->GetFunc("Audio_RegHardwareHook"));
     if (register_audio_hook && !register_audio_hook(true, &audio_hook)) register_audio_hook = nullptr;
     add_registration("API_ReaWeb_RegisterService", reinterpret_cast<void*>(ReaWeb_RegisterService));

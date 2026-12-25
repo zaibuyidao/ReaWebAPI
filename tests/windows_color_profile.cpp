@@ -49,9 +49,13 @@ void check_layout(HWND dialog) {
   CHECK(client.right - button.right == checkbox.left && client.bottom - button.bottom == checkbox.left);
   int controls = 0;
   for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) ++controls;
-  CHECK(controls == 23);
   CHECK(GetDlgItem(dialog, 1004));
-  for (const auto id : {1009, 1010, 1011, 1012, 1013, 1014}) CHECK(GetDlgItem(dialog, id));
+#ifdef REAWEB_EXTERNAL_CLIENTS
+  CHECK(controls == 25 && !GetDlgItem(dialog, 1016) && !GetDlgItem(dialog, 1018));
+  for (const auto id : {1009, 1010, 1011, 1012, 1013, 1014, 1015, 1017}) CHECK(GetDlgItem(dialog, id));
+#else
+  CHECK(controls == 13 && !GetDlgItem(dialog, 1009) && !GetDlgItem(dialog, 1015));
+#endif
 }
 
 int main(int argc, char**) {
@@ -154,6 +158,41 @@ int main(int argc, char**) {
     SendDlgItemMessageW(dialog, 1003, BM_CLICK, 0, 0); SendMessageW(dialog, WM_USER * 2, 0, 0);
     CHECK(!applied.app_debug && !applied.runtime_debug && applied.target.empty());
     DestroyWindow(dialog);
+#ifdef REAWEB_EXTERNAL_CLIENTS
+    ExternalSettings received;
+    page = initialize_preferences(module, root, [&](const auto& settings) { received = settings; });
+    dialog = page->create(parent);
+    for (int id : {1015, 1017})
+      CHECK(IsDlgButtonChecked(dialog, id) == BST_UNCHECKED && !IsWindowEnabled(GetDlgItem(dialog, id)));
+    SendDlgItemMessageW(dialog, 1010, BM_CLICK, 0, 0);
+    CHECK(IsWindowEnabled(GetDlgItem(dialog, 1015)) && IsWindowEnabled(GetDlgItem(dialog, 1017)));
+    EnableWindow(apply, FALSE);
+    SendDlgItemMessageW(dialog, 1015, BM_CLICK, 0, 0);
+    CHECK(IsWindowEnabled(apply));
+    DestroyWindow(dialog);
+    dialog = page->create(parent);
+    CHECK(IsDlgButtonChecked(dialog, 1015) == BST_UNCHECKED);
+    SendDlgItemMessageW(dialog, 1010, BM_CLICK, 0, 0);
+    SendMessageW(dialog, WM_USER * 2, 0, 0);
+    CHECK(received.enabled && !received.allow_lan && !received.allow_http && received.token.size() == 64);
+    const auto token = received.token;
+    for (int id : {1015, 1017}) {
+      CHECK(IsWindowEnabled(GetDlgItem(dialog, id)));
+      EnableWindow(apply, FALSE);
+      SendDlgItemMessageW(dialog, id, BM_CLICK, 0, 0);
+      CHECK(IsWindowEnabled(apply));
+    }
+    SendMessageW(dialog, WM_USER * 2, 0, 0);
+    CHECK(received.allow_http && received.allow_lan && received.token == token && read_external_settings(ini) == received);
+    DestroyWindow(dialog);
+    page = initialize_preferences(module, root, [&](const auto& settings) { received = settings; });
+    dialog = page->create(parent);
+    for (int id : {1015, 1017}) CHECK(IsDlgButtonChecked(dialog, id) == BST_CHECKED);
+    SendDlgItemMessageW(dialog, 1003, BM_CLICK, 0, 0);
+    SendMessageW(dialog, WM_USER * 2, 0, 0);
+    CHECK(!received.enabled && !received.allow_lan && !received.allow_http && received.token == token && read_external_settings(ini) == received);
+    DestroyWindow(dialog);
+#endif
     DestroyWindow(parent);
 
     const auto entry = root / "index.html";

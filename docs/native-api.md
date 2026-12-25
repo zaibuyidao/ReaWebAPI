@@ -2,7 +2,7 @@
 
 Open local HTML from REAPER with `reaper.ReaWeb_Open(path)` as usual. Local Web and JSFX WebUI windows have full Native access by default, including host files and actions. Use `reaper.native.run()` to invoke SDK functions from the page.
 
-`ReaWeb_GrantNative(path, access)` can restrict a canonical entry for the current REAPER process. Read is bit 1, write is bit 2, and JavaScript execution is bit 4. Every nonzero mask requires read access. Pass 0 to disable Native access or 32767 to restore defaults. A window opened from a page can use at most the caller's access at the time of opening. Reload keeps the window's permissions and invalidates the previous document's handles. Development URLs and external clients cannot use the bridge.
+`ReaWeb_GrantNative(path, access)` can restrict a canonical entry for the current REAPER process. Read is bit 1, write is bit 2, and JavaScript execution is bit 4. Every nonzero mask requires read access. Pass 0 to disable Native access or 32767 to restore defaults. A window opened from a page can use at most the caller's access at the time of opening. Reload keeps the window's permissions and invalidates the previous document's handles. Development URLs cannot use the page interface. Authenticated external clients use the same C++ Bridge via the separate [WebSocket or HTTP protocol](external-native-protocol.md).
 
 Local Web and JSFX WebUI pages can embed same-app files with `iframe` and `object`. A same-origin child page can use `parent.reaper.native`, sharing the parent window's permissions and handles. Cross-origin HTTP(S) frames have no bridge access. The page's content security policy, the target site's embedding policy, and the WebView still govern rendering, including PDF support.
 

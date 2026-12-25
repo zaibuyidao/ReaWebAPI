@@ -2,6 +2,7 @@
 
 ## Release Notes
 
+- [External Clients](external-clients.md) adds optional LAN and HTTP support. Token authentication grants direct access to the C++ Native API Bridge over WebSocket or HTTP, including file operations and actions. The SDK includes the [wire protocol](external-native-protocol.md), a Rust/WASM browser example and a headless C++ client.
 - ReaWebAPI now manages installation IDs automatically. Copying a complete App folder creates an independent installation when the original binding is valid. Moves preserve the marker and the new portable window layout.
 - Retired `app.json`. Put `application-name`, `reawebapi-version`, `author` and `description` in the main HTML header. Use `reaper.app.getInfo()` for one metadata snapshot.
 - For ordinary Apps, pass `crossOriginIsolation`, `dawKeyboard` and `videoHighRefreshRate` to `ReaWeb_OpenEx` or `reaper.window.open`. Update launchers that previously relied on file settings before use.

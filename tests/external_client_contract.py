@@ -1,7 +1,7 @@
-"""External control protocol and coexistence, over real loopback sockets."""
+"""External control protocol over loopback and, when available, a private IPv4 interface."""
+import ipaddress
 import json
 import os
-from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from external_native_contract import Http, COUNT, check_native
 
 
 def exact(sock, size):
@@ -22,10 +23,10 @@ def exact(sock, size):
 
 
 class WebSocket:
-    def __init__(self, url, origin='null'):
+    def __init__(self, url, origin='null', host=None):
         address = urlsplit(url)
         self.sock = socket.create_connection((address.hostname, address.port), timeout=3)
-        self.sock.sendall((f'GET {address.path or "/"} HTTP/1.1\r\nHost: {address.netloc}\r\n'
+        self.sock.sendall((f'GET {address.path or "/"} HTTP/1.1\r\nHost: {host or address.netloc}\r\n'
                            f'Origin: {origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n').encode())
         header = b''
@@ -104,6 +105,9 @@ class WebSocket:
 
 def check_external_methods(client):
     caps = client.call('system.getCapabilities')
+    assert caps['fullApi'] is True
+    assert {'native.list', 'native.has', 'native.describe', 'native.call', 'native.batch',
+            'native.run', 'native.read', 'native.release'}.issubset(caps['methods'])
     assert {'api.call', 'api.batch'}.isdisjoint(caps['methods'])
     assert {'api', 'batchMethods'}.isdisjoint(caps)
     assert {'batchCalls', 'valueBytes'}.isdisjoint(caps['limits'])
@@ -163,6 +167,131 @@ def web_event_snapshot(command, event_name):
     raise AssertionError(f'Missing {event_name} WebUI snapshot')
 
 
+def check_service_registry(command, client, port, token):
+    # Removing the built-in controls leaves the service name available to extensions.
+    command('http', value=True)
+    http = Http('127.0.0.1', port, token)
+    for api in (client, http):
+        assert all(s['name'] != 'control' for s in api.call('system.getCapabilities')['services'])
+        for method in ('service.invoke', 'service.send'):
+            api.call(method, dict(service='control', method='play'), error='SERVICE_NOT_FOUND')
+    command('custom-service', value=True)
+    for api in (client, http):
+        assert any(s['name'] == 'control' for s in api.call('system.getCapabilities')['services'])
+        assert api.call('service.invoke', dict(service='control', method='echo', payload=42)) == 42
+    command('custom-service', value=False)
+    client.call('service.invoke', dict(service='control', method='echo'), error='SERVICE_NOT_FOUND')
+    command('http', value=False)
+    print('Native Service registry remains independent of SDK access')
+
+
+def check_lan(command, local, port, token, clients):
+    networks = [ipaddress.ip_network(cidr) for cidr in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')]
+    try:
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        addresses = []
+    if os.environ.get('REAWEB_TEST_LAN_IP'):
+        addresses.insert(0, os.environ['REAWEB_TEST_LAN_IP'])
+    for ip in addresses:
+        if any(ipaddress.ip_address(ip) in network for network in networks):
+            try:
+                with socket.socket() as probe:
+                    probe.bind((ip, 0))
+                break
+            except OSError:
+                continue
+    else:
+        print('No private IPv4 interface found. Testing LAN toggle with loopback only.')
+        command('lan', value=True)
+        command('lan', value=False)
+        assert local.call('system.getInfo')['protocolVersion'] == 1
+        return
+
+    url = f'ws://{ip}:{port}'
+
+    def refused():
+        with socket.socket() as probe:
+            probe.settimeout(0.5)
+            assert probe.connect_ex((ip, port)) != 0, 'LAN listener active when disabled'
+
+    def rejected(endpoint, host=None):
+        try:
+            unexpected = WebSocket(endpoint, host=host)
+        except (EOFError, ConnectionResetError, ConnectionAbortedError):
+            return
+        unexpected.close()
+        raise AssertionError('Unexpected WebSocket upgrade')
+
+    refused()
+    with socket.socket() as blocker:
+        blocker.bind((ip, port))
+        blocker.listen()
+        command('lan', value=True, expect='TRANSPORT_UNAVAILABLE')
+        assert local.call('system.getInfo')['protocolVersion'] == 1
+    local_stream = local.call('stream.open', dict(name='test.binary'))
+    assert urlsplit(local_stream['endpoint']).hostname == '127.0.0.1'
+    command('lan', value=True)
+    rejected(url, host=f'127.0.0.1:{port}')
+    rejected(f'ws://127.0.0.1:{port}', host=f'{ip}:{port}')
+    rejected(url + '/' + local_stream['ticket'])
+    bad = WebSocket(url)
+    bad.call('system.getInfo', error='AUTH_REQUIRED')
+    bad.call('auth.authenticate', dict(token='bad', protocolVersion=1), error='AUTH_FAILED')
+    bad.closed()
+    remote = WebSocket(url)
+    clients.append(remote)
+    assert remote.call('auth.authenticate', dict(token=token, protocolVersion=1))['authenticated']
+    assert remote.call('service.invoke', dict(service='runtime', method='getProjectSummary'))['trackCount'] == 1
+    remote.call('service.invoke', dict(service='control', method='play'), error='SERVICE_NOT_FOUND')
+    assert remote.call('native.call', dict(name='OnPlayButton')) is None
+    assert local.call('native.call', dict(name='GetPlayState')) == 1
+    assert local.call('native.call', dict(name='OnStopButton')) is None
+    assert remote.call('native.call', dict(name='GetPlayState')) == 0
+    project_snapshot(remote, subscribe_projects(remote))
+    stream = remote.call('stream.open', dict(name='test.binary'))
+    assert stream['endpoint'] == url + '/' + stream['ticket']
+    binary = WebSocket(stream['endpoint'])
+    clients.append(binary)
+    rejected(stream['endpoint'])
+    # A latest-value stream first returns the packet cached by the loopback test.
+    assert binary.receive_frame()[0] == 2
+    binary.frame(b'\1', opcode=2)
+    command('publish')
+    opcode, packet = binary.receive_frame()
+    assert opcode == 2 and packet[40:] == b'\0\xff\x80\1'
+    binary.frame(b'\1', opcode=2)
+    pending = remote.call('stream.open', dict(name='test.binary'))
+    command('http', value=True)
+    lan_http = Http(ip, port, token)
+    lan_http.open()
+    assert lan_http.call('native.call', COUNT) == remote.call('native.call', COUNT) == 1
+    loopback = Http('127.0.0.1', port, token)
+    loopback.session = lan_http.session
+    loopback.send('GET', 'info', status=404)
+    loopback.session = None
+    loopback.open()
+    command('lan', value=False)
+    remote.closed()
+    binary.closed()
+    refused()
+    assert local.call('system.getInfo')['protocolVersion'] == 1
+    assert command('stats')['streams']['consumers'] == 1
+    local_binary = WebSocket(local_stream['endpoint'])
+    clients.append(local_binary)
+    assert local_binary.receive_frame()[0] == 2
+    local_binary.frame(b'\1', opcode=2)
+    assert local.call('stream.close', dict(consumerId=local_stream['consumerId']))
+    command('lan', value=True)
+    rejected(pending['endpoint'])
+    lan_http.send('GET', 'info', status=404)
+    assert loopback.call('native.call', COUNT) == 1
+    loopback.close()
+    command('http', value=False)
+    command('lan', value=False)
+    print('LAN authentication, events, streams, host validation, bind failure, toggle and loopback isolation passed')
+
+
 def main():
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
@@ -193,12 +322,15 @@ def main():
 
             a = connect()
             a.call('system.getInfo', error='AUTH_REQUIRED')
+            a.call('native.call', COUNT, error='AUTH_REQUIRED')
+            a.call('service.invoke', dict(service='control', method='play'), error='AUTH_REQUIRED')
             a.call('auth.authenticate', dict(token='wrong', protocolVersion=1), error='AUTH_FAILED')
             a.closed()
             wrong_version = connect()
             wrong_version.call('auth.authenticate', dict(token=config['token'], protocolVersion=2), error='PROTOCOL_MISMATCH')
             wrong_version.closed()
             a, b = connect(config['token']), connect(config['token'])
+            check_native(command, a, b, port, config['token'])
             assert command('stats')['platforms'] == 0, 'External Client must not create a WebView'
             assert a.call('system.getInfo')['protocolVersion'] == 1
             runtime_query = {'service': 'runtime', 'method': 'getProjectSummary'}
@@ -320,6 +452,7 @@ def main():
             new_b = project_snapshot(b, sub_b, old_b['projectEpoch'], event_name=legacy_project_event)['activeProject']
             assert len({new_a, new_b, old_a['activeProject'], old_b['activeProject']}) == 4
             assert all(e.get('subscriptionId') != sub_a for e in a.events)
+            check_service_registry(command, a, port, config['token'])
             b.call('service.unsubscribe', dict(subscriptionId=subscription), error='INVALID_ARGUMENT')
             stream = a.call('stream.open', dict(name='test.binary'))
             stream_socket = WebSocket(stream['endpoint'], 'http://arbitrary.external.origin')
@@ -365,13 +498,22 @@ def main():
                 time.sleep(0.01)
             assert stats['cancelled'] >= 2 and stats['streams']['consumers'] == 1, stats
             assert command('web')['error']['code'] == 'UNKNOWN_API'
+            command('http', value=True)
+            old = Http('127.0.0.1', port, config['token'])
+            old.open()
+            assert old.call('native.call', COUNT) == b.call('native.call', COUNT)
             token = command('rotate')['token']
+            old.send('GET', 'info', status=401)
+            old.token = token
+            old.send('GET', 'info', status=404)
+            command('http', value=False)
             b.closed()
             assert command('stats')['streams']['consumers'] == 0
             revoked = connect()
             revoked.call('auth.authenticate', dict(token=config['token'], protocolVersion=1), error='AUTH_FAILED')
             revoked.closed()
             c = connect(token)
+            check_lan(command, c, port, token, clients)
             assert project_snapshot(c, subscribe_projects(c))['activeProject'] not in {new_a, new_b}
             c.call('service.subscribe', dict(service='test', event='update'))
             c.request('service.invoke', dict(service='test', method='pending'))
@@ -385,10 +527,9 @@ def main():
             assert command('web')['error']['code'] == 'UNKNOWN_API'
             command('enabled', value=True)
             d = connect(token)
-            assert d.call('service.invoke', runtime_query)['trackCount'] == 1
+            assert d.call('native.call', COUNT) == d.call('service.invoke', runtime_query)['trackCount'] == 1
             command('stop')
             assert process.wait(timeout=5) == 0
-            assert 'WebViewColorProfile=sRGB' in Path(directory, 'ReaWebAPI.ini').read_text()
             print('External protocol, native reuse, ownership, authentication, binary stream and WebView coexistence passed')
         finally:
             for client in clients:

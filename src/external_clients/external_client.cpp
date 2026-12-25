@@ -1,3 +1,6 @@
+#include "external_transport.hpp"
+#include "native.hpp"
+#include "protocol.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <regex>
@@ -12,14 +15,7 @@ const std::vector<std::string>& external_events() {
 }
 const std::vector<std::string> methods = {"auth.authenticate", "system.getInfo", "system.getCapabilities",
   "service.invoke", "service.send", "service.subscribe", "service.unsubscribe", "events.subscribe", "events.unsubscribe", "stream.open", "stream.close"};
-void shape(const Json& params, std::initializer_list<const char*> required, std::initializer_list<const char*> optional = {}) {
-  if (!params.is_object()) throw Error("INVALID_ARGUMENT", "params must be an object");
-  for (const auto* key : required) if (!params.contains(key)) throw Error("INVALID_ARGUMENT", std::string("Missing parameter: ") + key);
-  for (const auto& item : params.items()) {
-    auto contains = [&](auto names) { return std::any_of(names.begin(), names.end(), [&](auto key) { return item.key() == key; }); };
-    if (!contains(required) && !contains(optional)) throw Error("INVALID_ARGUMENT", "Unknown parameter: " + item.key());
-  }
-}
+using external::shape;
 std::string name(const Json& params, const char* field) {
   static const std::regex pattern("^[A-Za-z0-9_.-]{1,128}$");
   if (!params.at(field).is_string() || !std::regex_match(params.at(field).get_ref<const std::string&>(), pattern))
@@ -36,39 +32,98 @@ bool token_matches(const std::string& supplied, const std::string& expected) {
   for (size_t i = 0; i < expected.size(); ++i) difference |= unsigned(expected[i] ^ (i < supplied.size() ? supplied[i] : 0));
   return difference == 0 && !expected.empty();
 }
-}
-void Runtime::configure_external(const ExternalSettings& settings) {
-  check_thread();
-  if (settings.enabled && (settings.token.size() != 64 || !settings.port))
-    throw Error("INVALID_ARGUMENT", "External Client requires a port and a 256-bit access token");
-  if (settings.enabled == external_settings_.enabled && settings.port == external_settings_.port && settings.token == external_settings_.token) return;
-  std::unique_ptr<ExternalTransport> replacement;
-  if (settings.enabled && (!external_transport_ || settings.port != external_settings_.port))
-    replacement = std::make_unique<ExternalTransport>(settings.port);
-  for (auto& item : external_sessions_) {
-    item.second->connection->close(); services_.cancel_external(item.first); streams_.detach_external(item.first);
+
+class ExternalClients final : public ClientModule, public std::enable_shared_from_this<ExternalClients> {
+public:
+  ExternalClients(Runtime& runtime, const Host& host, ServiceRegistry& services, StreamHub& streams, NativeMonitorManager& monitors,
+                  const uint64_t& epoch, const uint64_t& jsfx, const ExternalSettings& settings)
+    : runtime_(runtime), host_(host), services_(services), streams_(streams), monitors_(monitors), project_epoch_(epoch),
+      jsfx_service_(jsfx) {
+    configure(settings);
   }
-  external_sessions_.clear();
-  if (external_transport_) for (auto& connection : external_transport_->connections()) connection->close();
-  if (!settings.enabled) external_transport_.reset();
-  else if (replacement) external_transport_ = std::move(replacement);
+  ~ExternalClients() override {
+    external_transport_.reset();
+    disconnect();
+  }
+  void configure(const ExternalSettings& settings) override;
+  uint16_t port() const override { return external_transport_->port(); }
+  void sync() override;
+  bool dispatch() override;
+  void project_loaded() override {
+    for (auto& item : external_sessions_) item.second->project_ids.clear();
+  }
+  void subscriptions(std::map<std::string, size_t>& counts) const override;
+  void event(const std::string& name, const Json& data) override;
+  void service_event(uint64_t handle, const std::string& service, int window, const std::string& name, const Json& data) override;
+  void flush() override;
+private:
+  struct ExternalSession {
+    struct Subscription { std::string event, service; uint64_t handle = 0; };
+    uint64_t id = 0, sequence = 0;
+    std::string identity;
+    std::shared_ptr<ExternalConnection> connection;
+    std::shared_ptr<ExternalNative> native;
+    std::map<std::string, std::string> project_ids;
+    std::map<std::string, Subscription> subscriptions;
+    std::map<std::string, Json> events;
+    std::map<std::string, std::string> consumers;
+  };
+  Runtime& runtime_;
+  const Host& host_;
+  ServiceRegistry& services_;
+  StreamHub& streams_;
+  NativeMonitorManager& monitors_;
+  const uint64_t& project_epoch_;
+  const uint64_t& jsfx_service_;
+  std::unique_ptr<ExternalTransport> external_transport_;
+  ExternalSettings external_settings_;
+  std::map<uint64_t, std::shared_ptr<ExternalSession>> external_sessions_;
+  uint64_t next_external_ = 0, external_cursor_ = 0;
+  void disconnect();
+  static const std::string& external_event_source(const std::string& name);
+  static Json external_event_data(ExternalSession& session, const std::string& name, Json data);
+};
+
+void ExternalClients::configure(const ExternalSettings& settings) {
+  if (!settings.enabled) {
+    external_transport_.reset();
+    disconnect();
+    return;
+  }
+  if (settings == external_settings_) return;
+  if (!external_transport_ || settings.port != external_settings_.port) {
+    auto replacement = std::make_unique<ExternalTransport>(settings.port);
+    replacement->set_lan(settings.allow_lan);
+    replacement->set_http(settings.allow_http, settings.token);
+    external_transport_ = std::move(replacement);
+    disconnect();
+  } else {
+    external_transport_->set_lan(settings.allow_lan);
+    external_transport_->set_http(settings.allow_http, settings.token);
+    if (settings.token != external_settings_.token) {
+      for (auto& connection : external_transport_->connections()) connection->close();
+      disconnect();
+    } else sync(); // Changing LAN access preserves local sessions.
+  }
   external_settings_ = settings;
 }
-uint16_t Runtime::external_port() const { return external_transport_ ? external_transport_->port() : 0; }
-void Runtime::stop_external() {
-  external_transport_.reset();
+void ExternalClients::disconnect() {
   for (auto& item : external_sessions_) {
     item.second->connection->close(); services_.cancel_external(item.first); streams_.detach_external(item.first);
   }
   external_sessions_.clear();
 }
-void Runtime::sync_external() {
+void ExternalClients::subscriptions(std::map<std::string, size_t>& counts) const {
+  for (const auto& item : external_sessions_) if (item.second->connection->alive && item.second->connection->authenticated)
+    for (const auto& subscription : item.second->subscriptions)
+      if (subscription.second.service.empty()) ++counts[external_event_source(subscription.second.event)];
+}
+void ExternalClients::sync() {
   for (auto it = external_sessions_.begin(); it != external_sessions_.end();) {
     if (it->second->connection->alive && !it->second->connection->closing) { ++it; continue; }
     services_.cancel_external(it->first); streams_.detach_external(it->first);
     it = external_sessions_.erase(it);
   }
-  if (!external_transport_) return;
   for (auto& connection : external_transport_->connections()) {
     if (!connection->alive || connection->closing) continue;
     bool found = false;
@@ -79,12 +134,12 @@ void Runtime::sync_external() {
     external_sessions_.emplace(session->id, std::move(session));
   }
 }
-const std::string& Runtime::external_event_source(const std::string& name) {
+const std::string& ExternalClients::external_event_source(const std::string& name) {
   static const std::string native_selection = "trackSelectionChanged";
   return name == track_selection_event ? native_selection : runtime_event_source(name);
 }
 
-Json Runtime::external_event_data(ExternalSession& session, const std::string& event, Json data) {
+Json ExternalClients::external_event_data(ExternalSession& session, const std::string& event, Json data) {
   if (external_event_source(event) == "projectChanged" && data.contains("projects")) {
     const auto active = data.value("activeProject", "");
     data["activeProject"] = "";
@@ -102,7 +157,7 @@ Json Runtime::external_event_data(ExternalSession& session, const std::string& e
   }
   return data;
 }
-void Runtime::external_event(const std::string& event, const Json& data) {
+void ExternalClients::event(const std::string& event, const Json& data) {
   for (auto& item : external_sessions_) {
     auto& session = *item.second;
     for (const auto& subscription : session.subscriptions)
@@ -110,7 +165,7 @@ void Runtime::external_event(const std::string& event, const Json& data) {
         session.events[subscription.first] = data;
   }
 }
-void Runtime::flush_external_events() {
+void ExternalClients::flush() {
   for (auto& item : external_sessions_) {
     auto& session = *item.second;
     for (auto& event : session.events) {
@@ -124,7 +179,7 @@ void Runtime::flush_external_events() {
     session.events.clear();
   }
 }
-void Runtime::external_service_event(uint64_t handle, const std::string& service, int window, const std::string& event, const Json& data) {
+void ExternalClients::service_event(uint64_t handle, const std::string& service, int window, const std::string& event, const Json& data) {
   if (window) return; // Existing positive Window IDs remain window-only targets.
   for (auto& item : external_sessions_) {
     auto& session = *item.second;
@@ -136,7 +191,7 @@ void Runtime::external_service_event(uint64_t handle, const std::string& service
     }
   }
 }
-bool Runtime::dispatch_external() {
+bool ExternalClients::dispatch() {
   for (size_t n = 0; n < external_sessions_.size(); ++n) {
     auto it = external_sessions_.upper_bound(external_cursor_);
     if (it == external_sessions_.end()) it = external_sessions_.begin();
@@ -150,6 +205,7 @@ bool Runtime::dispatch_external() {
       return params.contains("service") && params["service"].is_string() && params.contains("method") && params["method"].is_string() &&
         services_.is_input(params["service"].get<std::string>(), params["method"].get<std::string>());
     })) continue;
+    const auto module = shared_from_this();
     const auto id = request.data.at("id");
     auto respond = [weak = std::weak_ptr<ExternalSession>(session), id](Json value) {
       if (auto target = weak.lock()) {
@@ -162,6 +218,12 @@ bool Runtime::dispatch_external() {
       if (data.value("type", Json()) != "request" || !data.contains("method") || !data["method"].is_string() || !data.contains("params"))
         throw Error("INVALID_REQUEST", "Expected request type, id, method and params");
       const auto method = data.at("method").get<std::string>(); const auto& params = data.at("params");
+      if (session->connection->http) {
+        if (method == "auth.authenticate") throw Error("INVALID_REQUEST", "HTTP uses Bearer authentication");
+        if (!session->connection->persistent_http &&
+            (method == "events.subscribe" || method == "service.subscribe" || method == "stream.open"))
+          throw Error("SESSION_REQUIRED", "Create an HTTP session first");
+      }
       if (method == "auth.authenticate") {
         close = true;
         shape(params, {"token", "protocolVersion"});
@@ -187,6 +249,17 @@ bool Runtime::dispatch_external() {
             {"connections", ExternalTransport::connection_limit}, {"pendingRequests", ExternalTransport::pending_limit},
             {"subscriptions", 256}, {"servicePayloadBytes", host_message_limit}, {"serviceTimeoutMs", 30000},
             {"streamConsumers", 64}, {"streamTicketMs", 10000}, {"authenticationTimeoutMs", 5000}}}};
+        result["http"] = external_settings_.allow_http;
+        result["fullApi"] = true;
+        for (const auto& op : ExternalNative::methods()) result["methods"].push_back(op);
+      } else if (method.compare(0, 7, "native.") == 0) {
+        // SDK calls may open a modal dialog and re-enter Preferences. Pin both owners
+        // until the task returns, but revoke access immediately when either is detached.
+        if (!session->native) session->native = std::make_shared<ExternalNative>(runtime_, session->id, session->identity);
+        auto native = session->native;
+        result = native->invoke(method, params, [&] {
+          return !session->connection->alive || session->connection->closing || session->native != native;
+        });
       } else if (method == "service.invoke" || method == "service.send") {
         shape(params, {"service", "method"}, {"payload"});
         const auto service = name(params, "service"), operation = name(params, "method");
@@ -221,13 +294,18 @@ bool Runtime::dispatch_external() {
         if (session->consumers.size() >= 64) throw Error("QUEUE_LIMIT", "Too many stream consumers");
         auto info = streams_.attach_external(name(params, "name"), session->id);
         const auto consumer = session->identity + ":c" + std::to_string(++session->sequence);
-        const auto ticket = info.at("token"); const auto endpoint = info.at("url");
-        session->consumers.emplace(consumer, ticket.get<std::string>()); info.erase("token"); info.erase("url");
+        const auto ticket = info.at("token").get<std::string>();
+        std::string endpoint;
+        try {
+          endpoint = external_transport_->stream_endpoint(session->connection, ticket, info.at("url").get<std::string>());
+        } catch (...) { streams_.detach_external(session->id, ticket); throw; }
+        session->consumers.emplace(consumer, ticket); info.erase("token"); info.erase("url");
         result = {{"consumerId", consumer}, {"endpoint", endpoint}, {"ticket", ticket}, {"info", info}};
       } else if (method == "stream.close") {
         shape(params, {"consumerId"}); const auto consumer = identifier(params, "consumerId");
         const auto found = session->consumers.find(consumer);
         if (found == session->consumers.end()) throw Error("INVALID_ARGUMENT", "Consumer does not belong to this session");
+        external_transport_->revoke_stream(found->second);
         streams_.detach_external(session->id, found->second); session->consumers.erase(found); result = true;
       } else throw Error("UNKNOWN_METHOD", "Unknown External Protocol method");
       respond({{"result", std::move(result)}});
@@ -241,5 +319,19 @@ bool Runtime::dispatch_external() {
     return true;
   }
   return false;
+}
+}
+
+void Runtime::configure_external(const ExternalSettings& settings) {
+  check_thread();
+  if (!settings.enabled) {
+    if (auto module = std::move(external_)) module->configure(settings);
+    return;
+  }
+  if (settings.token.size() != 64 || !settings.port)
+    throw Error("INVALID_ARGUMENT", "External Client requires a port and a 256-bit access token");
+  if (external_) external_->configure(settings);
+  else external_ = std::make_shared<ExternalClients>(*this, host_, services_, streams_, monitors_,
+      project_epoch_, jsfx_service_, settings);
 }
 }

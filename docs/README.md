@@ -14,7 +14,8 @@ Reference for building WebView tools in REAPER.
 | [Native Services](native-services.md) | Native events, monitor payloads and C/C++ service integration |
 | [Native SDK validation](https://github.com/zaibuyidao/ReaWebAPI/tree/main/docs/native-api/validation) | Windows, macOS and Linux results, host behavior and remaining bridge limitations |
 | [JSFX Web UI](jsfx-webui.md) | Native JSFX editor hosting and bound parameter service / 原生 JSFX 编辑器托管与参数服务 |
-| [External Clients](external-clients.md) | Authenticated localhost access to named services, events and streams |
+| [External Clients](external-clients.md) | Authenticated local or LAN access to services, events and streams, with playback, song, track and FX examples using SDK calls |
+| [External SDK and HTTP protocol](external-native-protocol.md) | WebSocket and HTTP RPC, session handles, batch calls, scripts, Rust/WASM and native C++ examples |
 | [API inventory](runtime-api-inventory.md) | Runtime namespace and method index |
 | [EEL2 backend](eel-backend-compatibility.md) | Calling conventions, optional parameters, limits and examples |
 | [Host API](host-api.md) | Lua entry points, native bridge behavior and error codes |

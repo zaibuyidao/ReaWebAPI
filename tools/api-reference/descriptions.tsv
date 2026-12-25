@@ -80,7 +80,7 @@ ReaWebVideoSurface.close	Detaches the native presentation surface from the windo
 ReaWebVideoSurface.getDiagnostics	Reads presentation status and the counters available for this renderer.	读取显示状态及当前渲染器提供的计数。
 ReaWebVideoSurface.readablePixels	Always false. The native surface displays video without exposing pixels to the page.	恒为 false。原生表面显示视频，页面无法从该表面读取像素。
 ReaWebVideoSurface.setLayout	Updates the surface rectangle, clipping rectangle and aspect-ratio policy.	更新显示矩形、裁剪矩形和宽高比策略。
-External Clients	Authenticated local WebSocket clients can discover services, events and streams. The nine built-in events support their recommended kebab-case names and previous names.	本地 WebSocket 客户端通过身份验证后可发现服务、事件和数据流。9 个内置事件支持推荐的小写连字符名称，并兼容旧名称。
+External Clients	Authenticated WebSocket and optional HTTP clients can use the C++ SDK Bridge, services, events and streams. The token grants access to files and actions. LAN access is optional. The demo uses SDK calls for playback, project tabs, tracks and FX.	认证后的外部客户端可通过 WebSocket 或可选的 HTTP 接口调用 C++ SDK Bridge、接入服务、事件和流。Token 包含文件和动作权限。局域网接入可选。示例直接调用 SDK 操作播放、工程标签、轨道和 FX。
 JSFX Web UI SDK	Builds an editor for a bound JSFX instance, including parameters and supported DSP features.	为绑定的 JSFX 实例构建编辑器，访问参数和该效果支持的 DSP 功能。
 Native C/C++ SDK	Registers named native services that WebView applications can call.	注册具名原生服务，供 WebView 应用调用。
 Native Streams	Defines native producers and the packet formats consumed by stream clients.	定义原生生产端及数据流消费端读取的数据包格式。

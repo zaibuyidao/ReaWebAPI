@@ -29,6 +29,10 @@ void Runtime::NativeBridge::release_midi_for_save(Runtime& runtime, void* projec
     check();
     if (auto& owner = entry.second->native.handles) owner->release_midi_for_save(project);
   }
+  for (auto* client : detached_) {
+    check();
+    if (auto& owner = client->native.handles) owner->release_midi_for_save(project);
+  }
   for (auto it = midi_cleanup_.begin(); it != midi_cleanup_.end();) {
     check();
     if ((*it)->project != project) { ++it; continue; }
@@ -53,7 +57,12 @@ bool Runtime::NativeBridge::save_action(Runtime& runtime, int command) {
     return handles && std::any_of(handles->midi_attachments.begin(),handles->midi_attachments.end(),
       [&](const auto& item) { return in_project(item.second); });
   });
-  if (!live && !pending) return false;
+  const bool detached_live = std::any_of(detached_.begin(), detached_.end(), [&](auto* owner) {
+    const auto& handles = owner->native.handles;
+    return handles && std::any_of(handles->midi_attachments.begin(), handles->midi_attachments.end(),
+      [&](const auto& item) { return in_project(item.second); });
+  });
+  if (!live && !pending && !detached_live) return false;
   handling_save_action_=true;
   struct Reset { bool& value; ~Reset() { value=false; } } reset{handling_save_action_};
   const auto notify=reinterpret_cast<decltype(sdk_ShowMessageBox)>(host.native_function("ShowMessageBox"));
@@ -152,7 +161,7 @@ std::string Runtime::NativeBridge::script_prefix(const Session& session) const {
   return "const reawebNativeKey = " + Json(session.native.key).dump() + "; ";
 }
 
-void Runtime::NativeBridge::clear_handles(Runtime& runtime, Session& session) {
+void Runtime::NativeBridge::clear_handles(Runtime& runtime, NativeOwner& session) {
   finish_undo(runtime,session.id);
   if (auto& handles = session.native.handles; handles && !handles->midi_attachments.empty()) {
     handles->finish_edits();
@@ -167,6 +176,7 @@ void Runtime::NativeBridge::clear_handles(Runtime& runtime, Session& session) {
 
 void Runtime::NativeBridge::project_changed(Runtime& runtime) {
   for (auto& item : runtime.sessions_) clear_handles(runtime,*item.second);
+  for (auto* owner : detached_) clear_handles(runtime,*owner);
 }
 
 bool Runtime::NativeBridge::protects_project(int session,void* project) const {
@@ -245,14 +255,58 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     if (args.size() == 2 && args[0] == "has") return false;
     throw Error("PERMISSION_DENIED", "Native access is disabled for this window");
   }
+  if (args.size() < 2 || !args[0].is_string() || !args[1].is_string())
+    throw Error("INVALID_ARGUMENT", "Expected a Native Bridge operation and name or source");
+  const bool stale_project = work.project != runtime.project_epoch_ || data.value("project", runtime.project_epoch_) != runtime.project_epoch_;
+  auto revoked = [&] {
+    return session.closing || session.failed || !session.ready || session.window->closed() ||
+      session.generation != work.generation || access(session) != permissions || !session.lifecycle_action.empty();
+  };
+  return execute(runtime, session, permissions, stale_project, args.is_array() && args.size()==3 && args[0]=="run",
+                 revoked, [&](NativeTask& task) -> Json {
+    task.own_window = [&]() -> void* { return session.jsfx ? nullptr : session.window->native_handle(); };
+    task.dock_window = [&](bool docked, const std::function<void(void*)>& add, bool show) {
+      runtime.set_docked(session.id, docked, add, show);
+    };
+    task.notify_interaction = [&] {
+      session.window->evaluate("window.__reawebReceive(" +
+        Json{{"id", data.at("id")}, {"document", session.document}, {"started", true}}.dump() + ");");
+    };
+    const auto& name = args[1].get_ref<const std::string&>();
+    if (args[0] == "run" && args.size() == 3) {
+      auto result = native_run(task, name, args[2]);
+      metrics["calls"] = task.calls;
+      metrics["initMs"] = task.init_ms;
+      if (stale_project && !task.calls) throw Error("PROJECT_CHANGED", "The current project changed");
+      return result;
+    }
+    if (name.size() > 128) throw Error("INVALID_ARGUMENT", "Invalid SDK name");
+    if (args[0] == "has" && args.size() == 2) return task.describe(name)["available"];
+    if (args[0] == "describe" && args.size() == 2) return task.describe(name);
+    if (args[0] == "call" && args.size() == 3 && (name == "read" || name == "release")) {
+      try {
+        auto result = task.call(name, args[2], false);
+        metrics["calls"] = task.calls;
+        return result;
+      } catch (const Error& error) {
+        throw Error(error.code, error.what(), {{"phase", "call"}, {"api", name},
+          {"calls", task.calls}, {"execution", task.calls ? "partial" : "none"}});
+      }
+    }
+    throw Error("INVALID_ARGUMENT", "Unknown Native Bridge operation or invalid arguments");
+  });
+}
+
+Json Runtime::NativeBridge::execute(Runtime& runtime, NativeOwner& session, int permissions, bool stale_project,
+    bool context_query, const std::function<bool()>& revoked, const std::function<Json(NativeTask&)>& invoke) {
+  auto& state = session.native;
   auto epoch = runtime.project_epoch_;
   auto& host = runtime.host_;
-  const bool stale_project = work.project != epoch || data.value("project", epoch) != epoch;
   decltype(sdk_GetCurrentProjectInLoadSave) load_save_context = nullptr;
   ReaProject* loading_or_saving = nullptr;
   if (stale_project) {
     // A live context query discovers the new project without relying on an old project handle.
-    if (args.is_array() && args.size()==3 && args[0]=="run" && (permissions&4) && host.native_function) {
+    if (context_query && (permissions&4) && host.native_function) {
       load_save_context=reinterpret_cast<decltype(load_save_context)>(host.native_function("GetCurrentProjectInLoadSave"));
       if (load_save_context) loading_or_saving=load_save_context();
     }
@@ -260,8 +314,6 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
   }
   if (runtime.undo_owner_)
     throw Error("UNDO_BUSY", "A managed Undo gesture is active");
-  if (args.size() < 2 || !args[0].is_string() || !args[1].is_string())
-    throw Error("INVALID_ARGUMENT", "Expected a Native Bridge operation and name or source");
   if (!state.handles) {
     state.handles = std::make_shared<NativeHandles>();
     state.handles->app_root = session.entry.parent_path();
@@ -272,8 +324,7 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
   auto expected_project = runtime.project_;
   auto expected_generation = runtime.host_generation_;
   auto cancelled = [&] {
-    return session.closing || session.failed || !session.ready || session.window->closed() || session.generation != work.generation ||
-      state.handles != handles || access(session) != permissions || !session.lifecycle_action.empty() ||
+    return revoked() || state.handles != handles ||
       epoch != runtime.project_epoch_ || host.current_project() != expected_project ||
       (host.project_generation && host.project_generation() != expected_generation) ||
       (loading_or_saving && load_save_context()!=loading_or_saving);
@@ -323,10 +374,6 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     }
     return switched;
   };
-  task.own_window = [&]() -> void* { return session.jsfx ? nullptr : session.window->native_handle(); };
-  task.dock_window = [&](bool docked, const std::function<void(void*)>& add, bool show) {
-    runtime.set_docked(session.id, docked, add, show);
-  };
   task.undo_block = [&](bool begin, const std::string& label, int flags) {
     const bool active_form=task.api=="Undo_BeginBlock" || task.api=="Undo_EndBlock";
     if (begin) {
@@ -352,39 +399,14 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
       if (finished && runtime.host_.update_arrange) runtime.host_.update_arrange();
     }
   };
-  task.notify_interaction = [&] {
-    session.window->evaluate("window.__reawebReceive(" +
-      Json{{"id", data.at("id")}, {"document", session.document}, {"started", true}}.dump() + ");");
-  };
   if (cancelled()) throw Error("NATIVE_CANCELLED", "Request cancelled before execution");
-  const auto& name = args[1].get_ref<const std::string&>();
-  if (args[0] == "run" && args.size() == 3) {
-    Json result;
-    try { result = native_run(task, name, args[2]); }
-    catch (...) {
-      if (task.project_switched) runtime.observe(Clock::now());
-      throw;
-    }
-    metrics["calls"] = task.calls;
-    metrics["initMs"] = task.init_ms;
+  Json result;
+  try { result = invoke(task); }
+  catch (...) {
     if (task.project_switched) runtime.observe(Clock::now());
-    if (stale_project && !task.calls) throw Error("PROJECT_CHANGED", "The current project changed");
-    return result;
+    throw;
   }
-  if (name.size() > 128) throw Error("INVALID_ARGUMENT", "Invalid SDK name");
-  if (args[0] == "has" && args.size() == 2) return task.describe(name)["available"];
-  if (args[0] == "describe" && args.size() == 2) return task.describe(name);
-  if (args[0] == "call" && args.size() == 3 && (name == "read" || name == "release")) {
-    try {
-      auto result = task.call(name, args[2], false);
-      metrics["calls"] = task.calls;
-      if (task.project_switched) runtime.observe(Clock::now());
-      return result;
-    } catch (const Error& error) {
-      throw Error(error.code, error.what(), {{"phase", "call"}, {"api", name},
-        {"calls", task.calls}, {"execution", task.calls ? "partial" : "none"}});
-    }
-  }
-  throw Error("INVALID_ARGUMENT", "Unknown Native Bridge operation or invalid arguments");
+  if (task.project_switched) runtime.observe(Clock::now());
+  return result;
 }
 }

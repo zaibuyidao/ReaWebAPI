@@ -37,6 +37,33 @@ void run() {
       const auto right = origin.x + client.right - button.right, bottom = origin.y + client.bottom - std::max(button.top, button.bottom);
       if (right != inset || bottom != inset) throw std::runtime_error("Layout inset=" + std::to_string(inset) + ", right=" + std::to_string(right) + ", bottom=" + std::to_string(bottom));
     }
+#ifdef REAWEB_EXTERNAL_CLIENTS
+    if (std::filesystem::exists(resource / "preferences-test.external")) {
+      check(!GetDlgItem(dialog, 1016) && !GetDlgItem(dialog, 1018));
+      for (int id : {1015, 1017})
+        check(GetDlgItem(dialog, id) && !IsWindowEnabled(GetDlgItem(dialog, id)) && IsDlgButtonChecked(dialog, id) == BST_UNCHECKED);
+      DestroyWindow(dialog);
+      reaweb::ExternalSettings applied;
+      page = reaweb::initialize_preferences(nullptr, resource, [&](const auto& settings) { applied = settings; });
+      dialog = page->create(host->hwnd_main);
+      CheckDlgButton(dialog, 1010, BST_CHECKED);
+      SendMessage(dialog, WM_COMMAND, MAKEWPARAM(1010, BN_CLICKED), 0);
+      check(IsWindowEnabled(GetDlgItem(dialog, 1015)) && IsWindowEnabled(GetDlgItem(dialog, 1017)));
+      check(SendMessage(dialog, WM_USER * 2, 0, 0) && applied.enabled && !applied.allow_lan && !applied.allow_http);
+      const auto token = applied.token;
+      for (int id : {1015, 1017}) CheckDlgButton(dialog, id, BST_CHECKED);
+      check(SendMessage(dialog, WM_USER * 2, 0, 0) && applied.allow_lan && applied.allow_http && applied.token == token);
+      DestroyWindow(dialog);
+      page = reaweb::initialize_preferences(nullptr, resource);
+      dialog = page->create(host->hwnd_main);
+      for (int id : {1015, 1017}) check(IsDlgButtonChecked(dialog, id) == BST_CHECKED);
+      for (int id : {1015, 1017}) CheckDlgButton(dialog, id, BST_UNCHECKED);
+      check(SendMessage(dialog, WM_USER * 2, 0, 0));
+      check(!reaweb::read_external_settings(resource / "ReaWebAPI.ini").allow_lan);
+      check(!reaweb::read_external_settings(resource / "ReaWebAPI.ini").allow_http);
+      result = "PASS: SWELL External Clients, HTTP, LAN, Apply, token preservation and persistence";
+    } else
+#endif
     if (std::filesystem::exists(resource / "preferences-test.diagnostics")) {
       DestroyWindow(dialog);
       reaweb::DiagnosticSettings applied;

@@ -4,15 +4,37 @@
 
 External Clients are an optional entry point in the ReaWebAPI native extension on Windows, macOS and Linux. ReaWebAPI owns services, monitors, streams and main-thread dispatcher. Existing WebView and Lua Backend interfaces remain available independently.
 
+## SDK and HTTP
+
+[Full wire protocol, SDK calls and HTTP sessions](external-native-protocol.md) · [Browser + Rust + WASM](../examples/integrations/browser-rust-wasm/README.md) · [Native Application + HTTP Client](../examples/integrations/native-http-client/README.md)
+
+Starting with v0.3.10.20, enable the server and authenticate with the token to use the C++ SDK Bridge through `native.*` over WebSocket. For HTTP clients, also select **Enable HTTP API**. Both protocols share a port and token.
+
 ## Configuration
 
-In **Preferences → Plug-ins → ReaWebAPI → External Clients**, enable the server and apply the settings. The listener binds only `127.0.0.1`, defaults to port `9123`, and is disabled by default. Changes apply without restarting REAPER. A bind failure leaves the existing ReaWebAPI runtime available.
+In **Preferences → Plug-ins → ReaWebAPI → External Clients**, check **Enable External Client Server** and click **Apply**. The server and **Allow LAN access** are both off by default. Enabling the server alone binds only `127.0.0.1`, with port `9123` by default. Changes apply without restarting REAPER.
 
-The first enable generates a 256-bit random access token. Settings use the `[ExternalClients]` section of `ReaWebAPI.ini` in the REAPER resource directory. **Copy** copies the token. **Regenerate** persists a new token and immediately disconnects all External Sessions. **Restore defaults** disables the server and restores port `9123` on Apply, retaining the token.
+The first enable generates a 256-bit random access token. Settings use the `[ExternalClients]` section of `ReaWebAPI.ini` in the REAPER resource directory. **Copy** copies the token. **Regenerate** persists a new token and immediately disconnects all External Sessions. **Restore defaults** disables the server, LAN access and HTTP and restores port `9123` on Apply, retaining the token.
 
 Connect to `ws://127.0.0.1:9123`. The token grants access to the exposed native operations and must be treated as a credential. Send it in `auth.authenticate`, never in the control URL. No WebView, Lua backend or JavaScript SDK is required. The server supports 16 concurrent connections and requires authentication within five seconds.
 
+## LAN access
+
+Starting with v0.3.10.20, enable the server, check **Allow LAN access** (`AllowLAN=1` under `[ExternalClients]`) and click **Apply**.
+
+1. Connect the client and the REAPER computer to a trusted network. For example, if the computer’s address is `192.168.1.10`, connect to `ws://192.168.1.10:9123`. Use the configured port and a numeric IPv4 address. Hostnames are unsupported.
+2. Authenticate with the same token within five seconds using the protocol below. To try the [demo](../examples/integrations/external-client/README.md) on another device, enter the **REAPER host**, port and token.
+3. If the firewall blocks access, allow the configured TCP port only from the trusted subnet. Control and binary streams use separate WebSocket connections on that same LAN port. Use the endpoint returned by `stream.open` from the same client IP and with the same server address.
+
+At activation, the server binds the computer’s active private and link-local IPv4 addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`), which can include VPNs and virtual adapters. LAN peers must also use these ranges. After changing networks or host addresses, disable LAN access, apply and enable it again. Disabling LAN access closes remote sessions and streams while preserving loopback connections.
+
+**Use a trusted network.** The `ws://` connection carries tokens and data in cleartext. Avoid public port forwarding. Use **Regenerate** if the token may have been exposed. The WebView stream listener and Origin checks remain local and unchanged.
+
+Disabling the server releases the module’s network thread and sessions. To omit the entire module and its settings from a build, configure CMake with `-DREAWEB_EXTERNAL_CLIENTS=OFF`. The default build includes the module.
+
 ## Protocol version 1
+
+The following authentication exchange applies to WebSocket. HTTP authenticates every request with a Bearer token. Both transports use the same RPC envelope and methods.
 
 ```json
 {"type":"request","id":1,"method":"auth.authenticate","params":{"token":"<access-token>","protocolVersion":1}}
@@ -45,12 +67,39 @@ Authenticated calls to the retired methods `api.call` and `api.batch` return `UN
 | `events.unsubscribe` | `{ subscriptionId }` | `true` |
 | `stream.open` | `{ name }` | `{ consumerId, endpoint, ticket, info }` |
 | `stream.close` | `{ consumerId }` | `true` |
+| [`native.*`](external-native-protocol.md) | Discovery, single and batch calls, scripts and resources | SDK results |
 
 Parameter objects reject unknown fields. An omitted service payload is JSON `null`. Unknown or foreign subscription/consumer IDs return `INVALID_ARGUMENT`.
 
+## Direct SDK controls
+
+**Only share the token with trusted applications.** All authenticated clients can change projects, access host files, run actions and execute Native scripts.
+
+The [browser demo](../examples/integrations/external-client/README.md) uses `native.call`, `native.batch` and `native.run`. This example uses its authenticated `call` function to set the first track’s linear gain to 0.5 and unmute it. Use a rehearsal project.
+
+```js
+const {projectEpoch} = await call('system.getInfo');
+const sdk = (name, ...args) => call('native.call', {name, args, projectEpoch});
+const track = await sdk('GetTrack', 0, 0);
+if (track) {
+  await sdk('SetMediaTrackInfo_Value', track, 'D_VOL', 0.5);
+  await sdk('SetMediaTrackInfo_Value', track, 'B_MUTE', 0);
+}
+```
+
+| Demo operation | SDK calls and behavior |
+| --- | --- |
+| Play, pause, stop | Check `GetPlayState` before invoking `OnPlayButton`, `OnPauseButton` or `OnStopButton` so a repeated pause never resumes playback |
+| Navigate regions | Enumerate with `CountProjectMarkers` and `EnumProjectMarkers3`, choose relative to playback or the edit cursor and seek with `SetEditCurPos2` |
+| Switch project tabs | Obtain project handles with `EnumProjects` and switch via `SelectProjectInstance`. Stop the previous project and resume playback if it was playing. Block switching during recording |
+| Track gain and mute | Pass a `GetTrack` handle to `SetMediaTrackInfo_Value` with `D_VOL` or `B_MUTE`. The demo accepts linear gain from 0 to 4, with 1 at 0 dB |
+| FX parameters | Verify the target with `TrackFX_GetFXGUID`, call `TrackFX_SetParamNormalized` with a value from 0 to 1 and `TrackFX_EndParamEdit`, then read the result back |
+
+The demo’s `control.js` implements this behavior. Refresh `projectEpoch` and handles after switching or reloading projects. Only registered native services appear in service discovery. See the [SDK and HTTP protocol](external-native-protocol.md).
+
 ## Services and events
 
-Services share the existing registry and ABI, 1 MiB payload/result limit, 30-second invoke timeout, input dispatch and cancellation. ABI 1 callbacks receive `window_id == 0` for External requests because these callers have no window. Invoke replies route to the owning session. Existing positive Window ID event targets remain WebView-only. Broadcast service events reach subscribed WebViews and External Sessions. Services that require a real window can reject External requests.
+Registered native services share the existing registry and ABI, 1 MiB payload/result limit, 30-second invoke timeout, input dispatch and cancellation. ABI 1 callbacks receive `window_id == 0` for External requests because these callers have no window. Invoke replies route to the owning session. Existing positive Window ID event targets remain WebView-only. Broadcast service events reach subscribed WebViews and External Sessions. Services that require a real window can reject External requests.
 
 Native Events share the existing monitor sources, snapshots, `projectEpoch`, `revision`, `available` and coalescing/invalidation behavior:
 

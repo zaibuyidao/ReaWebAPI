@@ -19,10 +19,12 @@ int main() {
     DiagnosticSettings settings{true, false, "target"};
     write_diagnostic_settings(ini, settings);
     CHECK(read_diagnostic_settings(ini) == settings);
+#ifdef REAWEB_EXTERNAL_CLIENTS
     CHECK(read_external_settings(ini).port == 9123);
     auto external = read_external_settings(ini); external.port = 9124;
     write_external_settings(ini, external);
     CHECK(read_diagnostic_settings(ini) == settings);
+#endif
     bool rejected = false;
     try { write_diagnostic_settings(ini, {true, true, "../escape"}); } catch (const Error&) { rejected = true; }
     CHECK(rejected && read_diagnostic_settings(ini) == settings);

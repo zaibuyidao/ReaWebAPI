@@ -8,6 +8,8 @@
 using namespace reaweb;
 #define CHECK(c) do { if (!(c)) throw std::runtime_error("Check failed: " #c); } while (false)
 namespace {
+int tabs[2]{}, active_tab = 0, play_state = 0;
+double gain = 0.5, mute = 0, fx_value = 0.25, cursor = 3;
 struct TestWindow : Window {
   WindowOptions options;
   std::vector<Json> received;
@@ -45,22 +47,33 @@ int main(int argc, char** argv) {
     auto root = fs::u8path(argv[2]); fs::create_directories(root / "Scripts" / "Test");
     std::ofstream(root / "Scripts" / "Test" / "index.html") << "<html></html>";
     ExternalSettings settings{true, uint16_t(std::stoi(argv[1])), external_token()};
-    CHECK(!read_external_settings(root / "ReaWebAPI.ini").enabled);
-    std::ofstream(root / "ReaWebAPI.ini") << "[ReaWebAPI]\nWebViewColorProfile=sRGB\n";
+    const auto ini = root / "ReaWebAPI.ini";
+    CHECK(!read_external_settings(ini).enabled && !read_external_settings(ini).allow_lan);
+    std::ofstream(ini) << "[ReaWebAPI]\nWebViewColorProfile=sRGB\n[ExternalClients]\nEnabled=1\n";
+    CHECK(read_external_settings(ini).enabled && !read_external_settings(ini).allow_lan);
+    std::ofstream(ini, std::ios::app) << "AllowLAN=invalid\nAllowHTTP=invalid\n";
+    CHECK(!read_external_settings(ini).allow_lan && !read_external_settings(ini).allow_http);
+    auto lan = settings; lan.allow_lan = true; lan.allow_http = true;
+    write_external_settings(ini, lan);
+    CHECK(read_external_settings(ini) == lan);
+    std::ifstream updated(ini);
+    const std::string contents{std::istreambuf_iterator<char>(updated), std::istreambuf_iterator<char>()};
+    CHECK(contents.find("WebViewColorProfile=sRGB") != std::string::npos);
+    updated.close();
     write_external_settings(root / "ReaWebAPI.ini", settings);
     auto persisted = read_external_settings(root / "ReaWebAPI.ini");
-    CHECK(persisted.enabled && persisted.port == settings.port && persisted.token == settings.token);
-    int project = 0, track = 0, cancelled = 0, window_id = 0;
-    uint64_t generation = 0, pending = 0, service = 0, stream = 0;
+    CHECK(persisted == settings && !persisted.allow_lan);
+    int track = 0, cancelled = 0, window_id = 0;
+    uint64_t generation = 0, pending = 0, service = 0, stream = 0, custom = 0;
     const auto main_thread = std::this_thread::get_id();
     adapter::Host host;
-    host.current_project = [&]() -> void* { CHECK(std::this_thread::get_id() == main_thread); return &project; };
+    host.current_project = [&]() -> void* { CHECK(std::this_thread::get_id() == main_thread); return &tabs[active_tab]; };
     host.version = [] { return "7.external-test"; };
     host.count_tracks = [](void*) { return 1; };
     host.project_name = [](void*) { return std::string("Test project"); };
-    host.play_state = [] { return 0; };
+    host.play_state = [] { return play_state; };
     host.play_position = [] { return 6.5; };
-    host.cursor_position = [] { return 3.; };
+    host.cursor_position = [] { return cursor; };
     host.tempo = [] { return 128.; };
     host.event_snapshot = [](const std::string& event) -> Json {
       if (event == "transportchange")
@@ -72,19 +85,41 @@ int main(int argc, char** argv) {
     host.count_selected_tracks = [&](void*) { return selected_count; };
     host.get_selected_track = host.get_track;
     host.valid_track = [&](void*, void* value) { return value == &track; };
-    host.track_guid = [](void*) { return Guid{}; };
+    host.track_guid = [](void*) { return Guid{1}; };
     host.track_name = [](void*) { return std::string(u8"Track 测试"); };
-    host.get_track_value = [](void*, const std::string&) { return 0.5; };
-    host.set_track_value = [](void*, const std::string&, double value) { return value != 9; };
+    host.track_identity = [](int) { return "track-a"; };
+    host.fx_identity = [](void*, int, bool) { return "fx-a"; };
+    host.get_track_value = [](void*, const std::string& key) { return key == "D_VOL" ? gain : mute; };
+    host.set_track_value = [](void*, const std::string& key, double v) {
+      if (key == "D_VOL") gain = v;
+      else if (key == "B_MUTE") mute = v;
+      else return false;
+      return true;
+    };
+    host.track_fx_count = [](void*) { return 1; };
+    host.track_fx_name = [](void*, int) { return Json::array({true, "Test EQ"}); };
+    host.track_fx_num_params = [](void*, int) { return 65; };
     host.track_color = [](void*) { return 0; };
-    host.count_markers = [](void*) { return Json::array({0, 0, 0}); };
+    host.count_markers = [](void*) { return Json::array({3, 1, 2}); };
+    host.enum_marker = [](void*, int i) { return Json::array({1, i != 1, i * 5., i * 5. + 5., "Song", 17 - i, 0}); };
     host.change_count = [](void*) { return 0; };
     host.project_generation = [&] { return generation; };
     adapter::connect(host);
     host.native_function = [](const char* name) -> void* {
       if (std::string(name) == "EnumProjects") return reinterpret_cast<void*>(+[](int index, char* path, int capacity) -> void* {
-        if (path && capacity) path[0] = '\0'; return index <= 0 ? adapter::host->current_project() : nullptr;
+        if (path && capacity) path[0] = '\0';
+        return index < 0 ? adapter::host->current_project() : index < 2 ? &tabs[index] : nullptr;
       });
+      if (std::string(name) == "SelectProjectInstance") return reinterpret_cast<void*>(+[](void* p) { active_tab = p == &tabs[1]; });
+      if (std::string(name) == "GetPlayStateEx") return reinterpret_cast<void*>(+[](void*) { return 0; });
+      if (std::string(name) == "OnPlayButton") return reinterpret_cast<void*>(+[] { play_state = 1; });
+      if (std::string(name) == "OnPauseButton") return reinterpret_cast<void*>(+[] { play_state = play_state == 2 ? 1 : 2; });
+      if (std::string(name) == "OnStopButton") return reinterpret_cast<void*>(+[] { play_state = 0; });
+      if (std::string(name) == "SetEditCurPos2") return reinterpret_cast<void*>(+[](void*, double t, bool, bool) { cursor = t; });
+      if (std::string(name) == "TrackFX_GetParamName") return reinterpret_cast<void*>(+[](void*, int, int, char* b, int) { std::memcpy(b, "Gain", 5); return true; });
+      if (std::string(name) == "TrackFX_GetParamNormalized") return reinterpret_cast<void*>(+[](void*, int, int) { return fx_value; });
+      if (std::string(name) == "TrackFX_SetParamNormalized") return reinterpret_cast<void*>(+[](void*, int, int, double v) { fx_value = v; return true; });
+      if (std::string(name) == "TrackFX_EndParamEdit") return reinterpret_cast<void*>(+[](void*, int, int) { return true; });
       if (std::string(name) == "IsProjectDirty") return reinterpret_cast<void*>(+[](void*) { return 0; });
       if (std::string(name) == "Master_GetPlayRate") return reinterpret_cast<void*>(+[](void*) { return 0.75; });
       if (std::string(name) == "GetSetRepeat") return reinterpret_cast<void*>(+[](int) { return 1; });
@@ -142,6 +177,14 @@ int main(int argc, char** argv) {
           } else if (cmd == "stats") result = {{"cancelled", cancelled}, {"streams", runtime.streams().info()}, {"platforms", platform_count}};
           else if (cmd == "rotate") { settings.token = external_token(); runtime.configure_external(settings); result = {{"token", settings.token}}; }
           else if (cmd == "enabled") { settings.enabled = command.at("value"); runtime.configure_external(settings); result = true; }
+          else if (cmd == "http") { settings.allow_http = command.at("value"); runtime.configure_external(settings); result = true; }
+          else if (cmd == "custom-service") {
+            // A third-party service may use the former built-in name.
+            if (command.at("value").get<bool>()) CHECK(runtime.services().add("control", &callbacks, &custom) == REAWEB_OK);
+            else CHECK(runtime.services().remove(custom) == REAWEB_OK);
+            result = true;
+          }
+          else if (cmd == "lan") { auto candidate = settings; candidate.allow_lan = command.at("value"); runtime.configure_external(candidate); settings = candidate; result = true; }
           else if (cmd == "port") { auto candidate = settings; candidate.port = command.at("value"); runtime.configure_external(candidate); settings = candidate; result = true; }
           else if (cmd == "generation") { ++generation; result = true; }
           else if (cmd == "selection") { selected_count = command.at("count").get<int>(); result = true; }

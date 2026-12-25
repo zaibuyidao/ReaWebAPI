@@ -1,14 +1,5 @@
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-#include "runtime/external_transport.hpp"
+#include "lan.hpp"
+#include "http.hpp"
 #include <sha.h>
 #include <wdl_base64.h>
 #include <algorithm>
@@ -19,19 +10,7 @@
 namespace reaweb {
 namespace {
 using Time = std::chrono::steady_clock;
-#ifdef _WIN32
-using Socket = SOCKET;
-constexpr Socket invalid_socket = INVALID_SOCKET;
-void close_socket(Socket socket) { closesocket(socket); }
-bool blocked() { return WSAGetLastError() == WSAEWOULDBLOCK; }
-void nonblocking(Socket socket) { u_long on = 1; ioctlsocket(socket, FIONBIO, &on); }
-#else
-using Socket = int;
-constexpr Socket invalid_socket = -1;
-void close_socket(Socket socket) { ::close(socket); }
-bool blocked() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
-void nonblocking(Socket socket) { fcntl(socket, F_SETFL, fcntl(socket, F_GETFL) | O_NONBLOCK); }
-#endif
+using namespace external;
 size_t json_cost(const Json& value) {
   size_t size = 64;
   if (value.is_string()) return size + value.get_ref<const std::string&>().size() * 6;
@@ -111,7 +90,12 @@ std::string ExternalConnection::output() {
 struct ExternalTransport::Impl {
   struct Client {
     Socket socket;
+    explicit Client(Socket value) : socket(value) {}
     std::shared_ptr<ExternalConnection> channel = std::make_shared<ExternalConnection>();
+    std::weak_ptr<LanServer> server;
+    std::unique_ptr<StreamRelay> relay;
+    std::unique_ptr<HttpExchange> http;
+    std::weak_ptr<HttpServer> api;
     std::string input, fragments, output;
     size_t offset = 0;
     bool upgraded = false, fragmented = false, finish = false;
@@ -124,31 +108,19 @@ struct ExternalTransport::Impl {
   std::mutex mutex;
   std::vector<std::shared_ptr<ExternalConnection>> channels;
   std::vector<Client> clients;
+  std::shared_ptr<LanServer> lan;
+  std::shared_ptr<HttpServer> http;
   explicit Impl(uint16_t requested) : port(requested) {
 #ifdef _WIN32
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data)) throw Error("TRANSPORT_UNAVAILABLE", "Cannot initialize local sockets");
 #endif
     try {
-      listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#ifdef _WIN32
-      int exclusive = 1;
-      if (listener != invalid_socket) setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
-#else
-      int reuse = 1;
-      if (listener != invalid_socket) setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-#endif
-      sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(port);
-      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      if (listener == invalid_socket || bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) || listen(listener, 16))
-        throw Error("TRANSPORT_UNAVAILABLE", "Cannot bind External Client server to 127.0.0.1:" + std::to_string(port));
-#ifdef _WIN32
-      int size = sizeof(address);
-#else
-      socklen_t size = sizeof(address);
-#endif
-      getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size); port = ntohs(address.sin_port);
-      nonblocking(listener);
+      listener = listen_ipv4(INADDR_LOOPBACK, port);
+      sockaddr_in address{}; AddressSize size = sizeof(address);
+      if (getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size))
+        throw Error("TRANSPORT_UNAVAILABLE", "Cannot get External Client port");
+      port = ntohs(address.sin_port);
       thread = std::thread([this] { run(); });
     } catch (...) {
       if (listener != invalid_socket) close_socket(listener);
@@ -162,7 +134,7 @@ struct ExternalTransport::Impl {
     stopping = true;
     if (thread.joinable()) thread.join();
     for (auto& client : clients) { client.channel->close(); close_socket(client.socket); }
-    close_socket(listener);
+    clients.clear(); lan.reset(); close_socket(listener);
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -173,15 +145,48 @@ struct ExternalTransport::Impl {
     if (end > 8192) return false;
     std::istringstream input(client.input.substr(0, end)); std::string line, method, path, version;
     std::getline(input, line); std::istringstream first(line); first >> method >> path >> version;
-    if (method != "GET" || path != "/" || version != "HTTP/1.1") return false;
+    std::string extra;
+    if (version != "HTTP/1.1" || (first >> extra)) return false;
     std::map<std::string, std::string> headers;
     while (std::getline(input, line)) {
       auto colon = line.find(':');
       if (colon == std::string::npos || !headers.emplace(lower(line.substr(0, colon)), trim(line.substr(colon + 1))).second) return false;
     }
-    if (headers["host"] != "127.0.0.1:" + std::to_string(port) || lower(headers["upgrade"]) != "websocket" ||
+    const auto& route = client.channel->lan;
+    const auto host = route.host.empty() ? "127.0.0.1:" + std::to_string(port) : route.host;
+    if (headers["host"] != host && !(port == 80 && headers["host"] == host.substr(0, host.size() - 3))) return false;
+    if (path.compare(0,5,"/api/") == 0) {
+      std::shared_ptr<HttpServer> api;
+      { std::lock_guard<std::mutex> lock(mutex); api = http; }
+      if (!api) return false;
+      client.api = api;
+      client.http = std::make_unique<HttpExchange>();
+      client.input.erase(0, end + 4);
+      client.output = api->begin(*client.http, client.channel, method, path, headers, [&](const auto& channel) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (api != http || channels.size() >= connection_limit || (!route.host.empty() && client.server.expired())) return false;
+        channels.push_back(channel);
+        return true;
+      });
+      client.finish = !client.output.empty();
+      return true;
+    }
+    if (method != "GET" ||
+        lower(headers["upgrade"]) != "websocket" ||
         lower(headers["connection"]).find("upgrade") == std::string::npos || headers["sec-websocket-version"] != "13" ||
         headers["sec-websocket-key"].size() != 24) return false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!route.host.empty() && client.server.expired()) return false;
+      if (path != "/") {
+        if (route.host.empty() || path.size() != 65 || path[0] != '/' || end + 4 != client.input.size()) return false;
+        client.relay = lan->open(route, path.substr(1), headers["sec-websocket-key"]);
+        client.input.clear();
+        return bool(client.relay);
+      }
+      if (channels.size() >= connection_limit) return false;
+      channels.push_back(client.channel);
+    }
     const auto key = headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     unsigned char digest[20]; char accept[32]; WDL_SHA1 sha; sha.add(key.data(), int(key.size())); sha.result(digest);
     wdl_base64encode(digest, accept, 20);
@@ -205,6 +210,8 @@ struct ExternalTransport::Impl {
         length = 0; for (int i = 2; i < 10; ++i) length = (length << 8) | data[i]; header = 10;
         if (length <= 65535) return false;
       }
+      if (!client.channel->lan.host.empty() && !client.channel->authenticated &&
+          (length > 8192 || client.fragments.size() + length > 8192)) return false;
       if (length > message_limit || (opcode >= 8 && (!fin || length > 125))) return false;
       if (client.input.size() < header + 4 + length) return true;
       std::string payload(size_t(length), '\0');
@@ -229,17 +236,27 @@ struct ExternalTransport::Impl {
     return true;
   }
   bool pump(Client& client) {
-    if (!client.channel->alive) return false;
+    if (!client.channel->alive || (!client.channel->lan.host.empty() && client.server.expired())) return false;
+    if (client.relay) return client.relay->pump(client.socket);
     if (!client.channel->authenticated && Time::now() - client.opened > std::chrono::seconds(5)) return false;
-    if (!client.channel->closing) {
+    if (!client.channel->closing && !client.finish) {
       char bytes[65536]; const auto read = recv(client.socket, bytes, sizeof(bytes), 0);
       if (!read || (read < 0 && !blocked())) return false;
       if (read > 0) {
         if (client.input.empty() && !client.fragmented) client.message_started = Time::now();
         client.input.append(bytes, size_t(read));
       }
-      if (client.input.size() + client.fragments.size() > message_limit + 14 ||
-          (!client.upgraded && !handshake(client)) || (client.upgraded && !incoming(client))) return false;
+      if (!client.upgraded && !client.http && !handshake(client)) return false;
+      if (client.http && !client.finish) {
+        auto api = client.api.lock();
+        if (!api || (client.http->waiting && read > 0)) return false;
+        client.output = api->step(*client.http, client.input);
+        client.finish = !client.output.empty();
+        if (!client.finish && Time::now() - client.opened > std::chrono::seconds(65)) return false;
+      } else if (client.upgraded) {
+        const auto limit = !client.channel->lan.host.empty() && !client.channel->authenticated ? 8192 : message_limit;
+        if (client.input.size() + client.fragments.size() > limit + 14 || !incoming(client)) return false;
+      }
       if ((!client.input.empty() || client.fragmented) && Time::now() - client.message_started > std::chrono::seconds(30)) return false;
     }
     if (client.output.empty() && client.upgraded) {
@@ -266,24 +283,41 @@ struct ExternalTransport::Impl {
     } else client.progress = Time::now();
     return true;
   }
+  void accept_clients(bool remote) {
+    for (int n = 0; n < 4; ++n) {
+      LanRoute route;
+      auto connection = remote ? lan->accept_client(route) : accept(listener, nullptr, nullptr);
+      if (connection == invalid_socket) break;
+      // A stream upgrade must still fit when all control sessions are in use.
+      const auto limit = connection_limit + (remote ? 4 : 0);
+      const auto occupied = std::count_if(clients.begin(), clients.end(), [](const Client& client) { return !client.relay; });
+      if (size_t(occupied) >= limit || clients.size() >= connection_limit + 64 + 4 || !nonblocking(connection)) {
+        close_socket(connection); continue;
+      }
+      int on = 1;
+      setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+#ifdef SO_NOSIGPIPE
+      setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+      clients.emplace_back(connection);
+      if (remote) {
+        clients.back().channel->lan = std::move(route);
+        clients.back().server = lan;
+      }
+    }
+  }
   void run() noexcept {
     try {
       while (!stopping) {
-        for (int n = 0; n < 4; ++n) {
-          auto connection = accept(listener, nullptr, nullptr);
-          if (connection == invalid_socket) break;
-          if (clients.size() >= connection_limit) { close_socket(connection); continue; }
-          nonblocking(connection); int on = 1;
-          setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
-#ifdef SO_NOSIGPIPE
-          setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#endif
-          clients.push_back(Client{connection});
+        accept_clients(false);
+        {
           std::lock_guard<std::mutex> lock(mutex);
-          channels.push_back(clients.back().channel);
+          if (lan) accept_clients(true);
+          if (http) http->expire();
         }
         for (auto it = clients.begin(); it != clients.end();) {
           if (pump(*it)) { ++it; continue; }
+          if (it->http && it->http->waiting) it->http->session->channel->close();
           it->channel->close(); close_socket(it->socket); it = clients.erase(it);
         }
         { std::lock_guard<std::mutex> lock(mutex);
@@ -295,6 +329,32 @@ struct ExternalTransport::Impl {
 };
 ExternalTransport::ExternalTransport(uint16_t port) : impl_(std::make_unique<Impl>(port)) {}
 ExternalTransport::~ExternalTransport() = default;
+void ExternalTransport::set_lan(bool enabled) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (enabled == bool(impl_->lan)) return;
+  if (enabled) impl_->lan = std::make_shared<LanServer>(impl_->port);
+  else {
+    impl_->lan.reset();
+    for (auto& channel : impl_->channels) if (!channel->lan.host.empty()) channel->close();
+  }
+}
+void ExternalTransport::set_http(bool enabled, const std::string& token) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (enabled && impl_->http && impl_->http->matches(token)) return;
+  if (impl_->http) for (auto& channel : impl_->channels) if (channel->http) channel->close();
+  impl_->http = enabled ? std::make_shared<HttpServer>(token) : nullptr;
+}
+std::string ExternalTransport::stream_endpoint(const std::shared_ptr<ExternalConnection>& owner,
+                                               const std::string& ticket, const std::string& local) {
+  if (owner->lan.host.empty()) return local;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->lan || !owner->alive) throw Error("TRANSPORT_UNAVAILABLE", "LAN connection closed");
+  return impl_->lan->publish(owner, ticket, local);
+}
+void ExternalTransport::revoke_stream(const std::string& ticket) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->lan) impl_->lan->revoke(ticket);
+}
 uint16_t ExternalTransport::port() const { return impl_->port; }
 std::vector<std::shared_ptr<ExternalConnection>> ExternalTransport::connections() {
   std::lock_guard<std::mutex> lock(impl_->mutex);

@@ -12,7 +12,6 @@
 #include "runtime/native_producers.hpp"
 #include "runtime/realtime.hpp"
 #include "runtime/track_controls.hpp"
-#include "runtime/external_transport.hpp"
 #include "runtime/external_settings.hpp"
 #include "runtime/diagnostics.hpp"
 #include "runtime/jsfx_webui.hpp"
@@ -24,6 +23,7 @@
 
 namespace reaweb {
 struct NativeHandles;
+struct NativeTask;
 struct NativeMidiAttachment;
 // A frame is pushed on this cadence, independent of how often the timer runs and
 // of how often Lua updates its content. Lua owns what a frame contains; the
@@ -37,6 +37,20 @@ struct NativeMidiAttachment;
 // the first frames after a stall. 8 ms is below every period in all 25 runs, so
 // it drops nothing the timer delivered, and it still bounds a faster burst.
 constexpr auto frame_interval = std::chrono::milliseconds(8);
+
+class ClientModule {
+public:
+  virtual ~ClientModule() = default;
+  virtual void configure(const ExternalSettings&) = 0;
+  virtual uint16_t port() const = 0;
+  virtual void sync() = 0;
+  virtual bool dispatch() = 0;
+  virtual void project_loaded() = 0;
+  virtual void subscriptions(std::map<std::string, size_t>& counts) const = 0;
+  virtual void event(const std::string& name, const Json& data) = 0;
+  virtual void service_event(uint64_t handle, const std::string& service, int window, const std::string& name, const Json& data) = 0;
+  virtual void flush() = 0;
+};
 
 class Runtime {
 public:
@@ -76,33 +90,15 @@ public:
   VideoManager& video() { return video_; }
   void configure_diagnostics(const DiagnosticSettings& settings);
   void open_diagnostics_folder();
-  void configure_external(const ExternalSettings& settings);
   void initialize_jsfx(JsfxDiscovery discovery);
-  uint16_t external_port() const;
+#ifdef REAWEB_EXTERNAL_CLIENTS
+  void configure_external(const ExternalSettings& settings);
+  uint16_t external_port() const { return external_ ? external_->port() : 0; }
+#endif
 private:
-  struct ExternalSession {
-    struct Subscription { std::string event, service; uint64_t handle = 0; };
-    uint64_t id = 0, sequence = 0;
-    std::string identity;
-    std::shared_ptr<ExternalConnection> connection;
-    std::map<std::string, std::string> project_ids;
-    std::map<std::string, Subscription> subscriptions;
-    std::map<std::string, Json> events;
-    std::map<std::string, std::string> consumers;
-  };
-  std::unique_ptr<ExternalTransport> external_transport_;
-  ExternalSettings external_settings_;
-  std::map<uint64_t, std::shared_ptr<ExternalSession>> external_sessions_;
-  uint64_t next_external_ = 0, external_cursor_ = 0;
+  // The runtime only schedules an attached module. It owns no network or session state.
+  std::shared_ptr<ClientModule> external_;
   bool external_turn_ = false;
-  void sync_external();
-  void stop_external();
-  bool dispatch_external();
-  static const std::string& external_event_source(const std::string& name);
-  void external_event(const std::string& name, const Json& data);
-  void external_service_event(uint64_t handle, const std::string& service, int window, const std::string& name, const Json& data);
-  Json external_event_data(ExternalSession& session, const std::string& name, Json data);
-  void flush_external_events();
   struct App {
     std::string id, origin, mode, launcher_source;
     Json info;
@@ -111,7 +107,11 @@ private:
     std::shared_ptr<class LoopbackOrigin> loopback;
     std::shared_ptr<Platform> platform;
   };
+  struct NativeOwner;
   struct Session;
+#ifdef REAWEB_EXTERNAL_CLIENTS
+  friend class ExternalNative;
+#endif
   class NativeBridge {
   public:
     static constexpr int all_access = 32767;
@@ -125,7 +125,14 @@ private:
     void open_session(Session& session, int limit);
     int access(const Session& session) const;
     std::string script_prefix(const Session& session) const;
-    void clear_handles(Runtime& runtime, Session& session);
+    void clear_handles(Runtime& runtime, NativeOwner& session);
+    void attach(NativeOwner& owner) { detached_.insert(&owner); }
+    void detach(Runtime& runtime, NativeOwner& owner) {
+      detached_.erase(&owner);
+      clear_handles(runtime, owner);
+    }
+    Json execute(Runtime&, NativeOwner&, int permissions, bool stale_project, bool context_query,
+                 const std::function<bool()>& revoked, const std::function<Json(NativeTask&)>& invoke);
     void project_changed(Runtime& runtime);
     void tick(Runtime& runtime);
     void retry_midi_cleanup();
@@ -135,6 +142,8 @@ private:
     void finish_undo(Runtime& runtime, int owner);
     Json dispatch(Runtime& runtime, Session& session, const Work& work);
   private:
+    // Non-window owners participate in project invalidation, save and undo like documents.
+    std::set<NativeOwner*> detached_;
     std::map<fs::path, int> grants_;
     std::deque<std::shared_ptr<NativeMidiAttachment>> midi_cleanup_;
     Clock::time_point next_midi_cleanup_{};
@@ -153,14 +162,17 @@ private:
     std::string native_error;
     Clock::time_point last_used = Clock::now();
   };
-  struct Session {
-    int id = 0, slot = 0;
+  struct NativeOwner {
+    int id = 0;
     fs::path entry;
+    NativeBridge::State native;
+  };
+  struct Session : NativeOwner {
+    int slot = 0;
     fs::path state_path;
     std::string state_entry;
     AppLaunchOptions launch;
     std::string ident, document, title, default_title, last_error;
-    NativeBridge::State native;
     bool title_explicit = false;
     std::optional<std::pair<std::string, std::string>> instance;
     std::shared_ptr<App> app;

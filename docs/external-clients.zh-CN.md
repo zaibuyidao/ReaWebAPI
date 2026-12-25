@@ -4,15 +4,37 @@
 
 External Client 是 ReaWebAPI 原生扩展中的可选接入功能，支持 Windows、macOS 和 Linux。Service、Monitor、Stream 和主线程调度仍由 ReaWebAPI 主体管理。现有 WebView 和 Lua Backend 接口可独立使用。
 
+## SDK 与 HTTP
+
+[完整通信协议、SDK 调用和 HTTP 会话](external-native-protocol.zh-CN.md) · [Browser + Rust + WASM](../examples/integrations/browser-rust-wasm/README.md) · [Native Application + HTTP Client](../examples/integrations/native-http-client/README.md)
+
+从 v0.3.10.20 起，启用服务器并通过 Token 认证后，即可通过 WebSocket 使用 `native.*` 调用 C++ SDK Bridge。使用 HTTP 客户端时再勾选 **Enable HTTP API**，两种协议共用端口和 Token。
+
 ## 配置
 
-在 **Preferences → Plug-ins → ReaWebAPI → External Clients** 中启用服务并应用设置。服务默认关闭，仅监听 `127.0.0.1`，默认端口为 `9123`。配置即时生效，无需重启 REAPER。端口启动失败不会阻止 ReaWebAPI 主体运行。
+在 **Preferences → Plug-ins → ReaWebAPI → External Clients** 中勾选 **Enable External Client Server** 并点击 **Apply**。服务和 **Allow LAN access** 默认均关闭。单独启用服务时仅监听 `127.0.0.1`，默认端口为 `9123`。设置即时生效，无需重启 REAPER。
 
-首次启用生成 256 位随机 Access Token，保存到 REAPER 资源目录 `ReaWebAPI.ini` 的 `[ExternalClients]` 节。**Copy** 复制 Token。**Regenerate** 立即保存新 Token 并断开全部 External Session。**Restore defaults** 在应用时关闭服务并恢复端口 `9123`，保留已有 Token。
+首次启用生成 256 位随机 Access Token，保存到 REAPER 资源目录 `ReaWebAPI.ini` 的 `[ExternalClients]` 节。**Copy** 复制 Token。**Regenerate** 立即保存新 Token 并断开全部 External Session。**Restore defaults** 在应用时同时关闭服务、局域网接入和 HTTP，恢复端口 `9123`，保留已有 Token。
 
 连接地址为 `ws://127.0.0.1:9123`。Token 授予当前暴露原生操作的访问权限，应作为凭据保存。通过 `auth.authenticate` 发送 Token，不将其放入控制连接 URL。连接不需要 WebView、Lua Backend 或 JavaScript SDK。最多同时连接 16 个客户端，必须在五秒内认证。
 
+## 局域网接入
+
+从 v0.3.10.20 起，可在启用服务后勾选 **Allow LAN access**（`[ExternalClients]` 下的 `AllowLAN=1`），然后点击 **Apply**。
+
+1. 将 REAPER 主机和客户端接入同一个可信网络。例如主机地址为 `192.168.1.10` 时，客户端连接 `ws://192.168.1.10:9123`，端口按实际设置填写。请使用 IP 地址，主机名不受支持。
+2. 客户端按下方协议在五秒内用同一 Token 认证。可直接在另一台设备上打开[示例](../examples/integrations/external-client/README.md)，填写 **REAPER host**、端口和 Token。
+3. 如防火墙阻止连接，仅对可信子网放行配置的 TCP 端口。控制和二进制流分别建立 WebSocket 连接，局域网使用同一端口。请直接使用 `stream.open` 返回的端点。流连接必须来自同一客户端 IP，且使用同一主机地址。
+
+开启时会绑定主机当前启用的私有或链路本地 IPv4 地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`），也可能包括虚拟网卡和 VPN。仅接受来自这些地址范围的局域网连接。更换网络或主机 IP 后，关闭局域网接入并应用，再重新开启。关闭局域网接入会释放远端会话及其数据流，保留本机连接。
+
+**只在可信网络使用。** `ws://` 明文传输 Token 和数据，请勿将端口转发到公网。怀疑 Token 泄露时使用 **Regenerate**。本机 WebView 的流监听和 Origin 校验保持原样。
+
+关闭服务会释放 External Clients 模块的监听线程和会话。打包时如需移除模块和设置区，配置 CMake 时指定 `-DREAWEB_EXTERNAL_CLIENTS=OFF`。默认构建包含该模块。
+
 ## 协议版本 1
+
+下方认证消息用于 WebSocket。HTTP 的每次请求都需携带 Bearer Token，两种协议共用 RPC 信封和方法。
 
 ```json
 {"type":"request","id":1,"method":"auth.authenticate","params":{"token":"<access-token>","protocolVersion":1}}
@@ -45,12 +67,39 @@ Request ID 使用正的 JavaScript 安全整数，在当前连接的待完成请
 | `events.unsubscribe` | `{ subscriptionId }` | `true` |
 | `stream.open` | `{ name }` | `{ consumerId, endpoint, ticket, info }` |
 | `stream.close` | `{ consumerId }` | `true` |
+| [`native.*`](external-native-protocol.zh-CN.md) | 发现、查询、单次及批量调用、脚本、资源读写与释放 | 按 SDK 返回 |
 
 参数对象拒绝未知字段。省略 Service payload 时使用 JSON `null`。未知或其他 Session 的订阅、Consumer ID 返回 `INVALID_ARGUMENT`。
 
+## 直接用 SDK 控制 REAPER
+
+**仅向可信程序提供 Token。** 任何通过认证的客户端都能修改工程、操作宿主文件、执行动作及 Native 脚本。
+
+[浏览器示例](../examples/integrations/external-client/README.md)使用 `native.call`、`native.batch` 和 `native.run`。以下代码使用示例中认证后的 `call` 函数，将首轨音量设为线性增益 0.5 并解除静音。请在测试工程中试用。
+
+```js
+const {projectEpoch} = await call('system.getInfo');
+const sdk = (name, ...args) => call('native.call', {name, args, projectEpoch});
+const track = await sdk('GetTrack', 0, 0);
+if (track) {
+  await sdk('SetMediaTrackInfo_Value', track, 'D_VOL', 0.5);
+  await sdk('SetMediaTrackInfo_Value', track, 'B_MUTE', 0);
+}
+```
+
+| 示例操作 | SDK 调用与行为 |
+| --- | --- |
+| 播放、暂停、停止 | 先用 `GetPlayState` 判断状态，再调用 `OnPlayButton`、`OnPauseButton` 或 `OnStopButton`，避免重复暂停变成继续播放 |
+| 按 Region 切歌 | 用 `CountProjectMarkers` 和 `EnumProjectMarkers3` 读取区域，按播放位置或编辑光标选曲。用 `SetEditCurPos2` 定位 |
+| 按工程标签切歌 | `EnumProjects` 获取工程句柄，`SelectProjectInstance` 切换。播放时先停止旧工程，切换后恢复播放。录音时拒绝切换 |
+| 轨道音量、静音 | `GetTrack` 获取句柄，`SetMediaTrackInfo_Value` 写入 `D_VOL` 或 `B_MUTE`。示例音量为 0–4，1 为 0 dB |
+| FX 参数 | 使用 `TrackFX_GetFXGUID` 核对目标，`TrackFX_SetParamNormalized` 设置 0–1 的归一化值，`TrackFX_EndParamEdit` 结束编辑，随后读回 |
+
+组合逻辑位于示例的 `control.js`。切换或重载工程后须刷新 `projectEpoch` 和对象句柄。服务列表来自原生 Service 注册表。详见 [SDK 调用与 HTTP 协议](external-native-protocol.zh-CN.md)。
+
 ## Service 与 Event
 
-Service 复用现有 Registry、ABI、1 MiB payload/result 限制、30 秒 invoke 超时、输入分发和取消规则。External 请求没有窗口，ABI 1 回调的 `window_id` 为 `0`。Invoke 响应返回所属 Session。正数 Window ID 定向事件仍只投递给对应 WebView，广播事件可到达订阅的 WebView 与 External Session。依赖真实窗口的 Service 可拒绝 External 请求。
+已注册的原生 Service 复用现有 Registry、ABI、1 MiB payload/result 限制、30 秒 invoke 超时、输入分发和取消规则。External 请求没有窗口，ABI 1 回调的 `window_id` 为 `0`。Invoke 响应返回所属 Session。正数 Window ID 定向事件仍只投递给对应 WebView，广播事件可到达订阅的 WebView 与 External Session。依赖真实窗口的 Service 可拒绝 External 请求。
 
 Native Event 共用现有 Monitor source，保留 snapshot、`projectEpoch`、`revision`、`available`、合并和失效通知规则：
 
