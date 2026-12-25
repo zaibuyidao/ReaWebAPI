@@ -1,7 +1,9 @@
 """External control protocol over loopback and, when available, a private IPv4 interface."""
+import faulthandler
 import ipaddress
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -185,12 +187,23 @@ def check_service_registry(command, client, port, token):
     print('Native Service registry remains independent of SDK access')
 
 
+def lan_addresses():
+    if sys.platform == 'darwin':
+        # Avoid DNS/mDNS waits on macOS runners. Inspect active interfaces
+        # independently of the server so a missing listener still fails the test.
+        output = subprocess.check_output(['/sbin/ifconfig', '-au', 'inet'], text=True, timeout=5)
+        addresses = re.findall(r'^[ \t]*inet[ \t]+([0-9.]+)\b', output, re.MULTILINE)
+        assert addresses, 'ifconfig returned no IPv4 addresses, including loopback'
+        return addresses
+    try:
+        return socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        return []
+
+
 def check_lan(command, local, port, token, clients):
     networks = [ipaddress.ip_network(cidr) for cidr in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16')]
-    try:
-        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
-    except OSError:
-        addresses = []
+    addresses = lan_addresses()
     if os.environ.get('REAWEB_TEST_LAN_IP'):
         addresses.insert(0, os.environ['REAWEB_TEST_LAN_IP'])
     for ip in addresses:
@@ -540,4 +553,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    # Leave a traceback in the CI log if the test approaches its 60 s limit.
+    faulthandler.dump_traceback_later(45)
+    try:
+        main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()

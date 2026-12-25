@@ -11,6 +11,7 @@ struct HttpSession {
 struct HttpExchange {
   std::shared_ptr<HttpSession> session;
   size_t length = 0;
+  size_t discard = 0;
   bool waiting = false;
   std::string body;
 };

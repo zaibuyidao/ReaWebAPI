@@ -38,6 +38,16 @@ std::string HttpServer::begin(HttpExchange& request, const std::shared_ptr<Exter
     const auto it = headers.find(name);
     return it == headers.end() ? "" : it->second;
   };
+  // Even a rejected request may still be uploading. Record its size without
+  // changing authentication precedence or allocating space for the body.
+  bool valid_length = true;
+  if (headers.count("content-length")) {
+    const auto length = header("content-length");
+    const auto end = length.data() + length.size();
+    const auto parsed = std::from_chars(length.data(), end, request.length);
+    valid_length = parsed.ec == std::errc() && parsed.ptr == end;
+    if (!valid_length) request.length = 0;
+  }
   const auto auth = header("authorization");
   if (token_.empty() || auth.size() != 7 + token_.size() || auth.compare(0, 7, "Bearer ") != 0)
     return error(401, "AUTH_REQUIRED");
@@ -47,12 +57,8 @@ std::string HttpServer::begin(HttpExchange& request, const std::shared_ptr<Exter
   if (headers.count("transfer-encoding") || headers.count("upgrade") || headers.count("content-encoding"))
     return error(400, "INVALID_REQUEST");
   if (headers.count("expect")) return error(417, "EXPECTATION_FAILED");
-  if (headers.count("content-length")) {
-    auto length = header("content-length");
-    auto parsed = std::from_chars(length.data(), length.data() + length.size(), request.length);
-    if (parsed.ec != std::errc() || parsed.ptr != length.data() + length.size()) return error(400, "INVALID_LENGTH");
-    if (request.length > message_limit) return error(413, "REQUEST_LIMIT");
-  }
+  if (!valid_length) return error(400, "INVALID_LENGTH");
+  if (request.length > message_limit) return error(413, "REQUEST_LIMIT");
   const bool rpc = path == "/api/v1/rpc" && method == "POST";
   if (rpc) {
     if (!request.length) return error(400, "BODY_REQUIRED");

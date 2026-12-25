@@ -169,6 +169,8 @@ struct ExternalTransport::Impl {
         return true;
       });
       client.finish = !client.output.empty();
+      if (client.finish && client.http->length > client.input.size())
+        client.http->discard = client.http->length - client.input.size();
       return true;
     }
     if (method != "GET" ||
@@ -238,6 +240,17 @@ struct ExternalTransport::Impl {
   bool pump(Client& client) {
     if (!client.channel->alive || (!client.channel->lan.host.empty() && client.server.expired())) return false;
     if (client.relay) return client.relay->pump(client.socket);
+    if (client.http && client.http->discard && client.output.empty()) {
+      // Drain in-flight bytes without buffering or dispatching them. Never let
+      // an incomplete upload keep a rejected connection alive indefinitely.
+      if (Time::now() - client.progress >= std::chrono::seconds(1)) return false;
+      char bytes[65536];
+      const auto n = recv(client.socket, bytes, sizeof(bytes), 0);
+      if (n <= 0) return n < 0 && blocked();
+      if (size_t(n) >= client.http->discard) return false;
+      client.http->discard -= size_t(n);
+      return true;
+    }
     if (!client.channel->authenticated && Time::now() - client.opened > std::chrono::seconds(5)) return false;
     if (!client.channel->closing && !client.finish) {
       char bytes[65536]; const auto read = recv(client.socket, bytes, sizeof(bytes), 0);
@@ -277,7 +290,15 @@ struct ExternalTransport::Impl {
       if (written > 0) { client.offset += size_t(written); client.progress = Time::now(); }
       if (client.offset == client.output.size()) {
         client.output.clear(); client.offset = 0;
-        if (client.finish) return false;
+        if (client.finish) {
+          if (!client.http || !client.http->discard) return false;
+          // Closing with unread POST data can reset TCP and lose the error reply.
+#ifdef _WIN32
+          return shutdown(client.socket, SD_SEND) == 0;
+#else
+          return shutdown(client.socket, SHUT_WR) == 0;
+#endif
+        }
       }
       if (Time::now() - client.progress > std::chrono::seconds(30)) return false;
     } else client.progress = Time::now();

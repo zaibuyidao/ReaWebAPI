@@ -1,9 +1,10 @@
 """Shared checks for the simulated host and isolated real REAPER instances."""
-from http.client import HTTPConnection, RemoteDisconnected
+from http.client import HTTPConnection, HTTPResponse, RemoteDisconnected
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import time
 
@@ -86,6 +87,24 @@ def disabled(http):
     raise AssertionError('HTTP still active')
 
 
+def check_early_rejection(http, authenticated):
+    # A client can still be uploading when an error is sent based on headers alone.
+    size = 256 * 1024
+    auth = f'Authorization: Bearer {http.token}\r\n' if authenticated else ''
+    headers = (f'POST /api/v1/rpc HTTP/1.1\r\nHost: {http.host}:{http.port}\r\n{auth}'
+               f'Content-Type: text/plain\r\nContent-Length: {size}\r\n\r\n')
+    with socket.create_connection((http.host, http.port), timeout=3) as sock:
+        sock.sendall(headers.encode('ascii'))
+        with HTTPResponse(sock) as response:
+            response.begin()
+            # Finish the upload after the server has committed to the error response.
+            sock.sendall(b' ' * size)
+            assert response.status == (415 if authenticated else 401)
+            expected = 'EXPECTED_JSON' if authenticated else 'AUTH_REQUIRED'
+            assert json.loads(response.read())['error']['code'] == expected
+            assert sock.recv(1) == b''
+
+
 def check_native(command, a, b, port, token):
     http = Http('127.0.0.1', port, token)
     caps = a.call('system.getCapabilities')
@@ -107,6 +126,8 @@ def check_native(command, a, b, port, token):
     assert Http(http.host, port, '0'*64).send('GET', 'info', status=401)['error']['code'] == 'AUTH_FAILED'
     http.send('POST', 'rpc', 'bad', status=400)
     http.send('POST', 'rpc', '{}', status=415, **{'Content-Type': 'text/plain'})
+    check_early_rejection(http, authenticated=True)
+    check_early_rejection(http, authenticated=False)
     http.send('GET', 'events', status=400)
     http.call('events.subscribe', dict(event='projects-state-changed'), 'SESSION_REQUIRED')
     caps = http.call('system.getCapabilities')
