@@ -15,6 +15,7 @@ ReaWebDevices	Reports the active audio configuration and enumerates audio and MI
 ReaWebDevToolsState	Describes the developer tools layout and the backend’s support for an embedded panel.	开发者工具的布局，以及当前后端对嵌入面板的支持情况。
 ReaWebDiagnostics	Snapshot of the current window, backend, pending calls, queues and diagnostic counters.	当前窗口、后端、待处理调用、队列及诊断计数的快照。
 ReaWebDialogOptions	Options passed to a native file or folder chooser.	传给原生文件或文件夹选择对话框的选项。
+ReaWebTextResult	UTF-8 text or an error code for one file in a batch.	批量读取中单个文件的 UTF-8 文本或错误码。
 ReaWebDirectoryEntry	A filesystem entry returned by a directory listing. Includes the entry name and file information.	目录枚举返回的一项，包含名称和文件信息。
 ReaWebDisplay	Identifies a monitor and reports its bounds, work area, scale and primary status.	标识一台显示器，并报告其边界、工作区、缩放比例及是否为主显示器。
 ReaWebDropPayload	Data delivered for a native drop, including file paths, text and viewport coordinates.	原生拖放交付的数据，包括文件路径、文本及视口内的落点。
@@ -103,6 +104,7 @@ reaper.dialog.selectFolder	Opens the native folder picker. Cancellation returns 
 reaper.dialog.openFile	Opens the native file picker.	原生打开文件对话框
 reaper.events.on	Subscribes to a host event and returns an asynchronous unsubscribe function.	订阅宿主事件，返回异步取消订阅函数
 reaper.fs.readBinary	Reads a file as binary data.	读取二进制字节
+reaper.fs.readTextBatch	Reads multiple text files in one directory.	批量读取同一目录中的文本文件。
 reaper.fs.readText	Reads a file as UTF-8 text.	读取 UTF-8 文本
 reaper.fs.writeBinary	Writes binary data to a file.	写入二进制字节
 reaper.fs.writeText	Writes UTF-8 text to a file.	写入 UTF-8 文本

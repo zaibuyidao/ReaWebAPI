@@ -149,6 +149,7 @@ Bridge::Bridge(Host& host, Controls controls)
   add("ReaWeb_GetKnownFolders", 0, 1, [this](const Json& a) { return controls_.host_call("ReaWeb_GetKnownFolders", a); });
   for (const auto& name : {"ReaWeb_ReadFile", "ReaWeb_ReadDirectory", "ReaWeb_Stat", "ReaWeb_MakeDirectory"})
     add(name, 1, 2, [this, name](const Json& a) { return controls_.host_call(name, a); });
+  add("ReaWeb_ReadTextBatch", 2, 2, [this](const Json& a) { return controls_.host_call("ReaWeb_ReadTextBatch", a); });
   add("ReaWeb_WriteFile", 2, 3, [this](const Json& a) { return controls_.host_call("ReaWeb_WriteFile", a); });
   add("ReaWeb_OpenWrite", 1, 2, [this](const Json& a) { return controls_.host_call("ReaWeb_OpenWrite", a); });
   add("ReaWeb_WriteChunk", 3, 3, [this](const Json& a) { return controls_.host_call("ReaWeb_WriteChunk", a); });

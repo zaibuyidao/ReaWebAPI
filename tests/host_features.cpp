@@ -100,7 +100,78 @@ int main() { try {
   CHECK(decode_binary(io("ReaWeb_ReadFile", {"binary", {{"encoding", "binary"}}})) == binary);
   rejects("FILE_ENCODING", [&] { io("ReaWeb_ReadFile", {"binary"}); });
   rejects("INVALID_PATH", [&] { io("ReaWeb_ReadFile", {"https://example.com/data"}); });
-  CHECK(io("ReaWeb_ReadDirectory", {"sub"}).size() == 2);
+  const auto plain = io("ReaWeb_ReadDirectory", {"sub"});
+  CHECK(plain.size() == 2 && !plain[1].contains("version"));
+  auto versions = [&] { return io("ReaWeb_ReadDirectory", {"sub", {{"versions", true}}}); };
+  const auto listed = versions();
+  CHECK(!listed[0].contains("version") && listed[1].at("version").is_string());
+  CHECK(listed == versions());
+  io("ReaWeb_WriteFile", {u8"sub/文本.txt", u8"文中\n", {{"overwrite", true}}});
+  CHECK(versions()[1].at("version") != listed[1].at("version"));
+  io("ReaWeb_WriteFile", {u8"sub/文本.txt", u8"中文\n", {{"overwrite", true}}});
+  rejects("INVALID_ARGUMENT", [&] { io("ReaWeb_ReadDirectory", {"sub", {{"versions", 1}}}); });
+  CHECK(is_file_method("ReaWeb_ReadTextBatch"));
+  CHECK(io("ReaWeb_ReadDirectory", {"sub", {{"versions", false}}}) == plain);
+  auto read_batch = [&](const std::string& directory, const Json& names) {
+    return io("ReaWeb_ReadTextBatch", {directory, names});
+  };
+  CHECK(read_batch(".", Json::array()) == Json::array());
+  rejects("FILE_NOT_DIRECTORY", [&] { read_batch("binary", Json::array({"x"})); });
+  rejects("INVALID_ARGUMENT", [&] { read_batch(".", "a.txt"); });
+  for (const auto& item : read_batch(".", Json::array({"", ".", "..", "a:b", "/a", nullptr, 42, std::string("a\0b", 3)})))
+    CHECK(item.at("error") == "INVALID_PATH");
+  // Mixed formats, empty text and repeated filenames preserve input positions.
+  io("ReaWeb_WriteFile", {"config.json", "{}"});
+  io("ReaWeb_WriteFile", {"empty.csv", ""});
+  io("ReaWeb_WriteFile", {u8"字幕.srt", u8"1\r\n字幕\r\n"});
+  const auto mixed = read_batch(root.u8string() + "/", Json::array({"config.json", "binary", "empty.csv", u8"字幕.srt", "config.json"}));
+  CHECK(mixed.size() == 5 && mixed[0].at("text") == "{}" && mixed[4] == mixed[0]);
+  CHECK(mixed[1].at("error") == "FILE_ENCODING" && mixed[2].at("text") == "");
+  CHECK(mixed[3].at("text") == u8"1\r\n字幕\r\n");
+  // Feed the names returned by the filesystem back into the batch reader.
+  const std::string folder = u8"项目 🎧";
+  const std::string filename = u8"cafe\u0301 01.txt";
+  io("ReaWeb_MakeDirectory", {folder});
+  io("ReaWeb_WriteFile", {folder + "/" + filename, u8"第一行\r\n🎵"});
+  auto list_folder = [&] { return io("ReaWeb_ReadDirectory", {folder + "/", {{"versions", true}}}); };
+  const auto before = list_folder().at(0);
+  const auto actual_name = before.at("name").get<std::string>();
+  CHECK(read_batch(folder + "/.", Json::array({actual_name}))[0].at("text") == u8"第一行\r\n🎵");
+  CHECK(list_folder()[0].at("version") == before.at("version"));
+  const auto actual_path = fs::u8path(before.at("path").get<std::string>());
+  const auto written = fs::last_write_time(actual_path);
+  { std::ofstream append(actual_path, std::ios::binary | std::ios::app); append << "!"; }
+  fs::last_write_time(actual_path, written);
+  CHECK(list_folder()[0].at("version") != before.at("version"));
+  CHECK(read_batch(folder + "/", Json::array({actual_name}))[0].at("text") == u8"第一行\r\n🎵!");
+  // Only Win32 strips trailing dots and spaces when opening a path.
+#ifdef _WIN32
+  const auto aliases = read_batch(".", Json::array({"config.json.", "config.json ", "config.json"}));
+  CHECK(aliases[0].at("error") == "INVALID_PATH" && aliases[1].at("error") == "INVALID_PATH");
+  CHECK(aliases[2].at("text") == "{}");
+#else
+  io("ReaWeb_WriteFile", {"config.json.", "dot"});
+  io("ReaWeb_WriteFile", {"config.json ", "space"});
+  const auto distinct = read_batch(".", Json::array({"config.json.", "config.json ", "config.json"}));
+  CHECK(distinct[0].at("text") == "dot" && distinct[1].at("text") == "space" && distinct[2].at("text") == "{}");
+#endif
+  io("ReaWeb_WriteFile", {"half", std::string(2 * 1024 * 1024, 'a')});
+  const auto exact = read_batch(".", Json::array({"half", "half", "config.json", "empty.csv"}));
+  CHECK(exact[0].at("text").get_ref<const std::string&>().size() == 2 * 1024 * 1024 && exact[1] == exact[0]);
+  CHECK(exact[2].at("error") == "BUFFER_LIMIT" && exact[3].at("text") == "");
+  const auto batch = io("ReaWeb_ReadTextBatch", {"sub", Json::array({u8"文本.txt", "../binary", "absent", "inner", "a\\b", u8"文本.txt"})});
+  CHECK(batch.size() == 6 && batch[0].at("text") == u8"中文\n" && batch[0] == batch[5]);
+  CHECK(batch[1].at("error") == "INVALID_PATH" && batch[4].at("error") == "INVALID_PATH");
+  CHECK(batch[2].at("error") == "FILE_NOT_FOUND" && batch[3].at("error") == "FILE_NOT_FOUND");
+  CHECK(io("ReaWeb_ReadTextBatch", {".", Json::array({"binary"})})[0].at("error") == "FILE_ENCODING");
+  const std::vector<std::string> many(128, u8"文本.txt");
+  const auto all = io("ReaWeb_ReadTextBatch", {"sub", many});
+  CHECK(all.size() == 128);
+  for (const auto& item : all) CHECK(item == batch[0]);
+  rejects("INVALID_ARGUMENT", [&] { io("ReaWeb_ReadTextBatch", {"sub", std::vector<std::string>(129, "x")}); });
+  io("ReaWeb_WriteFile", {"chunk", std::string(2097153, 'x')});
+  const auto over = io("ReaWeb_ReadTextBatch", {".", Json::array({"chunk", "chunk"})});
+  CHECK(over[0].at("text").get_ref<const std::string&>().size() == 2097153 && over[1].at("error") == "BUFFER_LIMIT");
   rejects("FILE_NOT_FOUND", [&] { io("ReaWeb_ReadFile", {"missing"}); });
   CHECK(io("ReaWeb_MoveFile", {u8"sub/文本.txt", u8"sub/移动 文本.txt"})["bytes"] == std::string(u8"中文\n").size());
   CHECK(!fs::exists(root / fs::u8path(u8"sub/文本.txt")));
@@ -126,6 +197,9 @@ int main() { try {
   std::error_code symlink_error;
   fs::create_symlink(root / "other", root / "link", symlink_error);
   if (!symlink_error) {
+    CHECK(io("ReaWeb_ReadTextBatch", {".", Json::array({"link"})})[0].at("error") == "INVALID_PATH");
+    for (const auto& entry : io("ReaWeb_ReadDirectory", {".", {{"versions", true}}}))
+      if (entry.at("name") == "link") CHECK(!entry.contains("version"));
     rejects("INVALID_PATH", [&] { io("ReaWeb_MoveFile", {"link", "target"}); });
     rejects("INVALID_PATH", [&] { io("ReaWeb_MoveFile", {"other", "link", {{"overwrite", true}}}); });
   }

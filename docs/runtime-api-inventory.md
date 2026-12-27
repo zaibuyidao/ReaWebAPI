@@ -132,7 +132,8 @@ REAPER 工程、对象、播放及窗口状态通知。Host state notifications;
 | `reaper.fs.getKnownFolders(names?)` | `Promise<Record<string, string \| null>>` | 批量查询指定目录，默认返回全部 11 项 |
 | `reaper.fs.moveFile(source, destination, options?)` | `Promise<{source,path,bytes}>` | 工作线程移动文件，默认不覆盖，支持跨卷 |
 | `reaper.fs.stat(path)` | `Promise<ReaWebFileInfo>` | 查询文件或目录属性 |
-| `reaper.fs.readDirectory(path)` | `Promise<ReaWebDirectoryEntry[]>` | 列举目录 |
+| `reaper.fs.readDirectory(path, options?)` | `Promise<ReaWebDirectoryEntry[]>` | 列举目录，传入 `{versions:true}` 可获取文件变更标记 |
+| `reaper.fs.readTextBatch(directory, names)` | `Promise<ReaWebTextResult[]>` | 同一目录批量读取 UTF-8 文件，最多 128 项，合计 4 MiB |
 | `reaper.fs.makeDirectory(path, options?)` | `Promise<boolean>` | 创建目录，可设置 recursive |
 
 ## reaper.audio

@@ -104,7 +104,8 @@ Files run on the worker thread; REAPER APIs remain on the main thread. These API
 | `reaper.fs.getKnownFolder(name)` | Absolute path or `null` for an unavailable [user directory](runtime-api.md#known-folders) |
 | `reaper.fs.getKnownFolders(names?)` | Object mapping the requested keys (all 11 by default) to paths or `null` |
 | `reaper.fs.stat(path)` | `{ path, exists, type, size }`; size is bytes for files, otherwise null |
-| `reaper.fs.readDirectory(path)` | Sorted stat entries with `name`; maximum 4096 entries |
+| `reaper.fs.readDirectory(path, options?)` | Sorted entries with `name` (4096 max). With `{versions:true}`, regular files may include an opaque `version` derived from identity, size and timestamps. Re-read when absent. Validate contents before overwriting. |
+| `reaper.fs.readTextBatch(directory, names)` | Up to 128 direct filenames, no symlinks, 4 MiB total. Returns an ordered array of `{text}` (UTF-8) or `{error}` (code) per file. Retry `BUFFER_LIMIT` items individually with `readText` |
 | `reaper.fs.makeDirectory(path, { recursive?: boolean })` | Whether a directory was created |
 | `reaper.fs.openWrite(path, options?)` | Sequential writer, see [file export](file-export.md) |
 | `reaper.fs.moveFile(source, destination, { overwrite?: boolean })` | `{source,path,bytes}`, worker-thread move, no overwrite by default, cross-volume supported |

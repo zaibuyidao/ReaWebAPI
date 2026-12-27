@@ -3,7 +3,11 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <set>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
@@ -58,6 +62,118 @@ Json stat(const fs::path& path) {
     {"type", fs::is_regular_file(info) ? "file" : fs::is_directory(info) ? "directory" : "other"},
     {"size", fs::is_regular_file(info) ? Json(fs::file_size(path)) : Json(nullptr)}};
 }
+// Change tokens are opaque, local metadata hints, not content digests. Omit
+// them for links or inaccessible entries so callers can fall back to a read.
+std::string file_version(const fs::path& path) {
+#ifdef _WIN32
+  const auto h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  FILE_BASIC_INFO basic{};
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok = GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) &&
+                  GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok || (basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return {};
+  return std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":" +
+      std::to_string(info.nFileIndexLow) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+      std::to_string(basic.ChangeTime.QuadPart) + ":" + std::to_string(info.nFileSizeHigh) + ":" +
+      std::to_string(info.nFileSizeLow);
+#else
+  struct stat info{};
+  if (::lstat(path.c_str(), &info) || !S_ISREG(info.st_mode)) return {};
+#ifdef __APPLE__
+  const auto modified = info.st_mtimespec, changed = info.st_ctimespec;
+#else
+  const auto modified = info.st_mtim, changed = info.st_ctim;
+#endif
+  return std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino) + ":" +
+      std::to_string(modified.tv_sec) + ":" + std::to_string(modified.tv_nsec) + ":" +
+      std::to_string(changed.tv_sec) + ":" + std::to_string(changed.tv_nsec) + ":" + std::to_string(info.st_size);
+#endif
+}
+
+std::string read_bytes(const fs::path& path, size_t limit) {
+  if (!fs::is_regular_file(path)) throw Error("FILE_NOT_FOUND", "Path is not a regular file");
+  if (fs::file_size(path) > limit) throw Error("BUFFER_LIMIT", "File exceeds read limit");
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) throw Error("FILE_IO", "Cannot open file");
+  std::string data; char block[8192];
+  while (stream) {
+    stream.read(block, sizeof(block));
+    if (data.size() + static_cast<size_t>(stream.gcount()) > limit) throw Error("BUFFER_LIMIT", "File exceeds read limit");
+    data.append(block, static_cast<size_t>(stream.gcount()));
+  }
+  if (!stream.eof()) throw Error("FILE_IO", "Cannot read file");
+  return data;
+}
+
+Json read_text_batch(const fs::path& directory, const Json& names) {
+  if (!names.is_array() || names.size() > 128)
+    throw Error("INVALID_ARGUMENT", "Expected an array of at most 128 filenames");
+  if (!fs::is_directory(directory)) throw Error("FILE_NOT_DIRECTORY", "Expected a directory");
+  size_t remaining = 4 * 1024 * 1024;
+  struct Item { size_t index; fs::path path; size_t size; };
+  std::vector<Item> files;
+  std::vector<Json> results(names.size());
+  // Reserve the byte budget in input order before any parallel reads. A file
+  // that grows after this check must not consume another file's reservation.
+  for (size_t i = 0; i < names.size(); ++i) {
+    try {
+      const auto& input = names[i];
+      if (!input.is_string()) throw Error("INVALID_PATH", "Expected a filename");
+      const auto& name = input.get_ref<const std::string&>();
+      if (name.empty() || name.size() > 32768 || name == "." || name == ".." ||
+          name.find_first_of("/\\:") != std::string::npos || name.find('\0') != std::string::npos)
+        throw Error("INVALID_PATH", "Expected a direct filename");
+#ifdef _WIN32
+      // Win32 can silently strip this suffix and read a different batch entry.
+      if (name.back() == '.' || name.back() == ' ')
+        throw Error("INVALID_PATH", "Windows filenames cannot end in a dot or space");
+#endif
+      const auto path = directory / fs::u8path(name);
+      const auto status = fs::symlink_status(path);
+      if (fs::is_symlink(status)) throw Error("INVALID_PATH", "Expected a direct file");
+      if (!fs::is_regular_file(status)) throw Error("FILE_NOT_FOUND", "Path is not a regular file");
+      const auto size = fs::file_size(path);
+      if (size > remaining) throw Error("BUFFER_LIMIT", "Batch exceeds 4 MiB");
+      files.push_back({i, path, static_cast<size_t>(size)});
+      remaining -= static_cast<size_t>(size);
+    } catch (const Error& error) {
+      results[i] = {{"error", error.code}};
+    } catch (const fs::filesystem_error&) {
+      results[i] = {{"error", "FILE_IO"}};
+    }
+  }
+
+  // Keep the worker's ordering relative to writes. Only independent reads
+  // within this request overlap, and small batches run on the worker alone.
+  const size_t lanes = files.size() < 16 ? 1 : 4;
+  auto read = [&](size_t lane) {
+    for (size_t i = lane; i < files.size(); i += lanes) {
+      const auto& file = files[i];
+      try {
+        if (fs::is_symlink(fs::symlink_status(file.path)) || fs::weakly_canonical(file.path).parent_path() != directory)
+          throw Error("INVALID_PATH", "Expected a direct file");
+        auto data = read_bytes(file.path, file.size);
+        text_encoding(data);
+        results[file.index] = {{"text", std::move(data)}};
+      } catch (const Error& error) {
+        results[file.index] = {{"error", error.code}};
+      } catch (const fs::filesystem_error&) {
+        results[file.index] = {{"error", "FILE_IO"}};
+      }
+    }
+  };
+  std::vector<std::future<void>> tasks;
+  for (size_t lane = 1; lane < lanes; ++lane)
+    tasks.push_back(std::async(std::launch::async | std::launch::deferred, read, lane));
+  read(0);
+  for (auto& task : tasks) task.get();
+  return results;
+}
+
 fs::path move_path(const fs::path& base, const Json& arg) {
   // Resolve parents, but never follow the final entry when moving or replacing it.
   if (!arg.is_string()) throw Error("INVALID_PATH", "Expected a filesystem path");
@@ -147,7 +263,7 @@ Json move_file(const fs::path& base, const Json& args) {
 bool is_file_method(const std::string& name) {
   if (name == "ReaWeb_GetKnownFolder" || name == "ReaWeb_GetKnownFolders") return true;
   return name == "ReaWeb_ReadFile" || name == "ReaWeb_WriteFile" || name == "ReaWeb_Stat" ||
-    name == "ReaWeb_ReadDirectory" || name == "ReaWeb_MakeDirectory" || name == "ReaWeb_MoveFile";
+    name == "ReaWeb_ReadTextBatch" || name == "ReaWeb_ReadDirectory" || name == "ReaWeb_MakeDirectory" || name == "ReaWeb_MoveFile";
 }
 Json file_call(const fs::path& base, const std::string& method, const Json& args) {
   try {
@@ -157,12 +273,17 @@ Json file_call(const fs::path& base, const std::string& method, const Json& args
       if (!args.is_array() || args.size() < 2 || args.size() > 3) throw Error("INVALID_ARGUMENT", "Expected source, destination and optional move options");
       return move_file(base, args);
     }
+    if (method == "ReaWeb_ReadTextBatch") {
+      if (!args.is_array() || args.size() != 2) throw Error("INVALID_ARGUMENT", "Expected directory and filenames");
+      return read_text_batch(path_arg(base, args[0]), args[1]);
+    }
     const bool write = method == "ReaWeb_WriteFile";
     if (!args.is_array() || args.size() < (write ? 2u : 1u) || args.size() > (write ? 3u : 2u))
       throw Error("INVALID_ARGUMENT", "Wrong file argument count");
     const auto path = path_arg(base, args[0]);
     const auto opt = options(args, write ? 2 : 1, write ? std::set<std::string>{"encoding", "overwrite"} :
       method == "ReaWeb_ReadFile" ? std::set<std::string>{"encoding"} :
+      method == "ReaWeb_ReadDirectory" ? std::set<std::string>{"versions"} :
       method == "ReaWeb_MakeDirectory" ? std::set<std::string>{"recursive"} : std::set<std::string>{});
     if (method == "ReaWeb_Stat") return stat(path);
     if (method == "ReaWeb_MakeDirectory") {
@@ -171,6 +292,7 @@ Json file_call(const fs::path& base, const std::string& method, const Json& args
     }
     if (method == "ReaWeb_ReadDirectory") {
       if (!fs::is_directory(path)) throw Error("FILE_NOT_DIRECTORY", "Path is not a directory");
+      const bool versions = opt.value("versions", false);
       std::vector<fs::path> names;
       for (const auto& entry : fs::directory_iterator(path)) {
         if (names.size() >= 4096) throw Error("DIRECTORY_LIMIT", "Directory exceeds 4096 entries");
@@ -179,23 +301,19 @@ Json file_call(const fs::path& base, const std::string& method, const Json& args
       std::sort(names.begin(), names.end());
       auto result = Json::array();
       for (const auto& name : names) {
-        auto info = stat(name); info["name"] = name.filename().u8string(); result.push_back(std::move(info));
+        auto info = stat(name);
+        info["name"] = name.filename().u8string();
+        if (versions && info["type"] == "file") {
+          const auto token = file_version(name);
+          if (!token.empty()) info["version"] = token;
+        }
+        result.push_back(std::move(info));
       }
       return result;
     }
     const bool binary = encoding(opt) == "binary";
     if (method == "ReaWeb_ReadFile") {
-      if (!fs::is_regular_file(path)) throw Error("FILE_NOT_FOUND", "Path is not a regular file");
-      if (fs::file_size(path) > value_limit) throw Error("BUFFER_LIMIT", "File exceeds 16 MiB");
-      std::ifstream stream(path, std::ios::binary);
-      if (!stream) throw Error("FILE_IO", "Cannot open file");
-      std::string data; char block[8192];
-      while (stream) {
-        stream.read(block, sizeof(block));
-        if (data.size() + static_cast<size_t>(stream.gcount()) > value_limit) throw Error("BUFFER_LIMIT", "File exceeds 16 MiB");
-        data.append(block, static_cast<size_t>(stream.gcount()));
-      }
-      if (!stream.eof()) throw Error("FILE_IO", "Cannot read file");
+      auto data = read_bytes(path, value_limit);
       if (binary) return encode_binary(data.data(), data.size());
       text_encoding(data);
       return data;

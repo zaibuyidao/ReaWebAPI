@@ -1149,6 +1149,7 @@
     watch: (path, callback, options = {}) => nativeTask('file-change', 'ReaWeb_WatchBegin', [path, options], 'ReaWeb_WatchEnd', callback, true),
     readFile: host('ReaWeb_ReadFile'), writeFile: host('ReaWeb_WriteFile'),
     readText: path => call('ReaWeb_ReadFile', [path, { encoding: 'utf8' }]),
+    readTextBatch: host('ReaWeb_ReadTextBatch'),
     writeText: (path, text, options = {}) => call('ReaWeb_WriteFile', [path, text, { ...options, encoding: 'utf8' }]),
     openWrite: async (path, options = {}) => {
       const descriptor = await call('ReaWeb_OpenWrite', [path, options]);

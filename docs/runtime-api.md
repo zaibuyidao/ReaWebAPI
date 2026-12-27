@@ -24,6 +24,23 @@ Use `transaction.withUndo` to group related edits into one undo step.
 
 `reaper.fs.openMedia(path)` (v0.3.8.21) returns `{url, size, type, close()}` for bounded, read-only local media playback and seeking. It does not copy the file through the binary bridge. Check `capabilities.runtime.fs.mediaURLs` and release the descriptor when unused. Grants expire on document navigation/reload/close. See [media access, limits and platform coverage](browser-media.md#native-media-paths-v03821).
 
+### Batch text reads and change detection
+
+Use `typeof reaper.fs.readTextBatch === 'function'` to detect support on older hosts. Read up to 128 UTF-8 files in one directory per call. Use direct filenames without path separators or colons. On Windows, names ending in a dot or space return `INVALID_PATH`. Group multiple directories separately. Empty input returns an empty array for a valid directory.
+
+```js
+const names = ['config.json', 'cues.csv', 'subtitles.srt']
+const results = await reaper.fs.readTextBatch('assets', names)
+results.forEach((result, i) => {
+  if (result.error !== undefined) console.warn(names[i], result.error)
+  else console.log(names[i], result.text.length)
+})
+```
+
+An invalid directory, invalid list or more than 128 names rejects the request. Results preserve input order and duplicates. A single file can return `INVALID_PATH` (including symbolic links), `FILE_NOT_FOUND`, `FILE_ENCODING`, `FILE_IO` or `BUFFER_LIMIT`. The worker reserves up to 4 MiB of source bytes in input order. Smaller later files may still fit. Retry an oversized item with `readText` up to 16 MiB. Use `readBinary` for binary files.
+
+For incremental refresh, `readDirectory(path, {versions:true})` optionally adds a string `version` to each regular file. Compare only for equality at the same path. Missing or changed tokens require a fresh read. Remove cache entries absent from the listing. Tokens reflect filesystem metadata and can miss changes on filesystems with coarse timestamps. Reads and listings do not form an atomic snapshot. Always check actual content before overwriting.
+
 ## Window and lifecycle
 
 On Windows and macOS, new windows automatically become visible after their initial native frame is prepared. `getState().visible` stays false while presentation is pending, independently of `reaper.lifecycle.ready`. A pending `hide()` suppresses automatic display until `show()` or `focus()`. Closing cancels pending display, including during lifecycle cleanup. The `window-state-changed` event reports the eventual visibility change. Linux retains the v0.3.8.10 window display behavior without a pending first-frame stage.

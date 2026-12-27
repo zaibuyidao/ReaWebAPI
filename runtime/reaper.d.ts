@@ -130,7 +130,8 @@ interface ReaWebFXState {
   parameter: number | null; focused: boolean | null; value: number | null;
 }
 interface ReaWebFileInfo { path: string; exists: boolean; type: 'file' | 'directory' | 'other'; size: number | null; }
-interface ReaWebDirectoryEntry extends ReaWebFileInfo { name: string; }
+interface ReaWebDirectoryEntry extends ReaWebFileInfo { name: string; version?: string; }
+type ReaWebTextResult = { text: string; error?: never } | { error: string; text?: never };
 type ReaWebKnownFolder = 'desktop' | 'documents' | 'downloads' | 'music' | 'pictures' | 'videos'
   | 'home' | 'temp' | 'appData' | 'localAppData' | 'cache';
 declare const reaper: Readonly<ReaWebAPI>;

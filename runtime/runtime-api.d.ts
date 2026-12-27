@@ -431,6 +431,8 @@ interface ReaWebAPI {
     watch(path: string, callback: (event: ReaWebFileChange) => void | Promise<void>, options?: { recursive?: boolean }): Promise<ReaWebDispose>;
     /** Encoding-specific helpers use the same worker and 16 MiB limit as readFile/writeFile. */
     readText(path: string): Promise<string>;
+    /** Up to 128 direct filenames, 4 MiB total. Returns UTF-8 text or an error code per input, in order. */
+    readTextBatch(directory: string, names: readonly string[]): Promise<ReaWebTextResult[]>;
     writeText(path: string, text: string, options?: { overwrite?: boolean }): Promise<{ path: string; bytes: number }>;
     readBinary(path: string): Promise<Uint8Array>;
     writeBinary(path: string, bytes: Uint8Array, options?: { overwrite?: boolean }): Promise<{ path: string; bytes: number }>;
@@ -441,7 +443,8 @@ interface ReaWebAPI {
     writeFile(path: string, data: string, options?: { encoding?: 'utf8'; overwrite?: boolean }): Promise<{ path: string; bytes: number }>;
     writeFile(path: string, data: Uint8Array, options: { encoding: 'binary'; overwrite?: boolean }): Promise<{ path: string; bytes: number }>;
     stat(path: string): Promise<ReaWebFileInfo>;
-    readDirectory(path: string): Promise<ReaWebDirectoryEntry[]>;
+    /** Optional opaque change tokens for regular files. Missing tokens require a fresh read. */
+    readDirectory(path: string, options?: { versions?: boolean }): Promise<ReaWebDirectoryEntry[]>;
     makeDirectory(path: string, options?: { recursive?: boolean }): Promise<boolean>;
     /** Worker operation. Both paths are entry-relative or absolute filenames. Parent must exist.
      * No overwrite by default. Regular files only, no final symlinks. Cross-volume moves copy then delete.

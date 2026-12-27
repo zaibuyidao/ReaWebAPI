@@ -26,6 +26,23 @@ SDK 调用、原生 JavaScript 控制流和授权规则见 [Native API Bridge](n
 
 v0.3.8.21 新增 `reaper.fs.openMedia(path)`，返回 `{url, size, type, close()}`，用于本地音频或视频的只读播放与跳转。文件通过有界流式读取提供，不经过二进制桥接复制。使用前检查 `capabilities.runtime.fs.mediaURLs`，不再使用时调用 `close()`。授权随文档导航、重载或关闭失效。限制与平台覆盖见[媒体访问文档](browser-media.md#native-media-paths-v03821)。
 
+### 批量读取文本与检测文件变更
+
+可用 `typeof reaper.fs.readTextBatch === 'function'` 判断宿主是否支持。单次最多读取同一目录下的 128 个 UTF-8 文件，文件名中不能包含路径分隔符或冒号。Windows 上以句点或空格结尾的文件名会返回 `INVALID_PATH`。多个目录请分组请求。有效目录传空数组会返回空数组。
+
+```js
+const names = ['config.json', 'cues.csv', 'subtitles.srt']
+const results = await reaper.fs.readTextBatch('assets', names)
+results.forEach((result, i) => {
+  if (result.error !== undefined) console.warn(names[i], result.error)
+  else console.log(names[i], result.text.length)
+})
+```
+
+目录无效、名单类型错误或超过 128 项会导致整个请求失败。结果保留原始顺序和重复项。单个文件可返回 `INVALID_PATH`（包括符号链接）、`FILE_NOT_FOUND`、`FILE_ENCODING`、`FILE_IO` 或 `BUFFER_LIMIT`。工作线程按输入顺序预留最多 4 MiB 的源文件字节数。某一项超限后，后面较小的文件仍有机会读到。可用 `readText` 单独重试不超过 16 MiB 的文件。二进制文件请用 `readBinary`。
+
+增量刷新可调用 `readDirectory(path, {versions:true})`。普通文件可能附带字符串 `version`，仅用于判断同一路径的标记是否相等。标记缺失或变化时重新读取文件，目录中已消失的条目应移出缓存。标记来自文件系统元数据，时间戳精度较低时可能漏掉变化。列目录和读文件之间仍可能发生修改，覆盖前请核对实际内容。
+
 ## Window
 
 无边框 Linux 覆盖层允许边界超出显示器，以支持整屏覆盖时的边缘扩展。普通窗口保留原有边界限制。

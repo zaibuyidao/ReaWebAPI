@@ -104,7 +104,8 @@ FX 事件追踪焦点、最后触碰参数及工程 changeCount，用于使 FX �
 | `reaper.fs.getKnownFolder(name)` | [用户目录](runtime-api.zh-CN.md#系统用户目录)的绝对路径，不可用时返回 `null` |
 | `reaper.fs.getKnownFolders(names?)` | 按目录名返回路径或 `null`，省略参数时查询全部 11 项 |
 | `reaper.fs.stat(path)` | `{ path, exists, type, size }`；文件大小为字节，其他为 null |
-| `reaper.fs.readDirectory(path)` | 排序后的属性数组，额外包含 `name`，最多 4096 项 |
+| `reaper.fs.readDirectory(path, options?)` | 按名称排序，最多 4096 项。传入 `{versions:true}` 时，普通文件可附带由文件标识、大小与时间戳生成的 `version`。缺失时重新读取，覆盖前仍需核对正文 |
+| `reaper.fs.readTextBatch(directory, names)` | 同一目录最多 128 个直接文件名，不接受符号链接，合计 4 MiB。按输入顺序逐项返回 UTF-8 文本 `{text}` 或错误码 `{error}`。超限项 `BUFFER_LIMIT` 可用 `readText` 单独重试 |
 | `reaper.fs.makeDirectory(path, { recursive?: boolean })` | 布尔值，表示是否创建目录 |
 | `reaper.fs.openWrite(path, options?)` | 顺序分块写入器，参见[文件导出](file-export.zh-CN.md) |
 | `reaper.fs.moveFile(source, destination, { overwrite?: boolean })` | `{source,path,bytes}`，在工作线程移动文件，默认不覆盖，支持跨卷 |

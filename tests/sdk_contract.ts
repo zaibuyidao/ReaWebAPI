@@ -75,7 +75,7 @@ type eventsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['events'], 'on' 
 type lifecycleSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['lifecycle'], 'ready' | 'on'>>;
 type lifecycleEvents = RuntimeAssert<RuntimeEqual<Parameters<ReaWebAPI['lifecycle']['on']>[0], 'before-close' | 'before-reload' | 'cleanup'>>;
 type debugSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['debug'], 'log' | 'warn' | 'error' | 'inspect' | 'getLogs' | 'getDiagnostics' | 'openDevTools'>>;
-type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' | 'openWrite' | 'readText' | 'writeText' | 'readBinary' | 'writeBinary' | 'readFile' | 'writeFile' | 'moveFile' | 'getKnownFolder' | 'getKnownFolders' | 'stat' | 'readDirectory' | 'makeDirectory' | 'watch'>>;
+type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' | 'openWrite' | 'readText' | 'readTextBatch' | 'writeText' | 'readBinary' | 'writeBinary' | 'readFile' | 'writeFile' | 'moveFile' | 'getKnownFolder' | 'getKnownFolders' | 'stat' | 'readDirectory' | 'makeDirectory' | 'watch'>>;
 type audioSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['audio'], 'getFileInfo' | 'getWaveform' | 'getTrackMeter' | 'getSelectedTrackRef' | 'getTrackMix' | 'applyTrackGain' | 'controlTransport' | 'getFxRef' | 'setFxParameterLatest' | 'setTrackValueLatest' | 'openStream' | 'resetMeter' | 'decodeMeter'>>;
 type clipboardSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['clipboard'], 'readText' | 'writeText' | 'readBinary' | 'writeBinary'>>;
 type dragDropSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['dragDrop'], 'startFiles' | 'startText'>>;
@@ -84,6 +84,14 @@ type systemSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['system'], 'getP
 type transactionSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['transaction'], 'beginUndo' | 'endUndo' | 'withUndo'>>;
 
 async function contract() {
+  const entries = await reaper.fs.readDirectory('presets', {versions:true});
+  const version: string | undefined = entries[0]?.version;
+  const batch = await reaper.fs.readTextBatch('presets', ['a.json', 'b.csv'] as const);
+  for (const item of batch) {
+    const value: string = item.error === undefined ? item.text : item.error;
+    void value;
+  }
+  void version;
   const text: string = await reaper.fs.readFile('data.json');
   const bytes: Uint8Array = await reaper.fs.readFile('data.bin', {encoding:'binary'});
   await reaper.fs.writeFile('copy.bin', bytes, {encoding:'binary'});
