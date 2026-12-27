@@ -129,4 +129,4 @@ Route Space to REAPER outside editable fields. Defaults to true.	在非编辑区
 Defaults to 'off'. Close all editors for this FX before changing it.	默认为 off。更改前请关闭该效果的所有编辑器窗口。
 Request high refresh on supported macOS WebKit versions. Defaults to false.	在支持的 macOS WebKit 版本上请求高刷新率。默认关闭。
 Optional opaque change tokens for regular files. Missing tokens require a fresh read.	可选的普通文件变更标记，仅用于比较。缺少标记时应重新读取文件。
-Up to 128 direct filenames, 4 MiB total. Returns UTF-8 text or an error code per input, in order.	最多 128 个直属文件名，合计 4 MiB。按输入顺序逐项返回 UTF-8 文本或错误码。
+Up to 128 direct filenames, 4 MiB total. Returns UTF-8 text or an error code per input, in order.	最多 128 个同一目录下的文件名，合计 4 MiB。按输入顺序逐项返回 UTF-8 文本或错误码。

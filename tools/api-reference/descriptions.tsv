@@ -104,7 +104,7 @@ reaper.dialog.selectFolder	Opens the native folder picker. Cancellation returns 
 reaper.dialog.openFile	Opens the native file picker.	原生打开文件对话框
 reaper.events.on	Subscribes to a host event and returns an asynchronous unsubscribe function.	订阅宿主事件，返回异步取消订阅函数
 reaper.fs.readBinary	Reads a file as binary data.	读取二进制字节
-reaper.fs.readTextBatch	Reads multiple text files in one directory.	批量读取同一目录中的文本文件。
+reaper.fs.readTextBatch	Reads multiple text files in one directory.	批量读取同一目录中的文本文件
 reaper.fs.readText	Reads a file as UTF-8 text.	读取 UTF-8 文本
 reaper.fs.writeBinary	Writes binary data to a file.	写入二进制字节
 reaper.fs.writeText	Writes UTF-8 text to a file.	写入 UTF-8 文本
