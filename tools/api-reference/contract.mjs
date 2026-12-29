@@ -50,8 +50,9 @@ function contract(project) {
   const checker = project.checker;
   const actual = checker.getTypeAtLocation(global.name);
   const publicNames = checker.getPropertiesOfType(actual).map(s => s.name).sort();
+  const jsfx = [...files[2].statements].filter(n => n.modifiers?.some(m => m.kind === SyntaxKind.ExportKeyword));
   const types = groups(statements.filter(n => (isInterfaceDeclaration(n) || isTypeAliasDeclaration(n))
-    && (source(n.name).startsWith('ReaWeb') || source(n.name) === 'JSFXWebUIAssociation')));
+    && (source(n.name).startsWith('ReaWeb') || jsfx.includes(n))));
   const api = types.get('ReaWebAPI').flatMap(n => [...n.members]);
   const entries = [];
   const window = { addEventListener() {} };
@@ -70,6 +71,22 @@ function contract(project) {
         group: 'reaper.' + ns, kind: method ? 'method' : 'property', signatures: signatures(nodes, 'reaper.' + ns + '.') });
     }
   }
+  for (const [name, nodes] of groups(jsfx.filter(n => n.kind === SyntaxKind.FunctionDeclaration))) {
+    entries.push({id: 'jsfx.' + name, name, group: 'JSFX Web UI SDK', kind: 'method',
+      signatures: signatures(nodes).map(sig => ({...sig, text: sig.text.replace(/^export function /, '')}))});
+  }
+  function addMembers(name, members) {
+    for (const [member, declarations] of groups(members)) {
+      const path = name + '.' + member;
+      entries.push({id: 'type.' + path, name: path, group: 'members',
+        kind: isMethodSignature(declarations[0]) ? 'method' : 'property', signatures: signatures(declarations)});
+      // The JSFX editor, streams, commands and operations APIs are inline objects.
+      const type = declarations[0].type;
+      if (type.kind === SyntaxKind.TypeLiteral && type.members.some(isMethodSignature)) {
+        addMembers(path, [...type.members]);
+      }
+    }
+  }
   for (const [name, nodes] of types) {
     if (name === 'ReaWebAPI') continue;
     if (name === 'ReaWebEvents') {
@@ -80,10 +97,7 @@ function contract(project) {
     entries.push({ id: 'type.' + name, name, group: 'types', kind: 'type',
       definitions: nodes.map(node => node.getText().replaceAll('\r\n', '\n')), note: nodes.map(comment).filter(Boolean).join('\n') });
     if (nodes.some(n => n.members?.some(isMethodSignature))) {
-      for (const [member, declarations] of groups(nodes.flatMap(n => [...(n.members || [])]))) {
-        entries.push({id: 'type.' + name + '.' + member, name: name + '.' + member, group: 'members',
-          kind: isMethodSignature(declarations[0]) ? 'method' : 'property', signatures: signatures(declarations)});
-      }
+      addMembers(name, nodes.flatMap(n => [...(n.members || [])]));
     }
   }
   return entries;

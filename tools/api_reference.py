@@ -17,6 +17,7 @@ from tools.version import ROOT, source_version
 from tools.native_registry import inventory
 
 SDK_HEADER = ROOT / 'src/vendor/reaper-sdk/sdk/reaper_plugin_functions.h'
+JSFX_RUNTIME = ROOT / 'src/runtime/jsfx_runtime.cpp'
 
 NAME = 'reawebapihelp.html'
 INSTALLED = 'ReaWebAPI/docs/' + NAME
@@ -97,15 +98,28 @@ def hosts():
                    signatures=[dict(label=label, text=text) for label, text in signatures])
 
 
+def jsfx_service_names():
+    # Include both the built-in dispatch branches and the methods delegated to the DSP.
+    source = JSFX_RUNTIME.read_text(encoding='utf-8')
+    body = source.partition('Json Runtime::jsfx_call(')[2].partition('\n}')[0]
+    extensions = re.search(r'\bextensions\s*\{([^}]+)\}', body)
+    if not extensions:
+        raise ValueError('Unrecognized JSFX service dispatch')
+    return (set(re.findall(r'\bmethod\s*(?:==|!=)\s*"(\w+)"', body)) |
+            set(re.findall(r'"(\w+)"', extensions[1])))
+
+
 def jsfx_methods(document):
     methods = {}
+    sdk_table = False
     for cells in rows(document):
-        if not cells[0].startswith(chr(96)):
+        if not cells[0].startswith(('---', chr(96))):
+            sdk_table = cells[0].startswith('SDK')
+        if not sdk_table or not cells[0].startswith(chr(96)):
             continue
         if len(cells) == 2:
             method = re.findall(r'\x60([\w.]+)\x60', cells[0])
-            if method and method[-1] not in ('paramsChanged', 'visibilityChanged') and (
-                    ' / ' in cells[0] or method[-1] in ('getCapabilities', 'present', 'getDiagnostics')):
+            if method and method[-1] not in ('paramsChanged', 'visibilityChanged'):
                 methods[method[-1]] = plain(cells[1])
         elif len(cells) == 3:
             match = re.match(r'\x60(\w+(?:/\w+)*)\x60', cells[1])
@@ -113,6 +127,108 @@ def jsfx_methods(document):
                 for method in match[1].split('/'):
                     methods[method] = plain(cells[2])
     return methods
+
+
+def check_names(label, expected, actual):
+    missing, extra = sorted(expected - actual), sorted(actual - expected)
+    if missing or extra:
+        raise ValueError(f'{label}: missing {missing}, unexpected {extra}')
+
+
+def translations(filename, columns):
+    result = {}
+    for number, line in enumerate((TEMPLATES / filename).read_text(encoding='utf-8').splitlines(), 1):
+        if not line or line.startswith('#'):
+            continue
+        name, *values = line.split('\t')
+        if name in result or not name.strip() or len(values) != columns or not all(v.strip() for v in values):
+            raise ValueError(f'{filename}:{number}: duplicate or incomplete translation for {name}')
+        result[name] = values
+    return result
+
+
+def add_diagnostics(names):
+    # Keep the offline guide usable without following the online documentation link.
+    guide = names['Diagnostics']
+    guide.update(
+        detailEn=[
+            'Off stops automatic logging, probes and diagnostic timing. Queued records can finish writing. '
+            'Existing files remain, and explicit reaper.debug.log() calls can still print to the REAPER console.',
+            'Basic (errors) is the default. It logs errors for all apps and the Runtime without periodic probes. '
+            'Select Include warnings to log warnings too.',
+            'Debug filters events, including errors, by Target and category. Open the app or FX editor and click Refresh. '
+            'Select App for every instance of an app ID, Window # for one window or JSFX # for one FX instance. '
+            'To capture startup, enter comma-separated app IDs before opening the app. Use reaper.app.getId() to find an ID.',
+            'Select at least one category. WebView, JavaScript and Performance enable periodic probes for visible, ready pages. '
+            'JSFX alone records FX events without probing. To log call durations, select Performance and the relevant API category.',
+            'Choose Manual or 5, 15 or 30 minutes under Stop and click Apply. Timed captures return to Basic. '
+            'For Manual, switch back to Basic or Off when finished. '
+            'Window and FX targets last only for this session. Use Open log folder to review the capture.',
+            'Read reaper.debug.getDiagnostics() on demand, even in Off. The call can probe browser capabilities on first use. '
+            'It does not start continuous monitoring. For the FX binding alone, use JSFXConnection.getIdentity().'
+        ],
+        detailZh=[
+            'Off 停止自动记录日志、探测和诊断计时。已排队的记录可以写完，已有文件会保留。'
+            '主动调用 reaper.debug.log() 仍可向 REAPER 控制台输出。',
+            '默认模式 Basic (errors) 记录所有 App 和 Runtime 的错误，不发送周期性探测。勾选 Include warnings 后也会记录警告。',
+            'Debug 按目标和类别筛选事件，错误也在筛选范围内。打开 App 或 FX 编辑器，点击 Refresh 刷新列表。'
+            '在 Target 中选择 App 可覆盖同一 App ID 的所有实例，Window # 指定一个窗口，JSFX # 指定一个 FX 实例。'
+            '要捕获启动过程，可在打开 App 前填入用英文逗号分隔的 App ID。使用 reaper.app.getId() 查询 ID。',
+            '至少选择一个类别。勾选 WebView、JavaScript 或 Performance 时，宿主会定期探测可见且就绪的页面。'
+            '只选 JSFX 时仅记录 FX 事件，不发送探测。要记录调用耗时，请同时勾选 Performance 和对应的 API 类别。',
+            '在 Stop 中选择 Manual 或 5、15、30 分钟，点击 Apply 生效。定时诊断到期后回到 Basic。'
+            '选用 Manual 时，请在排查结束后手动切回 Basic 或 Off。'
+            '窗口和 FX 实例目标只在本次会话中有效。点击 Open log folder 查看日志。',
+            'Off 下仍可按需调用 reaper.debug.getDiagnostics()。首次调用可能检测浏览器能力，查询不会开启持续监测。'
+            '仅需 FX 绑定信息时，请使用 JSFXConnection.getIdentity()。'
+        ],
+        examples={'js': 'const { bridgeHealth } = await reaper.debug.getDiagnostics();\n'
+                        'console.log(bridgeHealth.categories, bridgeHealth.enabled, bridgeHealth.performance);'},
+        related=[])
+    snapshot = names['reaper.debug.getDiagnostics']
+    snapshot.setdefault('detailEn', []).append(
+        'Returns one snapshot even in Off. The first call may check WebGL2 and Worker support. '
+        'For the current FX binding alone, use JSFXConnection.getIdentity().')
+    snapshot.setdefault('detailZh', []).append(
+        'Off 下仍可读取一次快照。首次调用可能检测 WebGL2 和 Worker 支持。仅需当前 FX 绑定信息时，请使用 JSFXConnection.getIdentity()。')
+    names['ReaWeb_GetDiagnostics'].update(
+        detailEn=['Available in Off. Requesting a snapshot does not enable automatic monitoring.'],
+        detailZh=['Off 下仍可查询快照。查询不会开启自动监测。'],
+        examples={'lua': 'local snapshot = reaper.ReaWeb_GetDiagnostics(windowId)'})
+    names['ReaWebDiagnostics'].update(
+        detailEn=['bridgeHealth.categories is the category mask for this window. enabled indicates periodic probes '
+                  'and performance indicates timing. A matching category can be active without probes.'],
+        detailZh=['bridgeHealth.categories 是当前窗口匹配的类别位掩码。enabled 表示是否启用周期探测，'
+                  'performance 表示是否计时。类别匹配时也可能未启用探测。'])
+    names['ReaWebRuntimeCapabilities'].update(
+        detailEn=['jsfx.diagnosticPerformance controls JSFX SDK startup timing. Older hosts may omit this flag.'],
+        detailZh=['jsfx.diagnosticPerformance 控制 JSFX SDK 的启动计时。旧版宿主可能不提供此字段。'])
+    names['JSFXConnection.getIdentity']['examples'] = {'js': (
+        'const host = await connectJSFX();\n'
+        'if ((await host.getCapabilities()).features.identity) {\n'
+        '  const { fxGuid, fxIndex, fxLocation } = await host.getIdentity();\n'
+        '  console.log(fxGuid, fxIndex, fxLocation);\n'
+        '}')}
+    names['jsfx.getIdentity'].update(
+        detailEn=['Pass the sessionId from jsfx.getCapabilities. The SDK supplies it automatically. '
+                  'This call checks the current FX binding without reading parameters or collecting a diagnostic snapshot.'],
+        detailZh=['传入 jsfx.getCapabilities 返回的 sessionId。SDK 会自动填入此字段。'
+                  '调用只核验当前 FX 绑定，不读取参数或采集诊断快照。'])
+    for name in ('reaper.debug.getDiagnostics', 'ReaWeb_GetDiagnostics', 'ReaWebDiagnostics', 'reaper.debug.getLogs',
+                 'JSFXConnection.getIdentity', 'JSFXConnection.getDiagnostics', 'jsfx.getIdentity', 'JSFX Web UI SDK',
+                 'ReaWebRuntimeCapabilities'):
+        entry = names[name]
+        entry.setdefault('related', []).append(guide['id'])
+        guide['related'].append(entry['id'])
+    for method, member in [('getIdentity', 'getIdentity'), ('getDiagnostics', 'getDiagnostics'),
+                           ('getCapabilities', 'getCapabilities'), ('getEditorSize', 'editor.getSize'),
+                           ('setEditorSize', 'editor.setSize')]:
+        service, sdk = names['jsfx.' + method], names['JSFXConnection.' + member]
+        service['related'].append(sdk['id'])
+        sdk.setdefault('related', []).append(service['id'])
+    names['JSFX Web UI SDK']['related'] += ['jsfx.connectJSFX', 'type.JSFXConnection']
+    for method in ('log', 'warn', 'error', 'inspect'):
+        names['reaper.debug.' + method]['related'] = ['guide.diagnostics', 'runtime.debug.getLogs']
 
 
 def render(version, revision, *, sdk_header=SDK_HEADER):
@@ -181,6 +297,21 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
         'getInfo': '读取扩展版本和服务 ABI。', 'getHostVersion': '读取 REAPER 版本字符串。',
         'getProjectSummary': '读取工程名称、轨道数和播放状态。',
         'getTransportSnapshot': '读取走带状态、播放位置、光标和速度。需要可用的宿主快照。'}}
+    # Editor sizing is described in prose outside the SDK / service tables.
+    service_docs['jsfx'].update(
+        getEditorSize='Pass sessionId to read {width, height, customized, revision} for this editor.',
+        setEditorSize='Pass sessionId, activation, width and height. Both dimensions must be integers from 100 to 8192. '
+                      'The size is saved and shared by editors for the same effect and entry page.')
+    service_zh['jsfx'].update(
+        getEditorSize='传入 sessionId，读取编辑器的 {width, height, customized, revision}。',
+        setEditorSize='传入 sessionId、activation、width 和 height。宽高须为 100 至 8192 的整数。'
+                      '设置会保存并应用于同一效果器、同一入口页面的所有编辑器。')
+    expected_jsfx = jsfx_service_names()
+    for lang, table in [('en', service_docs['jsfx']), ('zh', service_zh['jsfx'])]:
+        check_names(f'JSFX services ({lang})', expected_jsfx, set(table))
+        for method, description in table.items():
+            if not description.strip():
+                raise ValueError(f'Empty {lang} description for jsfx.{method}')
     for service, methods in service_docs.items():
         condition = ('Built-in runtime service.' if service == 'runtime' else
                      'Bound JSFX Hosted WebView. DSP features require support from the associated effect.')
@@ -216,7 +347,7 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
     }
     for suffix, description in host_notes.items():
         names['ReaWeb_' + suffix]['zh'] = description
-    for label, page in [('JSFX Web UI SDK', 'jsfx-webui'), ('External Clients', 'external-clients'),
+    for label, page in [('Diagnostics', 'diagnostics'), ('JSFX Web UI SDK', 'jsfx-webui'), ('External Clients', 'external-clients'),
                         ('Native C/C++ SDK', 'native-services'), ('Native Streams', 'native-streams')]:
         entries.append(dict(id='guide.' + page, name=label, group='guides', kind='guide', guide=page))
     names = {e['name']: e for e in entries}
@@ -232,10 +363,8 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
                   'entry, crossOriginIsolation or videoHighRefreshRate.'],
         detailZh=['将同名 JSON 放在 JSFX 旁。JSFX_WebUI 内只需填写 entry。修改 dawKeyboard 后重新加载页面。'
                   '更改 entry、crossOriginIsolation 或 videoHighRefreshRate 后，关闭该效果的所有编辑器窗口再打开。'])
-    for row in (TEMPLATES / 'descriptions.tsv').read_text(encoding='utf-8').splitlines():
-        if not row or row.startswith('#'):
-            continue
-        name, en, zh = row.split('\t')
+    add_diagnostics(names)
+    for name, (en, zh) in translations('descriptions.tsv', 2).items():
         names[name].update(en=en, zh=zh)
     # These handles share the same observable lifecycle and immutable metadata.
     for prefix in ('ReaWebStream', 'ReaWebVideoSurface', 'ReaWebWorkerVideoStream', 'ReaWebRealtimeSubscription'):
@@ -254,20 +383,23 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
         raise ValueError('Duplicate API anchors')
     for e in entries:
         if e['kind'] == 'type':
-            e['related'] = [item['id'] for item in entries if item['id'].startswith(e['id'] + '.')]
+            e.setdefault('related', []).extend(item['id'] for item in entries if item['id'].startswith(e['id'] + '.'))
             if e['name'] == 'JSFXWebUIAssociation':
                 e['related'].append('guide.jsfx-webui')
             if e['name'] == 'ReaWebEvents':
                 e['related'] += [item['id'] for item in entries if item['kind'] == 'event']
         text = json.dumps(e.get('signatures', e.get('definitions', [])))
-        links = ['type.' + name for name in sorted(set(re.findall(r'\bReaWeb\w+', text)))]
+        links = ['type.' + name for name in sorted(set(re.findall(r'\b(?:ReaWeb|JSFX)\w+', text)))]
         e.setdefault('related', []).extend(link for link in links if link in ids and link != e['id'])
         if e['id'] == 'runtime.host.service':
             e['related'] += [item['id'] for item in entries if item['group'] == 'services']
+        e['related'] = list(dict.fromkeys(e['related']))
     entries.sort(key=lambda e: (e['group'], e['name'].casefold()))
     data = json.dumps(dict(version=version, revision=revision, entries=entries), ensure_ascii=False, separators=(',', ':'))
     template = (TEMPLATES / 'page.html').read_text(encoding='utf-8')
-    return render_html(template, entries, data, version, revision)
+    page = render_html(template, entries, data, version, revision)
+    verify_contents(page, entries)
+    return page
 
 
 def bilingual(en, zh):
@@ -287,9 +419,8 @@ def render_html(template, entries, data, version, revision):
             if target.startswith('type.') and not target.startswith(entry['id'] + '.'):
                 uses.setdefault(target, []).append(entry['id'])
 
-    comments_zh = dict(row.split('\t') for row in (TEMPLATES / 'comments.zh-CN.tsv').read_text(encoding='utf-8').splitlines()
-                       if row and not row.startswith('#'))
-    guide_names = {'external-clients': '外部客户端', 'native-services': '原生 C/C++ SDK',
+    comments_zh = {key: zh for key, (zh,) in translations('comments.zh-CN.tsv', 1).items()}
+    guide_names = {'diagnostics': '诊断', 'external-clients': '外部客户端', 'native-services': '原生 C/C++ SDK',
                    'native-streams': '原生数据流', 'jsfx-webui': 'JSFX Web UI SDK'}
 
     def translate_comment(match):
@@ -313,7 +444,7 @@ def render_html(template, entries, data, version, revision):
         parts, end = [], 0
         for m in name_pattern.finditer(text):
             target = by_name[m[0]]
-            if target != current and (target.startswith(('runtime.', 'host.', 'type.'))):
+            if target != current and target.startswith(('runtime.', 'host.', 'type.', 'jsfx.', 'service.')):
                 parts += [literal(text[end:m.start()]), link(by_id[target])]
                 end = m.end()
         return ''.join(parts) + literal(text[end:])
@@ -387,17 +518,65 @@ def render_html(template, entries, data, version, revision):
 def checked(directory, version, revision):
     page = (directory / NAME).read_bytes()
     manifest = json.loads((directory / 'reference.json').read_bytes())
-    if manifest != dict(version=version, revision=revision, sha256=hashlib.sha256(page).hexdigest()):
-        raise ValueError('API reference version, revision or digest mismatch')
-    validate_page(page, version, revision)
+    expected = dict(version=version, revision=revision, sha256=hashlib.sha256(page).hexdigest())
+    if not isinstance(manifest, dict) or manifest.keys() != expected.keys():
+        raise ValueError('Invalid API reference manifest')
+    for field, value in expected.items():
+        if manifest[field] != value:
+            raise ValueError(f'API reference {field} mismatch: expected {value}, got {manifest[field]}')
+    verify_contents(page, validate_page(page, version, revision))
     return page
+
+
+def verify_contents(page, entries):
+    """Check generated and prebuilt Help alike, including on packaging hosts without Node."""
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get('id'), str) or not entry['id']
+                or not isinstance(entry.get('related'), list)
+                or not all(isinstance(target, str) for target in entry['related'])):
+            raise ValueError('Invalid Help entry or related links')
+    ids = {e['id'] for e in entries}
+    if len(ids) != len(entries):
+        raise ValueError('Duplicate API anchors')
+    check_names('JSFX service entries', {'service.jsfx.' + name for name in jsfx_service_names()},
+                {key for key in ids if key.startswith('service.jsfx.')})
+    declarations = (ROOT / 'runtime/jsfx-webui.d.mts').read_text(encoding='utf-8')
+    required = {'guide.diagnostics', 'guide.jsfx-webui', 'type.JSFXConnection.getIdentity',
+                'runtime.debug.getDiagnostics', 'host.ReaWeb_GetDiagnostics'}
+    for kind, name in re.findall(r'^export (interface|type|function) (\w+)', declarations, re.M):
+        required.add(('jsfx.' if kind == 'function' else 'type.') + name)
+    if missing := required - ids:
+        raise ValueError(f'Missing Help entries: {sorted(missing)}')
+
+    # The template emits one index link and one article per entry. Check the actual
+    # markup as well as the embedded data, including descriptions supplied by JSDoc.
+    html = page.decode('utf-8').partition(DATA_MARK)[0]
+    index = html.partition('<nav id="index">')[2].partition('</nav>')[0]
+    links = re.findall(r'<a href="#([^"]+)"', index)
+    articles = re.findall(r'<article id="([^"]+)">(.*?)</article>', html, re.S)
+    if len(links) != len(ids) or set(links) != ids:
+        raise ValueError('Help index must link to every entry exactly once')
+    if len(articles) != len(ids) or {key for key, _ in articles} != ids:
+        raise ValueError('Help must contain one article per entry')
+    targets = {target for e in entries for target in e['related']}
+    targets.update(re.findall(r'<a href="#([^"]+)"', html))
+    if broken := targets - ids:
+        raise ValueError(f'Broken Help links: {sorted(broken)}')
+    for key, body in articles:
+        for lang in ('en', 'zh'):
+            notes = re.findall(f'<p class="{lang}" lang="{lang}">(.*?)</p>', body, re.S)
+            text = re.sub('<[^>]+>', '', ' '.join(notes)).strip()
+            if not text or bool(re.search(r'[\u3400-\u9fff]', text)) != (lang == 'zh'):
+                raise ValueError(f'Missing or untranslated {lang} description for {key}')
 
 
 def validate_page(page, version, revision):
     start = page.index(DATA_MARK.encode()) + len(DATA_MARK)
     data = json.loads(page[start:page.index(b'</script>', start)])
-    if (data['version'], data['revision']) != (version, revision) or not data['entries']:
+    if (not isinstance(data, dict) or (data.get('version'), data.get('revision')) != (version, revision)
+            or not isinstance(data.get('entries'), list) or not data['entries']):
         raise ValueError('Incorrect embedded API reference metadata')
+    return data['entries']
 
 
 def write(path, content):
@@ -409,7 +588,7 @@ def write(path, content):
 
 
 def build(directory, version, revision, *, sdk_header=SDK_HEADER):
-    inputs = [Path(__file__), sdk_header, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/native_config_fields.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
+    inputs = [Path(__file__), sdk_header, JSFX_RUNTIME, ROOT / 'tools/native_registry.py', ROOT / 'tools/native_policy.py', ROOT / 'tools/native_config_fields.py', ROOT / 'tools/version.py', ROOT / 'CMakeLists.txt', ROOT / 'src/plugin/plugin.cpp', ROOT / 'src/runtime/runtime.cpp',
               ROOT / 'examples/templates/modern/package-lock.json', ROOT / 'runtime/reaper.js',
               ROOT / 'runtime/reaper.d.ts', ROOT / 'runtime/runtime-api.d.ts', ROOT / 'runtime/jsfx-webui.d.mts',
               *(TEMPLATES / name for name in ('page.html', 'contract.mjs', 'tsconfig.json', 'descriptions.tsv', 'comments.zh-CN.tsv')), *(ROOT / f'docs/{name}.md' for name in DOCS)]

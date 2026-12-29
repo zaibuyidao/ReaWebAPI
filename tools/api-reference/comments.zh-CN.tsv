@@ -133,5 +133,12 @@ Required local .html or .htm page inside the JSFX directory.	必填，指向 JSF
 Route Space to REAPER outside editable fields. Defaults to true.	在非编辑区将空格键交给 REAPER。默认开启。
 Defaults to 'off'. Close all editors for this FX before changing it.	默认为 off。更改前请关闭该效果的所有编辑器窗口。
 Request high refresh on supported macOS WebKit versions. Defaults to false.	在支持的 macOS WebKit 版本上请求高刷新率。默认关闭。
+Raw parameter value.	参数的原始值。
+Read from the loaded JSFX engine at snapshot time. Null when unavailable.	获取快照时从已加载的 JSFX 引擎读取。不可用时为 null。
+During a gesture, unsent values may be superseded. Discrete writes remain separate.	手势期间，尚未发送的值可能被新值替代。离散写入分别处理。
+The DSP exceeded maxExecutionMs. Completion still requires its acknowledgement.	DSP 执行时间已超过 maxExecutionMs。仍须等待 DSP 确认操作完成。
+Requires capabilities declared by a cooperating JSFX.	需要 JSFX 声明并支持相应功能。
+Persist and share content dimensions across instances of this JSFX association.	保存内容尺寸并在使用同一 JSFX 关联配置的实例间共享。
+Open streams retain subscriptions across DSP session/transport recovery. Explicit close and editor deactivation are terminal.	DSP 会话或传输恢复时，已打开的数据流保留原有订阅。主动关闭数据流或编辑器失活后订阅终止。
 Optional opaque change tokens for regular files. Missing tokens require a fresh read.	可选的普通文件变更标记，仅用于比较。缺少标记时应重新读取文件。
 Up to 128 direct filenames, 4 MiB total. Returns UTF-8 text or an error code per input, in order.	最多 128 个同一目录下的文件名，合计 4 MiB。按输入顺序逐项返回 UTF-8 文本或错误码。

@@ -22,6 +22,16 @@ async function exercise(frame) {
   const {entries} = JSON.parse(el('reference-data').textContent);
   const ids = new Set(entries.map(e => e.id));
   check(ids.size === entries.length && entries.every(e => e.related.every(id => ids.has(id))), 'Internal links');
+  const index = [...visibleIndex()].map(a => a.hash.slice(1));
+  check(index.length === ids.size && new Set(index).size === ids.size && index.every(id => ids.has(id)), 'One index link per entry');
+  for (const link of doc.querySelectorAll('a[href^="#"]')) {
+    check(ids.has(link.hash.slice(1)), 'Broken reference link ' + link.hash);
+  }
+  const identity = 'type.JSFXConnection.getIdentity';
+  for (const id of ['guide.diagnostics', 'jsfx.connectJSFX', 'type.JSFXIdentity', identity,
+    'type.JSFXConnection.editor.setSize', 'service.jsfx.getIdentity', 'service.jsfx.getEditorSize', 'service.jsfx.setEditorSize']) {
+    check(ids.has(id), 'Missing entry ' + id);
+  }
   check(!ids.has('event.item-changed') && !ids.has('event.take-changed'), 'Removed Item/Take events');
   check(doc.querySelectorAll('article:not([hidden])').length === entries.length, 'Every entry in the document');
   check([...ids].every(id => el(id)?.matches('article')), 'Real entry anchors');
@@ -42,7 +52,23 @@ async function exercise(frame) {
     if (doc.documentElement.lang !== language) el('language').click();
     check(doc.documentElement.lang === language, 'Document language');
     const articles = [...doc.querySelectorAll('article')];
-    check(articles.every(a => [...a.querySelectorAll('p:not(.related)')].some(p => p.getClientRects().length)), 'Visible description for every entry');
+    const lang = language === 'en' ? 'en' : 'zh';
+    for (const article of articles) {
+      check([...article.querySelectorAll('p.' + lang)].some(p => p.getClientRects().length && p.innerText.trim()),
+        'Missing visible ' + language + ' description for ' + article.id);
+    }
+    const guide = el('guide.diagnostics').innerText;
+    for (const term of ['Debug', 'Performance', 'JSFX #', 'getIdentity']) {
+      check(guide.includes(term), 'Missing ' + term + ' in ' + language + ' diagnostics guide');
+    }
+    check([...doc.querySelectorAll('.example code')].some(code => code.innerText.includes('host.getIdentity()')),
+      'JSFX identity example in ' + language);
+    query('getIdentity');
+    for (const id of [identity, 'service.jsfx.getIdentity']) {
+      check([...visibleIndex()].some(a => a.hash === '#' + id), 'Identity search for ' + id);
+    }
+    query(language === 'en' ? 'diagnostics' : '诊断');
+    check([...visibleIndex()].some(a => a.hash === '#guide.diagnostics'), 'Diagnostics guide search in ' + language);
     const compatibility = el('event.track-selected').innerText;
     check(compatibility.includes('track-selection-changed') &&
       compatibility.includes(language === 'en' ? '@deprecated' : '不推荐使用'), 'Localized event compatibility guidance');
@@ -92,6 +118,14 @@ async function exercise(frame) {
   Object.defineProperty(w.navigator, 'clipboard', {configurable:true,value:undefined});
   target().querySelector('[data-copy="link"]').click();
   check(target().querySelector('textarea').value.endsWith('#runtime.window.getState'), 'Copy fallback');
+  query('getIdentity');
+  [...visibleIndex()].find(a => a.hash === '#' + identity).click();
+  await until(() => target() === el(identity));
+  const resultType = target().querySelector('.line a[href="#type.JSFXIdentity"]');
+  check(resultType && resultType.getClientRects().length, 'Identity result type link');
+  resultType.click();
+  await until(() => target() === el('type.JSFXIdentity'));
+  check(target().innerText.includes('fxGuid'), 'JSFX identity fields');
   query('停靠'); check(visibleIndex().length > 0, 'Chinese search');
   query('no-such-entry-xyz'); check(visibleIndex().length === 0, 'Empty result');
   el('clear').click(); check(el('query').value === '', 'Clear');
@@ -140,7 +174,7 @@ try {
   assert.equal(result.status,0,result.stderr);
   const report = result.stdout.match(/<output>([\s\S]*?)<\/output>/);
   assert.equal(report?.[1],'PASS', report?.[1] || result.stderr);
-  console.log('PASS: standalone file, overloads, search, history, links, copy, theme, language and narrow layout.');
+  console.log('PASS: standalone file, overloads, search, history, links, copy, theme, language, JSFX, diagnostics and narrow layout.');
 } finally {
   fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:150});
 }

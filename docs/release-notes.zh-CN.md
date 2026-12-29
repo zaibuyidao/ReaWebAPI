@@ -1,4 +1,6 @@
 # ReaWebAPI
 
-- 新增 `reaper.fs.readTextBatch()`，一次可读取同一目录下最多 128 个 UTF-8 文件（合计上限 4 MiB），按顺序逐个返回文本或错误。
-- `reaper.fs.readDirectory(path, { versions: true })` 可返回文件变更标记，方便应用在增量刷新时跳过未变化的文件。
+- v0.3.10.23 — 诊断设置提供关闭（Off）、基础错误记录（Basic）和调试（Debug）三种模式。调试时可指定 App、窗口或 JSFX 实例，选择诊断类别并设置时长。
+- v0.3.10.23 — 关闭诊断后停止自动记录日志、探测和诊断计时。新增 `getIdentity()` 方法，无需采集完整诊断快照即可获取 JSFX 实例的 GUID 和绑定信息。
+- v0.3.10.24 — 中英文 API 手册补齐 JSFX WebUI SDK 类型和方法条目，包括 `getIdentity()`。新增诊断指南，说明如何指定诊断目标和启用性能计时。
+- v0.3.10.24 — 新增 API 手册自动校验，检查 API 条目和译文是否缺失、内部链接是否有效。

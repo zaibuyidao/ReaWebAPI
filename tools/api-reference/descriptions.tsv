@@ -81,6 +81,7 @@ ReaWebVideoSurface.close	Detaches the native presentation surface from the windo
 ReaWebVideoSurface.getDiagnostics	Reads presentation status and the counters available for this renderer.	读取显示状态及当前渲染器提供的计数。
 ReaWebVideoSurface.readablePixels	Always false. The native surface displays video without exposing pixels to the page.	恒为 false。原生表面显示视频，页面无法从该表面读取像素。
 ReaWebVideoSurface.setLayout	Updates the surface rectangle, clipping rectangle and aspect-ratio policy.	更新显示矩形、裁剪矩形和宽高比策略。
+Diagnostics	Configure diagnostics in REAPER under Preferences → Plug-ins → ReaWebAPI → Diagnostics. Apply changes to update open windows.	在 REAPER 的 Preferences → Plug-ins → ReaWebAPI → Diagnostics 中配置诊断。应用设置后，已打开的窗口立即生效。
 External Clients	Authenticated WebSocket and optional HTTP clients can use the C++ SDK Bridge, services, events and streams. The token grants access to files and actions. LAN access is optional. The demo uses SDK calls for playback, project tabs, tracks and FX.	认证后的外部客户端可通过 WebSocket 或可选的 HTTP 接口调用 C++ SDK Bridge、接入服务、事件和流。Token 包含文件和动作权限。局域网接入可选。示例直接调用 SDK 操作播放、工程标签、轨道和 FX。
 JSFX Web UI SDK	Builds an editor for a bound JSFX instance, including parameters and supported DSP features.	为绑定的 JSFX 实例构建编辑器，访问参数和该效果支持的 DSP 功能。
 Native C/C++ SDK	Registers named native services that WebView applications can call.	注册具名原生服务，供 WebView 应用调用。
@@ -95,11 +96,11 @@ reaper.audio.getTrackMeter	Reads instantaneous peak values and dBFS levels for e
 reaper.audio.getTrackMix	Reads the name and linear gain of the referenced track.	通过工程轨道引用读取名称和线性音量
 reaper.audio.getWaveform	Reads per-channel minimum and maximum waveform envelopes.	读取各声道 min/max 波形包络
 reaper.audio.setFxParameterLatest	Coalesces pending updates to one FX parameter. Supports normalized values from 0 to 1 and managed undo.	合并同一 FX 参数的待写入值，支持 0–1 标准化值和托管撤销
-reaper.debug.error	Writes an error to the log.	记录错误日志
-reaper.debug.getLogs	Reads recent log entries for the current window.	读取当前窗口最近日志
-reaper.debug.inspect	Logs a debug preview that supports circular references.	记录支持循环引用的调试预览
-reaper.debug.log	Writes an informational log entry.	记录信息日志
-reaper.debug.warn	Writes a warning to the log.	记录警告日志
+reaper.debug.error	Prints an error to the REAPER console. Basic also writes errors to the log file.	向 REAPER 控制台输出错误。Basic 模式还会将错误写入日志文件。
+reaper.debug.getLogs	Reads the current window’s in-memory log. Basic retains up to 16 entries and Debug retains up to 200 matching entries.	读取当前窗口的内存日志。Basic 最多保留 16 条记录，Debug 最多保留 200 条匹配的记录。
+reaper.debug.inspect	Prints a debug preview to the REAPER console. Supports circular references.	向 REAPER 控制台输出调试预览，支持循环引用。
+reaper.debug.log	Prints an informational message to the REAPER console, even when diagnostics are off.	向 REAPER 控制台输出信息，关闭诊断后仍可使用。
+reaper.debug.warn	Prints a warning to the REAPER console. In Basic, select Include warnings to write warnings to the log file.	向 REAPER 控制台输出警告。Basic 模式下勾选 Include warnings 可将警告写入日志文件。
 reaper.dialog.selectFolder	Opens the native folder picker. Cancellation returns null.	原生目录选择。取消统一返回 null
 reaper.dialog.openFile	Opens the native file picker.	原生打开文件对话框
 reaper.events.on	Subscribes to a host event and returns an asynchronous unsubscribe function.	订阅宿主事件，返回异步取消订阅函数
@@ -153,3 +154,73 @@ reaper.video.openSurface	Shared D3D11 presentation on Windows and Metal presenta
 reaper.video.openWorkerStream	WebView2 video with pixel ownership in a dedicated rendering worker	打开 WebView2 视频流，由专用渲染工作线程持有像素。
 devices-changed	Reports changes to audio or MIDI device information.	音频或 MIDI 设备信息变化时返回设备快照。
 ReaWebKnownFolder	Case-sensitive name of a user directory resolved by reaper.fs.	reaper.fs 支持的系统用户目录名，区分大小写。
+connectJSFX	Connects a JSFX Web UI to its bound FX instance. The connection includes the initial parameter snapshot and editor size when supported.	将 JSFX Web UI 连接到绑定的 FX 实例。连接时读取初始参数快照，宿主支持时还会读取编辑器尺寸。
+JSFXEnumOption	One choice for an enumerated parameter, with its raw value and display label.	枚举参数的一个选项，包含原始值和显示标签。
+JSFXParameter	Describes one host parameter, including its range, raw and normalized values, display text and available metadata.	描述一个宿主参数，包括取值范围、原始值、归一化值、显示文本及可用的元数据。
+JSFXDispose	An asynchronous function that removes a subscription. Repeated calls are safe.	用于取消订阅的异步函数，可重复调用。
+JSFXParamState	Parameter snapshot for one FX instance, with its session, revision and editor activation.	单个 FX 实例的参数快照，包含会话标识、修订号和编辑器激活信息。
+JSFXParamWriteResult	Reports whether a single parameter write was applied or superseded by a newer value.	报告单个参数的写入是否已生效，或已被新值替代。
+JSFXParamValue	A parameter index and a normalized value from 0 to 1 for a group write.	成组写入时使用的参数索引和 0 到 1 之间的归一化值。
+JSFXParams	Reads parameter snapshots and manages individual edits and grouped Undo gestures.	读取参数快照，管理单参数编辑和可整体撤销的多参数编辑。
+JSFXParams.snapshot	Latest immutable parameter snapshot held by the connection. Reading it makes no host request.	连接缓存的最新只读参数快照。读取时不会向宿主发出请求。
+JSFXParams.getState	Refreshes parameter values and metadata from REAPER. Call it after recompiling a JSFX to refresh enum labels.	从 REAPER 刷新参数值和元数据。重新编译 JSFX 后可调用此方法更新枚举标签。
+JSFXParams.onChange	Subscribes to updated parameter snapshots. Resolves with a function that removes the listener.	订阅参数快照更新，异步返回移除监听器的函数。
+JSFXParams.beginEdit	Starts a single-parameter gesture. Finish it with endEdit() to group the writes into one Undo step.	开始编辑单个参数。调用 endEdit() 结束手势，将期间的写入合并为一步撤销。
+JSFXParams.set	Writes a normalized value from 0 to 1. Each write outside a gesture creates its own Undo step.	写入 0 到 1 之间的归一化值。手势外的每次写入均可单独撤销。
+JSFXParams.endEdit	Waits for pending writes, ends the single-parameter gesture and refreshes the snapshot.	等待写入完成，结束单参数手势并刷新快照。
+JSFXParams.reset	Restores the default outside a gesture. Rejects with UNSUPPORTED if REAPER provides no default.	在手势外恢复参数默认值。REAPER 未提供默认值时返回 UNSUPPORTED 错误。
+JSFXParams.beginEditGroup	Starts one Undo gesture for distinct parameter indices. Only one gesture can be active at a time.	为一组互不重复的参数索引开启一次可整体撤销的编辑。同一时间只能有一个活动手势。
+JSFXParams.setMany	Writes normalized values within the active group. A PARTIAL_WRITE error identifies the indices already applied.	在当前编辑组内写入多个归一化值。发生 PARTIAL_WRITE 错误时可查看已写入的参数索引。
+JSFXParams.endEditGroup	Waits for pending group writes, ends the gesture and refreshes the snapshot.	等待组内写入完成，结束编辑手势并刷新快照。
+JSFXCapabilities	Reports the current session, protocol version, supported features, DSP declarations and limits.	报告当前会话、协议版本、支持的功能、DSP 声明及限制。
+JSFXIdentity	Identifies the bound FX by GUID and reports its current chain location, index, session and activation. Read it again after moving the FX.	通过 GUID 标识绑定的 FX，并报告当前效果链位置、索引、会话和激活信息。移动 FX 后应重新查询。
+JSFXDiagnostics	Reports the instance’s native channel, editor and gesture state, presentation time and any native channel error.	报告实例的原生通道、编辑器及手势状态、呈现耗时和原生通道错误。
+JSFXSchema	Describes the allowed values of a JSFX data state, command argument or command result.	定义 JSFX 数据状态、命令参数或命令结果允许的取值。
+JSFXStreamDeclaration	Declares a stream’s ID, kind, data source, channel layout and optional analysis settings.	声明数据流的 ID、类型、数据源、通道布局及可选分析设置。
+JSFXDataStateDeclaration	Defines a named data state, its schema version, validation rules and optional storage and Undo policies.	定义具名数据状态、结构版本、校验规则及可选的存储与撤销策略。
+JSFXCommandDeclaration	Defines a DSP command’s arguments, optional result and execution policies.	定义 DSP 命令的参数、可选结果和执行策略。
+JSFXResourceDeclaration	Specifies a binary resource’s format, size limit in bytes and optional persistence and Undo settings.	指定二进制资源的格式、字节数上限及可选的持久化与撤销设置。
+JSFXOperation	Tracks a request by operation ID and request ID, including status, progress, result and errors.	通过操作 ID 和请求 ID 跟踪请求的状态、进度、结果和错误。
+JSFXDataState	A data state value with its revision, schema version and current availability.	包含修订号、结构版本及当前可用状态的数据值。
+JSFXDataStateChange	Identifies the session, state ID, new revision and source of a data state change.	标识数据状态变更所属的会话、状态 ID、新修订号及变更来源。
+JSFXDataStateAPI	Reads, updates and watches named data states on the bound FX.	读取、更新和监听绑定 FX 的具名数据状态。
+JSFXDataStateAPI.get	Reads the current state. A suspended DSP can return a cached value with available set to false.	读取当前状态。DSP 暂停时可能返回缓存值，此时 available 为 false。
+JSFXDataStateAPI.set	Submits a change against expectedRevision and returns an operation. A stale revision raises CONFLICT with the current snapshot.	按 expectedRevision 提交变更并返回操作记录。修订号已过期时返回 CONFLICT 错误及当前快照。
+JSFXDataStateAPI.onChange	Subscribes to revision changes for one state ID. Call get(id) to read the updated value.	订阅指定状态 ID 的修订变化。调用 get(id) 读取更新后的值。
+JSFXResources	Manages staged binary uploads and reads immutable snapshots of declared JSFX resources.	管理二进制资源的暂存上传，读取 JSFX 已声明资源的固定快照。
+JSFXResources.beginUpload	Starts a staged upload and returns the transfer ID and maximum chunk size in bytes.	开始暂存上传，返回传输 ID 和单个数据块的字节数上限。
+JSFXResources.writeChunk	Writes a Uint8Array at the next sequential byte offset and returns the accepted byte count.	按连续字节偏移写入 Uint8Array，返回已接收的字节数。
+JSFXResources.commitUpload	Submits the staged resource with the expected revision and a lowercase hexadecimal SHA-256 checksum. Returns an operation.	使用预期修订号和小写十六进制 SHA-256 校验和提交暂存资源，返回操作记录。
+JSFXResources.abortUpload	Cancels an uncommitted upload and releases its transfer.	取消尚未提交的上传并释放传输资源。
+JSFXResources.openDownload	Opens a fixed snapshot of the resource, optionally at a specified revision.	打开资源的固定快照，可指定修订号。
+JSFXResources.readChunk	Reads a byte range from an open download. Ranges may be read in any order.	按字节范围读取已打开的下载快照，可随机读取。
+JSFXResources.closeDownload	Closes the download and releases its snapshot.	关闭下载并释放快照。
+JSFXResourceDownload	Identifies a download snapshot and reports its revision, format, size, checksum, metadata and chunk limit.	标识下载快照，包含修订号、格式、大小、校验和、元数据及数据块大小上限。
+JSFXConnection	The connection returned by connectJSFX(). It manages the bound instance’s session, editor activation and subscriptions.	connectJSFX() 返回的连接，管理绑定实例的会话、编辑器激活状态和订阅。
+JSFXConnection.editor	Reads and updates the preferred content size shared by instances of the same JSFX and HTML entry.	读取和更新编辑器内容尺寸偏好。使用同一 JSFX 和 HTML 入口的实例共享该偏好。
+JSFXConnection.editor.size	Cached editor size, or undefined when the host lacks editor sizing support.	缓存的编辑器尺寸。宿主不支持编辑器尺寸设置时为 undefined。
+JSFXConnection.editor.getSize	Refreshes the editor size from the host. Requires features.editorSize.	从宿主刷新编辑器尺寸。需要 features.editorSize 支持。
+JSFXConnection.editor.setSize	Requires an active editor. Width and height must each be an integer from 100 to 8192 CSS pixels, excluding the native toolbar and borders.	要求编辑器处于活动状态。宽度和高度均为 100 到 8192 之间的整数，单位为 CSS 像素，不含原生工具栏和边框。
+JSFXConnection.editor.onSizeChange	Subscribes to shared size updates, including while the editor page is cached.	订阅共享尺寸更新，编辑器页面处于缓存状态时也会收到通知。
+JSFXConnection.params	Provides parameter snapshots, subscriptions and editing gestures for the current instance.	提供当前实例的参数快照、订阅和编辑手势。
+JSFXConnection.dataState	Provides access to the data states declared by this FX.	访问此 FX 声明的数据状态。
+JSFXConnection.streams	Opens data streams published by this FX through its native channel.	打开此 FX 通过原生通道发布的数据流。
+JSFXConnection.streams.open	Opens a declared stream by ID for the active editor. Optionally requests an update rate in Hz.	为活动编辑器按 ID 打开已声明的数据流，可指定更新频率，单位为 Hz。
+JSFXConnection.commands	Invokes declared DSP commands and releases continuous actions owned by this page.	调用已声明的 DSP 命令，释放当前页面持有的持续动作。
+JSFXConnection.commands.invoke	Submits a command with validated arguments and returns an operation for tracking its execution.	校验命令参数后提交命令，返回用于跟踪执行状态的操作记录。
+JSFXConnection.commands.release	Releases this page’s continuous actions and held notes.	释放当前页面触发的持续动作和按住的音符。
+JSFXConnection.operations	Looks up, monitors and requests cancellation of DSP operations.	查询和监听 DSP 操作，或请求取消操作。
+JSFXConnection.operations.get	Reads the latest operation record by operation ID.	通过操作 ID 读取最新操作记录。
+JSFXConnection.operations.find	Looks up a request by request ID after a lost reply. The operation field is null if no matching record is available.	回复丢失后可通过请求 ID 查询。没有匹配记录时，operation 字段为 null。
+JSFXConnection.operations.cancel	Requests cancellation and reports whether it was accepted. Check the operation status for completion.	请求取消操作并报告宿主是否接受请求。可查看操作状态确认取消是否完成。
+JSFXConnection.operations.onChange	Subscribes to operation status and revision updates in the current session.	订阅当前会话中操作状态和修订号的更新。
+JSFXConnection.resources	Provides chunked upload and download for declared binary resources.	分块上传和下载已声明的二进制资源。
+JSFXConnection.active	True while the connection is live and its editor is active.	连接有效且编辑器处于活动状态时为 true。
+JSFXConnection.getCapabilities	Refreshes the session’s capabilities. The features.identity flag indicates support for getIdentity().	刷新当前会话的可用功能。features.identity 表示是否支持 getIdentity()。
+JSFXConnection.getIdentity	Returns the current FX binding even when diagnostics are off. The SDK rejects the call with UNSUPPORTED on hosts before v0.3.10.23.	即使关闭诊断也能读取当前 FX 的绑定信息。宿主版本低于 v0.3.10.23 时返回 UNSUPPORTED 错误。
+JSFXConnection.getDiagnostics	Reads a diagnostic snapshot of the bound JSFX instance on demand. For the FX GUID alone, use JSFXConnection.getIdentity().	按需读取绑定的 JSFX 实例的诊断快照。仅需 FX GUID 时请使用 JSFXConnection.getIdentity()。
+JSFXConnection.present	Waits for pending size requests and tells the host that the editor is ready to display. The SDK calls this automatically.	等待尺寸请求处理完毕后通知宿主可以显示编辑器。SDK 会自动调用此方法。
+JSFXConnection.onCapabilitiesChange	Subscribes to capability changes. The callback receives the session ID, capability revision and reason.	订阅可用功能的变更。回调接收会话 ID、功能修订号和变更原因。
+JSFXConnection.onVisibilityChange	Reports editor activation and deactivation. Reopen streams as needed when the editor becomes active again.	监听编辑器激活和失活。重新激活后按需重新打开数据流。
+JSFXConnection.dispose	Ends the active gesture, closes streams and transfers, and removes subscriptions. Repeated calls return the same Promise.	结束当前手势，关闭数据流和传输并移除订阅。重复调用返回同一个 Promise。
+JSFXEditorSize	Preferred content width and height in CSS pixels, with the revision and a flag indicating whether the user has set a custom size.	以 CSS 像素表示的首选内容宽高，包含修订号及是否已自定义尺寸的标记。
