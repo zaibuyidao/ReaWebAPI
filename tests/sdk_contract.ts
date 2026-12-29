@@ -290,6 +290,14 @@ async function jsfxContract() {
   association.JSFX_WebUI.dawKeyboard = 1;
   const { connectJSFX } = await import('../runtime/jsfx-webui.mjs');
   const jsfx = await connectJSFX(reaper);
+  if ((await jsfx.getCapabilities()).features.identity) {
+    const identity: import('../runtime/jsfx-webui.mjs').JSFXIdentity = await jsfx.getIdentity();
+    const guid: readonly number[] = identity.fxGuid;
+    const location: 'track' | 'input' | 'take' = identity.fxLocation;
+    void guid; void location;
+    // @ts-expect-error Instance identity is immutable.
+    identity.fxGuid[0] = 1;
+  }
   const size = await jsfx.editor.setSize(1035, 239);
   const width: number = size.width;
   const sizeOff: () => Promise<void> = await jsfx.editor.onSizeChange(next => console.log(next.revision));

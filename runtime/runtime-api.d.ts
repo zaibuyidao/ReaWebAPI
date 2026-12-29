@@ -202,7 +202,7 @@ type ReaWebRuntimeNamespace = 'window' | 'theme' | 'dialog' | 'events' | 'lifecy
 interface ReaWebRuntimeCapabilities {
   contract: 2; namespaces: ReaWebRuntimeNamespace[]; cleanupTimeoutMs: number;
   /** JSFX-specific service protocol, when the optional module is registered. */
-  jsfx?: { protocolVersion: 1 };
+  jsfx?: { protocolVersion: 1; readonly diagnosticPerformance?: boolean };
   fs?: { mediaURLs: boolean; maxOpenMedia: number; maxMediaBytes: number;
     streamingWrite?: { maxChunkBytes: number; maxFileBytes: number; maxWriters: number;
       maxWritersPerDocument: number; idleTimeoutMs: number } };
@@ -278,6 +278,7 @@ interface ReaWebDevToolsState {
   lastError?: string;
 }
 interface ReaWebDiagnostics {
+  /** Native requests made while performance diagnostics were enabled. Only terminal replies count as responses. */
   nativeBridge?: { requests: number; responses: number; calls: number; queueMs: number; mainMs: number; initMs: number };
   system: { processCpuSeconds: number; logicalProcessors: number };
   streams: { allocatedBytes: number; consumers: number; streams: { name: string; published: number; dropped: number }[]; transport?: { connections: number; handshakeFailures: number; expiredTickets: number; lastHandshakeError: string } };

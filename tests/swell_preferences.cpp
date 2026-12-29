@@ -1,4 +1,5 @@
 #include "plugin/preferences.hpp"
+#include "preferences_diagnostics.hpp"
 #include "platform/shared/color_profile.hpp"
 #include <fstream>
 #include <stdexcept>
@@ -65,22 +66,9 @@ void run() {
     } else
 #endif
     if (std::filesystem::exists(resource / "preferences-test.diagnostics")) {
-      DestroyWindow(dialog);
-      reaweb::DiagnosticSettings applied;
-      int opened = 0;
-      page = reaweb::initialize_preferences(nullptr, resource, {}, {}, [&](const auto& settings) { applied = settings; }, [&] { ++opened; });
-      dialog = page->create(host->hwnd_main);
-      check(IsDlgButtonChecked(dialog, 1021) == BST_UNCHECKED && IsDlgButtonChecked(dialog, 1023) == BST_UNCHECKED);
-      SetDlgItemText(dialog, 1022, "target-app"); CheckDlgButton(dialog, 1021, BST_CHECKED);
-      DestroyWindow(dialog); dialog = page->create(host->hwnd_main);
-      check(IsDlgButtonChecked(dialog, 1021) == BST_UNCHECKED);
-      SetDlgItemText(dialog, 1022, "target-app"); CheckDlgButton(dialog, 1021, BST_CHECKED);
-      check(SendMessage(dialog, WM_USER * 2, 0, 0) != 0);
-      check(applied.app_debug && !applied.runtime_debug && applied.target == "target-app");
-      CheckDlgButton(dialog, 1023, BST_CHECKED); check(SendMessage(dialog, WM_USER * 2, 0, 0) != 0);
-      check(applied.runtime_debug && reaweb::read_diagnostic_settings(resource / "ReaWebAPI.ini") == applied);
-      SendMessage(dialog, WM_COMMAND, MAKEWPARAM(1024, BN_CLICKED), 0); check(opened == 1);
-      result = "PASS: Diagnostics native controls, independent toggles, target, Cancel, Apply, persistence and folder callback";
+      DestroyWindow(dialog); dialog = nullptr;
+      check_diagnostic_preferences(nullptr, host->hwnd_main, resource);
+      result = "PASS: Diagnostics modes, App, multiple IDs, window, JSFX instance, refresh, expiry, Cancel, Apply and persistence";
     } else if (idle_test) {
       SetDlgItemInt(dialog, 1004, 7, FALSE); DestroyWindow(dialog);
       unsigned applied = 99;

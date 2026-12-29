@@ -94,6 +94,8 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
   const version = runtime?.runtime?.jsfx?.protocolVersion;
   if (version === undefined) throw failure('UNSUPPORTED', 'This runtime does not expose the JSFX protocol');
   if (version !== 1) throw failure('PROTOCOL_MISMATCH', 'Unsupported JSFX protocol version');
+  // Older runtimes always collected the startup timeline.
+  const now = () => runtime.runtime.jsfx.diagnosticPerformance === false ? undefined : globalThis.performance?.now();
   const service = reaper.host.service('jsfx');
   const listeners = new Set(), visibility = new Set(), capabilityListeners = new Set(), observed = new Map();
   const dataListeners = new Set(), operationListeners = new Set(), consumers = new Set();
@@ -118,7 +120,7 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
   const stops = [];
   const timing = (phase, start) => {
     try {
-      if (start === undefined) return;
+      if (start === undefined || runtime.runtime.jsfx.diagnosticPerformance === false) return;
       const name = 'reaweb.jsfx.' + phase;
       performance.clearMeasures(name);
       performance.measure(name, { start, end: performance.now(), detail: { sessionId, activation } });
@@ -126,14 +128,14 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
   };
   timing('lifecycle', started);
   const listen = async (name, callback) => {
-    const start = globalThis.performance?.now();
+    const start = now();
     try {
       const off = await service.on(name, callback);
       // A registration can complete after another registration has failed.
       if (disposed) await off();
       else stops.push(off);
     } catch (error) { disposed = true; throw error; }
-    finally { timing('subscribe.' + name, start); }
+    finally { if (start !== undefined) timing('subscribe.' + name, start); }
   };
   const freeze = value => {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -154,10 +156,10 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
   };
   const invoke = async (method, data = {}) => {
     const expectedSession = method === 'getCapabilities' ? undefined : sessionId;
-    const start = connecting ? globalThis.performance?.now() : undefined;
+    const start = connecting ? now() : undefined;
     let reply;
     try { reply = await service.invoke(method, { ...data, ...(expectedSession ? { sessionId: expectedSession } : {}) }); }
-    finally { timing('initialInvoke.' + method, start); }
+    finally { if (start !== undefined) timing('initialInvoke.' + method, start); }
     if (!reply || typeof reply.ok !== 'boolean') throw failure('PROTOCOL_MISMATCH', 'Invalid JSFX result envelope');
     if (!reply.ok) throw failure(reply.error?.code || 'PROTOCOL_MISMATCH', reply.error?.message || 'Invalid JSFX error', reply.error?.details);
     if (typeof reply.sessionId !== 'string' || !reply.sessionId || (expectedSession && (reply.sessionId !== expectedSession || sessionId !== expectedSession)))
@@ -218,7 +220,7 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
     sessionId = next.sessionId; capabilities = freeze(next); return capabilities;
   };
   const present = async () => {
-    const started = globalThis.performance?.now();
+    const started = now();
     await pendingSize;
     timing('sizeWait', started);
     if (!active || disposed) return { presented: false };
@@ -237,7 +239,7 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
   try {
     await getCapabilities();
     timing('capabilities', started);
-    const subscribing = globalThis.performance?.now();
+    const subscribing = now();
     const subscriptions = [];
     if (capabilities.features?.editorSize) {
       subscriptions.push(listen('editorSizeChanged', event => {
@@ -302,7 +304,7 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
     // DSP startup can replace the native session between capabilities and the
     // initial reads. Retry only these read-only snapshots, never parameter writes.
     for (let attempt = 0; ; ++attempt) {
-      const snapshotStarted = globalThis.performance?.now(), expectedSession = sessionId;
+      const snapshotStarted = now(), expectedSession = sessionId;
       try {
         const [size, parameters] = await Promise.all([
           capabilities.features?.editorSize ? invoke('getEditorSize').then(value => {
@@ -316,7 +318,7 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
         break;
       } catch (error) {
         if (disposed || error.code !== 'STALE_SESSION' || attempt >= 2) throw error;
-        const renewing = globalThis.performance?.now();
+        const renewing = now();
         await getCapabilities();
         timing('initialSessionRefresh', renewing);
       }
@@ -679,7 +681,13 @@ export async function connectJSFX(reaper = globalThis.reaper, onError = console.
       }
     }),
     get active() { return active && !disposed; },
-    getCapabilities, getDiagnostics: () => invoke('getDiagnostics'), present,
+    getCapabilities,
+    async getIdentity() {
+      if (disposed) throw failure('FX_UNBOUND', 'JSFX connection is disposed');
+      if (!capabilities.features?.identity) throw failure('UNSUPPORTED', 'This runtime does not expose JSFX identity');
+      return freeze(await invoke('getIdentity'));
+    },
+    getDiagnostics: () => invoke('getDiagnostics'), present,
     onCapabilitiesChange: fn => subscribe(capabilityListeners, fn),
     onVisibilityChange: fn => subscribe(visibility, fn),
     dispose() {

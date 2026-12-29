@@ -2,7 +2,8 @@
   'use strict';
   if (window !== window.top || window.reaper) return;
   const pending = new Map();
-  const nativeMetrics = { requests: 0, responses: 0, calls: 0, queueMs: 0, mainMs: 0, initMs: 0 };
+  const emptyMetrics = () => ({ requests: 0, responses: 0, calls: 0, queueMs: 0, mainMs: 0, initMs: 0 });
+  let nativeMetrics = null, diagnosticErrors = true;
   const subscriptions = new Map();
   const serviceSubscriptions = new Map();
   const streamConsumers = new Set();
@@ -123,13 +124,15 @@
     } else browser.errors.worker = browser.errors.blobWorker = 'PROBE_RESOURCE_UNAVAILABLE';
     return publish();
   })();
-  const health = { timeouts: 0, queueRejected: 0, sendFailures: 0, scriptErrors: 0,
-    promiseErrors: 0, callbackErrors: 0, streamErrors: 0, streamCloses: 0, streamPackets: 0, scriptLine: 0, scriptColumn: 0 };
-  let diagnosticEnabled = false, timeoutMethod = '';
-  const configureHealth = enabled => {
+  let health = null, diagnosticEnabled = false, diagnosticRevision = 0, timeoutMethod = '';
+  const configureHealth = (enabled, message) => {
+    if (typeof message.diagnosticErrors === 'boolean') diagnosticErrors = message.diagnosticErrors;
+    if (typeof message.diagnosticPerformance === 'boolean' && message.diagnosticPerformance !== !!nativeMetrics)
+      nativeMetrics = message.diagnosticPerformance ? emptyMetrics() : null;
     if (diagnosticEnabled === enabled) return;
     diagnosticEnabled = enabled;
-    for (const key of Object.keys(health)) health[key] = 0;
+    health = enabled ? { timeouts: 0, queueRejected: 0, sendFailures: 0, scriptErrors: 0,
+      promiseErrors: 0, callbackErrors: 0, streamErrors: 0, streamCloses: 0, streamPackets: 0, scriptLine: 0, scriptColumn: 0 } : null;
     timeoutMethod = '';
     const now = enabled ? Date.now() : 0;
     for (const item of pending.values()) {
@@ -170,8 +173,20 @@
   };
   const receive = message => {
     if (closed || message?.document !== documentId) return;
-    if (typeof message.diagnosticEnabled === 'boolean') { configureHealth(message.diagnosticEnabled); return; }
+    if (typeof message.diagnosticEnabled === 'boolean') {
+      if (Number.isSafeInteger(message.diagnosticRevision)) {
+        if (message.diagnosticRevision <= diagnosticRevision) return;
+        diagnosticRevision = message.diagnosticRevision;
+      }
+      configureHealth(message.diagnosticEnabled, message);
+      return;
+    }
     if (Number.isSafeInteger(message.diagnosticProbe) && message.diagnosticProbe > 0) {
+      // Configuration changes and probes share a sequence. Ignore a late probe after disabling.
+      if (message.diagnosticProbe <= diagnosticRevision) return;
+      if (typeof message.diagnosticPerformance === 'boolean') diagnosticRevision = message.diagnosticProbe;
+      // A fresh probe can recover a lost enable message. Legacy probes cannot turn on monitoring.
+      if (typeof message.diagnosticPerformance === 'boolean') configureHealth(true, message);
       if (diagnosticEnabled) reportHealth(message.diagnosticProbe);
       return;
     }
@@ -210,12 +225,13 @@
     }
     const item = pending.get(message?.id);
     if (!item) return;
-    if (item.native) {
+    // Native dialogs and renders can legitimately outlive the queue timeout.
+    if (message.started === true) { clearTimeout(item.timer); item.timer = null; return; }
+    // Ignore replies to calls issued before this measurement interval.
+    if (nativeMetrics && item.metrics === nativeMetrics) {
       ++nativeMetrics.responses;
       for (const key of ['calls', 'queueMs', 'mainMs', 'initMs']) nativeMetrics[key] += message.nativeMetrics?.[key] || 0;
     }
-    // Native dialogs and renders can legitimately outlive the queue timeout.
-    if (message.started === true) { clearTimeout(item.timer); item.timer = null; return; }
     pending.delete(message.id);
     clearTimeout(item.timer);
     if (item.native && Number.isSafeInteger(message.projectEpoch))
@@ -239,6 +255,7 @@
     }, 30000);
     const item = { resolve, reject, timer, native: method === 'ReaWeb_Native', service: method === 'ReaWeb_ServiceInvoke' || method === 'ReaWeb_Native' };
     if (diagnosticEnabled) { item.method = method; item.at = Date.now(); }
+    if (nativeMetrics && item.native) item.metrics = nativeMetrics;
     pending.set(id, item);
     try {
       const message = JSON.stringify({ id, document: documentId, project, expiresAt: Date.now() + 25000, method, args,
@@ -246,7 +263,7 @@
         ...(method === '__reawebHello' ? { browser: initialBrowser } : {}) }, encodeValue);
       if (new TextEncoder().encode(message).length > 64 * 1024 * 1024) throw failure('MESSAGE_LIMIT', 'Bridge message exceeds 64 MiB');
       post(message);
-      if (item.native) ++nativeMetrics.requests;
+      if (item.metrics) ++item.metrics.requests;
     } catch (error) {
       if (diagnosticEnabled) ++health.sendFailures;
       clearTimeout(timer);
@@ -259,17 +276,20 @@
     if (!Array.isArray(capabilities.methods))
       throw failure('SCHEMA_MISMATCH', 'Expected a native method table');
     projectEpoch = capabilities.projectEpoch;
+    if (capabilities.runtime?.jsfx)
+      Object.defineProperty(capabilities.runtime.jsfx, 'diagnosticPerformance', { get: () => !!nativeMetrics });
     return Object.freeze(capabilities);
   });
   // Loading a page that does not use the API should not create an unhandled rejection.
   ready.catch(() => {});
   if (isolationRequired) ready.then(probeBrowser).catch(() => {});
-  const call = (method, args, project) => {
+  const whenReady = invoke => {
     if (closed) return Promise.reject(failure('WINDOW_CLOSED', 'The WebView document was closed'));
     if (waiting >= 256) { if (diagnosticEnabled) ++health.queueRejected; return Promise.reject(failure('QUEUE_LIMIT', 'Too many pending API calls')); }
     ++waiting;
-    return ready.then(() => send(method, args, project)).finally(() => --waiting);
+    return ready.then(invoke).finally(() => --waiting);
   };
+  const call = (method, args, project) => whenReady(() => send(method, args, project));
   let stopTitle = () => {};
   const startTitle = () => {
     const document = window.document;
@@ -1294,11 +1314,18 @@
     })).join(' ').slice(0, 4000); } catch { return '[Unserializable log value]'; }
   };
   const log = (level, values) => call('ReaWeb_Log', [{ level, message: preview(values) }]);
+  // The host may switch off automatic reporting while an early exception waits for the handshake.
+  const reportError = value => whenReady(() => diagnosticErrors &&
+    send('ReaWeb_Log', [{ level: 'error', message: preview([value]) }])).catch(() => {});
   api.debug = Object.freeze({
     log: (...values) => log('info', values),
     warn: (...values) => log('warn', values), error: (...values) => log('error', values),
     inspect: value => log('debug', [value]), getLogs: () => call('ReaWeb_GetLogs', []),
-    getDiagnostics: async () => { await ready; await probeBrowser(); return { ...await call('ReaWeb_GetDiagnostics', []), nativeBridge: { ...nativeMetrics } }; }, openDevTools: host('ReaWeb_DevTools')
+    getDiagnostics: async () => {
+      await ready; await probeBrowser();
+      return { ...await call('ReaWeb_GetDiagnostics', []), nativeBridge: nativeMetrics ? { ...nativeMetrics } : emptyMetrics() };
+    },
+    openDevTools: host('ReaWeb_DevTools')
 
   });
   window.addEventListener('error', event => {
@@ -1307,9 +1334,12 @@
       health.scriptLine = Number.isSafeInteger(event.lineno) && event.lineno > 0 ? event.lineno : 0;
       health.scriptColumn = Number.isSafeInteger(event.colno) && event.colno > 0 ? event.colno : 0;
     }
-    log('error', [event.error || event.message || 'JavaScript error']).catch(() => {});
+    if (diagnosticErrors) reportError(event.error || event.message || 'JavaScript error');
   });
-  window.addEventListener('unhandledrejection', event => { if (diagnosticEnabled) ++health.promiseErrors; log('error', [event.reason || 'Unhandled promise rejection']).catch(() => {}); });
+  window.addEventListener('unhandledrejection', event => {
+    if (diagnosticEnabled) ++health.promiseErrors;
+    if (diagnosticErrors) reportError(event.reason || 'Unhandled promise rejection');
+  });
   api.theme = Object.freeze({
     getColors: () => call('ReaWeb_GetTheme', []),
     apply: async (element = window.document?.documentElement) => {

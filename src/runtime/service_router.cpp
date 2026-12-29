@@ -14,10 +14,13 @@ bool Runtime::service_call(Session& session, const Work& request) {
       !std::regex_match(args[1].get_ref<const std::string&>(), name_pattern))
     throw Error("INVALID_ARGUMENT", "Expected service and method/event names (1..128 ASCII letters, digits, _, -, .)");
   const auto service = args[0].get<std::string>(), name = args[1].get<std::string>();
+  if (session.diagnostic_mask) trace_call(session, method, "api.call.begin", "pending", -1, service, name);
   std::weak_ptr<Session> weak = sessions_.at(session.id);
   Work response_work = request;
-  response_work.data["diagnosticService"] = service;
-  response_work.data["diagnosticOperation"] = name;
+  if (diagnostic_log_.settings().mode != DiagnosticMode::Off) {
+    response_work.data["diagnosticService"] = service;
+    response_work.data["diagnosticOperation"] = name;
+  }
   response_work.data.erase("args"); response_work.text.clear();
   auto complete = [this, weak, request = std::move(response_work)](Json value) {
     auto s = weak.lock();
@@ -43,7 +46,7 @@ bool Runtime::service_call(Session& session, const Work& request) {
     }
     complete({{"result", {{"handle", std::to_string(handle)}}}});
   } else if (method == "ReaWeb_ServiceInvoke" && jsfx_service_ && session.jsfx && service == "jsfx" &&
-      (name == "present" || (!session.jsfx->initialized &&
+      (name == "present" || name == "getIdentity" || (!session.jsfx->initialized &&
         (name == "getCapabilities" || name == "getEditorSize" || name == "getParamState")))) {
     // Initial snapshots are synchronous and already run inside the host tick.
     complete({{"result", jsfx_result(session.id, name, args[2])}});

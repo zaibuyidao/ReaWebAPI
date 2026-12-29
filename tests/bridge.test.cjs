@@ -1148,6 +1148,86 @@ test('Built-in Meter decodes exact uint64 counts without changing Float32 measur
   data[base + 14] = NaN; assert.throws(() => decode(data, channels), /counter/);
 });
 
+test('Off drops pre-handshake automatic errors, preserving explicit user logs', async () => {
+  const t = setup();
+  t.listeners.error({ message: 'early exception' });
+  t.listeners.unhandledrejection({ reason: 'early rejection' });
+  const explicit = t.window.reaper.debug.warn('user warning');
+  t.window.__reawebReceive({ document: t.messages[0].document, diagnosticEnabled: false,
+    diagnosticPerformance: false, diagnosticErrors: false });
+  t.reply(0, { result: { protocol: 1, projectEpoch: 1, methods: [] } });
+  await flush();
+  assert.equal(t.messages.length, 2);
+  assert.equal(t.messages[1].method, 'ReaWeb_Log');
+  assert.deepEqual(t.messages[1].args, [{ level: 'warn', message: 'user warning' }]);
+  t.reply(1, { result: true }); await explicit;
+});
+
+for (const engine of ['windows', 'webkit']) test(`Native diagnostics count terminal replies in one performance interval (${engine})`, async () => {
+  const t = setup(engine), api = t.window.reaper, document = t.messages[0].document;
+  t.reply(0, { result: { protocol: 1, projectEpoch: 1, methods: [], runtime: { jsfx: { protocolVersion: 1 } } } });
+  const { runtime: { jsfx } } = await api.lifecycle.ready;
+  const configure = options => t.window.__reawebReceive({ document, ...options });
+  const read = async () => {
+    const promise = api.debug.getDiagnostics();
+    await flush();
+    assert.equal(t.messages.at(-1).method, 'ReaWeb_GetDiagnostics');
+    t.reply(t.messages.length - 1, { result: {} });
+    return { ...(await promise).nativeBridge };
+  };
+  const counters = { requests: 0, responses: 0, calls: 0, queueMs: 0, mainMs: 0, initMs: 0 };
+  const call = () => api.native.run('return 42;');
+  const reply = { result: 42, nativeMetrics: { calls: 1, queueMs: 5, mainMs: 4, initMs: 2 } };
+  assert.equal(jsfx.diagnosticPerformance, false);
+  const off = call();
+  await flush(); t.reply(t.messages.length - 1, reply); await off;
+  assert.deepEqual(await read(), counters);
+  configure({ diagnosticEnabled: false, diagnosticPerformance: true, diagnosticErrors: false });
+  assert.equal(jsfx.diagnosticPerformance, true);
+  const first = call();
+  await flush();
+  const id = t.messages.length - 1;
+  t.reply(id, { started: true });
+  assert.deepEqual(await read(), { ...counters, requests: 1 });
+  t.reply(id, reply);
+  assert.equal(await first, 42);
+  assert.deepEqual(await read(), { requests: 1, responses: 1, ...reply.nativeMetrics });
+  const late = call();
+  await flush();
+  const lateId = t.messages.length - 1;
+  configure({ diagnosticEnabled: true, diagnosticPerformance: false });
+  configure({ diagnosticEnabled: true, diagnosticPerformance: true });
+  t.reply(lateId, reply);
+  assert.equal(await late, 42);
+  assert.deepEqual(await read(), counters);
+  configure({ diagnosticEnabled: false, diagnosticPerformance: false });
+  const sent = t.messages.length;
+  t.listeners.error({ message: 'ignored' });
+  t.listeners.unhandledrejection({ reason: 'ignored' });
+  await flush();
+  assert.equal(t.messages.length, sent);
+  const explicit = api.debug.log('explicit');
+  await flush();
+  assert.equal(t.messages.at(-1).method, 'ReaWeb_Log');
+  t.reply(t.messages.length - 1, { result: true }); await explicit;
+  configure({ document: 'stale', diagnosticProbe: 1, diagnosticPerformance: true });
+  assert.equal(jsfx.diagnosticPerformance, false);
+  assert.equal(t.reports.length, 0);
+  configure({ diagnosticProbe: 2, diagnosticPerformance: true });
+  assert.equal(jsfx.diagnosticPerformance, true);
+  assert.equal(t.reports[0].probe, 2);
+  assert.equal(t.reports[0].scriptErrors, 0);
+  configure({ diagnosticEnabled: false, diagnosticRevision: 4, diagnosticPerformance: false, diagnosticErrors: true });
+  configure({ diagnosticProbe: 3, diagnosticPerformance: true, diagnosticErrors: false });
+  configure({ diagnosticEnabled: true, diagnosticRevision: 1, diagnosticPerformance: true });
+  assert.equal(jsfx.diagnosticPerformance, false);
+  assert.equal(t.reports.length, 1);
+  t.listeners.error({ message: 'reported' });
+  await flush();
+  assert.equal(t.messages.at(-1).args[0].level, 'error');
+  t.reply(t.messages.length - 1, { result: true }); await flush();
+});
+
 for (const engine of ['windows', 'webkit']) test(`Diagnostics probes bypass API queues and preserve privacy (${engine})`, async () => {
   const t = await connected(engine);
   const probe = n => t.window.__reawebReceive({ document: t.messages[0].document, diagnosticProbe: n });

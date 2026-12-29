@@ -201,6 +201,7 @@ struct NativeProducers::Impl {
   const Host& host;
   StreamHub& streams;
   Capture capture[2];
+  std::atomic<bool> diagnostic_capture{false};
   std::mutex mutex;
   std::vector<std::shared_ptr<Entry>> entries;
   std::atomic<bool> stopping{false}, worker_failed{false};
@@ -424,6 +425,9 @@ struct NativeProducers::Impl {
 };
 NativeProducers::NativeProducers(const Host& host, StreamHub& streams) : impl_(std::make_unique<Impl>(host, streams)) {}
 NativeProducers::~NativeProducers() = default;
+void NativeProducers::set_diagnostics(bool enabled) noexcept {
+  impl_->diagnostic_capture.store(enabled, std::memory_order_relaxed);
+}
 void NativeProducers::initialize_track_mixer() {
 #if REAWEB_TRACK_RENDER_CACHE
   impl_->get_track = function<Impl::GetTrack>(impl_->host, "GetTrack");
@@ -615,8 +619,14 @@ void NativeProducers::capture(bool output, int frames, double rate, int channels
   impl_->hardware_tracks(output, frames, rate);
 #endif
   auto& capture = impl_->capture[output ? 1 : 0];
-  ++capture.callbacks;
-  capture.callback_frames = frames; capture.callback_channels = channels; capture.has_buffer = get != nullptr;
+  // Channel count is required to open a meter before its first subscribed block.
+  capture.callback_channels.store(channels, std::memory_order_relaxed);
+  const bool measured = impl_->diagnostic_capture.load(std::memory_order_relaxed);
+  if (measured) {
+    capture.callbacks.fetch_add(1, std::memory_order_relaxed);
+    capture.callback_frames.store(frames, std::memory_order_relaxed);
+    capture.has_buffer.store(get != nullptr, std::memory_order_relaxed);
+  }
   if (!capture.users.load(std::memory_order_relaxed) || !get || frames < 1 || frames > 8192 || !std::isfinite(rate) || rate < 8000 || rate > 768000) { ++capture.generation; return; }
   const auto now = std::chrono::steady_clock::now();
   if (capture.last_capture.time_since_epoch().count() &&
@@ -625,10 +635,10 @@ void NativeProducers::capture(bool output, int frames, double rate, int channels
   if (capture.block.header.rate != static_cast<unsigned>(rate) || capture.block.header.channels != static_cast<unsigned>(channels)) ++capture.generation;
   capture.rate.store(static_cast<unsigned>(rate), std::memory_order_relaxed);
   const unsigned stored = channels > 0 ? std::min(32, channels) : capture.device_channels.load(std::memory_order_relaxed);
-  if (!stored) { ++capture.unavailable; ++capture.generation; return; }
+  if (!stored) { if (measured) ++capture.unavailable; ++capture.generation; return; }
   std::array<double*, 32> buffers{};
   for (unsigned ch = 0; ch < stored; ++ch) buffers[ch] = get(output, ch);
-  if (!buffers[0]) { ++capture.unavailable; ++capture.generation; return; }
+  if (!buffers[0]) { if (measured) ++capture.unavailable; ++capture.generation; return; }
   if (stored > 1 && (channels <= 0 || stored == 2) && !buffers[1]) buffers[1] = buffers[0];
   capture.block.header = {static_cast<unsigned>(rate), static_cast<unsigned>(channels), capture.generation, impl_->meter_playing.load() ? 1u : 0u, stored, 0};
   for (int i = 0; i < frames; ++i) for (unsigned ch = 0; ch < stored; ++ch)

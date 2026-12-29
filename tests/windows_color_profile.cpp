@@ -21,6 +21,7 @@ HRESULT inspect_environment(PCWSTR browser, PCWSTR data, ICoreWebView2Environmen
 #include "../src/platform/windows/platform_win.cpp"
 #undef CreateCoreWebView2EnvironmentWithOptions
 #include "plugin/preferences.hpp"
+#include "preferences_diagnostics.hpp"
 
 using namespace reaweb;
 #define CHECK(value) do { if (!(value)) throw std::runtime_error(std::string("Check failed at ") + std::to_string(__LINE__) + ": " #value); } while (false)
@@ -47,14 +48,13 @@ void check_layout(HWND dialog) {
   MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&checkbox), 2);
   CHECK(frame.left == 0 && frame.top == 0 && frame.right == client.right && frame.bottom == client.bottom);
   CHECK(client.right - button.right == checkbox.left && client.bottom - button.bottom == checkbox.left);
-  int controls = 0;
-  for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) ++controls;
   CHECK(GetDlgItem(dialog, 1004));
+  for (int id = 1020; id <= 1037; ++id) if (id != 1029) CHECK(GetDlgItem(dialog, id));
 #ifdef REAWEB_EXTERNAL_CLIENTS
-  CHECK(controls == 25 && !GetDlgItem(dialog, 1016) && !GetDlgItem(dialog, 1018));
+  CHECK(!GetDlgItem(dialog, 1016) && !GetDlgItem(dialog, 1018));
   for (const auto id : {1009, 1010, 1011, 1012, 1013, 1014, 1015, 1017}) CHECK(GetDlgItem(dialog, id));
 #else
-  CHECK(controls == 13 && !GetDlgItem(dialog, 1009) && !GetDlgItem(dialog, 1015));
+  CHECK(!GetDlgItem(dialog, 1009) && !GetDlgItem(dialog, 1015));
 #endif
 }
 
@@ -139,25 +139,7 @@ int main(int argc, char**) {
     CHECK(WritePrivateProfileStringW(L"ReaWebAPI", L"WebViewColorProfile", L"invalid", ini.c_str()));
     initialize_preferences(module, root);
     CHECK(startup_color_profile == ColorProfile::Default);
-    CHECK(WritePrivateProfileStringW(L"ReaWebAPI", L"WebViewColorProfile", srgb ? L"sRGB" : L"Default", ini.c_str()));
-    initialize_preferences(module, root);
-    DiagnosticSettings applied;
-    int opened = 0;
-    page = initialize_preferences(module, root, {}, {}, [&](const DiagnosticSettings& settings) { applied = settings; }, [&] { ++opened; });
-    dialog = page->create(parent);
-    CHECK(IsDlgButtonChecked(dialog, 1021) == BST_UNCHECKED && IsDlgButtonChecked(dialog, 1023) == BST_UNCHECKED);
-    SetDlgItemTextA(dialog, 1022, "target-app"); SendDlgItemMessageW(dialog, 1021, BM_CLICK, 0, 0);
-    DestroyWindow(dialog); dialog = page->create(parent);
-    CHECK(IsDlgButtonChecked(dialog, 1021) == BST_UNCHECKED);
-    SetDlgItemTextA(dialog, 1022, "target-app"); SendDlgItemMessageW(dialog, 1021, BM_CLICK, 0, 0);
-    SendMessageW(dialog, WM_USER * 2, 0, 0);
-    CHECK(applied.app_debug && !applied.runtime_debug && applied.target == "target-app");
-    SendDlgItemMessageW(dialog, 1023, BM_CLICK, 0, 0); SendMessageW(dialog, WM_USER * 2, 0, 0);
-    CHECK(applied.runtime_debug && read_diagnostic_settings(ini) == applied);
-    SendDlgItemMessageW(dialog, 1024, BM_CLICK, 0, 0); CHECK(opened == 1);
-    SendDlgItemMessageW(dialog, 1003, BM_CLICK, 0, 0); SendMessageW(dialog, WM_USER * 2, 0, 0);
-    CHECK(!applied.app_debug && !applied.runtime_debug && applied.target.empty());
-    DestroyWindow(dialog);
+    check_diagnostic_preferences(module, parent, root);
 #ifdef REAWEB_EXTERNAL_CLIENTS
     ExternalSettings received;
     page = initialize_preferences(module, root, [&](const auto& settings) { received = settings; });
@@ -195,6 +177,10 @@ int main(int argc, char**) {
 #endif
     DestroyWindow(parent);
 
+    // Restore defaults in the preceding page checks resets the color profile too.
+    // Simulate startup with the requested profile after those checks finish.
+    CHECK(WritePrivateProfileStringW(L"ReaWebAPI", L"WebViewColorProfile", srgb ? L"sRGB" : L"Default", ini.c_str()));
+    initialize_preferences(module, root);
     const auto entry = root / "index.html";
     std::ofstream(entry) << "<!doctype html><title>Color profile</title><body style='background:#808080'>sRGB</body>";
     auto platform = make_platform(root / "WebViewData");

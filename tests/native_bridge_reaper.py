@@ -57,7 +57,8 @@ def main():
         ini += "linux_audio_mode=3\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n[audioconfig]\nmode=4\n"
     config = profile / "reaper.ini"
     config.write_text(ini + "\n")
-    (profile / "ReaWebAPI.ini").write_text("[ReaWebAPI]\nIdleWebViews=0\n")
+    (profile / "ReaWebAPI.ini").write_text(
+        "[ReaWebAPI]\nIdleWebViews=0\n[Diagnostics]\nMode=Debug\nTargetKind=All\nCategories=128\n")
     app = profile / "Ordinary"
     app.mkdir()
     import struct

@@ -100,15 +100,17 @@ interface ReaWebEvents {
 }
 interface ReaWebDiagnostics {
   video: ReaWebVideoDiagnostics;
-    /** Last accepted page report. Collection requires matching diagnostic settings and resets on enable/navigation. */
+  /** Last accepted page report. Collection requires matching diagnostic settings and resets on enable/navigation. */
   bridgeHealth: {
-      enabled: boolean; probePending: boolean; unresponsive: boolean;
+    enabled: boolean; performance: boolean; categories: number; probePending: boolean; unresponsive: boolean;
     pagePending?: number; oldestAgeMs?: number; oldestStarted?: number; method?: string; timeoutMethod?: string;
     durationMs?: number; activeStreams?: number; streamPackets?: number;
     timeouts?: number; queueRejected?: number; sendFailures?: number;
     scriptErrors?: number; scriptLine?: number; scriptColumn?: number;
     promiseErrors?: number; callbackErrors?: number; streamErrors?: number; streamCloses?: number;
   };
+  /** For instance identity alone, prefer JSFXConnection.getIdentity(). */
+  jsfx?: { cached: boolean; activation: number; presented: boolean; fxGuid: number[]; fxIndex: number; presentationMs: number };
   webRuntime: ReaWebRuntimeInfo;
   version: string;
   protocol: number;

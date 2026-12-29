@@ -63,6 +63,7 @@ public:
   virtual ~JsfxEditorDiscovery() = default;
   virtual std::vector<JsfxEditor> scan(Host&, Match) = 0;
   virtual bool pending() const { return false; }
+  virtual void set_diagnostics(bool) {}
   virtual Json diagnostics() const { return Json::object(); }
 };
 using JsfxDiscovery = std::shared_ptr<JsfxEditorDiscovery>;

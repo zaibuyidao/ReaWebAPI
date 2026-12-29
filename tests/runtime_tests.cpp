@@ -72,7 +72,7 @@ struct FakeWindow : Window {
   void show() override { if (!presentation_cancelled) { deferred = false; wants_visible = shown = true; } }
   std::vector<Json> responses;
   std::vector<Json> diagnostic_probes;
-  std::vector<bool> diagnostic_modes;
+  std::vector<bool> diagnostic_modes, diagnostic_errors;
   bool reject_probe = false;
   std::chrono::milliseconds message_delay{0}, frame_delay{0}, tick_delay{0};
   void tick() override { std::this_thread::sleep_for(tick_delay); }
@@ -91,7 +91,11 @@ struct FakeWindow : Window {
     }
     const auto start = script.find('(') + 1;
     auto message = Json::parse(script.substr(start, script.size() - start - 2));
-    if (message.contains("diagnosticEnabled")) { diagnostic_modes.push_back(message["diagnosticEnabled"]); return; }
+    if (message.contains("diagnosticEnabled")) {
+      diagnostic_modes.push_back(message["diagnosticEnabled"]);
+      diagnostic_errors.push_back(message["diagnosticErrors"]);
+      return;
+    }
     if (message.contains("diagnosticProbe")) {
       diagnostic_probes.push_back(std::move(message));
       if (reject_probe) throw std::runtime_error("Injected diagnostic transport failure");
@@ -174,7 +178,75 @@ Json result(Runtime& runtime, FakeWindow& window, int request) {
 }
 }
 namespace reaweb {
+struct RuntimeDiagnosticsTest {
+  static void flush(Runtime& runtime) { runtime.diagnostic_log_.flush(); }
+  static void expire(Runtime& runtime) {
+    CHECK(runtime.diagnostic_until_ != Clock::time_point{});
+    runtime.tick_diagnostics(runtime.diagnostic_until_);
+  }
+  static void probe(Runtime& runtime, int id, int seconds) {
+    runtime.diagnostic_tick(*runtime.sessions_.at(id), Clock::now() + std::chrono::seconds(seconds));
+  }
+};
 std::unique_ptr<Platform> make_platform(const fs::path& profile) { ++platform_count; profiles.push_back(profile); return std::make_unique<FakePlatform>(); }
+}
+void test_diagnostic_modes(const fs::path& root, const fs::path& entry) {
+  const auto profile = root / "modes";
+  write_diagnostic_settings(profile / "ReaWebAPI.ini", {DiagnosticMode::Off});
+  Host host;
+  host.current_project = []() -> void* { return nullptr; };
+  Runtime runtime(host, profile, [](const std::string&) {});
+  const auto a = runtime.open(entry.u8string()); auto one = windows.back().lock();
+  const auto b = runtime.open(entry.u8string()); auto two = windows.back().lock();
+  result(runtime, *one, one->send("__reawebHello", {1}));
+  result(runtime, *two, two->send("__reawebHello", {1}));
+  const auto choices = runtime.diagnostic_choices();
+  CHECK(choices.size() == 3);
+  CHECK(choices[0].kind == DiagnosticTarget::Apps && choices[2].value == std::to_string(b));
+  CHECK(one->diagnostic_modes.back() == false && two->diagnostic_modes.back() == false);
+  CHECK(!one->diagnostic_errors.back() && !two->diagnostic_errors.back());
+  result(runtime, *one, one->send("NotAnAPI"));
+  result(runtime, *two, two->send("ReaWeb_Log", {{{"level","error"},{"message","off"}}}));
+  runtime.producers().capture(false, 64, 48000, 2, nullptr);
+  auto off = runtime.diagnostics(a);
+  CHECK(off["recentLogs"].empty() && off["audioCapture"][0]["callbacks"] == 0);
+  CHECK(off["startup"]["milestones"].empty() && runtime.diagnostics(b)["recentLogs"].empty());
+  CHECK(!fs::exists(profile / "ReaWebAPI/Diagnostics"));
+  runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Apps, "unmatched"});
+  runtime.producers().capture(false, 64, 48000, 2, nullptr);
+  CHECK(runtime.diagnostics(a)["audioCapture"][0]["callbacks"] == 0);
+  runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Window, choices[2].value,
+    unsigned(DiagnosticCategory::Audio), 5});
+  runtime.producers().capture(false, 64, 48000, 2, nullptr);
+  CHECK(runtime.diagnostics(b)["audioCapture"][0]["callbacks"] == 1);
+  CHECK(runtime.diagnostics(a)["bridgeHealth"]["categories"] == 0);
+  CHECK(runtime.diagnostics(b)["bridgeHealth"]["categories"] == unsigned(DiagnosticCategory::Audio));
+  CHECK(runtime.diagnostics(b)["bridgeHealth"]["enabled"] == false);
+  runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Window, choices[2].value, 255, 5});
+  CHECK(!one->diagnostic_modes.back() && two->diagnostic_modes.back());
+  CHECK(!one->diagnostic_errors.back() && two->diagnostic_errors.back());
+  RuntimeDiagnosticsTest::probe(runtime, b, 6);
+  RuntimeDiagnosticsTest::probe(runtime, b, 22);
+  RuntimeDiagnosticsTest::probe(runtime, b, 28);
+  CHECK(two->diagnostic_probes.size() == 2 && one->diagnostic_probes.empty());
+  Json report{{"document", two->document}, {"probe", two->diagnostic_probes[0]["diagnosticProbe"]}};
+  for (const auto* key : {"pagePending", "oldestAgeMs", "oldestStarted", "streamPackets", "activeStreams",
+      "timeouts", "queueRejected", "sendFailures", "scriptErrors", "promiseErrors", "callbackErrors",
+      "streamErrors", "streamCloses", "scriptLine", "scriptColumn"}) report[key] = 0;
+  two->options.on_message("__reawebDiagnostic:" + report.dump());
+  CHECK(runtime.diagnostics(b)["bridgeHealth"]["unresponsive"] == true);
+  report["probe"] = two->diagnostic_probes.back()["diagnosticProbe"];
+  two->options.on_message("__reawebDiagnostic:" + report.dump());
+  CHECK(runtime.diagnostics(b)["bridgeHealth"]["unresponsive"] == false);
+  RuntimeDiagnosticsTest::expire(runtime);
+  CHECK(runtime.diagnostic_settings().mode == DiagnosticMode::Basic && !two->diagnostic_modes.back());
+  CHECK(one->diagnostic_errors.back() && two->diagnostic_errors.back());
+  runtime.configure_diagnostics({DiagnosticMode::Debug});
+  runtime.close(a);
+  runtime.configure_diagnostics({DiagnosticMode::Off});
+  runtime.close(b); runtime.tick();
+  auto closed = runtime.diagnostics(a);
+  CHECK(closed["stage"] == "closed" && !closed.contains("system") && !closed.contains("audioCapture"));
 }
 void test_bridge_health(const fs::path& root, const fs::path& entry) {
   Host host;
@@ -205,10 +277,12 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
     CHECK(runtime.diagnostics(id)["bridgeHealth"]["enabled"] == false);
     result(runtime, *window, window->send("ReaWeb_TransportControl", {"stop"}));
     std::this_thread::sleep_for(std::chrono::milliseconds(2100)); runtime.tick();
-    runtime.configure_diagnostics({true, false, "unmatched"});
-    CHECK(window->diagnostic_modes.empty() && other->diagnostic_modes.empty());
-    runtime.configure_diagnostics({true, false, target});
-    CHECK(window->diagnostic_modes.back() && other->diagnostic_modes.empty());
+    runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Apps, "unmatched"});
+    CHECK(!window->diagnostic_modes.back() && !other->diagnostic_modes.back());
+    CHECK(!window->diagnostic_errors.back() && !other->diagnostic_errors.back());
+    runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Apps, target});
+    CHECK(window->diagnostic_modes.back() && !other->diagnostic_modes.back());
+    CHECK(window->diagnostic_errors.back() && !other->diagnostic_errors.back());
     pump(5100);
     CHECK(window->diagnostic_probes.size() == 1);
     Json report{{"document", window->document}, {"probe", window->diagnostic_probes.back()["diagnosticProbe"]}};
@@ -230,6 +304,8 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
     CHECK(runtime.diagnostics(id)["bridgeHealth"]["callbackErrors"] == 2);
     window->reject_probe = true;
     runtime.tick();
+    CHECK(window->diagnostic_probes.size() == 1); // A late reply still respects the retry delay.
+    RuntimeDiagnosticsTest::probe(runtime, id, 6);
     CHECK(window->diagnostic_probes.size() == 2);
     CHECK(runtime.is_open(id) && runtime.diagnostics(id)["bridgeHealth"]["probePending"] == false);
     window->reject_probe = false;
@@ -241,11 +317,11 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2100)); runtime.tick();
     CHECK(runtime.diagnostics(id)["bridgeHealth"]["unresponsive"] == false);
     runtime.configure_diagnostics({});
-    runtime.configure_diagnostics({false, true, ""});
+    runtime.configure_diagnostics({DiagnosticMode::Debug});
     CHECK(runtime.diagnostics(other_id)["bridgeHealth"]["enabled"] == true);
     CHECK(other->diagnostic_modes.back());
     result(runtime, *window, window->send("ReaWeb_TransportControl", {"stop"}));
-    runtime.configure_diagnostics({true, false, runtime.diagnostics(other_id)["webRuntime"]["appId"].get<std::string>()});
+    runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Apps, runtime.diagnostics(other_id)["webRuntime"]["appId"].get<std::string>()});
     CHECK(!window->diagnostic_modes.back() && runtime.diagnostics(id)["bridgeHealth"]["enabled"] == false);
     CHECK(!runtime.diagnostics(id)["bridgeHealth"].contains("callbackErrors"));
     runtime.configure_diagnostics({});
@@ -262,6 +338,7 @@ void test_bridge_health(const fs::path& root, const fs::path& entry) {
       {"args", Json::array()}, {"diagnosticService", 42}, {"diagnosticOperation", "secret-operation"}}.dump());
     result(runtime, *window, invalid);
     window->options.on_error("WEBVIEW_PROCESS_FAILED: secret browser details"); runtime.tick();
+    RuntimeDiagnosticsTest::flush(runtime);
     std::ifstream file(profile / "ReaWebAPI" / "Diagnostics" / "runtime.log");
     std::string text{std::istreambuf_iterator<char>(file), {}};
     CHECK(text.find("secret") == std::string::npos && text.find("private/") == std::string::npos);
@@ -298,6 +375,7 @@ int main() {
     host.event_revision = [&](const std::string& name) { return name == "track-selected" ? selection_signal : uint64_t{0}; };
     host.valid_track = [&](void*, void* p) { return p == &track; };
     host.track_guid = [&](void*) { return guid; };
+    host.track_name = [](void*) { return std::string("Mix bus"); };
     adapter::connect(host);
     host.native_function = [&, resolve = host.native_function](const char* name) -> void* {
       const std::string fn(name);
@@ -586,6 +664,31 @@ int main() {
       const auto capability = initial_read("getCapabilities")["result"];
       CHECK(capability["ok"] == true && capability["data"]["status"] == "parameterOnly");
       const auto session_id = capability["sessionId"];
+      runtime.configure_diagnostics({DiagnosticMode::Off});
+      const auto identity = initial_read("getIdentity", {{"sessionId", session_id}})["result"]["data"];
+      CHECK(identity["fxGuid"] == runtime.diagnostics(id)["jsfx"]["fxGuid"]);
+      CHECK(identity["fxIndex"] == runtime.diagnostics(id)["jsfx"]["fxIndex"]);
+      CHECK(identity["sessionId"] == session_id && identity["fxGuid"].size() == 16);
+      CHECK(call("getIdentity", {{"sessionId", "wrong"}})["result"]["error"]["code"] == "STALE_SESSION");
+      const auto targets = runtime.diagnostic_choices();
+      const auto fx = std::find_if(targets.begin(), targets.end(), [](const auto& t){ return t.kind == DiagnosticTarget::Fx; });
+      CHECK(fx != targets.end() && fx->label.find("Mix bus") != std::string::npos);
+      runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Fx, fx->value});
+      CHECK(runtime.diagnostics(id)["bridgeHealth"]["enabled"] == true);
+      CHECK(initial_read("getIdentity", {{"sessionId", session_id}})["result"]["data"] == identity);
+      RuntimeDiagnosticsTest::flush(runtime);
+      {
+        std::ifstream log(resource / "ReaWebAPI/Diagnostics/runtime.log");
+        std::set<std::string> calls;
+        for (std::string line; std::getline(log, line);) {
+          const auto record = Json::parse(line);
+          if (record.value("operation", "") == "getIdentity") calls.insert(record["event"].get<std::string>());
+        }
+        CHECK(calls.count("api.call.begin") && calls.count("api.call.end"));
+      }
+      runtime.configure_diagnostics({DiagnosticMode::Debug, DiagnosticTarget::Fx, "9999"});
+      CHECK(runtime.diagnostics(id)["bridgeHealth"]["enabled"] == false);
+      runtime.configure_diagnostics({});
       CHECK(call("getState", {{"sessionId", session_id}})["result"]["error"]["code"] == "UNKNOWN_METHOD");
       CHECK(initial_read("getParamState", {{"sessionId", "stale"}})["result"]["error"]["code"] == "STALE_SESSION");
       CHECK(call("openStream", {{"sessionId", session_id}, {"id", "spectrum"}})["result"]["error"]["code"] == "UNSUPPORTED");
@@ -663,6 +766,11 @@ int main() {
       editor->alive = false; runtime.tick();
       CHECK(keys == "drudu");
       CHECK(!window->visible() && runtime.diagnostics(id)["jsfx"]["cached"] == true);
+      CHECK(runtime.diagnostics(id)["jsfx"]["fxIndex"] == 0);
+      const auto parked = runtime.diagnostic_choices();
+      CHECK(std::any_of(parked.begin(), parked.end(), [&](const auto& t) {
+        return t.kind == DiagnosticTarget::Fx && t.value == fx->value && t.label.find("FX 0 (parked)") != std::string::npos;
+      }));
       CHECK(!runtime.captures_keyboard(window.get(), [](void*, void*) { return false; }, true));
       CHECK(call("present", {{"sessionId", session_id}, {"activation", fresh["activation"]}})["result"]["data"]["presented"] == false);
       const auto profile_id = "jsfx-test-" + state_key("Test/test.jsfx", 0).substr(0, 16);
@@ -2105,7 +2213,7 @@ int main() {
     {
       const auto diagnostic_root = root / "diagnostic-profile";
       const auto target = Json::parse(std::ifstream(entry.parent_path() / ".reawebapi/identity.json")).at("appId").get<std::string>();
-      write_diagnostic_settings(diagnostic_root / "ReaWebAPI.ini", {true, false, target});
+      write_diagnostic_settings(diagnostic_root / "ReaWebAPI.ini", {DiagnosticMode::Debug, DiagnosticTarget::Apps, target});
       Runtime runtime(host, diagnostic_root, [](const std::string&) {}, docks);
       const auto first = runtime.open(entry.u8string()); auto a = windows.back().lock();
       const auto second = runtime.open(entry.u8string()); auto b = windows.back().lock();
@@ -2116,6 +2224,7 @@ int main() {
       a->options.on_error("secret-url?token=secret-token");
       runtime.tick();
       runtime.close(second); runtime.tick();
+      RuntimeDiagnosticsTest::flush(runtime);
       std::ifstream file(diagnostic_root / "ReaWebAPI" / "Diagnostics" / Diagnostics::filename(target));
       std::string text{std::istreambuf_iterator<char>(file), {}};
       CHECK(text.find("secret-") == std::string::npos);
@@ -2195,6 +2304,7 @@ int main() {
       runtime.tick();
       CHECK(window->response(closing).is_null());
     }
+    test_diagnostic_modes(root, entry);
     test_bridge_health(root, entry);
     fs::remove_all(root);
     std::cout << "Runtime: handshake, worker dispatch, project/reload isolation, subscriptions, keyboard capture, queue limits and persistent docking passed\n";

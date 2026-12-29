@@ -52,6 +52,8 @@ Persistent logs are configured separately in REAPER Preferences. See [Runtime Di
 
 ## Startup timing
 
+Off mode clears native startup milestones. After switching to Basic or Debug, reopen or reload the page to capture a complete startup. To collect the JSFX helper's browser measures with the updated SDK, enable the **Performance** category in Debug mode for that editor before opening it.
+
 On macOS and Linux, pre-paint editor probes contribute to the shared observer's inspection and preparation counters. The Windows-only hook and cloaking counters remain zero on these platforms.
 
 `controllerPrewarmed` identifies a window created from a prepared blank container. `idleWebViews` reports the shared pool's `target`, `ready`, `pending`, `created`, `taken` and `failed` counts. Counts cover the current platform lifetime, not App sessions. Consuming a container is independent of page loading and presentation. Linux receives these counters asynchronously from its helper.

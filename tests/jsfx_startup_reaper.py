@@ -14,8 +14,9 @@ parser.add_argument('--idle-webviews', type=int, choices=range(33), help='Overri
 args = parser.parse_args()
 root = args.output.resolve()
 root.mkdir(parents=True, exist_ok=False)
-if args.idle_webviews is not None:
-    (root / 'ReaWebAPI.ini').write_text(f'[ReaWebAPI]\nIdleWebViews={args.idle_webviews}\n', encoding='utf-8')
+settings = f'[ReaWebAPI]\nIdleWebViews={args.idle_webviews}\n' if args.idle_webviews is not None else ''
+(root / 'ReaWebAPI.ini').write_text(
+    settings + '[Diagnostics]\nMode=Debug\nTargetKind=All\nCategories=128\n', encoding='utf-8')
 (root / 'UserPlugins').mkdir()
 shutil.copy2(args.extension, root / 'UserPlugins' / args.extension.name)
 if sys.platform == 'darwin':

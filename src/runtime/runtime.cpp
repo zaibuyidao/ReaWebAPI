@@ -5,6 +5,10 @@
 
 namespace reaweb {
 namespace {
+std::string diagnostic_method(const Json& request) {
+  const auto method = request.find("method");
+  return method != request.end() && method->is_string() ? method->get<std::string>() : std::string();
+}
 std::string diagnostic_name(const Json& request, const char* field) {
   const auto found = request.find(field);
   return !request.contains("args") && found != request.end() && found->is_string() ? found->get<std::string>() : std::string();
@@ -35,6 +39,7 @@ Runtime::Runtime(Host host, fs::path resource, std::function<void(const std::str
   : host_(std::move(host)), services_([this](auto handle, const auto& service, int window, const auto& name, Json data) {
       service_event(handle, service, window, name, std::move(data));
     }), producers_(host_, streams_), video_(host_, streams_, {}, make_video_scheduler(), [this] { video_tick(); }), realtime_(host_, streams_), fx_writer_(host_, TrackControls::Source::fxParameters), dock_(std::move(dock)), resource_(std::move(resource)), log_(std::move(log)), diagnostic_log_(resource_), main_thread_(std::this_thread::get_id()) {
+  configure_counters();
   diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "runtime.start.begin");
   project_ = host_.current_project();
   host_generation_ = host_.project_generation ? host_.project_generation() : 0;
@@ -285,7 +290,7 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
     return window_state(s);
   }
   if (method == "ReaWeb_GetTheme") return theme_colors(host_);
-  if (method == "ReaWeb_GetLogs") return s.logs;
+  if (method == "ReaWeb_GetLogs") return s.logs.is_array() ? s.logs : Json::array();
   if (method == "ReaWeb_Log") {
     const auto& entry = args[0];
     if (!entry.is_object() || !entry.contains("message") || !entry["message"].is_string() ||
@@ -293,7 +298,7 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
     const auto level = entry["level"].get<std::string>(), message = entry["message"].get<std::string>();
     if ((level != "debug" && level != "info" && level != "warn" && level != "error") || message.size() > 16384)
       throw Error("INVALID_ARGUMENT", "Invalid log level or message larger than 16 KiB");
-    append_log(s, {{"level", level}, {"source", "javascript"}, {"message", message}});
+    if (diagnostic_log_.settings().mode != DiagnosticMode::Off) append_log(s, {{"level", level}, {"source", "javascript"}, {"message", message}});
     const auto line = "[App " + std::to_string(id) + "] [" + level + "] " + message;
     auto console = host_.native_function ? reinterpret_cast<void (*)(const char*)>(host_.native_function("ShowConsoleMsg")) : nullptr;
     // Developer output is not a host failure and must not overwrite the Lua
@@ -460,6 +465,7 @@ bool Runtime::start_async(Session& session, const Work& request) {
     return true;
   }
   if (method == "ReaWeb_AudioFileInfo" || method == "ReaWeb_AudioWaveform") {
+    if (session.diagnostic_mask) trace_call(session, method, "api.call.begin", "pending");
     size_t pending = 0; for (const auto& item : sessions_) pending += item.second->audio.size();
     if (pending >= 8) throw Error("QUEUE_LIMIT", "At most eight audio jobs may be pending");
     session.audio.push_back({request, std::make_unique<AudioJob>(host_, session.entry.parent_path(), args, method == "ReaWeb_AudioWaveform")});
@@ -559,19 +565,30 @@ bool Runtime::deliver_inline(Session& session, const Work& work, const Json& res
   return true;
 }
 void Runtime::reply(Session& session, Work work, Json response) {
-  const auto now = session.diagnostic_enabled ? Clock::now() : Clock::time_point{};
-  if (session.diagnostic_enabled && now - work.received >= std::chrono::milliseconds(500) && now >= session.diagnostic_slow_at) {
+  const auto now = session.diagnostic_performance ? Clock::now() : Clock::time_point{};
+  if (session.diagnostic_mask) {
+    const auto method = diagnostic_method(work.data);
+    const auto service = diagnostic_name(work.data, "diagnosticService");
+    if (method == "ReaWeb_AudioFileInfo" || method == "ReaWeb_AudioWaveform" || !service.empty()) {
+      const bool failed = response.contains("error") || (service == "jsfx" && response.contains("result") &&
+        response["result"].contains("ok") && response["result"]["ok"] == false);
+      trace_call(session, method, "api.call.end", failed ? "error" : "ok",
+        session.diagnostic_performance ? std::chrono::duration<double, std::milli>(now - work.received).count() : -1,
+        service, diagnostic_name(work.data, "diagnosticOperation"));
+    }
+  }
+  if (session.diagnostic_performance && now - work.received >= std::chrono::milliseconds(500) && now >= session.diagnostic_slow_at) {
     session.diagnostic_slow_at = now + std::chrono::seconds(30);
     trace(session, "api.slow", Diagnostics::Level::Warn, "SLOW_COMPLETION", Diagnostics::Scope::Runtime,
-      {{"method", work.data.value("method", std::string())},
+      {{"method", diagnostic_method(work.data)},
        {"service", diagnostic_name(work.data, "diagnosticService")},
        {"operation", diagnostic_name(work.data, "diagnosticOperation")},
        {"durationMs", std::chrono::duration<double, std::milli>(now - work.received).count()}});
   }
   if (response.contains("error")) {
     session.last_error = response["error"].value("message", "Native error");
-    append_log(session, {{"level", "error"}, {"source", "native"}, {"message", session.last_error.substr(0, 8192)},
-      {"code", response["error"].value("code", "NATIVE_ERROR")}, {"method", work.data.value("method", "")},
+    if (diagnostic_log_.settings().mode != DiagnosticMode::Off) append_log(session, {{"level", "error"}, {"source", "native"}, {"message", session.last_error.substr(0, 8192)},
+      {"code", response["error"].value("code", "NATIVE_ERROR")}, {"method", diagnostic_method(work.data)},
       {"service", diagnostic_name(work.data, "diagnosticService")}, {"operation", diagnostic_name(work.data, "diagnosticOperation")},
       {"requestId", response.value("id", Json())}});
   }
@@ -599,24 +616,7 @@ void Runtime::tick() {
   struct Reset { bool& value; ~Reset() { value = false; } } reset{ticking_};
   realtime_.housekeeping();
   native_bridge_.tick(*this);
-  const bool diagnostic_active = std::any_of(sessions_.begin(), sessions_.end(), [](const auto& item) {
-    return item.second->diagnostic_enabled && !item.second->closing;
-  });
-  const auto diagnostic_now = diagnostic_active ? Clock::now() : Clock::time_point{};
-  if (diagnostic_active && diagnostic_tick_at != Clock::time_point{} && diagnostic_now - diagnostic_tick_at >= std::chrono::seconds(2)) {
-    for (auto& item : sessions_) {
-      auto& s = *item.second;
-      if (!s.diagnostic_enabled) continue;
-      if (!s.closing && diagnostic_now >= diagnostic_tick_warning)
-        trace(s, "runtime.tick.delayed", Diagnostics::Level::Warn, "HOST_TICK_GAP", Diagnostics::Scope::Runtime,
-          {{"durationMs", std::chrono::duration<double, std::milli>(diagnostic_now - diagnostic_tick_at).count()}});
-      // Sleep, modal dialogs and host stalls cannot establish renderer failure.
-      s.diagnostic_pending = 0; s.diagnostic_unresponsive = false;
-      s.diagnostic_next = diagnostic_now + std::chrono::seconds(5);
-    }
-    if (diagnostic_now >= diagnostic_tick_warning) diagnostic_tick_warning = diagnostic_now + std::chrono::seconds(30);
-  }
-  diagnostic_tick_at = diagnostic_now;
+  if (diagnostic_log_.settings().mode == DiagnosticMode::Debug) tick_diagnostics(Clock::now());
   // A new pass starts here, so the next ReaWeb_Receive may pump and dispatch.
   receive_dispatched_ = false;
   if (platform_warmup_pending_) {
@@ -769,12 +769,7 @@ void Runtime::tick() {
         if (s.closing && !s.window->closed() && s.output_pending && Clock::now() - s.closing_since < std::chrono::milliseconds(250)) { ++it; continue; }
         if (undo_owner_ == s.id) finish_undo();
         persist(s, true);
-        auto final_state = diagnostics(s.id);
-        final_state["stage"] = s.failed ? "failed" : "closed";
-        final_state["window"]["visible"] = final_state["window"]["focused"] = false;
-        final_state["pendingCalls"] = final_state["queuedCalls"] = 0;
-        if (closed_diagnostics_.size() >= 32) closed_diagnostics_.erase(closed_diagnostics_.begin());
-        closed_diagnostics_[s.id] = std::move(final_state);
+        remember_closed(s);
         if (drag_owner_ == s.id) drag_owner_ = 0;
         trace(s, "webview.release.begin");
         detach(s);
@@ -782,9 +777,10 @@ void Runtime::tick() {
         if (s.diagnostic_host_connected) trace(s, "lua.channel.end", Diagnostics::Level::Info);
         trace(s, "instance.unbind", Diagnostics::Level::Info);
         // Keep only diagnostic metadata across destruction, never extend the WebView lifetime.
-        const auto app_id = s.app->id; const auto window_id = s.id;
+        const auto app_id = s.app->id; const auto window_id = s.id; const auto fx = s.diagnostic_fx();
         it = sessions_.erase(it);
-        diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "webview.release.end", app_id, window_id);
+        if (diagnostic_log_.settings().mode == DiagnosticMode::Debug) configure_counters();
+        diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "webview.release.end", app_id, window_id, "ok", {}, fx);
         continue;
       }
       if (!s.ready && Clock::now() - s.started > std::chrono::seconds(30)) {
@@ -881,7 +877,6 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
         }
         s->document = document; s->ready = true;
         if (s->shortcut_routing) s->window->evaluate("window.__reawebSetShortcutRouting?.(true," + Json(s->document).dump() + ");");
-        s->diagnostic_next = Clock::now() + std::chrono::seconds(5);
         update_diagnostics(*s);
         trace(*s, "webview.load.end", Diagnostics::Level::Info);
         s->startup_timing->mark(StartupTiming::Handshake);
@@ -895,8 +890,15 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
         response["result"]["projectEpoch"] = project_epoch_;
       } else {
         if (!s->ready || s->document != document) throw Error("DOCUMENT_STALE", "The bridge document is no longer active");
+        if (s->diagnostic_unresponsive && s->diagnostic_retries >= 3) {
+          // A fresh request proves the page can send again. Permit another recovery attempt.
+          s->diagnostic_retries = 2;
+        }
         if (method == NativeBridge::method) {
+          if (s->diagnostic_mask) trace_call(*s, method, "api.call.begin", "pending");
           response = native_bridge_.dispatch(*this, *s, request);
+          if (s->diagnostic_mask) trace_call(*s, method, "api.call.end", "ok",
+            response.contains("nativeMetrics") ? response["nativeMetrics"].value("mainMs", 0.0) : -1);
           ++s->processed;
           if (request.generation == s->generation && !s->closing) reply(*s, std::move(request), std::move(response));
           continue;
@@ -914,12 +916,11 @@ void Runtime::dispatch_requests(Clock::time_point deadline) {
           throw Error("UNDO_BUSY", "Another page owns the managed Undo gesture");
         if ((undo_owner_ || native_bridge_.has_undo()) && project_call) s->bridge->validate_managed_call(method);
         if (start_async(*s, request)) { ++s->processed; continue; }
-        const bool diagnostic_call = diagnostic_log_.enabled(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, s->app->id);
-        const auto call_started = diagnostic_call ? Clock::now() : Clock::time_point{};
-        if (diagnostic_call) diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "api.call.begin", s->app->id, s->id, "pending", {{"method", method}});
+        if (s->diagnostic_mask) trace_call(*s, method, "api.call.begin", "pending");
+        const auto call_started = s->diagnostic_performance ? Clock::now() : Clock::time_point{};
         response = s->bridge->dispatch_request(data);
-        if (diagnostic_call) diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "api.call.end", s->app->id, s->id,
-          response.contains("error") ? "error" : "ok", {{"method", method}, {"durationMs", std::chrono::duration<double, std::milli>(Clock::now() - call_started).count()}});
+        if (s->diagnostic_mask) trace_call(*s, method, "api.call.end", response.contains("error") ? "error" : "ok",
+          call_started != Clock::time_point{} ? std::chrono::duration<double, std::milli>(Clock::now() - call_started).count() : -1);
         if (method == "ReaWeb_GetCapabilities" && response.contains("result")) {
           response["result"]["webRuntime"] = web_runtime(*s);
           response["result"]["runtime"]["window"] = s->window->window_capabilities();

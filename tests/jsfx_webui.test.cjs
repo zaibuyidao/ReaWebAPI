@@ -48,6 +48,50 @@ async function connect(f = fixture()) {
   f.fx = await connectJSFX(f.reaper, error => f.errors.push(error)); return f;
 }
 
+test('getIdentity resolves the bound instance on demand without a diagnostic or parameter snapshot', async () => {
+  const f = fixture(), base = f.reaper.host.service('jsfx');
+  const guid = Array.from({ length: 16 }, (_, i) => i);
+  let index = 3;
+  f.reaper.host.service = () => ({ ...base, invoke: async (method, data) => {
+    if (method === 'getIdentity') {
+      assert.deepEqual(data, { sessionId: f.sessionId });
+      return f.ok({ sessionId: f.sessionId, activation: 1, fxGuid: [...guid], fxLocation: 'track', fxIndex: index });
+    }
+    const result = await base.invoke(method, data);
+    if (method === 'getCapabilities') result.data.features = { identity: true };
+    return result;
+  } });
+  await connect(f);
+  const reads = () => f.calls.filter(call => call.method !== 'present').length;
+  const before = reads(), identity = await f.fx.getIdentity();
+  assert.deepEqual(identity.fxGuid, guid);
+  assert.ok(Object.isFrozen(identity) && Object.isFrozen(identity.fxGuid));
+  assert.equal(identity.fxIndex, 3);
+  index = 1;
+  assert.equal((await f.fx.getIdentity()).fxIndex, 1);
+  assert.equal(reads(), before);
+  await f.fx.dispose();
+  await assert.rejects(f.fx.getIdentity(), { code: 'FX_UNBOUND' });
+  const older = await connect();
+  await assert.rejects(older.fx.getIdentity(), { code: 'UNSUPPORTED' });
+  await older.fx.dispose();
+});
+
+test('disabled performance diagnostics skip JSFX startup and presentation measures', async () => {
+  const f = fixture(), jsfx = { protocolVersion: 1, diagnosticPerformance: false };
+  f.reaper.lifecycle.ready = Promise.resolve({ runtime: { jsfx } });
+  performance.clearMeasures('reaweb.jsfx.connect');
+  performance.clearMeasures('reaweb.jsfx.present');
+  await connect(f);
+  await f.fx.present();
+  assert.equal(performance.getEntriesByName('reaweb.jsfx.connect').length, 0);
+  assert.equal(performance.getEntriesByName('reaweb.jsfx.present').length, 0);
+  jsfx.diagnosticPerformance = true;
+  await f.fx.present();
+  assert.equal(performance.getEntriesByName('reaweb.jsfx.present').length, 1);
+  await f.fx.dispose();
+});
+
 test('parameter metadata survives value events and writes, and refreshes from host snapshots', async () => {
   const f = fixture(), base = f.reaper.host.service('jsfx');
   let choices = [{ value: 0, label: 'Off' }, { value: 1, label: 'On' }];
@@ -274,7 +318,7 @@ test('resource SDK keeps bytes off service JSON, retries identity and releases d
 });
 test('namespace contract, immutable snapshots, protocol detection and unsupported extended capabilities', async () => {
   const f = await connect();
-  assert.deepEqual(Object.keys(f.fx).sort(), ['editor','params','dataState','streams','commands','operations','resources','active','getCapabilities','onCapabilitiesChange','getDiagnostics','present','onVisibilityChange','dispose'].sort());
+  assert.deepEqual(Object.keys(f.fx).sort(), ['editor','params','dataState','streams','commands','operations','resources','active','getCapabilities','onCapabilitiesChange','getIdentity','getDiagnostics','present','onVisibilityChange','dispose'].sort());
   assert(Object.isFrozen(f.fx.params.snapshot.parameters[0]));
   assert.equal(f.fx.params.snapshot.parameters[0].normalized, .2);
   assert.equal(f.calls.filter(c => c.method === 'setParam').length, 0);

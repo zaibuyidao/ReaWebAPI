@@ -72,6 +72,7 @@ All JSFX replies use `{ok:true,sessionId,data}` or `{ok:false,sessionId?,error:{
 | SDK / service | Input → result data |
 | --- | --- |
 | `getCapabilities` | Returns protocol version, instance session, capability revision, features and limits. |
+| `getIdentity` | Returns the current instance's `{fxGuid,fxIndex,fxLocation,sessionId,activation}`. Requires `features.identity`. |
 | `params.getState` / `getParamState` | Returns `{sessionId,fxIdent,count,parameters,revision,activation,active}`. |
 | `params.beginEdit` / `beginParamEdit` | `{index}` → `{gestureId}`. Opens one managed Undo gesture. |
 | `params.set` / `setParam` | `{index,normalized,gestureId?}` → `{parameter,revision}`. Finite normalized values in [0,1] only. |
@@ -85,6 +86,16 @@ All JSFX replies use `{ok:true,sessionId,data}` or `{ok:false,sessionId?,error:{
 | `getDiagnostics` | Instance status, native channel availability, active gesture and presentation time. |
 
 `params.snapshot` is an immutable cache populated before connection resolves. Subscriptions return `Promise<Dispose>`, where Dispose is an idempotent asynchronous function. The helper tracks sessions, activations and gesture IDs. Direct service clients must do so themselves. JSFX methods require `invoke`, not `send`.
+
+For per-instance preferences, use the connection's `getIdentity()` method. It validates the calling editor's existing FX binding without collecting a diagnostics snapshot, probing browser capabilities or reading parameters. It also works with diagnostics off. Use ReaWebAPI v0.3.10.23 or later and the updated `jsfx-webui.mjs`. The helper rejects the call with `UNSUPPORTED` on older hosts.
+
+```js
+const host = await connectJSFX();
+const { fxGuid } = await host.getIdentity();
+const key = 'settings.fx.' + fxGuid.map(b => b.toString(16).padStart(2, '0')).join('');
+```
+
+`fxGuid` contains the 16 bytes returned by REAPER in host order. `fxLocation` is `track`, `input` (including Monitoring FX) or `take`. `fxIndex` reflects the current chain position, including Container encoding. Read it again after moving an FX. Session and activation values can change during the instance's lifetime.
 
 Without an EEL native declaration, capabilities report `status:'parameterOnly'`, parameter groups enabled and `nativeChannel:false`. Extended methods reject with `UNSUPPORTED`. Participating effects can expose declared streams, schema-checked data states, acknowledged commands and reliable binary resources through the same service. See the [native channel](jsfx-native-channel.md) for transport and synchronization contracts.
 

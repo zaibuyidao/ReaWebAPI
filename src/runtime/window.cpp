@@ -107,7 +107,7 @@ int Runtime::open_child(Session& parent, const std::string& path, const Json& op
 int Runtime::open_impl(const std::string& path, const fs::path& base, const std::string& dev_url, const std::string& launcher_source, bool hidden, bool frameless, bool resizable, bool transparent, std::shared_ptr<Session::Jsfx> jsfx, OverlayOptions overlay, int native_limit,
     AppLaunchOptions launch, std::shared_ptr<App> parent) {
   check_thread();
-  const auto requested = Clock::now();
+  const auto requested = diagnostic_log_.settings().mode == DiagnosticMode::Off ? Clock::time_point{} : Clock::now();
   std::string diagnostic_app;
   diagnostic_log_.event(Diagnostics::Level::Debug, Diagnostics::Scope::Runtime, "webview.open.begin");
   try {
@@ -191,10 +191,13 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
   }
   const auto id = ++next_id_;
   auto session = std::make_shared<Session>();
+  session->startup_timing->set_enabled(diagnostic_log_.settings().mode != DiagnosticMode::Off);
   session->startup_timing->reset("create", jsfx ? jsfx->discovered : requested);
   if (jsfx) session->startup_timing->mark(StartupTiming::Discovered, jsfx->discovered);
   session->id = id;
   session->jsfx = std::move(jsfx);
+  if (session->jsfx && !session->jsfx->instance->diagnostic_id)
+    session->jsfx->instance->diagnostic_id = static_cast<uint64_t>(id);
   if (session->jsfx) jsfx_platform_ = app->platform;
   session->background_start = hidden;
   session->frameless = frameless;
@@ -415,6 +418,7 @@ int Runtime::open_impl(const std::string& path, const fs::path& base, const std:
   // Complete native registration before a backend may present its first frame.
   try { session->window->show_after_create(); }
   catch (...) { sessions_.erase(id); throw; }
+  if (diagnostic_log_.settings().mode == DiagnosticMode::Debug) configure_counters();
   return id;
   } catch (const Error& error) {
     diagnostic_log_.event(Diagnostics::Level::Error, Diagnostics::Scope::Runtime, "webview.open.fail", diagnostic_app, 0, error.code.c_str());

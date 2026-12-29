@@ -119,7 +119,8 @@ def prepare(args):
     (app/'index.html').write_text('<!doctype html><title>Diagnostics acceptance</title><script defer src="diagnostic-test.js"></script><h1>Diagnostics acceptance</h1>')
     (app/'diagnostic-test.js').write_text(PAGE_PROBE,encoding='utf-8')
     (profile/'runner.lua').write_text(RUNNER,encoding='utf-8')
-    (profile/'ReaWebAPI.ini').write_text(f'[Diagnostics]\nRuntimeDebug={int(args.monitoring == "on")}\nAppDebug=0\n')
+    mode = {'on': 'Debug', 'basic': 'Basic', 'off': 'Off'}[args.monitoring]
+    (profile/'ReaWebAPI.ini').write_text(f'[Diagnostics]\nMode={mode}\nWarnings=1\n')
     (profile/'EmptyPlugins').mkdir()
     (profile/'reaper.ini').write_text('[reaper]\nmixwnd_vis=0\nverchk=0\nerrnowarn=5\nloadlastproj=0\nshowlastproj=0\nsplash=0\nhasrecentlyopened=1\nnewprojdo=0\nvst_scan=0\nvstfullstate=49989\nvstpath64='+str(profile/'EmptyPlugins')+'\nvstpath='+str(profile/'EmptyPlugins')+'\nlv2path_win64=;\nclap_path_win64=\n[audioconfig]\nmode=4\n')
     if sys.platform == 'win32':
@@ -157,7 +158,10 @@ def run(args):
                 try:process.wait(timeout=8)
                 except subprocess.TimeoutExpired:process.terminate();process.wait(timeout=10)
     rows=[json.loads(line) for line in (profile/'snapshots.jsonl').read_text(encoding='utf-8').splitlines()]
-    events=[json.loads(line) for line in (profile/'ReaWebAPI/Diagnostics/runtime.log').read_text(encoding='utf-8').splitlines()]
+    logs = profile/'ReaWebAPI/Diagnostics'
+    if args.monitoring == 'off':
+        assert not logs.exists(), 'Off must not create a diagnostics directory'
+    events = [json.loads(line) for path in logs.glob('runtime.log') for line in path.read_text(encoding='utf-8').splitlines()]
     baseline=[row for row in rows if row['phase']=='baseline']
     assert len(baseline)==3
     expected_version=source_version()
@@ -183,10 +187,13 @@ def run(args):
         assert not any(row['event'] in active_events for row in events)
         for row in rows:
             health = row['snapshot']['bridgeHealth']
-            assert health == {'enabled':False,'probePending':False,'unresponsive':False},health
+            assert health == {'enabled':False,'performance':False,'categories':0,'probePending':False,'unresponsive':False},health
         app_events = [json.loads(line) for path in (profile/'ReaWebAPI/Diagnostics').glob('app-*.log')
                       for line in path.read_text(encoding='utf-8').splitlines()]
-        assert any(row['event']=='javascript.log' and row['level']=='ERROR' for row in app_events)
+        if args.monitoring == 'basic':
+            assert any(row['event']=='javascript.log' and row['level']=='ERROR' for row in app_events)
+        else:
+            assert not app_events and all(not row['snapshot']['recentLogs'] for row in rows)
     for row in [r for r in rows if r['phase']=='reopened' and 'jsfx' in r['snapshot']]:
         assert row['snapshot']['jsfx']['presented'] and not row['snapshot']['jsfx']['cached'],row
     for row in [r for r in rows if r['phase']=='closed']:assert row['snapshot']['stage']=='closed',row
@@ -203,7 +210,7 @@ if __name__=='__main__':
     parser.add_argument('--ultra',type=Path)
     parser.add_argument('--prepare',action='store_true')
     parser.add_argument('--run',action='store_true')
-    parser.add_argument('--monitoring',choices=['on','off'],default='on')
+    parser.add_argument('--monitoring',choices=['on','basic','off'],default='on')
     args=parser.parse_args()
     if args.prepare:prepare(args)
     if args.run:run(args)

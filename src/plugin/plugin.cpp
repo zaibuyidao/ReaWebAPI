@@ -480,7 +480,9 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
       if (runtime) runtime->configure_webviews(count);
     }, [](const DiagnosticSettings& settings) {
       if (runtime) runtime->configure_diagnostics(settings);
-    }, [] { if (runtime) runtime->open_diagnostics_folder(); }));
+    }, [] { if (runtime) runtime->open_diagnostics_folder(); },
+    [] { return runtime ? runtime->diagnostic_choices() : std::vector<DiagnosticChoice>{}; },
+    [] { return runtime ? runtime->diagnostic_settings() : DiagnosticSettings{}; }));
     auto enum_projects = load<ReaProject* (*)(int, char*, int)>(rec, "EnumProjects");
     project_in_load_save=reinterpret_cast<decltype(project_in_load_save)>(rec->GetFunc("GetCurrentProjectInLoadSave"));
     auto count_selected = load<int (*)(ReaProject*)>(rec, "CountSelectedTracks");

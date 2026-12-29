@@ -89,6 +89,8 @@ public:
   NativeProducers& producers() { return producers_; }
   VideoManager& video() { return video_; }
   void configure_diagnostics(const DiagnosticSettings& settings);
+  std::vector<DiagnosticChoice> diagnostic_choices() const;
+  DiagnosticSettings diagnostic_settings() const { check_thread(); return diagnostic_log_.settings(); }
   void open_diagnostics_folder();
   void initialize_jsfx(JsfxDiscovery discovery);
 #ifdef REAWEB_EXTERNAL_CLIENTS
@@ -155,6 +157,7 @@ private:
     Json request(Runtime& runtime, Session& session, const Work& work, Json& metrics);
   };
   struct JsfxInstance {
+    uint64_t diagnostic_id = 0; // First window ID, stable while this FX binding survives.
     std::unique_ptr<JsfxBinding> binding;
     std::string session_id = external_token();
     uint64_t revision = 0;
@@ -177,7 +180,7 @@ private:
     std::optional<std::pair<std::string, std::string>> instance;
     std::shared_ptr<App> app;
     std::shared_ptr<Window> window;
-    std::shared_ptr<StartupTiming> startup_timing = std::make_shared<StartupTiming>();
+    std::shared_ptr<StartupTiming> startup_timing = std::make_shared<StartupTiming>(Clock::time_point{});
     std::unique_ptr<Bridge> bridge;
     std::deque<Work> queue;
     std::deque<std::string> to_web, to_host;
@@ -205,7 +208,10 @@ private:
     Clock::time_point diagnostic_next{}, diagnostic_probe_at{}, diagnostic_slow_at{};
     uint64_t diagnostic_sequence = 0, diagnostic_pending = 0;
     bool diagnostic_unresponsive = false, diagnostic_enabled = false, diagnostic_config_pending = false;
-    Json diagnostic_page = Json::object();
+    bool diagnostic_errors = true, diagnostic_performance = false;
+    unsigned diagnostic_mask = 0, diagnostic_retries = 0;
+    Json diagnostic_page;
+    uint64_t diagnostic_fx() const { return jsfx ? jsfx->instance->diagnostic_id : 0; }
     Json browser_report = Json::object();
     std::string isolation_error, isolation_failure_stage;
     bool ready = false, capture_keyboard = true;
@@ -246,14 +252,14 @@ private:
       double presentation_ms = 0;
       std::string undo;
       Clock::time_point next_poll{}, last_edit{}, last_used = Clock::now();
-      Clock::time_point discovered = Clock::now();
+      Clock::time_point discovered{};
     };
     std::shared_ptr<Jsfx> jsfx;
     bool daw_keyboard_enabled() const { return daw_keyboard && (!jsfx || bool(jsfx->editor.host)); }
     bool lifecycle_enabled = false, allow_reload = false;
     std::string lifecycle_action, lifecycle_token;
     Clock::time_point lifecycle_deadline;
-    Json logs = Json::array();
+    Json logs;
     struct Audio { Work request; std::unique_ptr<AudioJob> job; };
     std::deque<Audio> audio;
   };
@@ -280,7 +286,13 @@ private:
   std::map<int, std::shared_ptr<Session>> sessions_;
   NativeBridge native_bridge_;
   std::map<std::string, Json> state_cache_;
-  std::map<int, Json> closed_diagnostics_;
+  struct ClosedWindow {
+    bool failed;
+    uint64_t generation;
+    std::string app, error;
+    Json detail;
+  };
+  std::map<int, ClosedWindow> closed_diagnostics_;
   int next_id_ = 0;
   int cursor_ = 0;
   int message_cursor_ = 0;
@@ -317,7 +329,13 @@ private:
   Clock::time_point next_devices_ = Clock::now();
   uint64_t lifecycle_sequence_ = 0;
   bool ticking_ = false;
-  Clock::time_point diagnostic_tick_at{}, diagnostic_tick_warning{};
+  Clock::time_point diagnostic_tick_at{}, diagnostic_tick_warning{}, diagnostic_until_{};
+  void configure_counters();
+  void tick_diagnostics(Clock::time_point now);
+  friend struct RuntimeDiagnosticsTest;
+  void remember_closed(const Session& session);
+  void trace_call(const Session&, const std::string& method, const char* event, const char* result, double duration = -1,
+    const std::string& service = {}, const std::string& operation = {});
   // Set by receive() when it pumped the WebView IPC and dispatched requests,
   // cleared when a new timer pass starts. A Lua pass polls up to 32 times, and
   // only the first of those may pay for a pump and a dispatch.

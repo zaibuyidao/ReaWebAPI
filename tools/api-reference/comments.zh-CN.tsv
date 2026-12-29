@@ -46,6 +46,11 @@ Identifies a track within one project epoch. The index is only a lookup hint.	�
 Initial dimensions. Dynamic video packets carry the dimensions of their own pixels.	初始尺寸。动态视频包携带各自的像素尺寸。
 JSFX-specific service protocol, when the optional module is registered.	注册可选模块后可用的 JSFX 专用服务协议。
 Last accepted page report. Collection requires matching diagnostic settings and resets on enable/navigation.	最近一次接收的页面报告。采集需要对应的诊断设置，启用或导航时重置。
+For instance identity alone, prefer JSFXConnection.getIdentity().	仅需实例身份时优先使用 JSFXConnection.getIdentity()。
+Native requests made while performance diagnostics were enabled. Only terminal replies count as responses.	启用性能诊断期间发出的 Native 请求。仅最终回复计入响应数。
+REAPER's 16 GUID bytes, in host order.	REAPER 的 16 字节 GUID，按宿主字节顺序排列。
+Current chain address, including REAPER's input and Container encoding.	当前 FX 链地址，保留 REAPER 的输入 FX 及 Container 编码。
+Resolve this FX without collecting diagnostics. Requires features.identity.	单独查询当前 FX 身份，无需采集诊断信息。需要 features.identity 支持。
 Runtime-managed installation ID, derived from the FX identifier for JSFX and the URL in development.	运行时管理的安装 ID。JSFX 按效果器标识分配，开发模式使用 URL。
 Milliseconds. Repeats skip missed periods. This is not a frame clock.	以毫秒计。重复计时器跳过错过的周期，不适合作为帧时钟。
 Native client-area input policy. A pending pointer gesture retains its current target.	原生客户区输入策略。正在进行的指针手势保留原目标。

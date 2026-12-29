@@ -20,7 +20,7 @@ void Runtime::enqueue_message(Session& s, const std::string& message, bool to_we
 bool Runtime::send(int id, const std::string& message) {
   check_thread();
   if (!is_open(id)) {
-    diagnostic_log_.event(Diagnostics::Level::Warn, Diagnostics::Scope::Runtime, "lua.send.fail", {}, id, "WINDOW_CLOSED");
+    diagnostic_log_.event(Diagnostics::Level::Warn, Diagnostics::Scope::Runtime, "lua.send.fail", {}, id, "WINDOW_CLOSED", {}, 0, DiagnosticCategory::Native);
     throw Error("WINDOW_CLOSED", "Host message window is closed or unknown");
   }
   auto& s = *sessions_.at(id);
@@ -36,7 +36,7 @@ bool Runtime::send(int id, const std::string& message) {
 std::string Runtime::receive(int id) {
   check_thread();
   if (!is_open(id)) {
-    diagnostic_log_.event(Diagnostics::Level::Warn, Diagnostics::Scope::Runtime, "lua.receive.fail", {}, id, "WINDOW_CLOSED");
+    diagnostic_log_.event(Diagnostics::Level::Warn, Diagnostics::Scope::Runtime, "lua.receive.fail", {}, id, "WINDOW_CLOSED", {}, 0, DiagnosticCategory::Native);
     throw Error("WINDOW_CLOSED", "Host message window is closed or unknown");
   }
   if (!ticking_ && !receive_dispatched_ && sessions_.at(id)->to_host.empty()) {

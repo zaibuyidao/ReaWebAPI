@@ -82,8 +82,17 @@ export interface JSFXCapabilities {
   dataStates: readonly JSFXDataStateDeclaration[];
   commands: readonly JSFXCommandDeclaration[];
   resources: readonly JSFXResourceDeclaration[];
-  features: { params: true; paramGroups: true; nativeChannel: boolean; editorSize?: boolean };
+  features: { params: true; paramGroups: true; nativeChannel: boolean; editorSize?: boolean; identity?: boolean };
   limits: { maxParametersPerGesture: number; [key: string]: number };
+}
+export interface JSFXIdentity {
+  /** REAPER's 16 GUID bytes, in host order. */
+  readonly fxGuid: readonly number[];
+  /** Current chain address, including REAPER's input and Container encoding. */
+  readonly fxIndex: number;
+  readonly fxLocation: 'track' | 'input' | 'take';
+  readonly sessionId: string;
+  readonly activation: number;
 }
 export interface JSFXDiagnostics {
   sessionId: string; nativeChannel: boolean; status: JSFXCapabilities['status'];
@@ -172,6 +181,8 @@ export interface JSFXConnection {
   readonly resources: JSFXResources;
   readonly active: boolean;
   getCapabilities(): Promise<JSFXCapabilities>;
+  /** Resolve this FX without collecting diagnostics. Requires features.identity. */
+  getIdentity(): Promise<JSFXIdentity>;
   getDiagnostics(): Promise<JSFXDiagnostics>;
   present(): Promise<{ presented: boolean }>;
   onCapabilitiesChange(listener: (event: { sessionId: string; capabilityRevision: string; reason: string }) => void): Promise<JSFXDispose>;
@@ -185,6 +196,6 @@ export interface JSFXEditorSize {
   revision: string;
 }
 export function connectJSFX(reaper?: {
-  lifecycle: { ready: PromiseLike<{ runtime: { jsfx?: { protocolVersion: number } } }> };
+  lifecycle: { ready: PromiseLike<{ runtime: { jsfx?: { protocolVersion: number; readonly diagnosticPerformance?: boolean } } }> };
   host: { service(name: string): any };
 }, onError?: (error: unknown) => void): Promise<JSFXConnection>;

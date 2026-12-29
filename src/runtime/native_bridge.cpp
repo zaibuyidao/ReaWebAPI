@@ -226,8 +226,10 @@ void Runtime::NativeBridge::retry_midi_cleanup() {
 }
 
 Json Runtime::NativeBridge::dispatch(Runtime& runtime, Session& session, const Work& work) {
-  const auto start = Clock::now();
-  Json metrics{{"queueMs", std::chrono::duration<double, std::milli>(start - work.received).count()}};
+  const bool measured = session.diagnostic_performance;
+  const auto start = measured ? Clock::now() : Clock::time_point{};
+  Json metrics;
+  if (measured) metrics["queueMs"] = std::chrono::duration<double, std::milli>(start - work.received).count();
   Json value;
   try {
     value = request(runtime, session, work, metrics);
@@ -236,9 +238,12 @@ Json Runtime::NativeBridge::dispatch(Runtime& runtime, Session& session, const W
     finish_undo(runtime,session.id);
     throw;
   }
-  metrics["mainMs"] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   Json response{{"id", work.data.at("id")}, {"document", work.data.at("document")},
-    {"result", std::move(value)}, {"nativeMetrics", std::move(metrics)}};
+    {"result", std::move(value)}};
+  if (measured) {
+    metrics["mainMs"] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    response["nativeMetrics"] = std::move(metrics);
+  }
   if (work.project != runtime.project_epoch_ || work.data.value("project",runtime.project_epoch_) != runtime.project_epoch_)
     response["projectEpoch"] = runtime.project_epoch_;
   return response;
@@ -275,8 +280,10 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     const auto& name = args[1].get_ref<const std::string&>();
     if (args[0] == "run" && args.size() == 3) {
       auto result = native_run(task, name, args[2]);
-      metrics["calls"] = task.calls;
-      metrics["initMs"] = task.init_ms;
+      if (!metrics.is_null()) {
+        metrics["calls"] = task.calls;
+        metrics["initMs"] = task.init_ms;
+      }
       if (stale_project && !task.calls) throw Error("PROJECT_CHANGED", "The current project changed");
       return result;
     }
@@ -286,7 +293,7 @@ Json Runtime::NativeBridge::request(Runtime& runtime, Session& session, const Wo
     if (args[0] == "call" && args.size() == 3 && (name == "read" || name == "release")) {
       try {
         auto result = task.call(name, args[2], false);
-        metrics["calls"] = task.calls;
+        if (!metrics.is_null()) metrics["calls"] = task.calls;
         return result;
       } catch (const Error& error) {
         throw Error(error.code, error.what(), {{"phase", "call"}, {"api", name},

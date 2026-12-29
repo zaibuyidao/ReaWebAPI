@@ -44,6 +44,17 @@ int main() {
     timing.reset("cachedReopen");
     CHECK(timing.snapshot()["milestones"].size() == 1);
     CHECK(timing.snapshot()["kind"] == "cachedReopen");
+    timing.set_enabled(false);
+    timing.mark(reaweb::StartupTiming::Revealed);
+    timing.reset("navigation");
+    timing.mark(reaweb::StartupTiming::Handshake, now);
+    CHECK(timing.snapshot()["milestones"].empty());
+    timing.set_enabled(true);
+    timing.mark(reaweb::StartupTiming::Revealed);
+    CHECK(timing.snapshot()["milestones"].empty());
+    timing.reset("create", now);
+    timing.mark(reaweb::StartupTiming::Handshake, now + std::chrono::milliseconds(12));
+    CHECK(timing.snapshot()["milestones"]["runtimeHandshakeMs"] == 12.0);
     StartupPresentation hidden;
     const auto first = hidden.navigate();
     hidden.request(false); hidden.prepared(first);

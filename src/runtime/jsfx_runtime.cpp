@@ -37,6 +37,7 @@ void Runtime::initialize_jsfx(JsfxDiscovery discovery) {
   check_thread();
   if (jsfx_service_) return;
   jsfx_discovery_ = std::move(discovery);
+  configure_counters();
   ReaWeb_ServiceCallbacks callbacks{sizeof(ReaWeb_ServiceCallbacks), REAWEB_SERVICE_ABI, this,
     [](void* context, uint64_t handle, uint64_t request, int window, const char* method, const char* payload) -> int {
       auto& runtime = *static_cast<Runtime*>(context);
@@ -148,8 +149,9 @@ Json Runtime::jsfx_result(int window, const std::string& method, const Json& pay
   if (it != sessions_.end() && it->second->jsfx) result["sessionId"] = it->second->jsfx->instance->session_id;
   try { result["data"] = jsfx_call(window, method, payload); result["ok"] = true; }
   catch (const Error& error) {
-    if (it != sessions_.end()) trace(*it->second, "jsfx.api.fail", Diagnostics::Level::Error, error.code.c_str(),
-      Diagnostics::Scope::Runtime, {{"method", method}});
+    if (it != sessions_.end() && diagnostic_log_.settings().mode != DiagnosticMode::Off)
+      trace(*it->second, "jsfx.api.fail", Diagnostics::Level::Error, error.code.c_str(),
+        Diagnostics::Scope::Runtime, {{"method", method}});
     result["ok"] = false; result["error"] = {{"code", error.code}, {"message", error.what()}};
     if (!error.details.is_null()) result["error"]["details"] = error.details;
   } catch (const std::exception& error) {
@@ -165,10 +167,11 @@ Json Runtime::jsfx_call(int window, const std::string& method, const Json& paylo
   auto& session = *it->second; auto& ui = *session.jsfx;
   if (method == "getCapabilities") session.startup_timing->mark(StartupTiming::Connected);
   if (!payload.is_object()) throw Error("INVALID_ARGUMENT", "Expected a JSFX request object");
-  ui.instance->binding->resolve();
+  const int fx_index = ui.instance->binding->resolve();
   if(method=="getCapabilities" && ui.instance->native) {
     auto capabilities = ui.instance->native->capabilities(ui.instance->session_id);
     capabilities["features"]["editorSize"] = true;
+    capabilities["features"]["identity"] = true;
     session.startup_timing->mark(StartupTiming::CapabilitiesReady);
     return capabilities;
   }
@@ -176,12 +179,18 @@ Json Runtime::jsfx_call(int window, const std::string& method, const Json& paylo
     Json capabilities = {
     {"protocolVersion", 1}, {"sessionId", ui.instance->session_id}, {"capabilityRevision", "1"}, {"status", "parameterOnly"},
     {"streams", Json::array()}, {"dataStates", Json::array()}, {"commands", Json::array()}, {"resources", Json::array()},
-    {"features", {{"params", true}, {"paramGroups", true}, {"nativeChannel", false}, {"editorSize", true}}},
+    {"features", {{"params", true}, {"paramGroups", true}, {"nativeChannel", false}, {"editorSize", true}, {"identity", true}}},
     {"limits", {{"maxParametersPerGesture", 259}}}};
     session.startup_timing->mark(StartupTiming::CapabilitiesReady);
     return capabilities;
   }
   if (payload.value("sessionId", Json()) != ui.instance->session_id) throw Error("STALE_SESSION", "The JSFX instance session changed");
+  if (method == "getIdentity") {
+    const auto target = ui.instance->binding->target();
+    return {{"sessionId", ui.instance->session_id}, {"activation", ui.activation},
+      {"fxGuid", ui.instance->binding->guid()}, {"fxIndex", fx_index},
+      {"fxLocation", target.take ? "take" : target.input ? "input" : "track"}};
+  }
   if (method == "getEditorSize") {
     session.startup_timing->mark(StartupTiming::EditorSizeStart);
     auto size = jsfx_size_state(session);
@@ -266,7 +275,8 @@ Json Runtime::jsfx_call(int window, const std::string& method, const Json& paylo
   if (method == "present") {
     session.startup_timing->mark(StartupTiming::Present);
     ui.editor.host->set_background(session.window->background_color());
-    ui.presentation_ms = std::chrono::duration<double, std::milli>(Clock::now() - ui.last_used).count();
+    ui.presentation_ms = diagnostic_log_.settings().mode == DiagnosticMode::Off ? 0 :
+      std::chrono::duration<double, std::milli>(Clock::now() - ui.last_used).count();
     ui.presented = true; session.window->set_visible(true);
     if (session.window->visible()) { ui.editor.host->reveal(); session.startup_timing->mark(StartupTiming::Revealed); }
     return {{"presented", true}};
@@ -368,7 +378,8 @@ void Runtime::tick_jsfx() {
           service_event(jsfx_service_,"jsfx",item.first,event.first,event.second);
       }
     } catch(const Error& error) {
-      if (instance->native_error != error.code)
+      // The binding check below reports FX_STALE once, including for parked editors.
+      if (error.code != "FX_STALE" && instance->native_error != error.code)
         for (auto& item : sessions_) if (item.second->jsfx && item.second->jsfx->instance == instance)
           trace(*item.second, "jsfx.native.fail", Diagnostics::Level::Warn, error.code.c_str());
       instance->native_error=error.code;
@@ -456,20 +467,23 @@ void Runtime::tick_jsfx() {
       } catch (...) {}
       return {};
     })) {
-    const auto discovered = Clock::now();
     if (sessions_.size() >= 32) break;
+    const auto timestamp = [enabled = diagnostic_log_.settings().mode != DiagnosticMode::Off] {
+      return enabled ? Clock::now() : Clock::time_point{};
+    };
+    const auto discovered = timestamp();
     try {
       auto binding = std::make_unique<JsfxBinding>(host_, editor.target(), editor.fx);
       if (!binding->editor_matches(editor)) continue;
-      const auto binding_ready = Clock::now();
+      const auto binding_ready = timestamp();
       const auto association = jsfx_association(resource_ / "Effects", binding->ident());
       if (!association) continue;
-      const auto association_ready = Clock::now();
+      const auto association_ready = timestamp();
       editor.host->prepare();
-      const auto host_prepared = Clock::now();
+      const auto host_prepared = timestamp();
       const auto size = jsfx_size(*association).size;
       editor.host->request_size(size.width, size.height, size.exact);
-      const auto size_restored = Clock::now();
+      const auto size_restored = timestamp();
       Session* cached = nullptr;
       for (auto& entry : sessions_) {
         auto& candidate = *entry.second;
@@ -487,7 +501,7 @@ void Runtime::tick_jsfx() {
         break;
       }
       if (cached) {
-        const auto matched = Clock::now();
+        const auto matched = timestamp();
         cached->jsfx->discovered = discovered; attach_jsfx(*cached, editor);
         auto& timing = *cached->startup_timing;
         timing.mark(StartupTiming::BindingReady, binding_ready);
@@ -524,7 +538,8 @@ void Runtime::tick_jsfx() {
         {}, NativeBridge::all_access, association->launch);
     } catch (const std::exception& error) {
       editor.host->restore(); jsfx_blocked_[editor.host->parent()] = editor.host;
-      diagnostic_log_.event(Diagnostics::Level::Error, Diagnostics::Scope::Runtime, "jsfx.discovery.fail", {}, 0, "JSFX_ERROR");
+      diagnostic_log_.event(Diagnostics::Level::Error, Diagnostics::Scope::Runtime, "jsfx.discovery.fail", {}, 0,
+        "JSFX_ERROR", Json(), 0, DiagnosticCategory::JSFX);
       log_(std::string("JSFX Web UI: ") + error.what());
     }
   }

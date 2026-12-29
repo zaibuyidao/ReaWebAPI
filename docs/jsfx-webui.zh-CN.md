@@ -72,6 +72,7 @@ JSFX 回复统一为 `{ok:true,sessionId,data}` 或 `{ok:false,sessionId?,error:
 | SDK / 服务 | 输入 → data |
 | --- | --- |
 | `getCapabilities` | 协议版本、实例会话、能力修订号、能力和限制 |
+| `getIdentity` | 返回当前实例的 `{fxGuid,fxIndex,fxLocation,sessionId,activation}`，需要 `features.identity` |
 | `params.getState` / `getParamState` | `{sessionId,fxIdent,count,parameters,revision,activation,active}` |
 | `params.beginEdit` / `beginParamEdit` | `{index}` → `{gestureId}`，开始一次受管理的撤销手势 |
 | `params.set` / `setParam` | `{index,normalized,gestureId?}` → `{parameter,revision}`，仅接受 [0,1] 内的有限归一化值 |
@@ -85,6 +86,16 @@ JSFX 回复统一为 `{ok:true,sessionId,data}` 或 `{ok:false,sessionId?,error:
 | `getDiagnostics` | 实例状态、原生通道可用性、当前手势及呈现时间 |
 
 `params.snapshot` 为不可变缓存，在连接完成前初始化。订阅返回 `Promise<Dispose>`，Dispose 是幂等的异步函数。helper 管理会话、激活代数和手势 ID。直接调用 Service 的页面需自行管理。JSFX 方法使用 `invoke`，不使用 `send`。
+
+要为每个 FX 实例单独保存偏好，可以调用连接对象的 `getIdentity()`。它仅校验当前编辑器已绑定的 FX，无需生成诊断快照、探测浏览器能力或读取参数。关闭诊断后也能使用。此接口需要 ReaWebAPI v0.3.10.23 或更高版本及新版 `jsfx-webui.mjs`。宿主扩展版本过旧时，调用会返回 `UNSUPPORTED` 错误。
+
+```js
+const host = await connectJSFX();
+const { fxGuid } = await host.getIdentity();
+const key = 'settings.fx.' + fxGuid.map(b => b.toString(16).padStart(2, '0')).join('');
+```
+
+`fxGuid` 按 REAPER 返回顺序包含 16 个字节。`fxLocation` 为 `track`、`input`（含 Monitoring FX）或 `take`。`fxIndex` 表示当前链内位置，保留 Container 编码。移动 FX 后应重新获取位置。会话和激活代数在实例存续期间可能变化。
 
 未声明 EEL 原生通道时，能力返回 `status:'parameterOnly'`、参数组可用及 `nativeChannel:false`，扩展方法返回 `UNSUPPORTED`。接入 SDK 的插件可通过同一服务暴露已声明的流、经过 schema 校验的复杂状态、带执行确认的命令和可靠二进制资源。传输及同步契约见[原生通道](jsfx-native-channel.zh-CN.md)。
 

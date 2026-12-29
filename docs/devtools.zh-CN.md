@@ -52,6 +52,8 @@ ReaWebAPI 在 macOS 13.3 及以上启用 `WKWebView.inspectable`。公开 API �
 
 ## 启动计时
 
+诊断切换为 Off 会清空原生启动计时点。切换回 Basic 或 Debug 后，请重新打开或重载页面以记录完整启动过程。如需新版 JSFX SDK 的浏览器计时数据，请在打开编辑器前为目标启用 Debug 的 **Performance** 类别。
+
 macOS 和 Linux 的绘制前编辑器探针计入共享观察器的检查与准备阶段统计。Windows 专用的钩子和窗口遮蔽计数在这两个平台仍为零。
 
 `controllerPrewarmed` 表示该窗口是否使用预备的空白容器。`idleWebViews` 提供共享池的目标数量 `target`、就绪数量 `ready`、未就绪数量 `pending`，以及当前平台实例累计的创建 `created`、取用 `taken` 和失败 `failed` 次数。取用容器不表示页面已加载或显示。Linux 从辅助进程异步接收这些计数。

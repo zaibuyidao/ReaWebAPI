@@ -28,10 +28,13 @@ struct ObserverTiming {
   enum Phase { Hook, Notification, Scan, PrepareFloating, Inspect, Match, IdentifyControls, ResolveOwnership, HitTest, PrepareEditor, CreateHost, Conceal, RestoreSize, Cloak, HideControls, Count };
   struct Value { double ms = 0; uint64_t calls = 0; };
   Value values[Count];
+  bool enabled = false;
   struct Scope {
     Value* value;
-    Clock::time_point start = Clock::now();
-    Scope(ObserverTiming* timing, Phase phase) : value(timing ? &timing->values[phase] : nullptr) {}
+    Clock::time_point start{};
+    Scope(ObserverTiming* timing, Phase phase) : value(timing && timing->enabled ? &timing->values[phase] : nullptr) {
+      if (value) start = Clock::now();
+    }
     ~Scope() { if (value) { value->ms += std::chrono::duration<double, std::milli>(Clock::now()-start).count(); ++value->calls; } }
   };
   Json snapshot() const {
@@ -1397,6 +1400,10 @@ public:
     return false;
   }
   Json diagnostics() const override { return timing_.snapshot(); }
+  void set_diagnostics(bool enabled) override {
+    if (!enabled) timing_ = {};
+    timing_.enabled = enabled;
+  }
   ~Discovery() override {
     if (register_) register_("-csurf_inst", static_cast<IReaperControlSurface*>(this));
 #ifdef _WIN32

@@ -2,6 +2,7 @@
 #include "core/core.hpp"
 #include <array>
 #include <chrono>
+#include <optional>
 
 namespace reaweb {
 // Main-thread observations. Values are offsets, not additive phase durations.
@@ -17,13 +18,24 @@ private:
   Clock::time_point origin_;
   std::array<double, Count> marks_;
   const char* kind_ = "create";
+  bool enabled_ = true;
 public:
   explicit StartupTiming(Clock::time_point origin = Clock::now()) { reset("create", origin); }
-  void reset(const char* kind, Clock::time_point origin = Clock::now()) {
-    origin_ = origin; kind_ = kind; marks_.fill(-1); marks_[Open] = 0;
+  void set_enabled(bool enabled) {
+    if (enabled_ == enabled) return;
+    enabled_ = enabled;
+    marks_.fill(-1);
+    // A partially observed startup cannot be reconstructed. Resume on the next reset.
   }
-  void mark(Stage stage, Clock::time_point at = Clock::now()) {
-    if (marks_[stage] < 0) marks_[stage] = std::chrono::duration<double, std::milli>(at - origin_).count();
+  void reset(const char* kind, std::optional<Clock::time_point> origin = {}) {
+    kind_ = kind;
+    if (!enabled_) return;
+    origin_ = origin ? *origin : Clock::now();
+    marks_.fill(-1); marks_[Open] = 0;
+  }
+  void mark(Stage stage, std::optional<Clock::time_point> at = {}) {
+    if (!enabled_ || marks_[Open] < 0 || marks_[stage] >= 0) return;
+    marks_[stage] = std::chrono::duration<double, std::milli>((at ? *at : Clock::now()) - origin_).count();
   }
   Json snapshot() const {
     static const char* names[] = {"openMs", "environmentWaitStartMs", "environmentReadyMs", "controllerStartMs",

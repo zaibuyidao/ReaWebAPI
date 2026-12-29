@@ -39,6 +39,7 @@ public:
   void* project() const { return project_; }
   void* track() const { return target_.track; }
   JsfxTarget target() const { return target_; }
+  int last_index() const { return index_; }
   const Guid& guid() const { return fx_guid_; }
 };
 }

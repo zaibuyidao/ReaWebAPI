@@ -45,6 +45,10 @@ try {
   for (;;) {
     const stage=await reaper.fs.readText('stage');
     if(fx.active && !(await reaper.fs.stat('edited-'+stage)).exists) {
+      const identity=await fx.getIdentity();
+      if(identity.fxGuid.length!==16 || identity.fxLocation!=='track' || identity.fxIndex!==0 ||
+          identity.sessionId!==params.snapshot.sessionId || identity.activation!==params.snapshot.activation)
+        throw Error('Unexpected FX instance identity');
       if(stage==='1') await checkEmbeds();
       const volume=await reaper.native.run('const track=GetTrack(0,0); SetMediaTrackInfo_Value(track,"D_VOL",.875); return GetMediaTrackInfo_Value(track,"D_VOL")');
       if(volume!==.875 || !await reaper.native.has('Main_OnCommand')) throw Error('Default Native access in JSFX');
@@ -91,11 +95,18 @@ try {
     const before = await metrics();
     check(await native.run('return CountTracks(0);') === 1, 'Direct read after reload');
     const afterDirect = await metrics();
-    check(afterDirect.calls === before.calls + 1 && afterDirect.initMs === before.initMs, 'Direct execution started QuickJS');
+    if (MEASURE) check(afterDirect.calls === before.calls + 1 && afterDirect.initMs === before.initMs, 'Direct execution started QuickJS');
     const counts = await native.run('const counts = []; for (let i = 0; i < 2; i++) counts.push(CountTracks(0)); return counts;');
     check(counts.length === 2 && counts.every(count => count === 1), 'Script loop read after reload');
     const afterScript = await metrics();
-    check(afterScript.calls === afterDirect.calls + 2 && afterScript.initMs > afterDirect.initMs, 'Script execution did not report QuickJS initialization');
+    if (MEASURE) check(afterScript.calls === afterDirect.calls + 2 && afterScript.initMs > afterDirect.initMs, 'Script execution did not report QuickJS initialization');
+    else {
+      const snapshot = await reaper.debug.getDiagnostics();
+      check([before, afterDirect, afterScript].every(m => Object.values(m).every(n => n === 0)), 'Native diagnostics active in Off');
+      check(!snapshot.bridgeHealth.enabled && snapshot.bridgeHealth.categories === 0 && !snapshot.recentLogs.length &&
+        !Object.keys(snapshot.startup.milestones).length, 'Window diagnostics active in Off');
+      setTimeout(() => { throw Error('Off test error'); }, 0);
+    }
     check(await native.run('const CountTracks = () => 42; return CountTracks(0);') === 42, 'Local name was not respected');
     check(await native.run('return typeof r;') === 'undefined', 'Legacy script binding is still present');
     await reaper.fs.writeText('execution-paths.json', JSON.stringify({
@@ -341,6 +352,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("reaper", "extension", "seed", "work"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--diagnostics-off", action="store_true", help="Check JSFX identity and native execution with diagnostics disabled")
     args = parser.parse_args()
     profile = Path(tempfile.mkdtemp(prefix="legacy-webui-", dir=args.work.resolve()))
     print(profile, flush=True)
@@ -363,12 +375,14 @@ def main():
         ini += "linux_audio_mode=3\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n[audioconfig]\nmode=4\n"
     config = profile / "reaper.ini"
     config.write_text(ini + "\n")
+    diagnostics = "Mode=Off" if args.diagnostics_off else "Mode=Debug\nTargetKind=All\nCategories=128"
+    (profile / "ReaWebAPI.ini").write_text(f"[Diagnostics]\n{diagnostics}\n")
     ordinary = profile / "Ordinary"
     ordinary.mkdir()
     (ordinary / "index.html").write_text(ORDINARY, encoding="utf-8")
     tool = profile / "Tool"
     tool.mkdir()
-    (tool / "index.html").write_text(TOOL, encoding="utf-8")
+    (tool / "index.html").write_text(TOOL.replace("MEASURE", json.dumps(not args.diagnostics_off)), encoding="utf-8")
     for name in ("limited", "disabled"):
         (tool / f"{name}.html").write_text(CHILD, encoding="utf-8")
     effect = profile / "Effects" / "LegacyWebUI"
@@ -406,6 +420,9 @@ def main():
                     report["nativeExecution"] = json.loads((tool / "execution-paths.json").read_bytes())
                     assert all((app / "embedding-ok").read_text() == "true" for app in (ordinary, effect))
                     report["embeddedOrdinaryAndJsfx"] = True
+                    if args.diagnostics_off:
+                        assert not (profile / "ReaWebAPI/Diagnostics").exists()
+                        report["diagnosticsOff"] = True
                     print(json.dumps(report), flush=True)
                     return
                 if process.poll() is not None:
