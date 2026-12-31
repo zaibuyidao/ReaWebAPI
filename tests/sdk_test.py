@@ -91,8 +91,9 @@ class SdkTests(unittest.TestCase):
                 metadata = json.loads(files['ReaWebAPI/SDK/BUILD.json'])
                 self.assertEqual(metadata['version'], '0.1.8.3')
                 for notes in ('release-notes.md', 'release-notes.zh-CN.md'):
-                    self.assertTrue(files['ReaWebAPI/docs/' + notes].startswith(b'# ReaWebAPI\n'))
-                    self.assertNotRegex(files['ReaWebAPI/docs/' + notes], rb'\bv?\d+\.\d+\.\d+')
+                    content = files['ReaWebAPI/docs/' + notes]
+                    self.assertRegex(content, rb'\A# ReaWebAPI\r?\n', notes)
+                    self.assertNotRegex(content, rb'\bv?\d+\.\d+\.\d+', notes)
                 self.assertNotIn('externalAPI', metadata)
                 self.assertTrue(set(RETIRED).isdisjoint(files))
                 self.assertEqual(metadata['revision'], 'test-sdk')

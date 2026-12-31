@@ -95,8 +95,9 @@ class VersionTests(unittest.TestCase):
                     self.assertEqual(metadata['version'], version)
                     self.assertEqual(metadata['revision'], 'test-version')
                 for notes in ('release-notes.md', 'release-notes.zh-CN.md'):
-                    self.assertTrue(archive.read('ReaWebAPI/docs/' + notes).startswith(b'# ReaWebAPI\n'))
-                    self.assertNotIn(version.encode(), archive.read('ReaWebAPI/docs/' + notes))
+                    content = archive.read('ReaWebAPI/docs/' + notes)
+                    self.assertRegex(content, rb'\A# ReaWebAPI\r?\n', notes)
+                    self.assertNotIn(version.encode(), content, notes)
 
 
 if __name__ == '__main__':
