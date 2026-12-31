@@ -31,7 +31,15 @@ public:
   double GetLength() override { return 2; }
   int GetBitsPerSample() override { return 24; }
   int PropertiesWindow(HWND) override { return 0; }
-  void GetSamples(PCM_source_transfer_t*) override {}
+  void GetSamples(PCM_source_transfer_t* block) override {
+    on_main();
+    CHECK(block->length <= 8192 && block->time_s == block->absolute_time_s);
+    const auto offset = std::llround(block->time_s * block->samplerate);
+    for (int i = 0; i < block->length; ++i)
+      for (int c = 0; c < block->nch; ++c)
+        block->samples[i*block->nch+c] = (offset+i)*2 + c;
+    block->samples_out = block->length;
+  }
   void GetPeakInfo(PCM_source_peaktransfer_t*) override {}
   void SaveState(ProjectStateContext*) override {}
   int LoadState(const char*, ProjectStateContext*) override { return 0; }
@@ -141,6 +149,35 @@ int main() {
     valid_track = false;
     CHECK(call("ReaWeb_GetTrackMeter", Json::array({ref}))["error"]["code"] == "STALE_HANDLE");
     { AudioJob info(host, root, {"audio.wav"}, false); auto value = info.step(); CHECK(value && (*value)["sampleRate"] == 48000 && (*value)["bitDepth"] == 24); }
+    CHECK(alive == 0);
+    {
+      AudioJob a(host, root, {"audio.wav"}, false), b(host, root, {"audio.wav"}, false);
+      Json read{{"startFrame", 435}, {"frames", 131072}, {"sampleRate", 96000}, {"channels", 2}};
+      a.begin_read(read);
+      rejects("AUDIO_BUSY", [&] { a.begin_read(read); });
+      b.begin_read(read); b.cancel_read();
+      rejects("AUDIO_CLOSED", [&] { b.read_step(); });
+      CHECK(alive == 2);
+      std::optional<Json> block;
+      do { block = a.read_step(); } while (!block);
+      CHECK((*block)["frames"] == 131072 && (*block)["eof"] == false);
+      const auto& bytes = (*block)["samples"].get_binary();
+      CHECK(bytes.size() == 262144 * sizeof(float));
+      for (int i : {0, 1, 16383, 16384, 262143}) {
+        float sample;
+        std::memcpy(&sample, bytes.data() + sizeof(float)*i, sizeof(float));
+        CHECK(sample == 870 + i);
+      }
+      read["frames"] = 131073;
+      rejects("INVALID_ARGUMENT", [&] { b.begin_read(read); });
+      read["frames"] = 1; read["channels"] = 0;
+      rejects("INVALID_ARGUMENT", [&] { b.begin_read(read); });
+      read["channels"] = 1; read["startFrame"] = 192000;
+      b.begin_read(read);
+      auto eof = b.read_step();
+      CHECK(eof && eof->at("eof") == true && eof->at("frames") == 0);
+      b.begin_read(read); // Destruction also cancels an unfinished read.
+    }
     CHECK(alive == 0);
     const Json options{{"points", 4}, {"start", 0.5}, {"duration", 1}};
     { AudioJob job(host, root, {"audio.wav", options}, true);

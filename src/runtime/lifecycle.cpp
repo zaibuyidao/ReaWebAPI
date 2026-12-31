@@ -57,6 +57,7 @@ void Runtime::navigate(Session& session) {
   session.daw_keyboard = false;
   session.shortcut_routing = false;
   session.audio.clear();
+  session.audio_sources.clear();
   session.lifecycle_enabled = false;
   session.allow_reload = false;
   session.lifecycle_action.clear(); session.lifecycle_token.clear();
@@ -91,6 +92,7 @@ void Runtime::complete_lifecycle(Session& s) {
   if (action == "close") {
     if (undo_owner_ == s.id) finish_undo();
     s.audio.clear();
+    s.audio_sources.clear();
     s.closing = true; s.closing_since = Clock::now();
     s.window->clear_media();
     s.window->cancel_pending_show();

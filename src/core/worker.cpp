@@ -108,6 +108,13 @@ void Worker::run() {
         catch (const Json::exception&) { work.data = error_response(Json(), "INVALID_REQUEST", "Invalid JSON request"); work.kind = Work::Encode; }
       }
       if (work.kind == Work::Encode) {
+        // Pack bounded float blocks on the worker, never in the host callback.
+        if (work.data.contains("result") && work.data["result"].contains("samples") &&
+            work.data["result"]["samples"].is_binary()) {
+          auto& samples = work.data["result"]["samples"];
+          const auto& bytes = samples.get_binary();
+          samples = encode_binary(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
         auto encoded = work.data.dump(-1, ' ', true, Json::error_handler_t::replace);
         if (encoded.size() > 64 * 1024 * 1024) {
           encoded = error_response(work.data, "RESPONSE_LIMIT", "Response exceeds 64 MiB. Request a smaller block.").dump();

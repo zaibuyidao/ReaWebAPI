@@ -94,8 +94,9 @@ class VersionTests(unittest.TestCase):
                     metadata = json.loads(archive.read(name))
                     self.assertEqual(metadata['version'], version)
                     self.assertEqual(metadata['revision'], 'test-version')
-                self.assertTrue(archive.read('ReaWebAPI/docs/release-notes.md')
-                                .startswith(f'# ReaWebAPI v{version}\n'.encode()))
+                for notes in ('release-notes.md', 'release-notes.zh-CN.md'):
+                    self.assertTrue(archive.read('ReaWebAPI/docs/' + notes).startswith(b'# ReaWebAPI\n'))
+                    self.assertNotIn(version.encode(), archive.read('ReaWebAPI/docs/' + notes))
 
 
 if __name__ == '__main__':

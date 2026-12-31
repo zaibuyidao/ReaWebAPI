@@ -160,8 +160,11 @@
   const decodeValue = value => {
     if (value instanceof Uint8Array) return value;
     if (value && typeof value === 'object' && typeof value.__reawebBytes === 'string') {
+      if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(value.__reawebBytes);
       const binary = atob(value.__reawebBytes);
-      return Uint8Array.from(binary, c => c.charCodeAt(0));
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; ++i) bytes[i] = binary.charCodeAt(i);
+      return bytes;
     }
     if (Array.isArray(value)) return value.map(decodeValue);
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, decodeValue(child)]));
@@ -1356,6 +1359,83 @@
       } };
     }
   });
+  // File reads are pull-driven. Each request has one owner and one bounded
+  // response. No background queue accumulates when a consumer pauses.
+  const openAudioSource = async path => {
+    const invoke = (...args) => call('ReaWeb_AudioSource', args);
+    const { id, ...info } = await invoke('open', path);
+    let closing, busy = false, sequence = 0;
+    const invalid = message => { throw failure('INVALID_ARGUMENT', message); };
+    const aborted = () => Object.assign(failure('AUDIO_ABORTED', 'Audio read cancelled'), { name: 'AbortError' });
+    function range(options, chunks) {
+      if (!options || typeof options !== 'object' || Array.isArray(options)) invalid('Expected audio read options');
+      const fields = ['start', 'startFrame', 'frames', 'channels', 'sampleRate', 'signal'];
+      if (chunks) fields.push('chunkFrames');
+      for (const key of Object.keys(options)) if (!fields.includes(key)) invalid('Unknown audio read option: ' + key);
+      const { sampleRate = info.sampleRate, channels = info.channels, start, signal } = options;
+      if (!Number.isSafeInteger(sampleRate) || sampleRate < 1 || sampleRate > 768000 ||
+          !Number.isSafeInteger(channels) || channels < 1 || channels > 32) invalid('Invalid sample rate or channel count');
+      if (start !== undefined && (!Number.isFinite(start) || start < 0 || options.startFrame !== undefined))
+        invalid('Use either start in seconds or startFrame');
+      if (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
+          typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function'))
+        invalid('Expected an AbortSignal');
+      const { startFrame = Math.round((start ?? 0) * sampleRate) } = options;
+      const limit = Math.floor(262144 / channels);
+      const { frames = chunks ? Infinity : limit, chunkFrames = limit } = options;
+      const untilEnd = chunks && options.frames === undefined;
+      if (!Number.isSafeInteger(startFrame) || startFrame < 0 || startFrame > Number.MAX_SAFE_INTEGER - 262144 ||
+          (!untilEnd && (!Number.isSafeInteger(frames) || frames < 1 || (!chunks && frames > limit))) ||
+          !Number.isSafeInteger(chunkFrames) || chunkFrames < 1 || chunkFrames > limit) invalid('Invalid audio frame range');
+      return { startFrame, frames, channels, sampleRate, chunkFrames, signal };
+    }
+    async function read({ startFrame, frames, channels, sampleRate, signal }) {
+      if (closing) throw failure('AUDIO_CLOSED', 'Audio source is closed');
+      if (busy) throw failure('AUDIO_BUSY', 'Only one read may be active on a source');
+      if (signal?.aborted) throw aborted();
+      const ticket = ++sequence;
+      const cancel = () => { invoke('cancel', id, ticket).catch(() => {}); };
+      busy = true;
+      try {
+        signal?.addEventListener('abort', cancel, { once: true });
+        const block = await invoke('read', id, ticket, { startFrame, frames, channels, sampleRate });
+        if (signal?.aborted || closing) throw aborted();
+        const bytes = block.samples;
+        if (!(bytes instanceof Uint8Array) || !Number.isInteger(block.frames) || block.frames < 0 ||
+            block.frames > frames || bytes.byteLength !== block.frames * channels * 4 ||
+            typeof block.eof !== 'boolean' || (!block.frames && !block.eof))
+          throw failure('AUDIO_INVALID_DATA', 'Invalid PCM response');
+        return { startFrame, frames: block.frames, channels, sampleRate, eof: block.eof,
+          samples: new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4) };
+      } catch (err) {
+        if (signal?.aborted || err.code === 'AUDIO_ABORTED') throw aborted();
+        throw err;
+      } finally {
+        busy = false;
+        signal?.removeEventListener('abort', cancel);
+      }
+    }
+    return Object.freeze({
+      ...info,
+      get closed() { return !!closing; },
+      async readSamples(options = {}) { return read(range(options, false)); },
+      async *readChunks(options = {}) {
+        const spec = range(options, true);
+        while (spec.frames > 0) {
+          const block = await read({ ...spec, frames: Math.min(spec.chunkFrames, spec.frames) });
+          if (block.frames) yield block;
+          if (block.eof) break;
+          spec.startFrame += block.frames;
+          spec.frames -= block.frames;
+        }
+      },
+      close() {
+        if (!closing) closing = invoke('close', id).then(() => {}, err => { closing = undefined; throw err; });
+        return closing;
+      }
+    });
+  };
+
   api.audio = Object.freeze({
     openStream: async (kind, options = {}) => openStream(await call('ReaWeb_AnalysisOpen', [kind, options])),
     resetMeter: name => call('ReaWeb_MeterReset', [name]),
@@ -1377,6 +1457,7 @@
       ['rmsMomentary', 'rmsIntegrated', 'maxRmsMomentary', 'lufsMomentary', 'lufsShortTerm', 'lufsIntegrated', 'loudnessRange', 'maxLufsMomentary', 'maxLufsShortTerm', 'maxSamplePeak', 'maxTruePeak', 'processedSeconds', 'loudnessRangeLow', 'loudnessRangeHigh'].forEach((name, i) => { values[name] = data[base + i]; });
       return values;
     },
+    openSource: openAudioSource,
     getFileInfo: path => call('ReaWeb_AudioFileInfo', [path]),
     getWaveform: (path, options = {}) => call('ReaWeb_AudioWaveform', [path, options]),
     getSelectedTrackRef: host('ReaWeb_GetSelectedTrackRef'),

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstring>
+#include <limits>
 
 namespace reaweb {
 namespace {
@@ -19,6 +21,14 @@ struct AudioJob::Impl {
   int (*peaks)(PCM_source*, double, double, int, int, int, double*) = nullptr;
   bool waveform = false, building = false, begun = false;
   Json info;
+  struct Read {
+    double rate;
+    uint64_t start;
+    int channels, frames, filled = 0;
+    std::vector<uint8_t> bytes;
+    std::vector<ReaSample> scratch;
+  };
+  std::unique_ptr<Read> read;
   int points = 1024, channels = 0;
   double start = 0, length = 0;
   std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -70,6 +80,81 @@ AudioJob::AudioJob(const Host& host, const fs::path& base, const Json& args, boo
   }
 }
 AudioJob::~AudioJob() = default;
+
+void AudioJob::begin_read(const Json& options) {
+  auto& job = *impl_;
+  if (job.read || job.waveform) throw Error("AUDIO_BUSY", "Only one read may be active on a source");
+  if (!options.is_object()) throw Error("INVALID_ARGUMENT", "Expected audio read options");
+  for (const auto& field : options.items())
+    if (field.key() != "sampleRate" && field.key() != "startFrame" && field.key() != "frames" && field.key() != "channels")
+      throw Error("INVALID_ARGUMENT", "Unexpected audio read option");
+  auto number = [&](const char* key, double lo, double hi) {
+    if (!options.contains(key) || !options.at(key).is_number())
+      throw Error("INVALID_ARGUMENT", std::string("Expected number: ") + key);
+    const double n = options.at(key).get<double>();
+    if (!std::isfinite(n) || n < lo || n > hi || n != std::floor(n))
+      throw Error("INVALID_ARGUMENT", std::string("Invalid audio read range: ") + key);
+    return n;
+  };
+  auto read = std::make_unique<Impl::Read>();
+  read->rate = number("sampleRate", 1, 768000);
+  read->start = static_cast<uint64_t>(number("startFrame", 0, 9007199254740991.0 - max_samples));
+  read->channels = static_cast<int>(number("channels", 1, 32));
+  const int frames = static_cast<int>(number("frames", 1, max_samples / read->channels));
+  const double available = std::round(job.length * read->rate) - static_cast<double>(read->start);
+  read->frames = static_cast<int>(std::clamp(available, 0.0, static_cast<double>(frames)));
+  read->bytes.reserve(static_cast<size_t>(read->frames) * read->channels * sizeof(float));
+  job.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  job.read = std::move(read);
+}
+
+void AudioJob::cancel_read() { impl_->read.reset(); }
+
+std::optional<Json> AudioJob::read_step() {
+  auto& job = *impl_;
+  if (!job.read) throw Error("AUDIO_CLOSED", "No pending audio read");
+  auto& read = *job.read;
+  using Clock = std::chrono::steady_clock;
+  const auto until = Clock::now() + std::chrono::microseconds(650);
+  if (until >= job.deadline) throw Error("AUDIO_TIMEOUT", "Audio read timed out");
+  // Keep SDK calls on the main thread. A single codec call cannot be preempted.
+  // Recompute from absolute frame numbers to avoid cumulative rounding drift.
+  bool eof = read.frames == 0;
+  while (read.filled < read.frames) {
+    const int length = std::min({read.frames - read.filled, 8192, 32768 / read.channels});
+    read.scratch.resize(static_cast<size_t>(length) * read.channels);
+    PCM_source_transfer_t block{};
+    block.time_s = block.absolute_time_s = static_cast<double>(read.start + read.filled) / read.rate;
+    block.samplerate = read.rate;
+    block.nch = read.channels;
+    block.length = length;
+    block.samples = read.scratch.data();
+    job.source->GetSamples(&block);
+    if (block.samples != read.scratch.data() || block.length != length || block.nch != read.channels ||
+        block.samplerate != read.rate || block.samples_out < 0 || block.samples_out > length)
+      throw Error("AUDIO_INVALID_DATA", "Decoder returned an inconsistent audio layout");
+    if (!block.samples_out) {
+      if (!job.source->IsAvailable()) throw Error("AUDIO_UNSUPPORTED", "Audio source became unavailable");
+      eof = true;
+      break;
+    }
+    const auto offset = read.bytes.size();
+    const int count = block.samples_out * read.channels;
+    read.bytes.resize(offset + count * sizeof(float));
+    for (int i = 0; i < count; ++i) {
+      const float sample = static_cast<float>(read.scratch[i]);
+      if (!std::isfinite(sample)) throw Error("AUDIO_INVALID_DATA", "Non-finite audio sample");
+      std::memcpy(read.bytes.data() + offset + i * sizeof(sample), &sample, sizeof(sample));
+    }
+    read.filled += block.samples_out;
+    if (read.filled < read.frames && Clock::now() >= until) return {};
+  }
+  eof = eof || static_cast<double>(read.start + read.filled) >= std::round(job.length * read.rate);
+  Json result{{"frames", read.filled}, {"eof", eof}};
+  result["samples"] = Json::binary(std::move(read.bytes));
+  job.read.reset();
+  return result;
+}
 std::optional<Json> AudioJob::step() {
   auto& job = *impl_;
   if (!job.waveform) return job.info;

@@ -38,8 +38,7 @@ def native_files():
 
 def version_notes(version):
     text = (Path(__file__).resolve().parents[1] / 'docs/release-notes.md').read_text(encoding='utf-8')
-    # The unversioned heading describes this checkout. Published titles and
-    # packaged notes receive their version from CMake, without a second edit.
+    # Keep the current notes unversioned. Accept historical versioned headings too.
     match = re.search(r'^# ReaWebAPI(?: v' + re.escape(version) + r')?[ \t]*\r?\n(.*?)(?=^# |\Z)',
                       text, re.MULTILINE | re.DOTALL)
     if not match:

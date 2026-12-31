@@ -403,6 +403,85 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
   if (extra_events_.count(name)) return extra_events_.at(name);
   return nullptr;
 }
+// File decoders are scoped to this document. Their requests never contend
+// with peak-building jobs and never run on the JSFX or device audio thread.
+void Runtime::advance_source(Session& session, Session::FileSource& source) {
+  Json response;
+  auto& work = *source.request;
+  try {
+    auto value = source.job->read_step();
+    if (!value) return;
+    response = {{"id", work.data["id"]}, {"document", work.data["document"]}};
+    response["result"] = std::move(*value);
+  } catch (const Error& e) {
+    response = error_response(work.data, e.code, e.what());
+  } catch (const std::exception& e) {
+    response = error_response(work.data, "AUDIO_ERROR", e.what());
+  }
+  source.job->cancel_read();
+  auto done = std::move(work);
+  source.request.reset();
+  reply(session, std::move(done), std::move(response));
+}
+
+void Runtime::audio_source_call(Session& session, const Work& request) {
+  const auto& args = request.data.at("args");
+  auto result = [&](Json value) {
+    reply(session, request, {{"id", request.data["id"]}, {"document", request.data["document"]}, {"result", std::move(value)}});
+  };
+  if (!args.is_array() || args.size() < 2 || !args[0].is_string())
+    throw Error("INVALID_ARGUMENT", "Expected audio source operation");
+  if (args[0] == "open" && args.size() == 2) {
+    size_t total = 0;
+    for (const auto& pair : sessions_) total += pair.second->audio_sources.size();
+    if (session.audio_sources.size() >= 4 || total >= 16)
+      throw Error("AUDIO_SOURCE_LIMIT", "Close an audio source before opening another");
+    auto job = std::make_unique<AudioJob>(host_, session.entry.parent_path(), Json::array({args[1]}), false);
+    auto info = job->step().value();
+    const auto id = ++audio_source_sequence_;
+    info["id"] = id;
+    session.audio_sources[id].job = std::move(job);
+    result(std::move(info));
+    return;
+  }
+  auto identifier = [](const Json& v) {
+    if (!v.is_number_integer() || v.get<double>() <= 0 || v.get<double>() > 9007199254740991.0)
+      throw Error("INVALID_ARGUMENT", "Invalid audio source identifier");
+    return v.get<uint64_t>();
+  };
+  auto it = session.audio_sources.find(identifier(args[1]));
+  const bool close = args[0] == "close" && args.size() == 2;
+  const bool cancel = args[0] == "cancel" && args.size() == 3;
+  if (it == session.audio_sources.end()) {
+    if (close || cancel) { result(false); return; }
+    throw Error("AUDIO_CLOSED", "The audio source is no longer open");
+  }
+  auto& source = it->second;
+  if (close || cancel) {
+    const bool remove = source.request && (close || source.ticket == identifier(args[2]));
+    std::optional<Work> work;
+    if (remove) {
+      source.job->cancel_read();
+      work = std::move(source.request);
+      source.request.reset();
+    }
+    if (close) session.audio_sources.erase(it);
+    if (work) {
+      auto error = error_response(work->data, "AUDIO_ABORTED", "Audio read cancelled");
+      reply(session, std::move(*work), std::move(error));
+    }
+    result(close || remove);
+    return;
+  }
+  if (args[0] != "read" || args.size() != 4)
+    throw Error("INVALID_ARGUMENT", "Unknown audio source operation or argument count");
+  if (source.request) throw Error("AUDIO_BUSY", "Another read is active on this source");
+  source.ticket = identifier(args[2]);
+  source.job->begin_read(args[3]);
+  source.request = request;
+  advance_source(session, source);
+}
+
 bool Runtime::start_async(Session& session, const Work& request) {
   const auto method = request.data.at("method").get<std::string>();
   const auto& args = request.data.at("args");
@@ -462,6 +541,12 @@ bool Runtime::start_async(Session& session, const Work& request) {
     icon.icon_sizes = session.window->icon_sizes(); icon.icon_sequence = session.icon_sequence + 1;
     if (!worker_.submit(std::move(icon))) throw Error("QUEUE_LIMIT", "Icon queue is full");
     ++session.icon_sequence; session.icon_pending = true; session.icon_explicit = true;
+    return true;
+  }
+  if (method == "ReaWeb_AudioSource") {
+    if (!session.app->resources) throw Error("HOST_UNAVAILABLE", "File decoders require a local App document");
+    if (session.diagnostic_mask) trace_call(session, method, "api.call.begin", "pending");
+    audio_source_call(session, request);
     return true;
   }
   if (method == "ReaWeb_AudioFileInfo" || method == "ReaWeb_AudioWaveform") {
@@ -569,7 +654,7 @@ void Runtime::reply(Session& session, Work work, Json response) {
   if (session.diagnostic_mask) {
     const auto method = diagnostic_method(work.data);
     const auto service = diagnostic_name(work.data, "diagnosticService");
-    if (method == "ReaWeb_AudioFileInfo" || method == "ReaWeb_AudioWaveform" || !service.empty()) {
+    if (method == "ReaWeb_AudioFileInfo" || method == "ReaWeb_AudioWaveform" || method == "ReaWeb_AudioSource" || !service.empty()) {
       const bool failed = response.contains("error") || (service == "jsfx" && response.contains("result") &&
         response["result"].contains("ok") && response["result"]["ok"] == false);
       trace_call(session, method, "api.call.end", failed ? "error" : "ok",
@@ -755,7 +840,18 @@ void Runtime::tick() {
         catch (const std::exception& error) { response = error_response(audio.request.data, "AUDIO_ERROR", error.what()); }
         if (response) { auto request = std::move(audio.request); s.audio.pop_front(); reply(s, std::move(request), *response); }
       }
+      if (!s.closing && !s.window->closed() && !s.audio_sources.empty() && Clock::now() < deadline) {
+        auto it = s.audio_sources.upper_bound(s.last_audio_source);
+        for (size_t n = 0; n < s.audio_sources.size(); ++n, ++it) {
+          if (it == s.audio_sources.end()) it = s.audio_sources.begin();
+          if (!it->second.request) continue;
+          s.last_audio_source = it->first;
+          advance_source(s, it->second);
+          break;
+        }
+      }
       if (s.closing || s.window->closed()) {
+        s.audio_sources.clear();
         release_jsfx(s);
         streams_.detach_window(s.id);
         producers_.close_window(s.id);

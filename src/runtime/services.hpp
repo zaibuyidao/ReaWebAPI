@@ -28,6 +28,11 @@ class AudioJob {
 public:
   AudioJob(const Host& host, const fs::path& base, const Json& args, bool waveform);
   ~AudioJob();
+  // Persistent decoders use the same verified, independently owned source.
+  static constexpr int max_samples = 262144;
+  void begin_read(const Json& options);
+  std::optional<Json> read_step();
+  void cancel_read();
   std::optional<Json> step();
 private:
   struct Impl;

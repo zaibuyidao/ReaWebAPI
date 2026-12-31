@@ -106,6 +106,7 @@ Thumbs.db
 !/tests/fixtures/retired-mirror-names.json
 !/tests/fixtures/native_midi_replacement_linux.json
 !/tests/fixtures/native_midi_replacement_macos.json
+!/tests/fixtures/audio_source.js
 !/tests/fixtures/realtime_tracks.js
 !/tests/fixtures/realtime_tracks.lua
 !/tests/fixtures/native_dialog_mac.mm

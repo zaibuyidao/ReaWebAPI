@@ -172,6 +172,38 @@ interface ReaWebAudioFileInfo {
   duration: number;
   format: string;
 }
+interface ReaWebAudioReadOptions {
+  /** Seconds from the beginning of the file. */
+  start?: number;
+  /** Zero-based output frame index. Omit start when using startFrame. */
+  startFrame?: number;
+  /** Frames per channel. For readChunks, the total across all blocks. */
+  frames?: number;
+  /** Output sample rate in Hz. Defaults to the source sample rate. */
+  sampleRate?: number;
+  /** Output channels, 1..32. Defaults to the source channel count. */
+  channels?: number;
+  /** Cancels this read without closing the source. */
+  signal?: AbortSignal;
+}
+interface ReaWebAudioBlock {
+  /** First output frame in this block. */
+  startFrame: number;
+  /** Actual frames per channel. May be shorter at the end of the file. */
+  frames: number;
+  sampleRate: number;
+  channels: number;
+  /** True when no more frames are available. */
+  eof: boolean;
+  /** Interleaved Float32 samples. The caller owns the returned array. */
+  samples: Float32Array;
+}
+interface ReaWebAudioSource extends ReaWebAudioFileInfo {
+  readonly closed: boolean;
+  readSamples(options?: ReaWebAudioReadOptions): Promise<ReaWebAudioBlock>;
+  readChunks(options?: ReaWebAudioReadOptions & { chunkFrames?: number }): AsyncIterableIterator<ReaWebAudioBlock>;
+  close(): Promise<void>;
+}
 interface ReaWebWaveformOptions {
   /** 1..8192 peak frames per channel; default 1024. */
   points?: number;
@@ -219,7 +251,7 @@ interface ReaWebRuntimeCapabilities {
   host: { maxMessageBytes: number; maxPendingMessages: number; maxQueuedBytes: number;
     serviceABI: 1; serviceTimeoutMs: 30000; builtinServices: string[] };
   dragDrop: { maxFiles: number; maxTextBytes: number; effect: 'copy' };
-  audio: { maxChannels: number; maxWaveformPoints: number; maxPendingJobs: number };
+  audio: { maxChannels: number; maxWaveformPoints: number; maxPendingJobs: number; fileSources?: boolean; maxOpenSources?: number; maxSourceSamples?: number };
   stream: { abi: 1; transport: 'websocket-binary'; maxStreams: number; maxConsumers: number; maxBytes: number; kinds: ReaWebStreamInfo['kind'][] };
 }
 interface ReaWebFileWriteStatus {
@@ -283,7 +315,7 @@ interface ReaWebDiagnostics {
   system: { processCpuSeconds: number; logicalProcessors: number };
   streams: { allocatedBytes: number; consumers: number; streams: { name: string; published: number; dropped: number }[]; transport?: { connections: number; handshakeFailures: number; expiredTickets: number; lastHandshakeError: string } };
   audioCapture: { callbacks: number; users: number; sampleRate: number; published: number; dropped: number; unavailable: number; blockFrames: number; channels: number; bufferAvailable: boolean }[];
-  lifecycleAction: string; audioJobs: number; recentLogs: ReaWebLogEntry[]; devtools: ReaWebDevToolsState;
+  lifecycleAction: string; audioJobs: number; audioSources?: number; recentLogs: ReaWebLogEntry[]; devtools: ReaWebDevToolsState;
   /** Frame channel. `pushed` keeps rising while the page is idle; `luaFrameAgeMs` says how stale Lua's content is. */
   frames?: { pushed: number; intervalMs: number; luaWrites: number; luaFrameAgeMs: number | null };
   realtime?: ReaWebRealtimeDiagnostics; }
@@ -615,6 +647,7 @@ interface ReaWebAPI {
     getFxRef(target: ReaWebFxTarget): Promise<ReaWebFxRef>;
     setFxParameterLatest(ref: ReaWebFxRef, index: number, normalized: number): Promise<{applied: boolean; superseded: boolean}>;
 
+    openSource(path: string): Promise<ReaWebAudioSource>;
     getFileInfo(path: string): Promise<ReaWebAudioFileInfo>;
     getWaveform(path: string, options?: ReaWebWaveformOptions): Promise<ReaWebWaveform>;
     /** Returns the first selected track in the current project, or null for an empty selection. */

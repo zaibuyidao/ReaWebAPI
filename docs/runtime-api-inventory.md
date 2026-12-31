@@ -142,6 +142,7 @@ REAPER 工程、对象、播放及窗口状态通知。Host state notifications;
 
 | API | 返回 / Result | 用途 |
 | --- | --- | --- |
+| `reaper.audio.openSource(path)` | `Promise<ReaWebAudioSource>` | 打开可复用的原生音频源，按时间或输出帧位置分块读取 PCM |
 | `reaper.audio.getFileInfo(path)` | `Promise<ReaWebAudioFileInfo>` | 读取音频元数据 |
 | `reaper.audio.getWaveform(path, options?)` | `Promise<ReaWebWaveform>` | 读取各声道 min/max 波形包络 |
 | `reaper.audio.getSelectedTrackRef()` | `Promise<ReaWebTrackRef \| null>` | 获取当前工程第一条选中轨道的 GUID 和工程 epoch，未选中时返回 null |

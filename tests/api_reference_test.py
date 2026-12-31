@@ -35,6 +35,33 @@ class ReferenceTests(unittest.TestCase):
         for key in ('runtime.debug.getDiagnostics', 'host.ReaWeb_GetDiagnostics', identity['id']):
             self.assertIn('guide.diagnostics', items[key]['related'])
 
+    def test_bilingual_summaries(self):
+        items = {e['name']: e for e in self.entries}
+        for name, (en, zh) in ref.translations('descriptions.tsv', 2).items():
+            with self.subTest(name=name):
+                self.assertEqual((items[name]['en'], items[name]['zh']), (en, zh))
+                self.assertTrue(en.endswith('.'))
+                self.assertTrue(zh.endswith('。'))
+        for comment, (zh,) in ref.translations('comments.zh-CN.tsv', 1).items():
+            with self.subTest(comment=comment):
+                self.assertTrue(zh.endswith('。'))
+
+    def test_audio_source_help(self):
+        items = {e['id']: e for e in self.entries}
+        opener = items['runtime.audio.openSource']
+        self.assertIn('type.ReaWebAudioSource', opener['related'])
+        for name in ('ReaWebAudioSource', 'ReaWebAudioSource.closed', 'ReaWebAudioBlock', 'ReaWebAudioReadOptions'):
+            for lang in ('en', 'zh'):
+                self.assertTrue(items['type.' + name][lang])
+        for method, term in [('readSamples', 'startFrame'), ('readChunks', 'chunkFrames'), ('close', 'AUDIO_ABORTED')]:
+            entry = items['type.ReaWebAudioSource.' + method]
+            self.assertIn(opener['id'], entry['related'])
+            self.assertIn('source.' + method + '(', opener['examples']['js'])
+            for lang in ('detailEn', 'detailZh'):
+                self.assertIn(term, ' '.join(entry[lang]))
+        for lang in ('detailEn', 'detailZh'):
+            self.assertIn('capabilities.runtime.audio.fileSources', ' '.join(opener[lang]))
+
     def test_missing_service_entry(self):
         entries = [e for e in self.entries if e['id'] != 'service.jsfx.getIdentity']
         with self.assertRaisesRegex(ValueError, 'missing.*getIdentity'):

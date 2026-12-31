@@ -213,6 +213,32 @@ const meter = track ? await reaper.audio.getTrackMeter(track) : null;
 
 `getTrackMeter` 返回 channels、peak、peakDb；每声道为 REAPER 当前峰值，静音的 dB 值为 null。它不是 RMS/LUFS，也不是实时音频流。输入必须是本页有效轨道句柄，删除轨道后返回 `STALE_HANDLE`。错误还包括 `AUDIO_UNSUPPORTED`、`AUDIO_INVALID_DATA`、`AUDIO_TIMEOUT`、`FILE_NOT_FOUND`、`QUEUE_LIMIT`。
 
+### 读取音频文件
+
+`reaper.audio.openSource(path)` 打开本地音频文件，不创建轨道或媒体项。使用前检查 `capabilities.runtime.audio.fileSources`。返回的句柄包含与 `getFileInfo` 相同的文件信息。每个页面最多同时打开 4 个音频源，同一运行时最多 16 个。可用格式取决于 REAPER 已安装的解码器。解码在宿主主线程分步执行，取消操作在两次解码调用之间生效。定位精度、声道映射和重采样取决于解码器。这些方法适用于文件分析和处理。实时 FX 输入请继续使用已有音频流。
+
+```js
+const source = await reaper.audio.openSource('reference.wav');
+try {
+  const first = await source.readSamples({start: 1, frames: 1024, sampleRate: 48000, channels: 2});
+  console.log(first.startFrame, first.frames, first.samples);
+
+  let peak = 0;
+  for await (const block of source.readChunks({startFrame: 0, chunkFrames: 4096})) {
+    for (const sample of block.samples) peak = Math.max(peak, Math.abs(sample));
+  }
+  console.log(peak);
+} finally {
+  await source.close();
+}
+```
+
+`source.readSamples(options)` 返回一个 `ReaWebAudioBlock`。起点可用 `start` 指定秒数，或用 `startFrame` 指定从 0 开始的输出帧位置，默认为第 0 帧。输出默认沿用源文件的采样率和声道数。可用 `sampleRate` 指定采样率（1–768000 的整数，单位为 Hz），用 `channels` 指定声道数（1–32）。每次默认读取一个最大块，最多包含 262144 个交错采样，立体声对应 131072 帧。请按返回的 `frames` 读取实际帧数。到达文件末尾时，返回的帧数可能少于请求值或为 0，且 `eof` 为 true。
+
+`source.readChunks(options)` 返回异步迭代器。`frames` 限定总帧数，`chunkFrames` 限定每块的帧数。省略 `frames` 时读取至文件末尾。每次迭代请求一块，退出循环后句柄保持打开。每块包含独立的 `Float32Array`。用 `block.samples[i * block.channels + c]` 读取第 i 帧第 c 声道的采样。
+
+`source.close()` 取消未完成的读取并释放解码器，可重复调用。重载或关闭页面也会释放该页面的句柄。向 `signal` 传入 `AbortSignal` 可单独取消读取，继续使用原句柄。取消时抛出 `AbortError`，错误码为 `AUDIO_ABORTED`。同一句柄同时发起第二次读取会返回 `AUDIO_BUSY`。独立读取多个位置时，请分别打开句柄。
+
 ## App 与系统信息
 
 v0.3.10.19 新增 `reaper.app.getInfo()`，一次返回整个应用的元数据和路径。`getName()`、`getVersion()`、`getId()`、`getRootPath()` 和 `getDataPath()` 仍可单独调用，均返回 Promise。HTML 头部的所有字段均可省略。

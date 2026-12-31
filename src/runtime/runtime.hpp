@@ -262,6 +262,13 @@ private:
     Json logs;
     struct Audio { Work request; std::unique_ptr<AudioJob> job; };
     std::deque<Audio> audio;
+    struct FileSource {
+      std::unique_ptr<AudioJob> job;
+      std::optional<Work> request;
+      uint64_t ticket = 0;
+    };
+    std::map<uint64_t, FileSource> audio_sources;
+    uint64_t last_audio_source = 0;
   };
   Host host_;
   ServiceRegistry services_;
@@ -327,7 +334,7 @@ private:
   Json saved_project_state_;
   Clock::time_point next_theme_ = Clock::now();
   Clock::time_point next_devices_ = Clock::now();
-  uint64_t lifecycle_sequence_ = 0;
+  uint64_t lifecycle_sequence_ = 0, audio_source_sequence_ = 0;
   bool ticking_ = false;
   Clock::time_point diagnostic_tick_at{}, diagnostic_tick_warning{}, diagnostic_until_{};
   void configure_counters();
@@ -377,6 +384,8 @@ private:
   int open_child(Session& parent, const std::string& path, const Json& options);
   void attach_pending_dock(Session& session);
   bool start_async(Session& session, const Work& request);
+  void audio_source_call(Session& session, const Work& request);
+  void advance_source(Session& session, Session::FileSource& source);
   void refresh_icon(Session& session);
   void set_title(Session& session, const std::string& title);
   void finish_undo(int flags = -1);

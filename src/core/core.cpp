@@ -107,7 +107,8 @@ Bridge::Bridge(Host& host, Controls controls)
         {"stream", {{"abi", 1}, {"transport", "websocket-binary"}, {"maxStreams", 128}, {"maxConsumers", 64}, {"maxBytes", 16 * 1024 * 1024},
           {"kinds", {"frame", "audio", "spectrum", "meter", "waveform", "binary", "midi"}}}},
         {"dragDrop", {{"maxFiles", 256}, {"maxTextBytes", value_limit}, {"effect", "copy"}}},
-        {"cleanupTimeoutMs", 2000}, {"audio", {{"maxChannels", 32}, {"maxWaveformPoints", 8192}, {"maxPendingJobs", 8}}}}},
+        {"cleanupTimeoutMs", 2000}, {"audio", {{"maxChannels", 32}, {"maxWaveformPoints", 8192}, {"maxPendingJobs", 8},
+          {"fileSources", true}, {"maxOpenSources", 4}, {"maxSourceSamples", 262144}}}}},
       {"limits", {{"requestBytes", message_limit}, {"pendingCalls", 256}}}};
   });
   for (const auto* name : {"ReaWeb_StreamOpen", "ReaWeb_StreamDetach"})

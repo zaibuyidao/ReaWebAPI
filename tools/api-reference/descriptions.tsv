@@ -1,11 +1,15 @@
 # Declaration summaries supplement runtime/*.d.ts. Key, English, Simplified Chinese.
+# Describe methods with a third-person verb and types or properties by their contents. Keep API names, units and limits identical in both languages.
 ReaWebNativeDescription	SDK signature, parameter directions, attribute constraints and availability for this document.	当前文档中的 SDK 签名、参数方向、属性限制和可用状态。
-reaper.native.has	Check this document's grant, SDK policy and host exports for one SDK function.	检查当前文档授权、SDK 策略和宿主导出。
-reaper.native.describe	Read the SDK signature, supported keys and availability.	读取 SDK 签名、可用参数键与调用状态。
-reaper.native.release	Release an owned SDK resource.	释放当前文档拥有的 SDK 资源。
-reaper.native.read	Read data collected by a native registration.	读取原生注册对象采集的数据。
-reaper.native.run	Call SDK functions by name in a JavaScript function body with optional JSON input. The host invokes equivalent single calls directly.	在 JavaScript 函数体内按官方函数名调用 SDK，可传入 JSON 数据。宿主直接执行可确认等价的单次调用。
+reaper.native.has	Checks this document's grant, SDK policy and host exports for one SDK function.	检查当前文档授权、SDK 策略和宿主导出。
+reaper.native.describe	Reads the SDK signature, supported keys and availability.	读取 SDK 签名、可用参数键与调用状态。
+reaper.native.release	Releases an owned SDK resource.	释放当前文档拥有的 SDK 资源。
+reaper.native.read	Reads data collected by a native registration.	读取原生注册对象采集的数据。
+reaper.native.run	Calls SDK functions by name in a JavaScript function body with optional JSON input. The host invokes equivalent single calls directly.	在 JavaScript 函数体内按官方函数名调用 SDK，可传入 JSON 数据。宿主直接执行可确认等价的单次调用。
+ReaWebAudioBlock	Interleaved audio samples, output format and the actual number of frames read.	交错排列的音频采样、输出格式及实际读取的帧数。
 ReaWebAudioFileInfo	Describes the decoded audio source, including duration, sample rate, channel count and available bit depth.	描述解码器读取的音频源，包括时长、采样率、声道数和可用位深。
+ReaWebAudioReadOptions	Selects the start position, frame count, output sample rate and channel count for a PCM read.	指定读取 PCM 的起点、帧数、输出采样率和声道数。
+ReaWebAudioSource	A document-owned audio file decoder for repeated reads. Close it after use.	当前页面持有的音频文件解码器，支持多次读取。使用后应关闭。
 ReaWebBounds	Window bounds in native desktop units, with the current floating or docked mode.	窗口在桌面原生坐标系中的位置、尺寸及停靠状态。
 ReaWebBrowserCapabilities	Results of feature probes for the current WebView document. A null result indicates an untested feature.	当前 WebView 页面的功能探测结果。null 表示该项尚未验证。
 ReaWebCapabilities	Describes the current runtime handshake, supported namespaces, events and request limits.	当前运行时的握手信息、可用命名空间、事件与请求限制。
@@ -69,6 +73,10 @@ ReaWebWindowState	Current window identity, appearance, dock state, keyboard and 
 devicesChanged	Notifies listeners when the host’s audio or MIDI device configuration changes.	宿主的音频或 MIDI 设备配置变更时通知订阅方。
 file-change	Reports changes observed by a filesystem watcher. Use its ID to identify the watch.	报告文件监视器观察到的变化，通过 ID 区分监视任务。
 native-timer	Identifies the timer that fired for a scheduled host callback.	通过 ID 标识触发调度回调的原生计时器。
+ReaWebAudioSource.close	Cancels the pending read and releases the decoder. Repeated calls are safe.	取消正在进行的读取并释放解码器。可重复调用。
+ReaWebAudioSource.closed	True once this handle starts closing.	此句柄开始关闭后为 true。
+ReaWebAudioSource.readChunks	Reads PCM blocks on demand until the requested frame count or the end of the file.	按需分块读取 PCM，直到读完指定帧数或到达文件末尾。
+ReaWebAudioSource.readSamples	Reads one block of interleaved Float32 samples at the specified time or output frame.	从指定时间或输出帧位置读取一块交错排列的 Float32 采样。
 ReaWebFileWriter.maxChunkBytes	Maximum byte count accepted in one write.	单次写入可接收的最大字节数。
 ReaWebHostService.invoke	Calls a method on the registered service and resolves with its result. Dispatch errors reject the Promise.	调用已注册服务的方法，并异步取得结果。派发错误会使 Promise 拒绝。
 ReaWebHostService.off	Removes registrations of the given callback for this service event.	移除该回调在当前服务事件上的注册。
@@ -87,71 +95,72 @@ JSFX Web UI SDK	Builds an editor for a bound JSFX instance, including parameters
 Native C/C++ SDK	Registers named native services that WebView applications can call.	注册具名原生服务，供 WebView 应用调用。
 Native Streams	Defines native producers and the packet formats consumed by stream clients.	定义原生生产端及数据流消费端读取的数据包格式。
 reaper.app.getInfo	Returns the App metadata, main entry, identity and storage paths in one call.	一次获取应用元数据、主入口、身份和存储路径。
-reaper.app.getRootPath	Returns the absolute path of the local entry and asset directory.	本地入口／资源根目录的绝对路径
-reaper.audio.applyTrackGain	Sets linear gain for a track in the current project, creates one undo point and reads back the result.	通过当前工程的轨道引用设置线性音量，记录一步撤销并回读结果
-reaper.audio.controlTransport	Controls transport in the current project. Accepts play, pause or stop.	操作当前工程的走带，仅接受 play、pause、stop
-reaper.audio.getFileInfo	Reads audio file metadata.	读取音频元数据
-reaper.audio.getFxRef	Resolves an FX in the current project using its track, FX and optional take GUIDs.	按轨道、FX 和可选 Take GUID 解析当前工程内的 FX
-reaper.audio.getTrackMeter	Reads instantaneous peak values and dBFS levels for each channel of the referenced track.	接受上述工程轨道引用，读取各声道瞬时峰值及 dBFS
-reaper.audio.getTrackMix	Reads the name and linear gain of the referenced track.	通过工程轨道引用读取名称和线性音量
-reaper.audio.getWaveform	Reads per-channel minimum and maximum waveform envelopes.	读取各声道 min/max 波形包络
-reaper.audio.setFxParameterLatest	Coalesces pending updates to one FX parameter. Supports normalized values from 0 to 1 and managed undo.	合并同一 FX 参数的待写入值，支持 0–1 标准化值和托管撤销
+reaper.app.getRootPath	Returns the absolute path of the local entry and asset directory.	返回本地入口文件和资源所在目录的绝对路径。
+reaper.audio.applyTrackGain	Sets linear gain for a track in the current project, creates one undo point and reads back the result.	设置当前工程中指定轨道的线性增益，创建一个撤销点并回读结果。
+reaper.audio.controlTransport	Controls transport in the current project. Accepts play, pause or stop.	控制当前工程的走带，仅接受 play、pause 或 stop。
+reaper.audio.getFileInfo	Reads audio file metadata.	读取音频文件的元数据。
+reaper.audio.getFxRef	Resolves an FX in the current project using its track, FX and optional take GUIDs.	按轨道、FX 和可选 Take GUID 解析当前工程内的 FX。
+reaper.audio.getTrackMeter	Reads instantaneous peak values and dBFS levels for each channel of the referenced track.	读取指定轨道各声道的瞬时峰值和电平（dBFS）。
+reaper.audio.getTrackMix	Reads the name and linear gain of the referenced track.	读取指定轨道的名称和线性增益。
+reaper.audio.getWaveform	Reads per-channel minimum and maximum waveform envelopes.	读取各声道的最小值和最大值波形包络。
+reaper.audio.openSource	Opens an audio file with the REAPER decoder for repeated PCM reads.	使用 REAPER 解码器打开音频文件，支持多次读取 PCM。
+reaper.audio.setFxParameterLatest	Coalesces pending updates to one FX parameter. Supports normalized values from 0 to 1 and managed undo.	合并同一 FX 参数的待写入值，支持 0–1 归一化值和托管撤销。
 reaper.debug.error	Prints an error to the REAPER console. Basic also writes errors to the log file.	向 REAPER 控制台输出错误。Basic 模式还会将错误写入日志文件。
 reaper.debug.getLogs	Reads the current window’s in-memory log. Basic retains up to 16 entries and Debug retains up to 200 matching entries.	读取当前窗口的内存日志。Basic 最多保留 16 条记录，Debug 最多保留 200 条匹配的记录。
 reaper.debug.inspect	Prints a debug preview to the REAPER console. Supports circular references.	向 REAPER 控制台输出调试预览，支持循环引用。
 reaper.debug.log	Prints an informational message to the REAPER console, even when diagnostics are off.	向 REAPER 控制台输出信息，关闭诊断后仍可使用。
 reaper.debug.warn	Prints a warning to the REAPER console. In Basic, select Include warnings to write warnings to the log file.	向 REAPER 控制台输出警告。Basic 模式下勾选 Include warnings 可将警告写入日志文件。
-reaper.dialog.selectFolder	Opens the native folder picker. Cancellation returns null.	原生目录选择。取消统一返回 null
-reaper.dialog.openFile	Opens the native file picker.	原生打开文件对话框
-reaper.events.on	Subscribes to a host event and returns an asynchronous unsubscribe function.	订阅宿主事件，返回异步取消订阅函数
-reaper.fs.readBinary	Reads a file as binary data.	读取二进制字节
-reaper.fs.readTextBatch	Reads multiple text files in one directory.	批量读取同一目录中的文本文件
-reaper.fs.readText	Reads a file as UTF-8 text.	读取 UTF-8 文本
-reaper.fs.writeBinary	Writes binary data to a file.	写入二进制字节
-reaper.fs.writeText	Writes UTF-8 text to a file.	写入 UTF-8 文本
-reaper.system.getArchitecture	Returns the extension process architecture: x64, arm64, x86, arm or unknown.	扩展进程架构：x64、arm64、x86、arm、unknown
-reaper.system.getPlatform	Returns windows, macos or linux.	windows、macos 或 linux
-reaper.theme.getColors	Reads semantic theme colors and CSS variables.	读取语义颜色及 CSS 变量
-reaper.transaction.beginUndo	Starts a managed edit gesture and returns a document-scoped token.	开始托管编辑手势，返回本页 token
-reaper.transaction.endUndo	Ends a managed edit gesture.	结束托管编辑手势
-reaper.transaction.withUndo	Runs the callback and ends the undo gesture in finally, preserving the callback result.	执行回调并在 finally 结束 Undo，保留回调返回值
-reaper.window.getMaxRefreshRate	Returns the highest refresh rate in Hz across display modes for the current screen, or null if unknown.	当前窗口所在屏幕在所有可用显示模式中的最高刷新率（Hz），未知时返回 null
-reaper.window.getPosition	Reads the window position, mode and units.	读取当前窗口位置及模式、单位
-reaper.window.getSize	Reads the outer window dimensions, mode and units.	读取当前窗口外部尺寸及模式、单位
-reaper.window.hide	Hides the current window.	隐藏当前窗口
-reaper.window.reload	Requests cleanup and reloads the current page.	请求清理并重新加载当前页面
-reaper.window.setPosition	Sets the floating window position.	设置浮动窗口位置
-reaper.window.show	Shows the current window.	显示当前窗口
-frame	{ sequence, playing?, position?, tempo?, cursor?, lua?, luaAgeMs? }	报告当前帧序号及可用的走带状态、速度、光标和 Lua 帧数据。
-fxchange	{ projectEpoch, available, focused, touched, changeCount }	报告工程代次、可用状态、焦点 FX、最近触碰的 FX 和变更计数。
-projectchange	{ projectEpoch, changeCount }	报告工程代次和变更计数。
+reaper.dialog.selectFolder	Opens the native folder picker. Cancellation returns null.	打开原生文件夹选择对话框。取消时返回 null。
+reaper.dialog.openFile	Opens the native file picker.	打开原生文件选择对话框。
+reaper.events.on	Subscribes to a host event and returns an asynchronous unsubscribe function.	订阅宿主事件，返回异步取消订阅函数。
+reaper.fs.readBinary	Reads a file as binary data.	读取二进制字节。
+reaper.fs.readTextBatch	Reads multiple text files in one directory.	批量读取同一目录中的文本文件。
+reaper.fs.readText	Reads a file as UTF-8 text.	读取 UTF-8 文本。
+reaper.fs.writeBinary	Writes binary data to a file.	写入二进制字节。
+reaper.fs.writeText	Writes UTF-8 text to a file.	写入 UTF-8 文本。
+reaper.system.getArchitecture	Returns the extension process architecture (x64, arm64, x86, arm or unknown).	返回扩展进程的架构（x64、arm64、x86、arm 或 unknown）。
+reaper.system.getPlatform	Returns windows, macos or linux.	返回当前平台（windows、macos 或 linux）。
+reaper.theme.getColors	Reads semantic theme colors and CSS variables.	读取语义颜色及 CSS 变量。
+reaper.transaction.beginUndo	Starts a managed edit gesture and returns a document-scoped token.	开始托管编辑手势，返回当前页面的令牌。
+reaper.transaction.endUndo	Ends a managed edit gesture.	结束托管编辑手势。
+reaper.transaction.withUndo	Runs the callback and ends the undo gesture in finally, preserving the callback result.	执行回调，在 finally 中结束撤销块，并保留回调的返回值。
+reaper.window.getMaxRefreshRate	Returns the highest refresh rate in Hz across display modes for the current screen, or null if unknown.	读取当前窗口所在屏幕在所有可用显示模式中的最高刷新率（Hz）。未知时返回 null。
+reaper.window.getPosition	Reads the window position, mode and units.	读取当前窗口位置及模式、单位。
+reaper.window.getSize	Reads the outer window dimensions, mode and units.	读取当前窗口外部尺寸及模式、单位。
+reaper.window.hide	Hides the current window.	隐藏当前窗口。
+reaper.window.reload	Requests cleanup and reloads the current page.	请求清理并重新加载当前页面。
+reaper.window.setPosition	Sets the floating window position.	设置浮动窗口位置。
+reaper.window.show	Shows the current window.	显示当前窗口。
+frame	Reports the frame sequence number and available transport, position, tempo, cursor and Lua frame data.	报告当前帧序号及可用的走带状态、播放位置、速度、光标和 Lua 帧数据。
+fxchange	Reports the project epoch, availability, focused FX, last touched FX and change count.	报告工程代次、可用状态、焦点 FX、最近触碰的 FX 和变更计数。
+projectchange	Reports the project epoch and change count.	报告工程代次和变更计数。
 transportchange	Legacy WebUI transport event. Reports the project epoch, playback availability, state, positions and master tempo when available.	旧版 WebUI 走带事件。返回工程代次和走带可用状态，并在可获取时返回播放状态、播放位置、编辑光标和工程主速度。
 transportChanged	Legacy Native Monitor transport event. Reports playback state, positions, playback rate and repeat.	旧版 Native Monitor 走带事件。返回播放状态、播放位置、编辑光标、播放速率和循环开关。
-windowstatechange	ReaWebWindowState	窗口状态变化时提供 ReaWebWindowState。
-reaper.audio.decodeMeter	Decode built-in Meter measurements with exact bigint clip counts	解码内置电平表数据，以 bigint 读取精确的削波计数。
-reaper.audio.openStream	PCM, FFT, Peak/RMS/LUFS or realtime waveform	打开 PCM、FFT、电平测量（Peak/RMS/LUFS）或实时波形数据流。
-reaper.audio.resetMeter	Queue reset of an owned built-in loudness analyzer	将当前窗口所拥有的内置响度分析器重置请求加入队列。
-reaper.clipboard.readBinary	Read a custom binary clipboard format	读取指定自定义格式的剪贴板二进制数据。
-reaper.clipboard.writeBinary	Write a custom binary clipboard format	将二进制数据以自定义格式写入剪贴板。
-reaper.fs.watch	Native coalesced file/directory notifications	监听并合并原生文件或目录变更通知。
-reaper.host.send	Queue a string or JSON-serialized value for Lua ReaWeb_Receive. Receive Lua text through events.on('message', callback)	向 Lua 的 ReaWeb_Receive 队列发送字符串或 JSON 序列化值。通过 events.on('message', callback) 接收 Lua 文本。
-reaper.host.service	Named native service with invoke, send, on and off	按名称获取原生服务，支持 invoke、send、on 和 off。
-reaper.realtime.getCapabilities	Query supported sources and rates; no sampling starts	查询支持的采样源和速率，不启动采样。
-reaper.realtime.getDiagnostics	This window's subscriptions and shared sampling counters	读取当前窗口的订阅和共享采样计数。
-reaper.realtime.subscribe	Subscribe to transport, controls on 1–16 tracks, or 1–32 normalized parameters of one FX instance	订阅走带、1–16 条轨道的控件，或单个 FX 实例的 1–32 个归一化参数。
-reaper.stream.getDiagnostics	Stream allocations, consumers and producer counters	读取数据流分配、消费者和生产者计数。
-reaper.stream.open	Attach a binary consumer. latest() reads local cached data	连接二进制数据消费者。latest() 读取本地缓存。
-reaper.system.getDevices	Active audio hardware and MIDI devices	读取当前音频硬件和 MIDI 设备列表。
-reaper.system.getDisplays	Monitor bounds, work areas and effective DPI	读取显示器边界、工作区和有效 DPI。
-reaper.system.openMIDIInput	Selected input or all inputs (-1)	打开指定 MIDI 输入，传入 -1 表示所有输入。
-reaper.system.schedule	One-shot or repeating native timer	创建单次或重复的原生计时器。
-reaper.video.getCapabilities	Backend compatibility, platform and profile limits	查询后端兼容性、平台和视频配置限制。
-reaper.video.getDiagnostics	Frames, capture timing, drops and subscriptions	读取帧数、采集耗时、丢帧和订阅信息。
-reaper.video.getSourceInfo	Final project frame dimensions and original-output budget availability	读取工程最终视频帧尺寸，以及原始输出所需预算是否可用。
-reaper.video.getState	Source, position, resolution and availability	读取视频源、位置、分辨率和可用状态。
-reaper.video.openStream	Shared current-project RGBA8 video	打开当前工程的共享 RGBA8 视频流。
-reaper.video.openSurface	Shared D3D11 presentation on Windows and Metal presentation on macOS, without JavaScript pixel delivery	在 Windows 上使用共享 D3D11 表面，在 macOS 上使用 Metal 呈现视频，像素无需传入 JavaScript。
-reaper.video.openWorkerStream	WebView2 video with pixel ownership in a dedicated rendering worker	打开 WebView2 视频流，由专用渲染工作线程持有像素。
+windowstatechange	Provides ReaWebWindowState when the window state changes.	窗口状态变化时提供 ReaWebWindowState。
+reaper.audio.decodeMeter	Decodes built-in meter measurements and returns exact clip counts as bigint values.	解码内置电平表数据，以 bigint 读取精确的削波计数。
+reaper.audio.openStream	Opens a PCM, FFT, Peak/RMS/LUFS or real-time waveform stream.	打开 PCM、FFT、电平测量（Peak/RMS/LUFS）或实时波形数据流。
+reaper.audio.resetMeter	Queues a reset of the built-in loudness analyzer owned by the current window.	将当前窗口的内置响度分析器的重置请求加入队列。
+reaper.clipboard.readBinary	Reads binary data from the clipboard in the specified custom format.	读取指定自定义格式的剪贴板二进制数据。
+reaper.clipboard.writeBinary	Writes binary data to the clipboard in the specified custom format.	将二进制数据以自定义格式写入剪贴板。
+reaper.fs.watch	Watches a file or directory and coalesces native change notifications.	监听并合并原生文件或目录变更通知。
+reaper.host.send	Queues a string or JSON-serialized value for Lua ReaWeb_Receive. Use events.on('message', callback) to receive text from Lua.	将字符串或 JSON 序列化值加入 Lua 的 ReaWeb_Receive 队列。使用 events.on('message', callback) 接收 Lua 发来的文本。
+reaper.host.service	Returns a named native service with invoke, send, on and off methods.	按名称获取原生服务，支持 invoke、send、on 和 off。
+reaper.realtime.getCapabilities	Queries supported sources and rates without starting sampling.	查询支持的采样源和速率，不启动采样。
+reaper.realtime.getDiagnostics	Reads subscriptions for the current window and shared sampling counters.	读取当前窗口的订阅和共享采样计数。
+reaper.realtime.subscribe	Subscribes to transport, controls on 1–16 tracks or 1–32 normalized parameters of one FX instance.	订阅走带、1–16 条轨道的控件，或单个 FX 实例的 1–32 个归一化参数。
+reaper.stream.getDiagnostics	Reads stream allocations, consumers and producer counters.	读取数据流分配、消费者和生产者计数。
+reaper.stream.open	Attaches a binary stream consumer. Its latest() method reads locally cached data.	连接二进制数据消费者。latest() 读取本地缓存。
+reaper.system.getDevices	Lists active audio hardware and MIDI devices.	读取当前音频硬件和 MIDI 设备列表。
+reaper.system.getDisplays	Reads monitor bounds, work areas and effective DPI.	读取显示器边界、工作区和有效 DPI。
+reaper.system.openMIDIInput	Opens the selected MIDI input. Pass -1 to open all inputs.	打开指定 MIDI 输入，传入 -1 表示所有输入。
+reaper.system.schedule	Creates a one-shot or repeating native timer.	创建单次或重复的原生计时器。
+reaper.video.getCapabilities	Reports backend compatibility, platform and video profile limits.	查询后端兼容性、平台和视频配置限制。
+reaper.video.getDiagnostics	Reads frame counts, capture timing, dropped frames and subscriptions.	读取帧数、采集耗时、丢帧和订阅信息。
+reaper.video.getSourceInfo	Reports final project frame dimensions and whether the original output fits the available budget.	读取工程最终视频帧尺寸，以及原始输出所需预算是否可用。
+reaper.video.getState	Reads the video source, position, resolution and availability.	读取视频源、位置、分辨率和可用状态。
+reaper.video.openStream	Opens a shared RGBA8 video stream for the current project.	打开当前工程的共享 RGBA8 视频流。
+reaper.video.openSurface	Opens a shared D3D11 surface on Windows or a Metal surface on macOS without sending pixels to JavaScript.	在 Windows 上使用共享 D3D11 表面，在 macOS 上使用 Metal 呈现视频，像素无需传入 JavaScript。
+reaper.video.openWorkerStream	Opens a WebView2 video stream whose pixels are owned by a dedicated rendering worker.	打开 WebView2 视频流，由专用渲染工作线程持有像素。
 devices-changed	Reports changes to audio or MIDI device information.	音频或 MIDI 设备信息变化时返回设备快照。
 ReaWebKnownFolder	Case-sensitive name of a user directory resolved by reaper.fs.	reaper.fs 支持的系统用户目录名，区分大小写。
 connectJSFX	Connects a JSFX Web UI to its bound FX instance. The connection includes the initial parameter snapshot and editor size when supported.	将 JSFX Web UI 连接到绑定的 FX 实例。连接时读取初始参数快照，宿主支持时还会读取编辑器尺寸。

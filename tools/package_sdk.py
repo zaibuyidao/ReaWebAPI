@@ -130,8 +130,6 @@ def payload(root, version, revision, reference=None):
                 relative = posixpath.relpath(installed, posixpath.dirname(name))
                 return '](' + relative + separator + anchor + ')'
             text = re.sub(r'\]\(([^)]+)\)', installed_link, text)
-            if name in ('ReaWebAPI/docs/release-notes.md', 'ReaWebAPI/docs/release-notes.zh-CN.md'):
-                text = re.sub(r'\A# ReaWebAPI[ \t]*\r?\n', f'# ReaWebAPI v{version}\n', text, count=1)
             content = text.encode('utf-8')
         elif name in ('ReaWebAPI/SDK/modern/tsconfig.json', 'ReaWebAPI/SDK/runtime-demo/index.html'):
             # Source examples are nested; packaged examples remain beside the SDK declarations.

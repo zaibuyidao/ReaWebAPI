@@ -76,7 +76,7 @@ type lifecycleSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['lifecycle'],
 type lifecycleEvents = RuntimeAssert<RuntimeEqual<Parameters<ReaWebAPI['lifecycle']['on']>[0], 'before-close' | 'before-reload' | 'cleanup'>>;
 type debugSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['debug'], 'log' | 'warn' | 'error' | 'inspect' | 'getLogs' | 'getDiagnostics' | 'openDevTools'>>;
 type fsSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['fs'], 'openMedia' | 'openWrite' | 'readText' | 'readTextBatch' | 'writeText' | 'readBinary' | 'writeBinary' | 'readFile' | 'writeFile' | 'moveFile' | 'getKnownFolder' | 'getKnownFolders' | 'stat' | 'readDirectory' | 'makeDirectory' | 'watch'>>;
-type audioSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['audio'], 'getFileInfo' | 'getWaveform' | 'getTrackMeter' | 'getSelectedTrackRef' | 'getTrackMix' | 'applyTrackGain' | 'controlTransport' | 'getFxRef' | 'setFxParameterLatest' | 'setTrackValueLatest' | 'openStream' | 'resetMeter' | 'decodeMeter'>>;
+type audioSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['audio'], 'openSource' | 'getFileInfo' | 'getWaveform' | 'getTrackMeter' | 'getSelectedTrackRef' | 'getTrackMix' | 'applyTrackGain' | 'controlTransport' | 'getFxRef' | 'setFxParameterLatest' | 'setTrackValueLatest' | 'openStream' | 'resetMeter' | 'decodeMeter'>>;
 type clipboardSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['clipboard'], 'readText' | 'writeText' | 'readBinary' | 'writeBinary'>>;
 type dragDropSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['dragDrop'], 'startFiles' | 'startText'>>;
 type appSurface = RuntimeAssert<RuntimeEqual<keyof ReaWebAPI['app'], 'getInfo' | 'getId' | 'getName' | 'getVersion' | 'getRootPath' | 'getDataPath'>>;
@@ -417,4 +417,15 @@ async function realtimeContract(reaper: ReaWebAPI) {
   await fx.close();
   // @ts-expect-error Only implemented sources are exposed by this SDK.
   await reaper.realtime.subscribe('unknown');
+}
+
+async function audioFileSource(path: string, signal: AbortSignal) {
+  const source = await reaper.audio.openSource(path);
+  try {
+    const {samples}: ReaWebAudioBlock = await source.readSamples({start: 1, sampleRate: 48000, channels: 2, frames: 512});
+    const pcm: Float32Array = samples;
+    for await (const part of source.readChunks({startFrame: 4, chunkFrames: 4096, signal})) pcm[0] = part.samples[0];
+    // @ts-expect-error Single reads take frames, not chunkFrames.
+    await source.readSamples({chunkFrames: 512});
+  } finally { await source.close(); }
 }

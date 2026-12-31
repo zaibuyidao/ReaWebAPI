@@ -1,10 +1,12 @@
 # English declaration and example comments, Simplified Chinese.
+# Match the English source comment exactly. Keep identifiers, units and numeric ranges in the translation.
 1..8192 peak frames per channel; default 1024.	每声道 1–8192 个峰值帧，默认 1024。
 Existing absolute user directory, or null when unavailable. Never creates a directory.	返回已存在的用户目录的绝对路径，不可用时返回 null。不会创建目录。
 One worker request for all 11 directories, or only the specified keys.	通过一次工作线程请求查询全部 11 个目录或指定的目录。
 A detached surface returns only closed: true.	表面分离后仅返回 closed: true。
 Absolute native paths; incoming directories are allowed. No file contents are read.	使用原生绝对路径，支持拖入目录，不读取文件内容。
 Active takes of selected items, not selected MIDI notes.	选中媒体项的活动 Take，不涉及 MIDI 音符选择。
+Actual frames per channel. May be shorter at the end of the file.	每声道实际读取的帧数。接近文件末尾时可能少于请求的帧数。
 App-specific writable directory under REAPER's resource directory.	REAPER 资源目录下的 App 专属可写目录。
 Applies variables and follows changes; disposal restores previous inline values.	应用变量并跟随主题变化，取消后恢复原有内联值。
 Architecture of the running extension process (including under emulation).	扩展进程架构，含模拟运行的进程。
@@ -15,6 +17,7 @@ Bridge failures reject with this shape. Native false/0/null results remain resul
 Built-in meter Float32 prefix (7*C+14): samplePeak[C], truePeak[C], channelRms[C], sampleClipCount[C], truePeakClipCount[C], channelMaxSamplePeak[C], channelMaxTruePeak[C], rmsMomentary, rmsIntegrated, maxRmsMomentary, lufsMomentary, lufsShortTerm, lufsIntegrated, loudnessRange, maxLufsMomentary, maxLufsShortTerm, maxSamplePeak, maxTruePeak, processedSeconds, loudnessRangeLow, loudnessRangeHigh. Global peak maxima reduce the channel maxima. A 6*C Float32 suffix preserves uint64 counters as 24/24/16-bit limbs. Use decodeMeter for exact bigint counts. Prefix counter slots are approximate compatibility values. True Peak, RMS-I, LUFS-M/S/I and LRA follow Cockos loudness_meter. Peaks/channel RMS are linear amplitude. Global RMS is dBFS, loudness is LUFS, LRA is LU. Clip counts and maxima accumulate until reset. Channel RMS covers the publication interval. All meter history shares one reset lifecycle. processedSeconds counts processed PCM frames / sample rate.	内置电平表的 Float32 前缀（7*C+14）依次为 samplePeak[C]、truePeak[C]、channelRms[C]、sampleClipCount[C]、truePeakClipCount[C]、channelMaxSamplePeak[C]、channelMaxTruePeak[C]、rmsMomentary、rmsIntegrated、maxRmsMomentary、lufsMomentary、lufsShortTerm、lufsIntegrated、loudnessRange、maxLufsMomentary、maxLufsShortTerm、maxSamplePeak、maxTruePeak、processedSeconds、loudnessRangeLow、loudnessRangeHigh。全局峰值取各声道最大值。6*C 个 Float32 后缀按 24/24/16 位存储 uint64 计数，使用 decodeMeter 可读取精确 bigint 值。前缀计数为兼容用近似值。真峰值、RMS-I、LUFS-M/S/I 和 LRA 遵循 Cockos loudness_meter。峰值和声道 RMS 使用线性幅度，全局 RMS 使用 dBFS，响度使用 LUFS，LRA 使用 LU。削波计数和最大值持续累计，所有历史数据一起复位。声道 RMS 覆盖当前发布周期。processedSeconds 为已处理 PCM 帧数除以采样率。
 CSS viewport coordinates. Zero width or height hides presentation.	使用视口 CSS 坐标。宽或高为零时隐藏画面。
 Callbacks run before document destruction and may return a Promise. Native cleanup still runs after a 2000 ms deadline.	回调在文档销毁前运行，可返回 Promise。超过 2000 毫秒后仍会执行原生清理。
+Cancels this read without closing the source.	取消本次读取，保持音频源打开。
 Chooses a destination; does not write the file.	选择目标路径，文件由调用方写入。
 Complete source length, in seconds.	完整源文件时长，单位为秒。
 Creation-time request. Transparent windows cannot be docked.	创建时请求透明窗口。透明窗口无法停靠。
@@ -37,17 +40,22 @@ Explicitly trust a loopback HTTP server; regular window.open stays local-file on
 Files run on the worker, relative to the entry directory. Absolute local paths are allowed.	文件操作在工作线程执行。相对路径以入口目录为基准，也支持本地绝对路径。
 Finite radius 0..64 in logical desktop units. Zero removes custom clipping. Suspended while docked/maximized. macOS/Linux use system corners when framed.	半径为 0–64 的有限值，以桌面逻辑单位计。零表示移除自定义裁剪，停靠或最大化时暂停裁剪。macOS 和 Linux 带边框窗口使用系统圆角。
 Fire-and-forget. Dispatch failures are reported to the Runtime error log.	单向发送，分发失败时写入运行时错误日志。
+First output frame in this block.	本块的首个输出帧位置。
 Floating windows only. Values are outer dimensions in native desktop units, not CSS pixels.	仅适用于浮动窗口。外部尺寸以原生桌面单位计。
 Frame channel. `pushed` keeps rising while the page is idle; `luaFrameAgeMs` says how stale Lua's content is.	帧通道。页面空闲时 pushed 继续递增，luaFrameAgeMs 表示 Lua 帧数据的年龄。
 Frame dimensions and row stride, supplied for video packets.	视频包的帧尺寸和每行字节数。
+Frames per channel. For readChunks, the total across all blocks.	每声道帧数。使用 readChunks 时为所有分块的总帧数。
 Host monotonic seconds; not directly comparable with performance.now().	宿主单调时钟的秒数，不能与 performance.now() 直接比较。
 I420 is opt-in, source-resolution only, on verified Windows x64, macOS ARM64 and Linux x86_64 converters.	I420 需显式启用，仅支持源分辨率，适用于已验证的 Windows x64、macOS ARM64 和 Linux x86_64 转换器。
 Identifies a track within one project epoch. The index is only a lookup hint.	标识特定工程代次中的轨道。索引仅用于辅助查找。
 Initial dimensions. Dynamic video packets carry the dimensions of their own pixels.	初始尺寸。动态视频包携带各自的像素尺寸。
+Interleaved Float32 samples. The caller owns the returned array.	交错排列的 Float32 采样。返回的数组归调用方所有。
 JSFX-specific service protocol, when the optional module is registered.	注册可选模块后可用的 JSFX 专用服务协议。
 Last accepted page report. Collection requires matching diagnostic settings and resets on enable/navigation.	最近一次接收的页面报告。采集需要对应的诊断设置，启用或导航时重置。
 For instance identity alone, prefer JSFXConnection.getIdentity().	仅需实例身份时优先使用 JSFXConnection.getIdentity()。
 Native requests made while performance diagnostics were enabled. Only terminal replies count as responses.	启用性能诊断期间发出的 Native 请求。仅最终回复计入响应数。
+Output channels, 1..32. Defaults to the source channel count.	输出声道数，范围为 1–32。默认为源文件的声道数。
+Output sample rate in Hz. Defaults to the source sample rate.	输出采样率，单位为 Hz。默认为源文件的采样率。
 REAPER's 16 GUID bytes, in host order.	REAPER 的 16 字节 GUID，按宿主字节顺序排列。
 Current chain address, including REAPER's input and Container encoding.	当前 FX 链地址，保留 REAPER 的输入 FX 及 Container 编码。
 Resolve this FX without collecting diagnostics. Requires features.identity.	单独查询当前 FX 身份，无需采集诊断信息。需要 features.identity 支持。
@@ -101,16 +109,18 @@ Source/fit video can change dimensions within this connection. maxBytes is the f
 Still safe after off.	调用 off 后仍可安全执行。
 Tempo-map BPM at position, without the playback rate multiplier.	当前位置的速度图 BPM，不含播放速率倍率。
 The creation option is accepted. Check transparency.supported for desktop Alpha.	已接受创建选项。桌面透明支持情况见 transparency.supported。
+True when no more frames are available.	没有更多可读帧时为 true。
 Visibility of the inspector managed by this backend.	当前后端管理的检查器是否可见。
 WebView2 video connection. Pixel ownership stays in the dedicated rendering worker.	WebView2 视频连接。像素由专用渲染工作线程持有。
 Whether this backend can open/hide the native inspector programmatically.	当前后端是否支持通过代码打开或隐藏原生检查器。
 Worker operation. Both paths are entry-relative or absolute filenames. Parent must exist. No overwrite by default. Regular files only, no final symlinks. Cross-volume moves copy then delete. FILE_MOVE_PARTIAL means the complete destination exists but removing the source failed.	在工作线程执行。两个文件名均可使用入口目录相对路径或绝对路径。父目录必须存在，默认禁止覆盖。仅支持普通文件，末级路径不能是符号链接。跨卷移动先复制再删除。FILE_MOVE_PARTIAL 表示目标已完整写入，但删除源文件失败。
 Main HTML application-name or title, or the JSFX desc, falling back to the directory name.	主入口 HTML 的 application-name 或标题，JSFX 使用 desc，最后回退到目录名。
 Version from the reawebapi-version meta tag, or null.	读取 HTML 的 reawebapi-version 元数据，缺省时返回 null。
+Zero-based output frame index. Omit start when using startFrame.	从 0 开始的输出帧索引。使用 startFrame 时应省略 start。
 dBFS; null represents silence. These are instantaneous host peak readings, not RMS/LUFS.	以 dBFS 计，null 表示静音。值为宿主瞬时峰值读数，不代表 RMS 或 LUFS。
 null means the backend has not been verified.	null 表示该后端尚未验证。
 null until the current document reports its state.	当前文档报告状态前为 null。
-safe to repeat	可重复调用
+safe to repeat	可重复调用。
 updateRate follows the project by default, or accepts a fixed finite rate from 1 to 75 FPS.	updateRate 默认跟随工程，也可指定 1–75 FPS 范围内的有限固定值。
 @deprecated Use `current-region-changed`.	兼容名称，不推荐使用。请使用 `current-region-changed`。
 @deprecated Use `devices-changed`.	兼容名称，不推荐使用。请使用 `devices-changed`。

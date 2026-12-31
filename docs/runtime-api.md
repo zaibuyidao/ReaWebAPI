@@ -166,6 +166,32 @@ Jobs own independent PCM sources without adding tracks/items. REAPER calls stay 
 
 Track meters return per-channel peak and peakDb; silence is null in dB. They are snapshots, not RMS/LUFS or an audio stream. Deleted/foreign-document handles are rejected. Errors include `AUDIO_UNSUPPORTED`, `AUDIO_PEAKS_UNAVAILABLE`, `AUDIO_INVALID_DATA`, `AUDIO_TIMEOUT`, `FILE_NOT_FOUND` and `QUEUE_LIMIT`. Unavailable peaks never become fabricated silence. For continuous Peak/True Peak, RMS, LUFS and LRA, use the [built-in Meter](native-streams.md#built-in-meter--loudness-analyzer).
 
+### Reading audio files
+
+`reaper.audio.openSource(path)` opens a local audio file without creating a track or media item. Check `capabilities.runtime.audio.fileSources` before use. Each handle includes the file metadata returned by `getFileInfo`. Up to four handles per document and sixteen per runtime can stay open. The available formats depend on the installed REAPER decoders. File reads use bounded main-thread decoder calls. Cancellation takes effect between calls. Seek precision, channel mapping and resampling depend on the decoder. Use these methods for analysis and file processing. For live FX input, keep using the existing audio streams.
+
+```js
+const source = await reaper.audio.openSource('reference.wav');
+try {
+  const first = await source.readSamples({start: 1, frames: 1024, sampleRate: 48000, channels: 2});
+  console.log(first.startFrame, first.frames, first.samples);
+
+  let peak = 0;
+  for await (const block of source.readChunks({startFrame: 0, chunkFrames: 4096})) {
+    for (const sample of block.samples) peak = Math.max(peak, Math.abs(sample));
+  }
+  console.log(peak);
+} finally {
+  await source.close();
+}
+```
+
+`source.readSamples(options)` returns one `ReaWebAudioBlock`. Specify `start` in seconds or `startFrame` as a zero-based frame on the output sample grid. The default is frame 0. The decoder uses the source rate and channel count unless you set `sampleRate` (integer Hz, 1–768000) or `channels` (1–32). A read defaults to the largest block that fits 262144 interleaved samples. For stereo this is 131072 frames. Read the actual frame count from `frames`. At the end of the file the block can be short or empty and `eof` is true.
+
+`source.readChunks(options)` returns an async iterator. Set `frames` to limit the total number of frames and `chunkFrames` to limit each block. Omit `frames` to continue to the end. Each iteration requests one block, and stopping the loop leaves the handle open. Each block has its own interleaved `Float32Array`. Access channel `c` at frame `i` with `block.samples[i * block.channels + c]`.
+
+`source.close()` cancels an outstanding read and releases the decoder. Closing again is safe. Reloading or closing the document also releases its handles. Pass an `AbortSignal` as `signal` to cancel a read without closing the handle. Cancellation rejects with `AbortError` and code `AUDIO_ABORTED`. A simultaneous read on the same handle fails with `AUDIO_BUSY`. Use separate handles for independent positions.
+
 ## App identity, data and system
 
 New in v0.3.10.19, `reaper.app.getInfo()` returns the whole metadata and path snapshot in one call. The individual `getName()`, `getVersion()`, `getId()`, `getRootPath()` and `getDataPath()` methods remain available. All return Promises. Every HTML field below is optional.

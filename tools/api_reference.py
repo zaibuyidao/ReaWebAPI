@@ -265,9 +265,16 @@ def render(version, revision, *, sdk_header=SDK_HEADER):
         # the same paragraph can describe a different API.
         prose = re.sub(r'^\x60{3}[^\n]*\n.*?^\x60{3}[^\n]*', '', docs[document], flags=re.M | re.S)
         for paragraph in re.split(r'\n\s*\n', prose):
-            match = re.match(r'\x60((?:reaper\.\w+\.\w+|ReaWeb_\w+))(?=[(\x60])', paragraph)
-            if match and match[1] in names:
-                entry = names[match[1]]
+            match = re.match(r'\x60(reaper\.\w+\.\w+|ReaWeb_\w+|source\.\w+)(?=[(\x60])', paragraph)
+            if not match:
+                continue
+            name = match[1]
+            if name.startswith('source.') and document.startswith('runtime-api'):
+                name = name.replace('source.', 'ReaWebAudioSource.', 1)
+            if name in names:
+                entry = names[name]
+                if name.startswith('ReaWebAudioSource.'):
+                    entry.setdefault('related', []).append('runtime.audio.openSource')
                 key = 'detailZh' if document.endswith('.zh-CN') else 'detailEn'
                 value = plain(' '.join(paragraph.splitlines())).replace('；', '。')
                 notes = entry.setdefault(key, [])

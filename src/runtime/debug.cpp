@@ -344,7 +344,7 @@ Json Runtime::diagnostics(int id) const {
       {"luaWrites", s.lua_frame_writes},
       {"luaFrameAgeMs", s.lua_frame.empty() ? Json() :
         Json(std::chrono::duration<double, std::milli>(Clock::now() - s.lua_frame_at).count())}}},
-    {"lifecycleAction", s.lifecycle_action}, {"audioJobs", s.audio.size()}, {"recentLogs", s.logs.is_array() ? s.logs : Json::array()}});
+    {"lifecycleAction", s.lifecycle_action}, {"audioJobs", s.audio.size()}, {"audioSources", s.audio_sources.size()}, {"recentLogs", s.logs.is_array() ? s.logs : Json::array()}});
   return result;
 }
 

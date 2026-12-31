@@ -179,6 +179,7 @@ test('The public SDK excludes the former 730 mirror methods and exposes eighteen
     "openStream",
     "resetMeter",
     "decodeMeter",
+    "openSource",
     "getFileInfo",
     "getWaveform",
     "getTrackMeter",
@@ -227,6 +228,40 @@ test('The public SDK excludes the former 730 mirror methods and exposes eighteen
   assert.deepEqual(documented.sort(), declared.sort());
   const headings = [...inventory.matchAll(/^## reaper\.(\w+)$/gm)].map(match => match[1]);
   assert.deepEqual(headings.sort(), Object.keys(expected).sort());
+});
+
+test('Audio source reads maintain frame coordinates, bounded chunks and decoder lifetime', async () => {
+  const t = await connected(), audio = t.window.reaper.audio;
+  const info = { id: 12, path: 'a.wav', sampleRate: 48000, channels: 2, duration: 3, format: 'WAVE', bitDepth: 16 };
+  const wire = 'ReaWeb_AudioSource';
+  const src = await answer(t, wire, ['open', 'a.wav'], info, audio.openSource('a.wav'));
+  assert.ok(Object.isFrozen(src));
+  assert.equal(src.closed, false);
+  assert.equal(src.id, undefined);
+  const pcm = (count, eof) => ({frames:count, eof, samples:{
+    __reawebBytes: Buffer.from(new Float32Array(count * 2).fill(-.375).buffer).toString('base64')
+  }});
+  for (const options of [{start:-1}, {startFrame:0, start:1}, {frames:131073}, {channels:33},
+    {signal:{}}, {frames:0}, {sampleRate:NaN}, {chunkFrames:8}])
+    await assert.rejects(src.readSamples(options), { code:'INVALID_ARGUMENT' });
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(src.readSamples({signal:aborted.signal}), {name:'AbortError',code:'AUDIO_ABORTED'});
+  const range = (startFrame, frames) => ({startFrame,frames,channels:2,sampleRate:44100});
+  const chunks = src.readChunks({start:.5, sampleRate:44100, frames:5, chunkFrames:3});
+  const first = chunks.next();
+  await assert.rejects(src.readSamples(), {code:'AUDIO_BUSY'});
+  const a = await answer(t, wire, ['read',12,1,range(22050,3)], pcm(3,false), first);
+  assert.equal(a.value.samples.length, 6);
+  assert.equal(a.value.samples[4], -.375);
+  const b = await answer(t, wire, ['read',12,2,range(22053,2)], pcm(1,true), chunks.next());
+  assert.equal(b.value.frames, 1);
+  assert.equal((await chunks.next()).done, true);
+  const closing = src.close();
+  assert.equal(closing, src.close());
+  await answer(t, wire, ['close',12], true, closing);
+  assert.equal(src.closed, true);
+  await assert.rejects(src.readSamples(), {code:'AUDIO_CLOSED'});
 });
 
 test('Media URL handles preserve descriptors and release idempotently', async () => {
