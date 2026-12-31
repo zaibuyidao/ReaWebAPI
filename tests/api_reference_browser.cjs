@@ -78,12 +78,13 @@ async function exercise(frame) {
       check([...visibleIndex()].some(a => a.hash === '#event.project-changed'), 'Project event search for ' + search);
     }
     query('');
+    const gain = lang === 'en' ? 'linear gain' : '线性增益';
+    check(el('runtime.audio.getTrackMix').innerText.includes(gain),
+      'Missing "' + gain + '" in ' + language + ' getTrackMix description');
     if (language === 'en') {
       check(!/\p{Script=Han}/u.test(el('reference').innerText), 'Chinese text in English reference');
-      check(el('runtime.audio.getTrackMix').innerText.includes('linear gain'), 'English inventory description');
     } else {
       check(articles.every(a => [...a.querySelectorAll('p.en,.en')].every(p => !p.getClientRects().length)), 'English prose in Chinese reference');
-      check(el('runtime.audio.getTrackMix').innerText.includes('线性音量'), 'Chinese inventory description');
       const stream = el('type.ReaWebStream').querySelector('code').innerText;
       check(stream.includes('消费者缓存') && !stream.includes('cached data'), 'Localized type comments');
       check(el('service.jsfx.beginParamEdit').innerText.includes('撤销手势'), 'Localized native service');

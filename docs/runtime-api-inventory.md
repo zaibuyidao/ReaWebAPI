@@ -146,8 +146,8 @@ REAPER 工程、对象、播放及窗口状态通知。Host state notifications;
 | `reaper.audio.getFileInfo(path)` | `Promise<ReaWebAudioFileInfo>` | 读取音频元数据 |
 | `reaper.audio.getWaveform(path, options?)` | `Promise<ReaWebWaveform>` | 读取各声道 min/max 波形包络 |
 | `reaper.audio.getSelectedTrackRef()` | `Promise<ReaWebTrackRef \| null>` | 获取当前工程第一条选中轨道的 GUID 和工程 epoch，未选中时返回 null |
-| `reaper.audio.getTrackMix(track)` | `Promise<{ name, volume }>` | 通过工程轨道引用读取名称和线性音量 |
-| `reaper.audio.applyTrackGain(track, volume, undoLabel)` | `Promise<{ name, volume }>` | 通过当前工程的轨道引用设置线性音量，记录一步撤销并回读结果 |
+| `reaper.audio.getTrackMix(track)` | `Promise<{ name, volume }>` | 通过工程轨道引用读取名称和线性增益 |
+| `reaper.audio.applyTrackGain(track, volume, undoLabel)` | `Promise<{ name, volume }>` | 通过当前工程的轨道引用设置线性增益，记录一步撤销并回读结果 |
 | `reaper.audio.controlTransport(action)` | `Promise<null>` | 操作当前工程的走带，仅接受 `play`、`pause`、`stop` |
 | `reaper.audio.getTrackMeter(track)` | `Promise<ReaWebTrackMeter>` | 接受上述工程轨道引用，读取各声道瞬时峰值及 dBFS |
 | `reaper.audio.getFxRef(target)` | `Promise<ReaWebFxRef>` | 按轨道、FX 和可选 Take GUID 解析当前工程内的 FX |
