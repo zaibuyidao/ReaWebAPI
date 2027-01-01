@@ -59,7 +59,7 @@ ReaWebTrackKey	Host track fields exposed by the typed track API.	类型化轨道
 ReaWebTrackMeter	Per-channel linear peaks and their dBFS equivalents. A null dBFS value indicates silence.	各声道的线性峰值及对应 dBFS 数值。dBFS 为 null 表示静音。
 ReaWebTrackProperty	Track properties selectable for a realtime track-controls subscription.	实时轨道控制订阅可选择的轨道属性。
 ReaWebVideoCapabilities	Reports available project video formats, resolution modes and presentation limits.	报告工程视频可用的格式、分辨率模式和显示限制。
-ReaWebVideoDiagnostics	Video state plus capture, delivery and frame-drop measurements.	工程视频状态及捕获、交付和丢帧统计。
+ReaWebVideoDiagnostics	Video state, host settings, last frame selection, timing and delivery counters.	工程视频状态、宿主设置、最近选帧、时序与交付统计。
 ReaWebVideoOptions	Selects the frame size, format and requested update rate for project video.	设置工程视频的画幅、格式及期望更新速率。
 ReaWebVideoSourceInfo	Reports project video source availability, dimensions and native format information.	报告工程视频源是否可用、原始尺寸及原生格式信息。
 ReaWebVideoState	Current project video capture state, including frame size, rate and subscribers.	工程视频的当前捕获状态，包括帧尺寸、速率和订阅数。
@@ -155,10 +155,10 @@ reaper.system.getDisplays	Reads monitor bounds, work areas and effective DPI.	�
 reaper.system.openMIDIInput	Opens the selected MIDI input. Pass -1 to open all inputs.	打开指定 MIDI 输入，传入 -1 表示所有输入。
 reaper.system.schedule	Creates a one-shot or repeating native timer.	创建单次或重复的原生计时器。
 reaper.video.getCapabilities	Reports backend compatibility, platform and video profile limits.	查询后端兼容性、平台和视频配置限制。
-reaper.video.getDiagnostics	Reads frame counts, capture timing, dropped frames and subscriptions.	读取帧数、采集耗时、丢帧和订阅信息。
-reaper.video.getSourceInfo	Reports final project frame dimensions and whether the original output fits the available budget.	读取工程最终视频帧尺寸，以及原始输出所需预算是否可用。
+reaper.video.getDiagnostics	Reads host video settings, frame selection, audio timing, cache offsets and delivery counters.	读取宿主视频设置、选帧、音频时钟、缓存偏差与交付统计。
+reaper.video.getSourceInfo	Reports final frame dimensions, host format, project frame rate, drop-frame timecode and original output budget availability.	读取最终帧尺寸、宿主格式、工程帧率、丢帧时间码标志和原始输出预算可用性。
 reaper.video.getState	Reads the video source, position, resolution and availability.	读取视频源、位置、分辨率和可用状态。
-reaper.video.openStream	Opens a shared RGBA8 video stream for the current project.	打开当前工程的共享 RGBA8 视频流。
+reaper.video.openStream	Opens a shared RGBA8 or verified source-resolution I420 video stream for the current project.	打开当前工程的共享 RGBA8 视频流，符合条件时可选原始分辨率 I420。
 reaper.video.openSurface	Opens a shared D3D11 surface on Windows or a Metal surface on macOS without sending pixels to JavaScript.	在 Windows 上使用共享 D3D11 表面，在 macOS 上使用 Metal 呈现视频，像素无需传入 JavaScript。
 reaper.video.openWorkerStream	Opens a WebView2 video stream whose pixels are owned by a dedicated rendering worker.	打开 WebView2 视频流，由专用渲染工作线程持有像素。
 devices-changed	Reports changes to audio or MIDI device information.	音频或 MIDI 设备信息变化时返回设备快照。

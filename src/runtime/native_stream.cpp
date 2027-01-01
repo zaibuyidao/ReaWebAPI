@@ -61,6 +61,7 @@ int StreamBuffer::publish(const void* data, uint32_t bytes, uint64_t sequence, d
     }
   } catch (...) { slot.state.store(0, std::memory_order_release); return REAWEB_BUFFER_FULL; }
   slot.layout = frame;
+  if (project_video) slot.layout.timeline = video_timeline.load(std::memory_order_acquire);
   if (dynamic_video) dimensions_.store((uint64_t(frame.width) << 32) | frame.height, std::memory_order_release);
   slot.bytes = bytes; slot.sequence = sequence; slot.timestamp = timestamp; slot.order = ++order_;
   slot.timing = timing ? std::optional<Timing>(*timing) : std::nullopt;
@@ -86,7 +87,9 @@ bool StreamBuffer::consume(Packet& packet) {
       auto& slot = slots_[i]; unsigned expected = 2;
       if (!slot.state.compare_exchange_strong(expected, 3, std::memory_order_acquire)) continue;
       if (slot.order > published_before_scan) { slot.state.store(2, std::memory_order_release); continue; }
-      if (slot.order <= consumed_order_) { slot.state.store(0, std::memory_order_release); continue; }
+      if (slot.order <= consumed_order_ || slot.layout.timeline != video_timeline.load(std::memory_order_acquire)) {
+        slot.state.store(0, std::memory_order_release); continue;
+      }
       if (!oldest || slot.order < oldest->order) {
         if (oldest) oldest->state.store(2, std::memory_order_release);
         oldest = &slot;
@@ -287,7 +290,9 @@ Json StreamHub::attach_video_presenter(const std::string& name, int window, uint
       found->second.presenter = presenter;
       found->second.connected = true;
     }
-    descriptor["renderer"] = presenter->diagnostics().value("renderer", "native");
+    const auto diagnostics = presenter->diagnostics();
+    descriptor["renderer"] = diagnostics.value("renderer", "native");
+    if (diagnostics.value("initializing", false)) descriptor["initializing"] = true;
     return descriptor;
   } catch (...) {
     if (presenter) presenter->invalidate();
@@ -429,6 +434,12 @@ size_t StreamHub::consumers(uint64_t handle) const {
   if (index >= slots_.size() || slots_[index].handle.load() != handle || !slots_[index].owned) return 0;
   size_t count = 0; for (const auto& ticket : tickets_) if (ticket.second.buffer == slots_[index].owned) ++count;
   return count;
+}
+void StreamHub::set_video_timeline(uint64_t handle, uint16_t timeline) {
+  std::lock_guard<std::mutex> lock(mutex_); const auto index = handle & 255;
+  if (!handle || index >= slots_.size() || slots_[index].handle.load() != handle) return;
+  const auto& buffer = slots_[index].owned;
+  if (buffer && buffer->project_video) buffer->video_timeline.store(timeline, std::memory_order_release);
 }
 double StreamHub::frame_ack_ms(uint64_t handle) const {
   std::lock_guard<std::mutex> lock(mutex_); const auto index = handle & 255;

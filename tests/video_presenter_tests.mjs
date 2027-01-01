@@ -89,7 +89,7 @@ console.log('I420 single-upload layout, color validation, context recovery and t
 {
  const calls = [], events = {};
  const gl = new Proxy({getParameter: () => 64, getShaderParameter: () => true, getProgramParameter: () => true,
-   getError: () => 0, NO_ERROR: 0, getAttribLocation: () => 0, getUniformLocation: (_, name) => name,
+   getError: () => 0, NO_ERROR: 0, NEAREST: 9728, LINEAR: 9729, getAttribLocation: () => 0, getUniformLocation: (_, name) => name,
  }, {get(target, key){return target[key] ?? (String(key).startsWith('create') ? () => ({}) : (...args) => calls.push([key, ...args]));}});
  const canvas = {width: 8, height: 4, getContext: name => name === 'webgl' ? gl : null,
    addEventListener: (name, fn) => events[name] = fn, removeEventListener: name => delete events[name]};
@@ -100,10 +100,18 @@ console.log('I420 single-upload layout, color validation, context recovery and t
  assert.deepEqual(calls.filter(c => c[0] === 'texImage2D').at(-1).slice(4, 6), [8, 4]);
  assert.deepEqual(calls.filter(c => c[0] === 'uniform4f').at(-1).slice(2), [0, 2.25, 3, 1.5]);
  const uploads = calls.filter(c => c[0] === 'texSubImage2D').length;
+ const scaled = calls.filter(c => c[0] === 'useProgram').at(-1)[1];
+ painter.present(8, 4, true);
+ assert.notEqual(calls.filter(c => c[0] === 'useProgram').at(-1)[1], scaled);
+ assert.deepEqual(calls.filter(c => c[0] === 'texParameteri').slice(-2).map(c => c[3]), [gl.NEAREST, gl.NEAREST]);
  painter.present(7, 5, false);
+ assert.equal(calls.filter(c => c[0] === 'useProgram').at(-1)[1], scaled);
+ assert.deepEqual(calls.filter(c => c[0] === 'texParameteri').slice(-2).map(c => c[3]), [gl.LINEAR, gl.LINEAR]);
  assert.deepEqual(calls.filter(c => c[0] === 'uniform4f').at(-1).slice(2), [0, 0, 7, 5]);
  assert.equal(calls.filter(c => c[0] === 'texSubImage2D').length, uploads, 'Resize reuses the uploaded source texture');
- painter.draw({width: 4, height: 8, bytes: new Uint8Array(128)});
+ assert.equal(calls.filter(c => c[0] === 'flush').length, 0);
+ painter.draw({width: 4, height: 8, bytes: new Uint8Array(128)}, true);
+ assert.deepEqual(calls.slice(-2).map(c => c[0]), ['drawArrays', 'flush']);
  assert.deepEqual([canvas.width, canvas.height], [7, 5], 'Source changes do not reset physical display dimensions');
  assert.deepEqual(calls.filter(c => c[0] === 'texImage2D').at(-1).slice(4, 6), [4, 8]);
  painter.clear(); const draws = calls.filter(c => c[0] === 'drawArrays').length;

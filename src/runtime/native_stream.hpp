@@ -13,7 +13,7 @@ class JsfxTransfer;
 // Internal stream termination reasons, outside the public ABI.
 inline constexpr int stream_track_gone = 1001, stream_project_changed = 1002;
 inline constexpr uint32_t video_max_frame_bytes = 40u * 1024 * 1024;
-struct VideoFrameLayout { uint32_t width = 0, height = 0, stride = 0; };
+struct VideoFrameLayout { uint32_t width = 0, height = 0, stride = 0; uint16_t timeline = 0; };
 class StreamBuffer {
 public:
   struct Timing {
@@ -39,6 +39,7 @@ public:
   std::atomic<int> closed{0};
   std::atomic<uint64_t> published{0}, dropped{0};
   std::atomic<double> frame_ack_ms{-1};
+  std::atomic<uint16_t> video_timeline{0};
 private:
   struct Slot {
     std::atomic<unsigned> state{0};
@@ -86,6 +87,7 @@ public:
   Json info() const;
   size_t consumers(uint64_t handle) const;
   double frame_ack_ms(uint64_t handle) const;
+  void set_video_timeline(uint64_t handle, uint16_t timeline);
   static const char* code(int status);
 private:
   friend class StreamTransport;

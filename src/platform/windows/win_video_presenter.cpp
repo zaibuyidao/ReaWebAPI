@@ -8,7 +8,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <cmath>
 #include <emmintrin.h>
@@ -24,74 +23,22 @@ using Microsoft::WRL::ComPtr;
 void require(HRESULT hr, const char* message) {
   if (FAILED(hr)) throw Error("VIDEO_RENDERER_UNAVAILABLE", std::string(message) + " (" + std::to_string(static_cast<unsigned long>(hr)) + ")");
 }
-const char* shaders = R"HLSL(
-cbuffer Settings : register(b0) { float4 outputSize; float4 sourceRect; };
-Texture2D<float> luma : register(t0);
-Texture2D<float> chromaU : register(t1);
-Texture2D<float> chromaV : register(t2);
-SamplerState linearClamp : register(s0);
-float areaSample(Texture2D<float> plane,float2 center,float2 footprint) {
- uint w,h;plane.GetDimensions(w,h);
- float2 r=max(float2(1,1),min(footprint,float2(16,16)));
- if(all(r<=1))return plane.SampleLevel(linearClamp,center/float2(w,h),0);
- float2 lo=center-r*0.5,hi=center+r*0.5;
- int2 first=int2(floor(lo)),last=int2(ceil(hi))-1,limit=int2(w,h)-1;
- float sum=0;
- [loop] for(int y=first.y;y<=last.y;++y){
-  float wy=min(float(y+1),hi.y)-max(float(y),lo.y);
-  [loop] for(int x=first.x;x<=last.x;++x){
-   float wx=min(float(x+1),hi.x)-max(float(x),lo.x);
-   sum+=wx*wy*plane.Load(int3(clamp(int2(x,y),int2(0,0),limit),0));
-  }
- }
- return sum/(r.x*r.y);
-}
-float4 presentI420(float4 at:SV_Position):SV_Target {
- uint w,h;luma.GetDimensions(w,h);
- float2 scale=sourceRect.zw/outputSize.xy;
- float2 pointInSource=sourceRect.xy+at.xy*scale;
- if(any(pointInSource<0)||any(pointInSource>=float2(w,h)))return float4(0,0,0,1);
- // Integrate the pixel footprint before converting YUV, retaining the display matrix.
- float y=(areaSample(luma,pointInSource,scale)*255.0-16.0)/219.0;
- float u=(areaSample(chromaU,pointInSource*0.5,scale*0.5)*255.0-128.0)/224.0;
- float v=(areaSample(chromaV,pointInSource*0.5,scale*0.5)*255.0-128.0)/224.0;
- return float4(saturate(y+u*float3(0,-0.187324273,1.8556)+v*float3(1.5748,-0.468124273,0)),1);
-}
-float4 videoVertex(uint index:SV_VertexID):SV_Position {
- return float4(index==2?3:-1,index==1?3:-1,0,1);
-}
-Texture2D<float4> rgb : register(t0);
-float4 presentRGB(float4 at:SV_Position):SV_Target {
- uint w,h;rgb.GetDimensions(w,h);
- float2 scale=sourceRect.zw/outputSize.xy;
- float2 samplePoint=sourceRect.xy+at.xy*scale;
- if(any(samplePoint<0)||any(samplePoint>=float2(w,h)))return float4(0,0,0,1);
- float2 r=max(float2(1,1),min(scale,float2(16,16)));
- float2 lo=samplePoint-r*0.5,hi=samplePoint+r*0.5;
- int2 i0=int2(floor(lo)),i1=int2(ceil(hi))-1,limit=int2(w,h)-1;
- int ny=min(i1.y-i0.y+1,17),nx=min(i1.x-i0.x+1,17);
- float3 sum=0;
- [loop] for(int dy=0;dy<ny;++dy){
-  int y=i0.y+dy;
-  float wy=min(float(y+1),hi.y)-max(float(y),lo.y);
-  int cy=clamp(y,0,limit.y);
-  [loop] for(int dx=0;dx<nx;++dx){
-   int x=i0.x+dx;
-   float wx=min(float(x+1),hi.x)-max(float(x),lo.x);
-   sum+=wx*wy*rgb.Load(int3(clamp(x,0,limit.x),cy,0)).rgb;
-  }
- }
- return float4(sum/(r.x*r.y),1);
-}
-)HLSL";
+#ifdef REAWEB_PRECOMPILED_VIDEO
+#include "videoVertex.h"
+#include "presentRGB.h"
+#include "presentI420.h"
+#else
+#include "video_shader_source.h"
+#endif
 
 class CompositionHost final : public WinVideoHost {
 public:
   ComPtr<IDCompositionDevice> composition;
   ComPtr<IDCompositionTarget> target;
+  const HWND window;
   uint64_t generation = 0;
   const DWORD thread = GetCurrentThreadId();
-  explicit CompositionHost(HWND window) {
+  explicit CompositionHost(HWND handle) : window(handle) {
     require(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&composition)), "Cannot create video composition device");
     require(composition->CreateTargetForHwnd(window, FALSE, &target), "Cannot create video composition target");
   }
@@ -113,6 +60,77 @@ struct Layout {
   double content_width = 0, content_height = 0;
   bool aspect = true, visible = false;
 };
+// Hit testing is only a diagnostic hint. A transparent overlay may receive
+// mouse input without hiding pixels. Never use this to discard a video frame.
+int exposed_points(HWND window, const Layout& layout) {
+  if (!layout.visible || !window || !IsWindow(window)) return -1;
+  const auto root = GetAncestor(window, GA_ROOT);
+  if (!root || !IsWindowVisible(window) || IsIconic(root)) return 0;
+  POINT origin{};
+  if (!ClientToScreen(window, &origin)) return -1;
+  int count = 0;
+  for (int j : {1, 3, 5}) for (int i : {1, 3, 5}) {
+    const POINT p{origin.x + LONG(layout.x) + i * layout.width / 6,
+                  origin.y + LONG(layout.y) + j * layout.height / 6};
+    const auto hit = WindowFromPoint(p);
+    if (hit && GetAncestor(hit, GA_ROOT) == root) ++count;
+  }
+  return count;
+}
+using PresentationClock = std::chrono::steady_clock;
+// Per swapchain. DXGI supplies two distinct counters: SyncRefreshCount
+// dates the QPC sample and PresentRefreshCount dates a submitted flip.
+struct DxgiSampling {
+  UINT sync = 0, last_id = 0, last_refresh = 0;
+  LONGLONG sync_time = 0;
+  double period_ms = 0;
+  unsigned intervals = 0;
+  bool have_flip = false;
+  UINT agreed_id = 0, agreed_sync = 0;
+  PresentationClock::time_point agreement{};
+
+  void sample(UINT count, LONGLONG time, double frequency) {
+    if (time <= sync_time || frequency <= 0) return;
+    const UINT elapsed = count - sync;
+    const double ms = sync_time && elapsed && elapsed <= 8
+      ? (time - sync_time) * 1000.0 / frequency / elapsed : 0;
+    if (ms < 1 || ms > 100) {
+      period_ms = 0;
+      intervals = 0;
+    } else if (!period_ms || std::abs(ms - period_ms) > period_ms * 0.06) {
+      period_ms = ms;
+      intervals = 1;
+    } else {
+      period_ms += (ms - period_ms) * 0.15;
+      if (intervals < 3) ++intervals;
+    }
+    sync = count;
+    sync_time = time;
+  }
+
+  // Avoid immediately asking both APIs for an unchanged, already
+  // corroborated sample. Always cross-check jumps and disagreements.
+  bool confirm(UINT first, const DXGI_FRAME_STATISTICS_MEDIA& media,
+               PresentationClock::time_point now) const {
+    if (first == media.PresentCount) return false;
+    if (media.PresentCount + 1 != first || media.PresentCount != agreed_id ||
+        media.SyncRefreshCount != agreed_sync || intervals < 3) return true;
+    const double age = std::chrono::duration<double, std::milli>(now - agreement).count();
+    return age >= (std::min)(4.0, period_ms / 4);
+  }
+
+  // A skipped ID need not be a dropped frame. Separately identify
+  // contiguous submissions bracketed by consecutive DXGI refreshes.
+  bool consecutive(UINT id, UINT refresh, size_t skipped) {
+    const bool result = have_flip && skipped && id - last_id == skipped + 1 &&
+                        refresh - last_refresh == 1;
+    last_id = id;
+    last_refresh = refresh;
+    have_flip = true;
+    return result;
+  }
+};
+
 struct Surface {
   std::atomic<bool> invalidated{false}, failed{false}, redraw{true};
   std::mutex mutex;
@@ -121,22 +139,64 @@ struct Surface {
   ComPtr<IDCompositionVisual> visual;
   bool has_frame = false, statistics_available = false;
   uint64_t submitted = 0, presented = 0, dropped = 0, sequence = 0;
+  uint64_t retries = 0, statistics_failures = 0, unobserved = 0;
+  double max_observation_gap_ms = 0, refresh_period_ms = 0;
+  uint64_t single_refresh_skips = 0;
+  PresentationClock::time_point oldest_pending{};
+  size_t pending_count = 0;
   double first_presented = 0, last_presented = 0, max_present_ms = 0;
   std::string error;
   // The following resources are owned exclusively by the source worker.
+  DxgiSampling sampling;
   ComPtr<IDXGISwapChain1> chain;
+  // Reuse views while the actual buffer and processor enumerator match.
+  // A resize replaces the chain, and source size changes can replace just
+  // the enumerator. Neither invalidation requires flushing the device.
+  ComPtr<ID3D11Texture2D> back_buffer;
+  ComPtr<ID3D11RenderTargetView> render_target;
+  ComPtr<ID3D11VideoProcessorOutputView> video_output;
+  void set_back_buffer(ID3D11Texture2D* back) {
+    if (back_buffer.Get() == back) return;
+    render_target.Reset();
+    video_output.Reset();
+    back_buffer = back;
+  }
   ComPtr<IDXGISwapChainMedia> media;
+  ComPtr<IDXGISwapChain2> paced;
+  PresentationClock::time_point last_arrival{};
+  double interval_ms = 0;
+  // Start with room for the second flip. The first arrival gap can
+  // include the delay between opening a paused surface and pressing Play.
+  std::atomic<UINT> frame_latency{2};
+  unsigned cadence_samples = 0;
   HANDLE frame_ready = nullptr;
   bool frame_permitted = false;
   bool content_attached = false;
   bool content_changed = false;
   float visual_x = 0, visual_y = 0;
   int width = 0, height = 0;
-  UINT observed_present = 0;
+  std::chrono::steady_clock::time_point last_sample{};
   uint64_t submitted_sequence = 0, observed_sequence = 0, epoch = 0;
   uint64_t retry_sequence = 0, retry_epoch = 0;
-  struct Pending { UINT id; uint64_t sequence, epoch; bool clear; };
+  PresentationClock::time_point retry_started{};
+  struct Pending {
+    UINT id; uint64_t sequence, epoch; bool clear;
+    PresentationClock::time_point submitted = PresentationClock::now();
+  };
   std::deque<Pending> pending;
+  // The queue is worker-owned. Publish its diagnostic snapshot under mutex.
+  void snapshot_pending() {
+    pending_count = pending.size();
+    oldest_pending = pending.empty() ? PresentationClock::time_point{} : pending.front().submitted;
+  }
+  void reset_pending() {
+    pending.clear();
+    retry_sequence = 0;
+    sampling = {};
+    std::lock_guard<std::mutex> guard(mutex);
+    refresh_period_ms = 0;
+    snapshot_pending();
+  }
   ComPtr<ID3D11VideoProcessorEnumerator> video_enumerator;
   ComPtr<ID3D11VideoProcessor> video_processor;
   uint32_t video_width = 0, video_height = 0;
@@ -144,17 +204,44 @@ struct Surface {
   bool video_unavailable = false;
 };
 struct Slot {
-  // 0 free, 1 being copied, 2 queued, 3 retained current, 4 GPU retirement.
+  // CPU ownership: free, being copied, queued, retained for redraw.
+  // UpdateSubresource has consumed the CPU bytes by the time we retire
+  // the frame. Only reuse of its GPU textures has to wait for the query.
   std::atomic<unsigned> status{0};
+  std::atomic<bool> gpu_pending{false};
+  void retire() {
+    gpu_pending = true;
+    status = 0;
+  }
   std::vector<unsigned char> bytes;
+  std::shared_ptr<const std::vector<unsigned char>> storage;
+  void stage(const VideoPresentationFrame& frame, bool rgba) {
+    if (rgba && frame.storage && frame.storage->data() == frame.data && frame.storage->size() == frame.bytes) {
+      storage = frame.storage;
+      return;
+    }
+    storage.reset();
+    // Borrowed packets include mixed Web/native delivery and pool pressure.
+    if (frame.bytes > bytes.capacity())
+      std::vector<unsigned char>(frame.data, frame.data + frame.bytes).swap(bytes);
+    else
+      bytes.assign(frame.data, frame.data + frame.bytes);
+  }
+  void discard_queued() {
+    storage.reset();
+    status = 0;
+  }
   uint32_t width = 0, height = 0, texture_width = 0, texture_height = 0;
   uint64_t sequence = 0, epoch = 0;
+  uint16_t timeline = 0;
   bool clear = false;
   bool conversion_counted = false;
   std::array<ComPtr<ID3D11Texture2D>, 3> textures;
   std::array<ComPtr<ID3D11ShaderResourceView>, 3> views;
   ComPtr<ID3D11Query> completion;
   ComPtr<ID3D11Texture2D> video_texture;
+  ComPtr<ID3D11VideoProcessorEnumerator> input_enumerator;
+  ComPtr<ID3D11VideoProcessorInputView> video_input;
   uint32_t video_width = 0, video_height = 0;
   bool video_uploaded = false, shader_uploaded = false;
 };
@@ -163,10 +250,11 @@ struct Worker {
   const bool i420;
   std::atomic<uint64_t> dimensions;
   std::array<Slot, 3> slots;
-  std::atomic<bool> stopping{false}, failed{false};
+  std::atomic<bool> stopping{false}, failed{false}, initializing{true};
   std::atomic<uint64_t> epoch{1}, dropped{0}, uploaded{0}, converted{0};
+  std::atomic<uint16_t> timeline{0};
   std::mutex surfaces_mutex, wake_mutex;
-  std::condition_variable wake;
+  HANDLE wake = nullptr, timer = nullptr;
   std::vector<std::shared_ptr<Surface>> surfaces;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
@@ -181,7 +269,55 @@ struct Worker {
   Slot* current = nullptr;
   uint64_t current_epoch = 1;
   double qpc_frequency = 1;
-  Worker(int w, int h, bool yuv) : width(w), height(h), i420(yuv), dimensions((uint64_t(w) << 32) | uint32_t(h)) {}
+  Worker(int w, int h, bool yuv) : width(w), height(h), i420(yuv), dimensions((uint64_t(w) << 32) | uint32_t(h)) {
+    wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wake) throw Error("VIDEO_RENDERER_UNAVAILABLE", "Cannot wake video worker");
+    timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+  }
+  ~Worker() {
+    if (timer) CloseHandle(timer);
+    CloseHandle(wake);
+  }
+  void notify() noexcept { SetEvent(wake); }
+  void wait_for_work(const std::vector<std::shared_ptr<Surface>>& states, bool retiring) {
+    // The auto-reset event retains notifications that arrive just before the
+    // wait. A DXGI permit consumed here must be passed on to draw().
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS]{wake};
+    Surface* waiting[MAXIMUM_WAIT_OBJECTS]{};
+    DWORD count = 1;
+    bool pending = false, retry = false, multi_frame = false;
+    for (const auto& state : states) {
+      if (state->invalidated || !state->chain) continue;
+      // Arm the permit immediately after Present. It may arrive before
+      // the next video frame or before the next statistics poll.
+      if (!state->pending.empty() &&
+          PresentationClock::now() - state->pending.back().submitted < std::chrono::milliseconds(100))
+        pending = true;
+      multi_frame |= state->pending.size() > 1 && state->frame_latency == 2;
+      if (!state->retry_sequence && state->pending.empty()) continue;
+      retry |= state->retry_sequence != 0;
+      if (!state->frame_permitted && state->frame_ready && count < MAXIMUM_WAIT_OBJECTS - 1) {
+        waiting[count] = state.get();
+        handles[count++] = state->frame_ready;
+      }
+    }
+    // No incoming frames and no recent submissions: a stale statistic
+    // on an obscured or paused window need not wake us every 4 ms.
+    // More than one outstanding flip can invalidate an intermediate
+    // statistics sample. Use a shorter interval only during such bursts.
+    DWORD timeout = retiring || retry ? 1 : pending ? (multi_frame ? 2 : 4) : 32;
+    if (timer && (pending || retry || retiring)) {
+      LARGE_INTEGER due{};
+      due.QuadPart = -10000LL * timeout;
+      if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        handles[count++] = timer;
+        timeout = INFINITE;
+      }
+    }
+    const auto result = WaitForMultipleObjects(count, handles, FALSE, timeout);
+    if (result == WAIT_FAILED) throw Error("VIDEO_RENDERER_UNAVAILABLE", "Cannot wait for video viewport");
+    if (result < count && waiting[result]) waiting[result]->frame_permitted = true;
+  }
   std::vector<std::shared_ptr<Surface>> attached() {
     std::lock_guard<std::mutex> guard(surfaces_mutex);
     return surfaces;
@@ -193,6 +329,7 @@ struct Worker {
       state->failed = true;
     }
   }
+#ifndef REAWEB_PRECOMPILED_VIDEO
   ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
     static std::mutex cache_mutex;
     static std::map<std::string, ComPtr<ID3DBlob>> cache;
@@ -211,6 +348,7 @@ struct Worker {
     cache[key] = code;
     return code;
   }
+#endif
   void initialize() {
     require(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
       nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "Cannot create video D3D device");
@@ -218,9 +356,15 @@ struct Worker {
     ComPtr<IDXGIDevice> dxgi; require(device.As(&dxgi), "Cannot query video DXGI device");
     ComPtr<IDXGIAdapter> adapter; require(dxgi->GetAdapter(&adapter), "Cannot query video adapter");
     require(adapter->GetParent(IID_PPV_ARGS(&factory)), "Cannot query video factory");
+#ifdef REAWEB_PRECOMPILED_VIDEO
+    require(device->CreateVertexShader(videoVertex, sizeof(videoVertex), nullptr, &vertex), "Cannot create video vertex shader");
+    require(device->CreatePixelShader(i420 ? presentI420 : presentRGB, i420 ? sizeof(presentI420) : sizeof(presentRGB),
+      nullptr, &pixel), "Cannot create video pixel shader");
+#else
     auto vs = compile("videoVertex", "vs_5_0"), ps = compile(i420 ? "presentI420" : "presentRGB", "ps_5_0");
     require(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex), "Cannot create video vertex shader");
     require(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel), "Cannot create video pixel shader");
+#endif
     D3D11_SAMPLER_DESC desc{};
     desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -233,22 +377,75 @@ struct Worker {
     }
     LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency); qpc_frequency = double(frequency.QuadPart);
   }
-  void statistics(Surface& state) {
-    if (!state.chain) return;
-    UINT id = 0; LONGLONG time = 0; HRESULT hr;
-    if (state.media) { DXGI_FRAME_STATISTICS_MEDIA value{}; hr = state.media->GetFrameStatisticsMedia(&value); id = value.PresentCount; time = value.SyncQPCTime.QuadPart; }
-    else { DXGI_FRAME_STATISTICS value{}; hr = state.chain->GetFrameStatistics(&value); id = value.PresentCount; time = value.SyncQPCTime.QuadPart; }
-    { std::lock_guard<std::mutex> guard(state.mutex); state.statistics_available = SUCCEEDED(hr); }
-    if (FAILED(hr) || id == state.observed_present) return;
-    state.observed_present = id;
-    const auto found = std::find_if(state.pending.begin(), state.pending.end(), [id](const Surface::Pending& item) { return item.id == id; });
-    if (found == state.pending.end()) return;
-    if (found->epoch == epoch && found->sequence != state.observed_sequence) {
-      state.observed_sequence = found->sequence;
-      std::lock_guard<std::mutex> guard(state.mutex);
-      if (!found->clear) { ++state.presented; if (!state.first_presented) state.first_presented = time/qpc_frequency; state.last_presented = time/qpc_frequency; }
+  struct Observation {
+    UINT id;
+    LONGLONG time;
+    UINT refresh = 0;
+  };
+  void record(Surface& state, Observation media, Observation regular) {
+    // Media and standard statistics may describe different flips on the
+    // same poll. Reconcile both in this chain's submission order, including
+    // UINT wraparound. Never infer that an intervening ID was displayed.
+    auto consumed = state.pending.begin();
+    for (auto it = consumed; it != state.pending.end(); ++it) {
+      if (it->id != media.id && it->id != regular.id) continue;
+      const auto sample = it->id == media.id ? media : regular;
+      const auto skipped = static_cast<size_t>(std::distance(consumed, it));
+      state.unobserved += skipped;
+      if (it->epoch != epoch || it->clear || sample.time <= 0) state.sampling.have_flip = false;
+      else if (state.sampling.consecutive(it->id, sample.refresh, skipped))
+        state.single_refresh_skips += skipped;
+      consumed = std::next(it);
+      if (it->epoch == epoch && it->sequence != state.observed_sequence) {
+        state.observed_sequence = it->sequence;
+        if (!it->clear) {
+          const double time = sample.time / qpc_frequency;
+          ++state.presented;
+          if (!state.first_presented) state.first_presented = time;
+          state.last_presented = (std::max)(state.last_presented, time);
+        }
+      }
+      if (media.id == regular.id) break;
     }
-    state.pending.erase(state.pending.begin(), std::next(found));
+    if (consumed != state.pending.begin()) {
+      state.pending.erase(state.pending.begin(), consumed);
+      state.snapshot_pending();
+    }
+  }
+  void statistics(Surface& state) {
+    if (!state.chain || state.pending.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const double gap = std::chrono::duration<double, std::milli>(now - state.last_sample).count();
+    state.last_sample = now;
+    DXGI_FRAME_STATISTICS_MEDIA media{};
+    DXGI_FRAME_STATISTICS regular{};
+    const bool has_media = state.media && SUCCEEDED(state.media->GetFrameStatisticsMedia(&media));
+    // On a jump, ask the second source before retiring any skipped IDs.
+    const bool has_regular = (!has_media || state.sampling.confirm(state.pending.front().id, media, now)) &&
+      SUCCEEDED(state.chain->GetFrameStatistics(&regular));
+    if (has_regular && has_media && regular.PresentCount == media.PresentCount &&
+        regular.SyncRefreshCount == media.SyncRefreshCount) {
+      state.sampling.agreed_id = media.PresentCount;
+      state.sampling.agreed_sync = media.SyncRefreshCount;
+      state.sampling.agreement = now;
+    } else if (!has_media || has_regular) {
+      state.sampling.agreement = {};
+    }
+    std::lock_guard<std::mutex> guard(state.mutex);
+    state.max_observation_gap_ms = (std::max)(state.max_observation_gap_ms, gap);
+    state.statistics_available = has_media || has_regular;
+    if (!state.statistics_available) {
+      ++state.statistics_failures;
+      state.sampling = {};
+      state.refresh_period_ms = 0;
+      return;
+    }
+    state.sampling.sample(has_media ? media.SyncRefreshCount : regular.SyncRefreshCount,
+                          has_media ? media.SyncQPCTime.QuadPart : regular.SyncQPCTime.QuadPart, qpc_frequency);
+    state.refresh_period_ms = state.sampling.intervals >= 3 ? state.sampling.period_ms : 0;
+    const Observation a{media.PresentCount, media.SyncQPCTime.QuadPart, media.PresentRefreshCount};
+    const Observation b{regular.PresentCount, regular.SyncQPCTime.QuadPart, regular.PresentRefreshCount};
+    record(state, has_media ? a : b, has_regular ? b : a);
   }
   void release_surface(Surface& state, bool detach = true) {
     if (detach) {
@@ -257,10 +454,12 @@ struct Worker {
     }
     if (state.frame_ready) { CloseHandle(state.frame_ready); state.frame_ready = nullptr; }
     state.frame_permitted = false;
-    state.pending.clear(); state.media.Reset(); state.chain.Reset();
+    state.set_back_buffer(nullptr);
+    state.reset_pending(); state.paced.Reset(); state.media.Reset(); state.chain.Reset();
   }
   void upload_video(Slot& slot) {
     if (!slot.video_texture || slot.video_width != slot.width || slot.video_height != slot.height) {
+      slot.video_input.Reset(); slot.input_enumerator.Reset();
       slot.video_texture.Reset();
       D3D11_TEXTURE2D_DESC desc{}; desc.Width = slot.width; desc.Height = slot.height;
       desc.MipLevels = desc.ArraySize = 1; desc.SampleDesc.Count = 1;
@@ -290,6 +489,7 @@ struct Worker {
     const bool changed = state.video_width != slot.width || state.video_height != slot.height ||
       state.video_output_width != state.width || state.video_output_height != state.height;
     if (changed) {
+      state.video_output.Reset();
       state.video_processor.Reset(); state.video_enumerator.Reset(); state.video_unavailable = false;
       state.video_width = slot.width; state.video_height = slot.height;
       state.video_output_width = state.width; state.video_output_height = state.height;
@@ -321,12 +521,20 @@ struct Worker {
         D3D11_VIDEO_COLOR black{}; black.RGBA.A = 1;
         video_context->VideoProcessorSetOutputBackgroundColor(processor, FALSE, &black);
       }
-      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{}; in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-      ComPtr<ID3D11VideoProcessorInputView> input;
-      require(video_device->CreateVideoProcessorInputView(slot.video_texture.Get(), state.video_enumerator.Get(), &in_desc, &input), "Cannot create video processor input");
-      D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{}; out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-      ComPtr<ID3D11VideoProcessorOutputView> output;
-      require(video_device->CreateVideoProcessorOutputView(back, state.video_enumerator.Get(), &out_desc, &output), "Cannot create video processor output");
+      if (!slot.video_input || slot.input_enumerator.Get() != state.video_enumerator.Get()) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{};
+        in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        require(video_device->CreateVideoProcessorInputView(slot.video_texture.Get(), state.video_enumerator.Get(),
+          &in_desc, slot.video_input.ReleaseAndGetAddressOf()), "Cannot create video processor input");
+        slot.input_enumerator = state.video_enumerator;
+      }
+      state.set_back_buffer(back);
+      if (!state.video_output) {
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{};
+        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        require(video_device->CreateVideoProcessorOutputView(back, state.video_enumerator.Get(),
+          &out_desc, &state.video_output), "Cannot create video processor output");
+      }
       const auto round = [](double value) { return LONG(std::lround(value)); };
       RECT source{round((std::max)(0.f, uv[0]) * slot.width), round((std::max)(0.f, uv[1]) * slot.height),
         round((std::min)(1.f, uv[0] + uv[2]) * slot.width), round((std::min)(1.f, uv[1] + uv[3]) * slot.height)};
@@ -337,15 +545,26 @@ struct Worker {
       video_context->VideoProcessorSetStreamSourceRect(processor, 0, TRUE, &source);
       video_context->VideoProcessorSetStreamDestRect(processor, 0, TRUE, &destination);
       video_context->VideoProcessorSetOutputTargetRect(processor, TRUE, &target);
-      D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable = TRUE; stream.pInputSurface = input.Get();
-      require(video_context->VideoProcessorBlt(processor, output.Get(), 0, 1, &stream), "Cannot scale video frame");
+      D3D11_VIDEO_PROCESSOR_STREAM stream{}; stream.Enable = TRUE; stream.pInputSurface = slot.video_input.Get();
+      require(video_context->VideoProcessorBlt(processor, state.video_output.Get(), 0, 1, &stream), "Cannot scale video frame");
       return true;
     } catch (const Error&) {
       state.video_unavailable = true; return false;
     }
   }
+  void retry_present(Surface& state, const Slot& slot) {
+    if (!slot.clear && state.submitted_sequence != slot.sequence &&
+        (state.retry_sequence != slot.sequence || state.retry_epoch != slot.epoch)) {
+      state.retry_started = PresentationClock::now();
+      state.retry_sequence = slot.sequence;
+      state.retry_epoch = slot.epoch;
+      std::lock_guard<std::mutex> guard(state.mutex);
+      ++state.retries;
+    }
+    state.redraw = true;
+  }
   bool draw(Surface& state, Slot& slot, bool fresh) {
-    if (state.invalidated || state.failed || slot.epoch != epoch) return false;
+    if (state.invalidated || state.failed || slot.epoch != epoch || slot.timeline != timeline) return false;
     Layout layout; bool redraw;
     { std::lock_guard<std::mutex> guard(state.mutex); layout = state.layout; redraw = state.redraw.exchange(false); }
     if (!layout.visible || !layout.width || !layout.height) {
@@ -365,21 +584,40 @@ struct Worker {
       DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width = layout.width; desc.Height = layout.height; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
       desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = 3;
       desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.Scaling = DXGI_SCALING_STRETCH; desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.Scaling = DXGI_SCALING_STRETCH;
+      // Both shaders and the processor fill the clipped viewport, including
+      // letterboxing, with opaque video. No per-pixel blending is needed.
+      desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
       require(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &state.chain), "Cannot create video viewport swapchain");
-      ComPtr<IDXGISwapChain2> paced;
-      require(state.chain.As(&paced), "Cannot configure video viewport latency");
-      require(paced->SetMaximumFrameLatency(2), "Cannot bound video viewport latency");
-      state.frame_ready = paced->GetFrameLatencyWaitableObject();
+      require(state.chain.As(&state.paced), "Cannot configure video viewport latency");
+      require(state.paced->SetMaximumFrameLatency(state.frame_latency.load()), "Cannot bound video viewport latency");
+      state.frame_ready = state.paced->GetFrameLatencyWaitableObject();
       if (!state.frame_ready) throw Error("VIDEO_RENDERER_UNAVAILABLE", "Cannot monitor video viewport availability");
-      state.chain.As(&state.media); state.observed_present = 0; state.width = layout.width; state.height = layout.height;
+      state.chain.As(&state.media); state.width = layout.width; state.height = layout.height;
       state.content_changed = true;
+    }
+    if (fresh && !slot.clear) {
+      // One queued flip is sufficient for film rates. At 50/60 fps the
+      // next upload can arrive just before the compositor releases a buffer.
+      // Estimate wall cadence so variable playback rates work as well.
+      const auto now = PresentationClock::now();
+      const double delta = std::chrono::duration<double, std::milli>(now - state.last_arrival).count();
+      state.last_arrival = now;
+      if (delta > 100) { state.interval_ms = 0; state.cadence_samples = 0; }
+      else if (delta > 0 && state.cadence_samples < 1) ++state.cadence_samples;
+      else if (delta > 0) {
+        if (state.cadence_samples < 4) ++state.cadence_samples;
+        state.interval_ms = state.interval_ms ? (7 * state.interval_ms + delta) / 8 : delta;
+        const UINT limit = state.interval_ms < 22 ? 2 :
+          state.cadence_samples >= 4 && state.interval_ms > 27 ? 1 : state.frame_latency.load();
+        if (limit != state.frame_latency && SUCCEEDED(state.paced->SetMaximumFrameLatency(limit)))
+          state.frame_latency = limit;
+      }
     }
     if (!state.frame_permitted) {
       const auto ready = WaitForSingleObject(state.frame_ready, 0);
       if (ready == WAIT_TIMEOUT) {
-        if (!slot.clear && state.submitted_sequence != slot.sequence) { state.retry_sequence = slot.sequence; state.retry_epoch = slot.epoch; }
-        state.redraw = true;
+        retry_present(state, slot);
         return false;
       }
       if (ready != WAIT_OBJECT_0) throw Error("VIDEO_RENDERER_UNAVAILABLE", "Cannot poll video viewport availability");
@@ -393,35 +631,45 @@ struct Worker {
       uv = {float((uv[0] - (1 - fw) / 2) / fw), float((uv[1] - (1 - fh) / 2) / fh), float(uv[2] / fw), float(uv[3] / fh)};
     }
     if (!draw_video(state, slot, back.Get(), uv)) {
-      ComPtr<ID3D11RenderTargetView> target; require(device->CreateRenderTargetView(back.Get(), nullptr, &target), "Cannot create video viewport target");
+      state.set_back_buffer(back.Get());
+      if (!state.render_target)
+        require(device->CreateRenderTargetView(back.Get(), nullptr, &state.render_target), "Cannot create video viewport target");
       D3D11_VIEWPORT viewport{0, 0, float(layout.width), float(layout.height), 0, 1}; context->RSSetViewports(1, &viewport);
       if (!slot.shader_uploaded) upload_shader(slot);
-      float values[8]={float(layout.width),float(layout.height),0,0,uv[0]*slot.width,uv[1]*slot.height,uv[2]*slot.width,uv[3]*slot.height};
+      float values[8]={float(layout.width),float(layout.height),float(slot.width),float(slot.height),uv[0]*slot.width,uv[1]*slot.height,uv[2]*slot.width,uv[3]*slot.height};
       context->UpdateSubresource(constants.Get(), 0, nullptr, values, 0, 0); auto* cb=constants.Get(); context->PSSetConstantBuffers(0,1,&cb);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); context->VSSetShader(vertex.Get(),nullptr,0); context->PSSetShader(pixel.Get(),nullptr,0);
       ID3D11ShaderResourceView* views[] = {slot.views[0].Get(), slot.views[1].Get(), slot.views[2].Get()};
       const UINT plane_count = i420 ? 3 : 1;
       context->PSSetShaderResources(0, plane_count, views);
       auto* filter = sampler.Get(); context->PSSetSamplers(0, 1, &filter);
-      auto* render_target = target.Get(); context->OMSetRenderTargets(1, &render_target, nullptr);
+      auto* render_target = state.render_target.Get(); context->OMSetRenderTargets(1, &render_target, nullptr);
       context->Draw(3, 0);
       ID3D11ShaderResourceView* empty[3]{};
       context->PSSetShaderResources(0, plane_count, empty); context->OMSetRenderTargets(0, nullptr, nullptr);
     }
     if (i420 && !slot.conversion_counted) { slot.conversion_counted = true; ++converted; }
-    if (state.invalidated || slot.epoch != epoch) return true;
+    if (state.invalidated || slot.epoch != epoch || slot.timeline != timeline) return true;
+    // Upload and conversion can span a refresh under load.
+    statistics(state);
     const auto started=std::chrono::steady_clock::now();
     // A replacement must have a front buffer before the visual switches to it.
     const HRESULT result=state.chain->Present(state.content_changed ? 0 : 1,DXGI_PRESENT_DO_NOT_WAIT);
     {std::lock_guard<std::mutex> guard(state.mutex);state.max_present_ms=(std::max)(state.max_present_ms,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());}
-    if(result==DXGI_ERROR_WAS_STILL_DRAWING){if(!slot.clear&&state.submitted_sequence!=slot.sequence){state.retry_sequence=slot.sequence;state.retry_epoch=slot.epoch;}state.redraw=true;return true;}
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) { retry_present(state, slot); return true; }
     require(result,"Cannot present video viewport");
     state.frame_permitted=false;
     state.retry_sequence=0;
     {std::lock_guard<std::mutex> guard(state.mutex);state.has_frame=!slot.clear;state.sequence=slot.sequence;}
     UINT id=0; require(state.chain->GetLastPresentCount(&id),"Cannot query video submission");
     if(state.submitted_sequence!=slot.sequence){state.submitted_sequence=slot.sequence;std::lock_guard<std::mutex> guard(state.mutex);if(!slot.clear)++state.submitted;}
-    state.pending.push_back({id,slot.sequence,slot.epoch,slot.clear});if(state.pending.size()>64)state.pending.pop_front();
+    if (state.pending.empty()) state.last_sample = std::chrono::steady_clock::now();
+    state.pending.push_back({id, slot.sequence, slot.epoch, slot.clear});
+    {
+      std::lock_guard<std::mutex> guard(state.mutex);
+      if (state.pending.size() > 64) { state.pending.pop_front(); ++state.unobserved; }
+      state.snapshot_pending();
+    }
     if(!state.content_attached||state.content_changed||state.visual_x!=layout.x||state.visual_y!=layout.y){
       require(state.visual->SetOffsetX(layout.x),"Cannot position video viewport");require(state.visual->SetOffsetY(layout.y),"Cannot position video viewport");
       require(state.visual->SetContent(state.chain.Get()),"Cannot set video viewport content");require(state.composition->Commit(),"Cannot commit video viewport");
@@ -430,8 +678,12 @@ struct Worker {
     return true;
   }
   void upload_shader(Slot& slot) {
-    if (slot.texture_width != slot.width || slot.texture_height != slot.height) {
-      // A queued slot has no outstanding GPU readers after its retirement query.
+    // RGBA uses integer loads clipped to the current frame. Keep a larger
+    // allocation across e.g. 4K -> portrait -> 4K. The planar shader uses
+    // normalized coordinates and still requires exact-size planes.
+    const bool allocate = i420 ? slot.texture_width != slot.width || slot.texture_height != slot.height
+                               : slot.texture_width < slot.width || slot.texture_height < slot.height;
+    if (allocate) {
       slot.views = {}; slot.textures = {};
       for (int plane = 0; plane < (i420 ? 3 : 1); ++plane) {
         D3D11_TEXTURE2D_DESC tex{};
@@ -450,7 +702,15 @@ struct Worker {
       context->UpdateSubresource(slot.textures[0].Get(), 0, nullptr, data, slot.width, 0);
       context->UpdateSubresource(slot.textures[1].Get(), 0, nullptr, data + luma_bytes, slot.width / 2, 0);
       context->UpdateSubresource(slot.textures[2].Get(), 0, nullptr, data + luma_bytes + luma_bytes / 4, slot.width / 2, 0);
-    } else context->UpdateSubresource(slot.textures[0].Get(), 0, nullptr, slot.bytes.data(), slot.width * 4, 0);
+    } else {
+      const D3D11_BOX frame{0, 0, 0, slot.width, slot.height, 1};
+      const bool full = slot.width == slot.texture_width && slot.height == slot.texture_height;
+      const auto* pixels = slot.storage ? slot.storage->data() : slot.bytes.data();
+      context->UpdateSubresource(slot.textures[0].Get(), 0, full ? nullptr : &frame, pixels, slot.width * 4, 0);
+      // D3D11 has consumed the CPU data. Do not pin a transport message
+      // through presentation retries, paused redraws or GPU retirement.
+      slot.storage.reset();
+    }
     slot.shader_uploaded = true;
   }
   void upload(Slot& slot) {
@@ -475,36 +735,85 @@ struct Worker {
     }
     if (commands) { context->End(slot.completion.Get()); context->Flush(); }
   }
+  // Only claim queued slots under the same lock used for seek eviction.
+  // Neither GPU work nor copying the frame holds this lock.
+  Slot* take_next(bool& waiting_for_gpu) {
+    std::lock_guard<std::mutex> lock(wake_mutex);
+    Slot* next = nullptr;
+    for (auto& slot : slots) if (slot.status == 2) {
+      if (slot.epoch != epoch || slot.timeline != timeline) slot.discard_queued();
+      else if (!next || slot.sequence < next->sequence) next = &slot;
+    }
+    // Do not let a newer, ready slot overtake the oldest queued frame.
+    waiting_for_gpu = next && next->gpu_pending;
+    if (waiting_for_gpu) return nullptr;
+    if (next) next->status = 3;
+    return next;
+  }
+  Slot* reserve(uint16_t next_timeline, uint64_t next_epoch) {
+    std::lock_guard<std::mutex> lock(wake_mutex);
+    timeline = next_timeline;
+    Slot* selected = nullptr;
+    for (auto& slot : slots) {
+      if (slot.status == 2 && (slot.timeline != next_timeline || slot.epoch != next_epoch)) slot.discard_queued();
+      if (slot.status == 0 && (!selected || (selected->gpu_pending && !slot.gpu_pending)))
+        selected = &slot;
+    }
+    if (selected) selected->status = 1;
+    return selected;
+  }
   void run() noexcept {
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     try {
       initialize();
+      initializing = false;
       while(!stopping&&!failed){
         require(device->GetDeviceRemovedReason(),"Video D3D device was removed");
         auto states=attached();
-        for(auto& state:states)if(!state->invalidated)statistics(*state);
-        for(auto& slot:slots)if(slot.status==4&&context->GetData(slot.completion.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK)slot.status=0;
+        for (auto& state : states) if (!state->invalidated) statistics(*state);
         if(current_epoch!=epoch){
-          current_epoch=epoch;if(current){current->status=4;current=nullptr;}
-          for(auto& state:states){state->visual->SetContent(nullptr);state->composition->Commit();state->content_attached=false;state->pending.clear();state->redraw=true;std::lock_guard<std::mutex> guard(state->mutex);state->has_frame=false;}
+          current_epoch=epoch;if(current){current->retire();current=nullptr;}
+          for(auto& state:states){state->visual->SetContent(nullptr);state->composition->Commit();state->content_attached=false;state->reset_pending();state->redraw=true;std::lock_guard<std::mutex> guard(state->mutex);state->has_frame=false;}
         }
-        Slot* next=nullptr;for(auto& slot:slots)if(slot.status==2&&(!next||slot.sequence<next->sequence))next=&slot;
-        bool fresh=false;
-        if(next){if(next->epoch!=epoch)next->status=0;else{
-          // Leave the next viewport permit for the new size instead of retrying the old frame.
-          if(current&&current->width==next->width&&current->height==next->height)draw_surfaces(states,*current,false,true);
-          upload(*next);if(current)current->status=4;current=next;current->status=3;fresh=true;
-        }}
-        if(current)draw_surfaces(states,*current,fresh);
+        // Give a busy single viewport a bounded chance to present the
+        // retained frame. Never make another viewport wait, or delay a seek.
+        const bool defer = current && states.size() == 1 && !states.front()->invalidated &&
+          states.front()->retry_sequence == current->sequence && states.front()->retry_epoch == current->epoch &&
+          current->epoch == epoch && current->timeline == timeline &&
+          PresentationClock::now() - states.front()->retry_started <
+            std::chrono::milliseconds(states.front()->frame_latency == 2 ? 18 : 8);
+        bool waiting_for_gpu = false;
+        auto* next = defer ? nullptr : take_next(waiting_for_gpu);
+        if (next) {
+          // A change of source dimensions does not invalidate the retained
+          // texture. Retry it before uploading its successor on this timeline.
+          if (current && current->epoch == next->epoch && current->timeline == next->timeline)
+            draw_surfaces(states, *current, false, true);
+          if (current) current->retire();
+          current = next;
+          upload(*next);
+        }
+        // Always fence a fresh upload, even if a seek arrived while it was in flight.
+        if (current && (next || (current->timeline == timeline && current->epoch == epoch)))
+          draw_surfaces(states, *current, next != nullptr);
+        bool retiring = false;
+        for (auto& slot : slots) if (slot.gpu_pending) {
+          const auto result = context->GetData(slot.completion.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+          require(result, "Cannot retire video texture");
+          if (result == S_OK) slot.gpu_pending = false;
+          else retiring = true;
+        }
         std::vector<std::shared_ptr<Surface>> removed;
         {std::lock_guard<std::mutex> guard(surfaces_mutex);for(auto it=surfaces.begin();it!=surfaces.end();)if((*it)->invalidated){removed.push_back(*it);it=surfaces.erase(it);}else ++it;}
         for(auto& state:removed)release_surface(*state);
-        std::unique_lock<std::mutex> lock(wake_mutex);wake.wait_for(lock,std::chrono::milliseconds(4));
+        if (!stopping && ((waiting_for_gpu && retiring) || (defer && states.front()->retry_sequence) ||
+            std::none_of(slots.begin(), slots.end(), [](const Slot& s) { return s.status == 2; })))
+          wait_for_work(states, retiring);
       }
     }catch(const std::exception& error){fail(error.what());}
     for(auto& state:attached())release_surface(*state);
     if(context){context->ClearState();context->Flush();}
-    for (auto& slot : slots) { slot.views = {}; slot.textures = {}; slot.video_texture.Reset(); slot.completion.Reset(); }
+    for (auto& slot : slots) { slot.views = {}; slot.textures = {}; slot.video_input.Reset(); slot.input_enumerator.Reset(); slot.video_texture.Reset(); slot.completion.Reset(); }
     constants.Reset();sampler.Reset();vertex.Reset();pixel.Reset();factory.Reset();video_context.Reset();video_device.Reset();context.Reset();device.Reset();
     CoUninitialize();
   }
@@ -515,24 +824,25 @@ public:
   Source(int width,int height,bool i420):worker(std::make_shared<Worker>(width,height,i420)) {
     std::thread([state=worker]{state->run();}).detach();
   }
-  ~Source() override{worker->stopping=true;worker->wake.notify_one();}
+  ~Source() override{worker->stopping=true;worker->notify();}
   void submit(const VideoPresentationFrame& frame) override {
     if(worker->failed||worker->stopping)return;
-    if(!frame.data||!frame.bytes){++worker->epoch;worker->wake.notify_one();return;}
+    if(!frame.data||!frame.bytes){++worker->epoch;worker->notify();return;}
     const uint32_t width=frame.width?frame.width:uint32_t(worker->width),height=frame.height?frame.height:uint32_t(worker->height);
     if(!width||!height||width>8192||height>8192||uint64_t(width)*height>10485760||
        (worker->i420&&((width&1)||(height&1)))||(frame.stride&&frame.stride!=width*(worker->i420?1:4))||
        frame.bytes!=size_t(width)*height*(worker->i420?3:8)/2){worker->fail("Invalid native video frame dimensions");return;}
     const uint64_t epoch=frame.discontinuity?++worker->epoch:worker->epoch.load();
-    Slot* selected=nullptr;for(auto& slot:worker->slots){unsigned free=0;if(slot.status.compare_exchange_strong(free,1)){selected=&slot;break;}}
+    Slot* selected = worker->reserve(frame.timeline, epoch);
     if(!selected){++worker->dropped;return;}
     try {
-      if(frame.bytes>selected->bytes.capacity())std::vector<unsigned char>(frame.bytes).swap(selected->bytes);
-      else selected->bytes.resize(frame.bytes);
+      selected->stage(frame, !worker->i420);
     }
     catch(const std::exception& error){selected->status=0;worker->fail(error.what());return;}
-    selected->width=width;selected->height=height;
-    std::memcpy(selected->bytes.data(),frame.data,frame.bytes);selected->sequence=frame.sequence;selected->epoch=epoch;selected->clear=frame.discontinuity;selected->status=2;worker->wake.notify_one();
+    selected->width=width;selected->height=height;selected->timeline=frame.timeline;
+    selected->sequence = frame.sequence; selected->epoch = epoch; selected->clear = frame.discontinuity;
+    { std::lock_guard<std::mutex> lock(worker->wake_mutex); selected->status = 2; }
+    worker->notify();
   }
 };
 class Presenter final : public WinVideoPresenter {
@@ -547,13 +857,13 @@ class Presenter final : public WinVideoPresenter {
 public:
   Presenter(std::shared_ptr<CompositionHost> host,std::shared_ptr<Source> source):host_(std::move(host)),source_(std::move(source)) {
     state_->composition=host_->composition;require(host_->composition->CreateVisual(&state_->visual),"Cannot create native video visual");generation_=host_->attach(state_->visual.Get());
-    {std::lock_guard<std::mutex> guard(source_->worker->surfaces_mutex);source_->worker->surfaces.push_back(state_);}source_->worker->wake.notify_one();
+    {std::lock_guard<std::mutex> guard(source_->worker->surfaces_mutex);source_->worker->surfaces.push_back(state_);}source_->worker->notify();
   }
   ~Presenter() override{invalidate();}
   std::shared_ptr<VideoPresentationSource> source()const override{return source_;}
   bool closed()const override{return state_->invalidated||state_->failed||source_->worker->failed;}
   void detach_view()noexcept override{host_->detach(generation_);}
-  void invalidate()noexcept override{state_->invalidated=true;if(GetCurrentThreadId()==host_->thread)detach_view();source_->worker->wake.notify_one();}
+  void invalidate()noexcept override{state_->invalidated=true;if(GetCurrentThreadId()==host_->thread)detach_view();source_->worker->notify();}
   void layout(const Json& value)override{layout_=value;update_view(bounds_,scale_,visible_);}
   void update_view(const RECT& bounds,double scale,bool visible)override {
     bounds_=bounds;scale_=scale;visible_=visible;
@@ -573,15 +883,30 @@ public:
       }
     }
     {std::lock_guard<std::mutex> guard(state_->mutex);const auto& old=state_->layout;if(old.width==next.width&&old.height==next.height&&old.x==next.x&&old.y==next.y&&old.uv==next.uv&&old.content_width==next.content_width&&old.content_height==next.content_height&&old.aspect==next.aspect&&old.visible==next.visible)return;state_->layout=next;state_->redraw=true;}
-    source_->worker->wake.notify_one();
+    source_->worker->notify();
   }
   Json diagnostics()const override {
-    std::lock_guard<std::mutex> guard(state_->mutex);const bool available=state_->statistics_available;
+    Layout layout;
+    { std::lock_guard<std::mutex> guard(state_->mutex); layout = state_->layout; }
+    const auto exposed = exposed_points(host_->window, layout);
+    std::lock_guard<std::mutex> guard(state_->mutex);
+    const bool available = state_->statistics_available;
+    const double pending_ms = state_->pending_count
+      ? std::chrono::duration<double, std::milli>(PresentationClock::now() - state_->oldest_pending).count() : 0;
     const auto dimensions=source_->worker->dimensions.load();
+    const auto source_drops=source_->worker->dropped.load();
     return {{"renderer","native-d3d11"},{"closed",closed()},{"hasFrame",state_->has_frame},{"submittedFrames",state_->submitted},
-      {"presentedFrames",available?Json(state_->presented):Json(nullptr)},{"droppedFrames",state_->dropped+source_->worker->dropped.load()},
+      {"presentedFrames",available?Json(state_->presented):Json(nullptr)},{"droppedFrames",state_->dropped+source_drops},
       {"sourceWidth",uint32_t(dimensions>>32)},{"sourceHeight",uint32_t(dimensions)},{"sequence",state_->sequence},
-      {"sourceUploadedFrames",source_->worker->uploaded.load()},{"sourceConvertedFrames",source_->worker->converted.load()},{"sourceDroppedFrames",source_->worker->dropped.load()},
+      {"sourceUploadedFrames",source_->worker->uploaded.load()},{"sourceConvertedFrames",source_->worker->converted.load()},{"sourceDroppedFrames",source_drops},
+      {"initializing",source_->worker->initializing.load() && !closed()},
+      {"maximumFrameLatency",state_->frame_latency.load()},
+      {"refreshPeriodMs",state_->refresh_period_ms ? Json(state_->refresh_period_ms) : Json(nullptr)},
+      {"singleRefreshSkips",state_->single_refresh_skips},
+      {"exposedSamplePoints",exposed < 0 ? Json(nullptr) : Json(exposed)},
+      {"pendingPresents",state_->pending_count},{"oldestPendingPresentMs",pending_ms},
+      {"presentationRetries",state_->retries},{"unobservedPresents",state_->unobserved},
+      {"statisticsFailures",state_->statistics_failures},{"maxObservationGapMs",state_->max_observation_gap_ms},
       {"presentationAvailable",available},{"presentationCounter","dxgi-observed"},
       {"presentationFPS",available?Json(state_->presented>1&&state_->last_presented>state_->first_presented?(state_->presented-1)/(state_->last_presented-state_->first_presented):0):Json(nullptr)},
       {"maxDrawableAcquireMs",state_->max_present_ms},{"error",state_->error}};

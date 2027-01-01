@@ -9,7 +9,9 @@ using namespace reaweb;
 #define CHECK(value) do { if (!(value)) throw std::runtime_error(#value); } while (0)
 
 struct Source final : VideoPresentationSource {
-  struct Frame { uint64_t sequence; double timestamp; bool clear; std::vector<unsigned char> bytes; VideoFrameLayout layout; };
+  struct Frame { uint64_t sequence; double timestamp; bool clear; std::vector<unsigned char> bytes; VideoFrameLayout layout;
+    std::shared_ptr<const std::vector<unsigned char>> storage;
+  };
   std::mutex mutex;
   std::condition_variable changed;
   std::vector<Frame> frames;
@@ -18,7 +20,7 @@ struct Source final : VideoPresentationSource {
     if (fail) throw std::runtime_error("GPU allocation failure");
     std::lock_guard<std::mutex> lock(mutex);
     frames.push_back({frame.sequence, frame.timestamp, frame.discontinuity,
-                      {frame.data, frame.data + frame.bytes}, {frame.width, frame.height, frame.stride}});
+                      {frame.data, frame.data + frame.bytes}, {frame.width, frame.height, frame.stride}, frame.storage});
     changed.notify_all();
   }
   void wait(size_t count) {
@@ -101,6 +103,12 @@ int main() {
     hub.attach_video_presenter("surface.video", 6, 7, "reaweb://test", [&](const Json&) { return late_view; });
     late_source->wait(1); CHECK(late_source->snapshot()[0].sequence == 11);
     CHECK(source->snapshot().size() == 1);
+#ifdef _WIN32
+    const auto retained_pixels = frames.front().storage;
+    CHECK(retained_pixels && *retained_pixels == frames.front().bytes);
+    CHECK(late_source->snapshot().front().storage == retained_pixels);
+#endif
+    std::fill(std::begin(pixels), std::end(pixels), 93);
     hub.detach(tokens[0], 2); CHECK(!views[0]->closed() && hub.consumers(handle) == 6);
     hub.detach(tokens[0], 1); CHECK(views[0]->closed() && !views[1]->closed());
     CHECK(!hub.video_presenter(tokens[0], 1, 7));
@@ -116,6 +124,11 @@ int main() {
     CHECK(hub.publish(REAWEB_FRAME, handle, pixels, sizeof(pixels), 13, 0.75) == REAWEB_OK);
     source->wait(3); late_source->wait(3);
     CHECK(source->snapshot().back().sequence == 13);
+#ifdef _WIN32
+    CHECK(*retained_pixels == std::vector<unsigned char>(64, 37));
+    CHECK(source->snapshot().back().storage != retained_pixels);
+    CHECK(source->snapshot().back().bytes == std::vector<unsigned char>(64, 93));
+#endif
     CHECK(hub.consumers(handle) == 5);
     const auto failure = hub.video_presenter_diagnostics(broken_info["token"], 7, 7);
     CHECK(failure["closed"] == true && failure["errorCode"] == "VIDEO_RENDERER_UNAVAILABLE");

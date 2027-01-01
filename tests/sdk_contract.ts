@@ -13,7 +13,11 @@ async function projectVideo() {
   const caps: ReaWebVideoCapabilities = await reaper.video.getCapabilities();
   await reaper.video.openStream({updateRate: 30000 / 1001});
   await reaper.video.openStream({updateRate: 75});
-  const source: ReaWebVideoSourceInfo = await reaper.video.getSourceInfo(); void source;
+  const source: ReaWebVideoSourceInfo = await reaper.video.getSourceInfo();
+  const hostFormat: 'RGBA' | 'YV12' | 'YUY2' | null = source.hostFormat;
+  const fps: number | null = source.projectFrameRate;
+  const dropFrame: boolean | null = source.dropFrame;
+  void hostFormat; void fps; void dropFrame;
   await reaper.video.openStream({resolution:'source'});
   await reaper.video.openStream({resolution:'fit',width:1920,height:1080,preserveAspect:true});
   const stream: ReaWebStream = await reaper.video.openStream({source: 'project', width: 1280, height: 720, updateRate: 'auto'});
@@ -21,6 +25,12 @@ async function projectVideo() {
   await stream.close();
   const state: ReaWebVideoState = await reaper.video.getState();
   const diagnostics: ReaWebVideoDiagnostics = await reaper.video.getDiagnostics();
+  const timeline: number | undefined = stream.latest()?.timelineId;
+  const delay: number | null = diagnostics.hostConfig.video_delayms;
+  const delta: number | undefined = diagnostics.frameSelection?.cacheOffsetMs;
+  const flags: number | undefined = diagnostics.frameSelection?.miscFlags;
+  const repeats: number = diagnostics.unchangedReads;
+  void timeline; void delay; void delta; void flags; void repeats;
   const tracks = await reaper.realtime.subscribe('track-controls', {
     tracks: ['{11111111-1111-1111-1111-111111111111}'], properties: ['volume', 'solo'],
     onData(snapshot) {
@@ -366,6 +376,7 @@ async function nativeVideoSurfaceContract(reaper: ReaWebAPI) {
   await surface.setLayout({ ...layout, preserveAspect: true });
   const diagnostics: ReaWebVideoSurfaceDiagnostics = await surface.getDiagnostics();
   const windowsDiagnostics: ReaWebVideoSurfaceDiagnostics = { closed: false, renderer: 'native-d3d11',
+    refreshPeriodMs: null, singleRefreshSkips: 0,
     presentationCounter: 'dxgi-observed', presentationAvailable: false, presentedFrames: null, presentationFPS: null };
   const failedSurface: ReaWebVideoSurfaceDiagnostics = { closed: true, errorCode: 'VIDEO_RENDERER_UNAVAILABLE', error: 'Device initialization failed' };
   const closed: boolean = diagnostics.closed;

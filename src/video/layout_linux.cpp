@@ -93,6 +93,17 @@ bool detect(const Image& image, Addresses& found) {
       for (size_t k = rule.mask_begin; k < rule.mask_begin + rule.mask_count; ++k)
         std::fill_n(code.begin() + operands[k], 4, 0);
       if (JsfxTransfer::sha256(code) != rule.digest) continue;
+      if (rule.role == Role::fx_setter || rule.role == Role::cache_setter) {
+        const bool fx = rule.role == Role::fx_setter;
+        const auto operand = function + (fx ? 64 : 74);
+        const auto key = operand + 4 + read<int32_t>(image.base + operand);
+        const char* name = fx ? "fx_mode" : "playback_cache";
+        const auto length = std::strlen(name) + 1;
+        // The official ELF places constants in the read-only executable
+        // load segment. The referenced bytes must match the full key.
+        if (key <= 0 || !image.contains(PT_LOAD, key, length, PF_R, PF_W) ||
+            std::memcmp(image.base + key, name, length)) continue;
+      }
       if (matched[j] || !bind(found, rule.role, function)) return false;
       matched[j] = true;
       for (size_t k = rule.ref_begin; k < rule.ref_begin + rule.ref_count; ++k) {
@@ -135,7 +146,7 @@ bool select_layout(const Image& image, VideoBuild& result) {
 
   constexpr struct { Role role; size_t width; } fields[]{
     {Role::visible, 1}, {Role::window, 8}, {Role::frame, 8}, {Role::processed, 8},
-    {Role::monitor_hash, 8}, {Role::frame_index, 8}, {Role::is_visible, 8},
+    {Role::monitor_hash, 8}, {Role::frame_index, 8}, {Role::misc_flags, 4}, {Role::fx_mode, 4}, {Role::playback_cache, 8}, {Role::is_visible, 8},
     {Role::converter, 4}, {Role::codec_version, 1},
   };
   for (const auto& field : fields) {
@@ -158,6 +169,11 @@ bool select_layout(const Image& image, VideoBuild& result) {
   candidate.source_hash = at(Role::source_hash);
   candidate.cached = at(Role::cached);
   candidate.destroy_sources = at(Role::destroy_sources);
+  candidate.active_project = at(Role::active_project);
+  candidate.output_rate = at(Role::output_rate);
+  candidate.fx_mode = at(Role::fx_mode);
+  candidate.playback_cache = at(Role::playback_cache);
+  candidate.misc_flags = at(Role::misc_flags);
   candidate.frame_index = at(Role::frame_index);
   candidate.is_visible = at(Role::is_visible);
   candidate.transform = at(Role::transform);

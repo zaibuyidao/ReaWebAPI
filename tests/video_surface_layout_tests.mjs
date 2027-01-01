@@ -4,6 +4,94 @@ import vm from 'node:vm';
 import { appSource as app, videoPreview } from './video_preview_module.mjs';
 const { surfaceLayout, createSurfaceLayout, nativePresentationRate } = videoPreview;
 
+test('Demo checks the host format, converter and per-output alignment before requesting I420', () => {
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function canRequestI420('), app.indexOf('async function detach(')), context);
+  const info = { available: true, width: 1920, height: 1080, nativeFormat: 'i420',
+    colorMatrix: 'bt709', colorRange: 'limited', colorConversion: 'reaper-sse' };
+  for (const native of [true, false]) {
+    assert.equal(context.canRequestI420(info, native), true, 'older extensions omit hostFormat');
+    assert.equal(context.canRequestI420({ ...info, hostFormat: 'YV12', colorConversion: 'reaper-neon' }, native), true);
+    for (const invalid of [{ hostFormat: 'YUY2' }, { hostFormat: 'RGBA' }, { hostFormat: null }, { available: false },
+      { nativeFormat: null }, { width: 1919 }, { height: 1079 }, { colorMatrix: 'bt601' }, { colorRange: null }, { colorConversion: null }])
+      assert.equal(context.canRequestI420({ ...info, ...invalid }, native), false, JSON.stringify(invalid));
+    assert.equal(context.canRequestI420({ ...info, width: 1918 }, native), native);
+  }
+});
+
+test('Demo fit comparison keeps the limiting edge and never enlarges small sources', () => {
+  const profile = { resolution: 'fit', preserveAspect: true, width: 1280, height: 624 };
+  const context = vm.createContext({ profileKey: JSON.stringify(profile), stream: { info: { width: 1109, height: 624 } },
+    source: { width: 1920, height: 1080 } });
+  vm.runInContext(app.slice(app.indexOf('function sameOutput('), app.indexOf('function canRequestI420(')), context);
+  assert.equal(context.sameOutput(profile), true);
+  context.stream.info.height = 623;
+  assert.equal(context.sameOutput(profile), false);
+  context.source = context.stream.info = { width: 320, height: 180 };
+  assert.equal(context.sameOutput(profile), true);
+  context.source = { width: 1080, height: 1920 };
+  context.stream.info = { width: 624, height: 1109 };
+  assert.equal(context.sameOutput({ ...profile, width: 624, height: 1280 }), true);
+});
+
+test('Demo distinguishes host color, stream color, project timecode and preview limits', () => {
+  let metrics;
+  const context = vm.createContext({ metricData: { targetUpdateRate: 75, actualFPS: 65, width: 1920, height: 1080,
+      format: 'i420', colorMatrix: 'bt709', sourceFrameRate: 60 },
+    source: { width: 1920, height: 1080, hostFormat: 'YV12', colorMatrix: 'bt601', projectFrameRate: 120, dropFrame: false },
+    canvas: { getBoundingClientRect: () => ({ width: 640, height: 360 }) }, stream: { readablePixels: false },
+    devicePixelRatio: 1, nativeMetrics: null, drawRate: 60, t: key => key,
+    $: () => ({ replaceChildren: (...nodes) => { metrics = nodes.map(n => [n.label, n.value, n.title]); } }),
+    document: { createElement: () => ({ append(label, value) { this.label = label.textContent; this.value = value; } }), createTextNode: v => v }
+  });
+  const start = app.indexOf('function renderMetrics()');
+  vm.runInContext(app.slice(start, app.indexOf('\ntranslate();', start)), context);
+  context.renderMetrics();
+  assert.equal(metrics[0][0], 'source · YV12 · BT.601');
+  assert.equal(metrics[1][0], 'stream · I420 · BT.709');
+  assert.deepEqual(metrics[3], ['projectFPS', '120.00 · NDF', 'nonDropTimecode']);
+  assert.equal(metrics[4][1], '75.00 / 65.0 / 60.0');
+  context.source.projectFrameRate = context.metricData.targetUpdateRate = 24000 / 1001;
+  context.source.dropFrame = true;
+  context.renderMetrics();
+  assert.deepEqual(metrics[3], ['projectFPS', '23.976 · DF', 'dropTimecode']);
+  assert.match(metrics[4][1], /^23\.976 /);
+  context.source = { width: 1280, height: 720 };
+  context.renderMetrics();
+  assert.deepEqual(metrics[3], ['projectFPS', '60.00', undefined]);
+  context.source.projectFrameRate = null;
+  context.renderMetrics();
+  assert.equal(metrics.length, 4, 'an unavailable project rate must not reuse a stale capture rate');
+  Object.assign(context.metricData, { hostConfig: { video_delayms: -100 }, timelineId: 3,
+    frameSelection: { timelineId: 2, cacheOffsetMs: -16.67 } });
+  context.renderMetrics();
+  assert.deepEqual(metrics[4], ['timing', '-100 / — ms', 'timingHint']);
+  context.metricData.frameSelection.timelineId = 3;
+  context.renderMetrics();
+  assert.deepEqual(metrics[4], ['timing', '-100 / -16.7 ms', 'timingHint']);
+  Object.assign(context.metricData.frameSelection, { fxMode: 1, playbackCacheSeconds: 0.5, alternateProject: true });
+  context.renderMetrics();
+  assert.match(metrics[0][0], /otherTab/);
+  assert.equal(metrics[5][1], '1 / 0.5 s');
+  context.metricData.timelineId++;
+  context.renderMetrics();
+  assert.doesNotMatch(metrics[0][0], /otherTab/);
+  assert.equal(metrics.length, 5);
+});
+
+test('DXGI submission rate uses consecutive snapshots even when observations are unavailable', () => {
+  const rate = videoPreview.nativeSubmissionRate;
+  const a = { presentationCounter: 'dxgi-observed', submittedFrames: 140 };
+  const b = { ...a, submittedFrames: 170, presentationAvailable: false };
+  assert.equal(rate(b, a, 0.5), 60);
+  assert.equal(rate(b, b, 1), 0);
+  assert.equal(rate(a, b, 1), null);
+  assert.equal(rate(b, null, 1), null);
+  assert.equal(rate(b, { ...a, presentationCounter: 'metal' }, 1), null);
+  assert.equal(rate({ ...b, submittedFrames: null }, a, 1), null);
+  assert.equal(rate(b, a, 0), null);
+});
+
 test('Native presentation metrics preserve unavailable counters without inventing a draw rate', async () => {
   const unavailable = { presentationCounter: 'dxgi-observed', presentationAvailable: false, presentedFrames: null, presentationFPS: null };
   assert.equal(nativePresentationRate(unavailable, 60, 1), null);
@@ -29,6 +117,53 @@ test('Native presentation metrics preserve unavailable counters without inventin
   assert.equal(metrics[7].title, 'nativeObservedHint');
   vm.runInContext("stream.info={renderer:'native-metal'};nativeMetrics={presentationCounter:'dxgi-observed'};renderMetrics();", context);
   assert.equal(metrics[11].children[0].textContent, 'nativeObservedFps');
+  Object.assign(context.nativeMetrics, { presentationRetries: 5, unobservedPresents: 2 });
+  context.renderMetrics();
+  assert.equal(metrics.at(-1).children[1], '5 / 2');
+  Object.assign(context.nativeMetrics, { exposedSamplePoints: 0, pendingPresents: 12 });
+  context.renderMetrics();
+  assert.equal(metrics.at(-1).children[1], '0/9 · 12');
+  assert.equal(metrics.at(-1).title, 'coverageHint');
+  Object.assign(context.nativeMetrics, { maximumFrameLatency: 2, oldestPendingPresentMs: 44.56 });
+  context.renderMetrics();
+  assert.equal(metrics.at(-1).children[1], '2 / 44.6 ms');
+  assert.equal(metrics.at(-1).title, 'queueHint');
+  Object.assign(context.nativeMetrics, { refreshPeriodMs: null, singleRefreshSkips: 0 });
+  context.renderMetrics();
+  assert.equal(metrics.at(-2).children[1], '— / 0');
+  Object.assign(context.nativeMetrics, { refreshPeriodMs: 16.6799, singleRefreshSkips: 2 });
+  context.renderMetrics();
+  assert.equal(metrics.at(-2).children[1], '16.68 ms · 59.95 Hz / 2');
+  for (const ms of [0, -1, Infinity, undefined]) {
+    context.nativeMetrics.refreshPeriodMs = ms;
+    context.renderMetrics();
+    assert.equal(metrics.at(-2).children[1], '— / 2');
+  }
+  context.nativeMetrics.refreshPeriodMs = 1000 / 119.998;
+  context.renderMetrics();
+  assert.equal(metrics.at(-2).children[1], '8.33 ms · 120.00 Hz / 2');
+  assert.equal(metrics.at(-2).title, 'flipTimingHint');
+  Object.assign(context.nativeMetrics, { submittedFrames: 90, submittedFPS: null });
+  context.renderMetrics();
+  const rate = () => metrics.filter(m => m.children[0].textContent === 'dxgiRates').at(-1);
+  assert.equal(rate().children[1], '60.00 / 60.0 / — / 56.7');
+  assert.equal(rate().title, 'dxgiRatesHint');
+  Object.assign(context.nativeMetrics, { submittedFPS: 59.95 });
+  context.renderMetrics();
+  assert.equal(rate().children[1], '60.00 / 60.0 / 60.0 / 56.7');
+  assert.equal(metrics.at(-1).title, 'queueHint');
+  const drops = () => metrics.filter(m => m.children[0].textContent === 'dxgiDrops');
+  assert.equal(drops().length, 0);
+  Object.assign(context.nativeMetrics, { sourceDroppedFrames: 0, droppedFrames: 2 });
+  context.renderMetrics();
+  assert.equal(drops().at(-1).children[1], '0 / 2');
+  assert.equal(drops().at(-1).title, 'dxgiDropsHint');
+  Object.assign(context.nativeMetrics, { sourceDroppedFrames: 3, droppedFrames: 5, unobservedPresents: 43 });
+  context.renderMetrics();
+  assert.equal(drops().at(-1).children[1], '3 / 5');
+  context.nativeMetrics.droppedFrames = 2;
+  context.renderMetrics();
+  assert.equal(drops().length, 2, 'ignore an inconsistent or incomplete snapshot');
 });
 
 test('Native video layout keeps CSS coordinates and clips scrolling against the viewport', () => {
@@ -110,7 +245,7 @@ test('Demo native initialization failures restore the requested canvas profile a
       assert.equal(nativeOptions[0].resolution, 'source'); assert.equal(nativeOptions[0].width, undefined);
       assert.equal(byteOptions[0].format, undefined); assert.deepEqual([byteOptions[0].width, byteOptions[0].height], [1280, 720]);
     } else if (mode === 'custom') assert.deepEqual([byteOptions[0].width, byteOptions[0].height], [1920, 1080]);
-    else assert.equal(byteOptions[0].format, code === 'VIDEO_FORMAT_UNSUPPORTED' ? undefined : 'i420');
+    else assert.equal(byteOptions[0].format, 'i420', 'a native failure does not disable a compatible web renderer');
     assert.equal(root.classList.contains('native-video'), false);
     assert.equal(get('resolution').value, mode); assert.equal(get('resolution').disabled, false);
     assert.equal(resizes.length, 1); assert.deepEqual(errorMessages, []);
@@ -163,10 +298,10 @@ test('Demo falls back after asynchronous renderer failure but keeps native prese
       nativeUnavailable: false, nativeLayout: null, nativeMetrics: null, renderer: null, rendererFormat: 'rgba8', i420Unavailable: false,
       stream: null, profileKey: '', source: { width: 3840, height: 2160 }, wanted: true, closing: false, busy: false, dirty: false,
       capabilities: { formats: ['rgba8', 'i420'] }, document: { hidden: false, documentElement: { classList: { add() {}, remove() {} } } },
-      canvas: {}, performance, layout() {}, clear() {}, discardRetainedFrame() {}, status() {}, report: error => reports.push(error.code),
+      canvas: {}, performance, layout() {}, clear() {}, resetMetrics() {}, discardRetainedFrame() {}, status() {}, report: error => reports.push(error.code),
       createSurfaceLayout: () => ({ update() {}, dispose() {} }),
       reaper: { video: {
-        getSourceInfo: async () => ({ available: true, nativeFormat: 'i420', colorMatrix: 'bt709', colorRange: 'limited', colorConversion: 'reaper-sse' }),
+        getSourceInfo: async () => ({ available: true, width: 3840, height: 2160, nativeFormat: 'i420', colorMatrix: 'bt709', colorRange: 'limited', colorConversion: 'reaper-sse' }),
         openSurface: async options => { nativeOptions.push({ ...options }); return { closed: false, readablePixels: false,
           info: { width: 3840, height: 2160 }, on: (event, callback) => events.set(event, callback), close: async () => {} }; }
       } }
@@ -205,7 +340,11 @@ test('Canvas fit reconnect keeps the displayed canvas until the replacement draw
     stream: { close: async () => { closed = true; } },
     document: { documentElement: { classList: { remove() {} } } },
     capabilities: { platform: 'linux' },
-    createVideoRenderer: async (_, options) => { onDraw = options.onDraw; return {}; }
+    $: id => id === 'presentation' ? { value: 'low-latency' } : undefined,
+    createVideoRenderer: async (_, options) => {
+      assert.equal(options.presentation, 'low-latency');
+      onDraw = options.onDraw; return {};
+    }
   });
   vm.runInContext(functions, context);
   await vm.runInContext("detach(true).then(() => selectRenderer('rgba8'))", context);
@@ -232,11 +371,11 @@ test('Demo retries unsupported native I420 as native RGBA before considering a w
   });
   vm.runInContext(app.slice(begin, end) + '\nglobalThis.connect = connect;', context);
   assert.equal(await context.connect(), surface);
-  assert.deepEqual(calls, [{ resolution: 'source', format: 'i420' }, { resolution: 'source' }]);
-  assert.equal(context.i420Unavailable, true);
+  assert.deepEqual(calls, [{ resolution: 'source', format: 'i420' }, { resolution: 'source', format: 'rgba8' }]);
+  assert.equal(context.i420Unavailable, false);
   calls.length = 0;
   assert.equal(await context.connect(), surface);
-  assert.deepEqual(calls, [{ resolution: 'source' }]);
+  assert.deepEqual(calls, [{ resolution: 'source', format: 'rgba8' }]);
   context.reaper.video.openSurface = async () => { throw Object.assign(new Error('Unavailable'), { code: 'VIDEO_RENDERER_UNAVAILABLE' }); };
   await assert.rejects(context.connect(), { code: 'VIDEO_RENDERER_UNAVAILABLE' });
   context.reaper.video.openSurface = async () => { throw Object.assign(new Error('Unsupported RGBA'), { code: 'VIDEO_FORMAT_UNSUPPORTED' }); };

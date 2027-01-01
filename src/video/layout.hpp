@@ -8,6 +8,8 @@ struct VideoBuild {
   size_t query, source_hash, cached, destroy_sources, frame_index, is_visible, transform;
   size_t yuv_gamut = 0, converter = 0, codec_version = 0, sources_at = 0;
   size_t renderer = 0, directdraw_vtable = 0, video_colorspace = 0;
+  size_t misc_flags = 0;
+  size_t active_project = 0, output_rate = 0, fx_mode = 0, playback_cache = 0;
 };
 
 // All offsets are relative to the loaded video module. Publish a layout only

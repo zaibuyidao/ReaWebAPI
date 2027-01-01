@@ -22,18 +22,18 @@ void verify_upload(Worker& worker, Slot& slot, unsigned char value) {
   for (int plane = 0; plane < (worker.i420 ? 3 : 1); ++plane) {
     D3D11_TEXTURE2D_DESC desc{};
     slot.textures[plane]->GetDesc(&desc);
-    CHECK(desc.Width == (plane ? slot.width / 2 : slot.width));
-    CHECK(desc.Height == (plane ? slot.height / 2 : slot.height));
+    const UINT w = plane ? slot.width / 2 : slot.width, h = plane ? slot.height / 2 : slot.height;
+    CHECK(worker.i420 ? desc.Width == w && desc.Height == h : desc.Width >= w && desc.Height >= h);
     desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> readback;
     require(worker.device->CreateTexture2D(&desc, nullptr, &readback), "Cannot allocate test readback");
     worker.context->CopyResource(readback.Get(), slot.textures[plane].Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     require(worker.context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Cannot read test video texture");
-    const size_t row_bytes = size_t(desc.Width) * (worker.i420 ? 1 : 4);
+    const size_t row_bytes = size_t(w) * (worker.i420 ? 1 : 4);
     const auto* pixels = static_cast<const unsigned char*>(mapped.pData);
     bool equal = true;
-    for (unsigned y = 0; y < desc.Height; ++y)
+    for (unsigned y = 0; y < h; ++y)
       for (size_t x = 0; x < row_bytes; ++x) equal &= pixels[size_t(y) * mapped.RowPitch + x] == value;
     worker.context->Unmap(readback.Get(), 0);
     CHECK(equal);
@@ -50,14 +50,28 @@ void check_format(HWND window, bool i420) {
   surface.layout.content_width = 320; surface.layout.content_height = 240; surface.layout.visible = true;
   const auto* device = worker.device.Get();
   ComPtr<IDXGISwapChain1> chain;
+  ComPtr<ID3D11RenderTargetView> target;
   auto& slot = worker.slots[0];
+  ComPtr<ID3D11Texture2D> large;
   uint64_t sequence = 0;
-  for (const auto size : {std::pair{1280u, 720u}, {1920u, 1080u}, {3840u, 2160u}, {640u, 480u}, {480u, 640u}, {1576u, 1272u}, {808u, 1272u}, {744u, 1288u}, {18u, 6u}, {2u, 2u}, {1280u, 720u}}) {
+  for (const auto size : {std::pair{1280u, 720u}, {1920u, 1080u}, {3840u, 2160u}, {640u, 480u}, {480u, 640u}, {1576u, 1272u}, {808u, 1272u}, {744u, 1288u}, {18u, 6u}, {2u, 2u}, {1280u, 720u}, {3840u, 2160u}}) {
     slot.width = size.first; slot.height = size.second;
     slot.sequence = ++sequence; slot.epoch = worker.epoch;
     const auto value = static_cast<unsigned char>(40 + sequence);
-    slot.bytes.assign(size_t(slot.width) * slot.height * (i420 ? 3 : 8) / 2, value);
-    worker.upload(slot); verify_upload(worker, slot, value);
+    auto pixels = std::make_shared<const std::vector<unsigned char>>(size_t(slot.width) * slot.height * (i420 ? 3 : 8) / 2, value);
+    std::weak_ptr<const std::vector<unsigned char>> lifetime = pixels;
+    slot.stage({pixels->data(), pixels->size(), sequence, 0, false, slot.width, slot.height,
+                slot.width * (i420 ? 1u : 4u), 0, pixels}, !i420);
+    pixels.reset();
+    CHECK(lifetime.expired() == i420);
+    CHECK(slot.bytes.empty() == !i420);
+    worker.upload(slot);
+    CHECK(lifetime.expired());
+    verify_upload(worker, slot, value);
+    if (!i420) {
+      if (!large && slot.width == 3840) large = slot.textures[0];
+      if (large) CHECK(slot.textures[0].Get() == large.Get());
+    }
     if(sequence>1){surface.retry_sequence=sequence-1;surface.retry_epoch=slot.epoch;}
     const auto dropped=surface.dropped;
     // This hidden test surface does not receive desktop frame pacing signals.
@@ -66,11 +80,21 @@ void check_format(HWND window, bool i420) {
     if(sequence>1){CHECK(surface.retry_sequence!=sequence-1);CHECK(surface.dropped==dropped+1);}
     wait_gpu(worker, slot);
     if (!chain) chain = surface.chain;
+    DXGI_SWAP_CHAIN_DESC1 swap_desc{};
+    CHECK(SUCCEEDED(surface.chain->GetDesc1(&swap_desc)));
+    CHECK(swap_desc.AlphaMode == DXGI_ALPHA_MODE_IGNORE);
+    CHECK(surface.back_buffer);
+    if (!i420) {
+      CHECK(surface.render_target);
+      if (!target) target = surface.render_target;
+      CHECK(surface.render_target.Get() == target.Get());
+    }
     CHECK(chain.Get() == surface.chain.Get() && device == worker.device.Get());
     CHECK(!surface.failed && worker.dimensions == ((uint64_t(slot.width) << 32) | slot.height));
   }
   CHECK(worker.uploaded == sequence);
   worker.release_surface(surface);
+  CHECK(!surface.back_buffer && !surface.render_target && !surface.video_output);
   worker.context->ClearState(); worker.context->Flush();
 }
 
@@ -211,6 +235,16 @@ void check_video_processor() {
       continue;
     }
     CHECK(slot.video_uploaded && !slot.shader_uploaded);
+    auto input_view = slot.video_input;
+    auto output_view = surface.video_output;
+    CHECK(input_view && output_view);
+    CHECK(worker.draw_video(surface, slot, output.Get(), {0, 0, 1, 1}));
+    CHECK(slot.video_input.Get() == input_view.Get() && surface.video_output.Get() == output_view.Get());
+    ComPtr<ID3D11Texture2D> replacement;
+    require(worker.device->CreateTexture2D(&desc, nullptr, &replacement), "Cannot create replacement output");
+    CHECK(worker.draw_video(surface, slot, replacement.Get(), {0, 0, 1, 1}));
+    CHECK(slot.video_input.Get() == input_view.Get() && surface.video_output.Get() != output_view.Get());
+    CHECK(surface.back_buffer.Get() == replacement.Get());
     desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     require(worker.device->CreateTexture2D(&desc, nullptr, &readback), "Cannot create video processor readback");
     worker.context->CopyResource(readback.Get(), output.Get()); D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -251,12 +285,180 @@ void check_video_processor() {
   }
 }
 
+void check_slot_retirement() {
+  Worker worker(16, 16, false);
+  auto& retired = worker.slots[0];
+  retired.status = 3;
+  retired.retire();
+  // Prefer an idle texture, but accept a CPU copy even if the last
+  // remaining GPU slot is still in use.
+  auto* a = worker.reserve(1, 1);
+  auto* b = worker.reserve(1, 1);
+  CHECK(a && b && a != b && a != &retired && b != &retired);
+  CHECK(worker.reserve(1, 1) == &retired);
+  CHECK(!worker.reserve(1, 1));
+  auto publish = [](Slot& s, uint64_t sequence) {
+    s.sequence = sequence; s.epoch = 1; s.timeline = 1; s.status = 2;
+  };
+  publish(retired, 41);
+  publish(*a, 42);
+  bool waiting = false;
+  CHECK(!worker.take_next(waiting) && waiting);
+  CHECK(retired.status == 2 && a->status == 2);
+  retired.gpu_pending = false;
+  CHECK(worker.take_next(waiting) == &retired && !waiting);
+  CHECK(worker.take_next(waiting) == a && !waiting);
+  retired.retire();
+  CHECK(worker.reserve(1, 1) == &retired);
+  auto pixels = std::make_shared<const std::vector<unsigned char>>(16 * 16 * 4, 67);
+  std::weak_ptr<const std::vector<unsigned char>> lifetime = pixels;
+  retired.stage({pixels->data(), pixels->size(), 43, 0, false, 16, 16, 64, 1, pixels}, true);
+  pixels.reset();
+  CHECK(!lifetime.expired() && retired.bytes.empty());
+  publish(retired, 43);
+  CHECK(!worker.take_next(waiting) && waiting);
+  // Changing timelines evicts only the pending CPU copy. The GPU fence
+  // must remain in force for the replacement.
+  CHECK(worker.reserve(2, 1) == &retired && retired.gpu_pending);
+  CHECK(lifetime.expired() && !retired.storage);
+  std::vector<unsigned char> borrowed(16 * 16 * 4, 97);
+  auto other = std::make_shared<const std::vector<unsigned char>>(borrowed.size(), 1);
+  retired.stage({borrowed.data(), borrowed.size(), 44, 0, false, 16, 16, 64, 2, other}, true);
+  CHECK(!retired.storage && retired.bytes == borrowed);
+  retired.timeline = 2; retired.sequence = 44; retired.status = 2;
+  CHECK(!worker.take_next(waiting) && waiting);
+  retired.gpu_pending = false;
+  CHECK(worker.take_next(waiting) == &retired && retired.sequence == 44);
+}
+
+void check_rgba_shrink() {
+  Worker worker(8, 8, false); worker.initialize();
+  auto& slot = worker.slots[0];
+  slot.width = slot.height = 8;
+  slot.bytes.assign(8 * 8 * 4, 205);
+  worker.upload(slot);
+  auto texture = slot.textures[0];
+  wait_gpu(worker, slot);
+  slot.width = 3; slot.height = 2;
+  slot.bytes.assign(3 * 2 * 4, 71);
+  worker.upload(slot);
+  CHECK(texture.Get() == slot.textures[0].Get());
+
+  // Enlarge the 3x2 active frame by 2x with black on every edge. Sampling
+  // the unused 8x8 texture area would leak the old bright pixels.
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = 10; desc.Height = 8; desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+  ComPtr<ID3D11Texture2D> output, readback;
+  ComPtr<ID3D11RenderTargetView> target;
+  require(worker.device->CreateTexture2D(&desc, nullptr, &output), "Cannot allocate RGBA output");
+  require(worker.device->CreateRenderTargetView(output.Get(), nullptr, &target), "Cannot create RGBA target");
+  auto* context = worker.context.Get();
+  D3D11_VIEWPORT viewport{0, 0, 10, 8, 0, 1};
+  context->RSSetViewports(1, &viewport);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(worker.vertex.Get(), nullptr, 0);
+  context->PSSetShader(worker.pixel.Get(), nullptr, 0);
+  float settings[]{10, 8, 3, 2, -1, -1, 5, 4};
+  context->UpdateSubresource(worker.constants.Get(), 0, nullptr, settings, 0, 0);
+  context->PSSetConstantBuffers(0, 1, worker.constants.GetAddressOf());
+  context->PSSetShaderResources(0, 1, slot.views[0].GetAddressOf());
+  context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+  context->Draw(3, 0);
+  context->ClearState();
+  desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  require(worker.device->CreateTexture2D(&desc, nullptr, &readback), "Cannot allocate RGBA readback");
+  context->CopyResource(readback.Get(), output.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Cannot read RGBA output");
+  bool match = true;
+  for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 10; ++x) {
+    auto* pixel = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4;
+    const int expected = x >= 2 && x < 8 && y >= 2 && y < 6 ? 71 : 0;
+    match &= pixel[0] == expected && pixel[1] == expected && pixel[2] == expected && pixel[3] == 255;
+  }
+  context->Unmap(readback.Get(), 0);
+  CHECK(match);
+}
+
+void check_dxgi_sampling() {
+  DxgiSampling sampler;
+  // Wrap, skip a poll, then ignore duplicate and stale QPC timestamps.
+  sampler.sample(UINT_MAX-2, 1000, 1000);
+  sampler.sample(UINT_MAX-1, 1016, 1000);
+  sampler.sample(0, 1048, 1000);
+  sampler.sample(0, 1048, 1000);
+  sampler.sample(UINT_MAX, 1032, 1000);
+  CHECK(sampler.intervals == 2);
+  sampler.sample(1, 1064, 1000);
+  CHECK(sampler.intervals == 3 && sampler.period_ms == 16);
+
+  DXGI_FRAME_STATISTICS_MEDIA media{};
+  const auto now = PresentationClock::time_point{} + std::chrono::seconds(1);
+  media.PresentCount = UINT_MAX;
+  media.SyncRefreshCount = 1;
+  CHECK(sampler.confirm(0, media, now)); // No previous agreement.
+  sampler.agreed_id = media.PresentCount;
+  sampler.agreed_sync = media.SyncRefreshCount;
+  sampler.agreement = now;
+  CHECK(!sampler.confirm(0, media, now + std::chrono::milliseconds(3)));
+  CHECK(sampler.confirm(0, media, now + std::chrono::milliseconds(4)));
+  ++media.SyncRefreshCount;
+  CHECK(sampler.confirm(0, media, now));
+  media.PresentCount = 0;
+  CHECK(!sampler.confirm(0, media, now)); // Already the oldest pending ID.
+  media.PresentCount = 1;
+  CHECK(sampler.confirm(0, media, now)); // Never suppress a jump.
+  sampler.sample(2, 1072, 1000);
+  CHECK(sampler.period_ms == 8 && sampler.intervals == 1);
+  sampler.sample(80, 1584, 1000);
+  CHECK(!sampler.period_ms && !sampler.intervals);
+
+  CHECK(!sampler.consecutive(UINT_MAX-1, UINT_MAX, 0));
+  CHECK(sampler.consecutive(1, 0, 2)); // Both counters wrapped.
+  CHECK(!sampler.consecutive(3, 2, 1)); // Two refreshes elapsed.
+  CHECK(!sampler.consecutive(8, 3, 1)); // Gap in the tracked queue.
+}
+
+void check_observations() {
+  Worker worker(2, 2, false);
+  worker.qpc_frequency = 1000;
+  Surface surface;
+  auto& q = surface.pending;
+  q.push_back({UINT_MAX, 1, 1, false});
+  q.push_back({0, 2, 1, false});
+  q.push_back({1, 3, 1, false});
+  worker.record(surface, {0, 110, 22}, {UINT_MAX, 100, 21});
+  CHECK(surface.presented == 2 && surface.unobserved == 0 && surface.pending_count == 1);
+  CHECK(surface.first_presented == 0.1 && surface.last_presented == 0.11);
+  worker.record(surface, {0, 120}, {UINT_MAX, 130});
+  CHECK(surface.presented == 2 && surface.pending_count == 1);
+  q.push_back({2, 4, 1, false});
+  worker.record(surface, {2, 160, 23}, {2, 160, 23});
+  CHECK(surface.single_refresh_skips == 1);
+  CHECK(surface.presented == 3 && surface.unobserved == 1 && surface.pending_count == 0);
+  q.push_back({3, 4, 1, false});
+  q.push_back({4, 5, 1, true});
+  worker.record(surface, {3, 170}, {4, 180});
+  CHECK(surface.presented == 3 && q.empty());
+  q.push_back({5, 6, 1, false});
+  ++worker.epoch;
+  worker.record(surface, {5, 200}, {5, 200});
+  CHECK(surface.presented == 3 && q.empty());
+  surface.reset_pending();
+  CHECK(!surface.sampling.have_flip && surface.single_refresh_skips == 1);
+}
+
 int main(int argc, char** argv) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const auto window = CreateWindowExW(0, L"STATIC", L"Dynamic video test", WS_OVERLAPPEDWINDOW,
     0, 0, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   try {
     CHECK(window);
+    check_slot_retirement();
+    check_rgba_shrink();
+    check_dxgi_sampling();
+    check_observations();
     check_format(window, false); check_format(window, true); check_submission(window, false); check_submission(window, true);
     check_i420_pixels(argc == 2 ? fs::u8path(argv[1]) : fs::path{});
     check_video_processor();

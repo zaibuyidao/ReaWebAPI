@@ -69,6 +69,8 @@ Message packet_frame(StreamBuffer::Packet& packet, int kind, bool project_video 
     }
     data[prefix] = 'R'; data[prefix + 1] = 'W'; data[prefix + 2] = 'S'; data[prefix + 3] = dynamic_video ? 3 : 1; data[prefix + 4] = static_cast<unsigned char>(kind);
     data[prefix + 5] = packet.discontinuity ? 1 : 0;
+    data[prefix + 6] = static_cast<unsigned char>(packet.layout.timeline);
+    data[prefix + 7] = static_cast<unsigned char>(packet.layout.timeline >> 8);
     uint64_t timestamp; std::memcpy(&timestamp, &packet.timestamp, 8);
     le64(data, prefix + 8, packet.sequence); le64(data, prefix + 16, timestamp);
     le64(data, prefix + 24, packet.dropped); le64(data, prefix + 32, packet.data.size());
@@ -265,6 +267,15 @@ struct StreamTransport::Impl {
       if (!hub.tickets_.count(client.token)) { client.failed = true; return; }
     }
     if (!client.output) {
+      // Only discard complete, unsent frames. A partial WebSocket message
+      // still has to finish, including the shared-memory acknowledgement.
+      if (client.stream && client.stream->project_video) {
+        const auto timeline = client.stream->video_timeline.load(std::memory_order_acquire);
+        while (!client.waiting.empty() && client.waiting.front()->video_layout.timeline != timeline) {
+          client.queued_bytes -= client.waiting.front()->size();
+          client.waiting.pop_front();
+        }
+      }
       const auto reason = client.reliable?(client.reliable->closed()||client.reliable->expired()?REAWEB_STREAM_CLOSED:0):client.stream->closed.load();
       if (reason) {
         client.waiting.clear(); client.queued_bytes = 0;
@@ -416,14 +427,33 @@ struct StreamTransport::Impl {
         }
         for (const auto& buffer : buffers) {
           auto native = native_groups.find(buffer.get());
+          // Native-only D3D11 uploads can read the same immutable payload as
+          // the paused-frame cache. Keep socket delivery independent of GPU
+          // lifetime when there are also Web consumers.
+#ifdef _WIN32
+          const bool share_pixels = native != native_groups.end() && buffer->project_video &&
+            buffer->descriptor.format == REAWEB_PIXEL_RGBA8 &&
+            std::none_of(clients.begin(), clients.end(), [&](const Client& client) {
+              return client.stream == buffer && client.upgraded && !client.failed;
+            });
+#else
+          constexpr bool share_pixels = false;
+#endif
+          const auto present_snapshot = [&](NativeGroup& group, const Message& message) {
+            const auto& frame = *message;
+            VideoPresentationFrame view{frame.video.data(), frame.video.size(), frame.video_sequence,
+              frame.video_timestamp, frame.video_discontinuity, frame.video_layout.width,
+              frame.video_layout.height, frame.video_layout.stride, frame.video_layout.timeline};
+            if (share_pixels) view.storage = std::shared_ptr<const Bytes>(message, &frame.video);
+            present(group, view);
+          };
           if (native != native_groups.end()) for (auto& entry : native->second) {
             auto& group = entry.second;
             if (known_presenters.emplace(entry.first, group.source).second) {
               const auto cached = latest.find(buffer);
-              if (!buffer->closed && cached != latest.end() && !cached->second->video.empty()) {
-                const auto& frame = *cached->second;
-                present(group, {frame.video.data(), frame.video.size(), frame.video_sequence,
-                                frame.video_timestamp, frame.video_discontinuity, frame.video_layout.width, frame.video_layout.height, frame.video_layout.stride});
+              if (!buffer->closed && cached != latest.end() && !cached->second->video.empty() &&
+                  cached->second->video_layout.timeline == buffer->video_timeline.load()) {
+                present_snapshot(group, cached->second);
               }
             }
           }
@@ -451,8 +481,13 @@ struct StreamTransport::Impl {
           }
           for (size_t i = 0; i < batch && buffer->consume(packet); ++i) {
             const size_t packet_bytes = packet.data.size();
-            if (!buffer->closed && native != native_groups.end()) for (auto& entry : native->second)
-              present(entry.second, {packet.data.data(), packet_bytes, packet.sequence, packet.timestamp, packet.discontinuity, packet.layout.width, packet.layout.height, packet.layout.stride});
+            const auto present_borrowed = [&] {
+              if (!buffer->closed && native != native_groups.end()) for (auto& entry : native->second)
+                present(entry.second, {packet.data.data(), packet_bytes, packet.sequence, packet.timestamp,
+                  packet.discontinuity, packet.layout.width, packet.layout.height, packet.layout.stride, packet.layout.timeline});
+            };
+            const bool share = share_pixels && !packet.timing;
+            if (!share) present_borrowed();
             Message message;
             if (buffer->kind != REAWEB_AUDIO && buffer->kind != REAWEB_MIDI) {
               std::shared_ptr<WireMessage> reusable;
@@ -468,8 +503,15 @@ struct StreamTransport::Impl {
                   reusable = video_messages.acquire(packet.data.capacity());
                 }
               }
-              if (buffer->project_video && !reusable) continue;
-              message = packet_frame(packet, buffer->kind, buffer->project_video, std::move(reusable), buffer->dynamic_video); latest[buffer] = message;
+              if (buffer->project_video && !reusable) {
+                // A full message pool must not suppress native delivery.
+                if (share) present_borrowed();
+                continue;
+              }
+              message = packet_frame(packet, buffer->kind, buffer->project_video, std::move(reusable), buffer->dynamic_video);
+              latest[buffer] = message;
+              if (share && !buffer->closed)
+                for (auto& entry : native->second) present_snapshot(entry.second, message);
             }
             for (auto& client : clients) if (client.upgraded && client.stream == buffer && !client.failed) {
               if (buffer->project_video) {

@@ -1,4 +1,5 @@
 #include <webkit2/webkit-web-extension.h>
+#include "video_frame_copy.hpp"
 #include <gio/gunixfdlist.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace {
@@ -16,6 +18,7 @@ struct Mapping {
   ~Mapping() { if (data != MAP_FAILED) munmap(data, bytes * 2); }
 };
 struct Document {
+  std::optional<reaweb::VideoFrameCopy> frames;
   std::map<std::string, std::shared_ptr<Mapping>> slots;
 };
 struct Page { std::shared_ptr<Document> document; };
@@ -25,7 +28,11 @@ JSCValue* copy(const char* token, int slot, double requested, gpointer data) {
   auto context = jsc_context_get_current();
   const auto found = document->slots.find(token ? token : "");
   if (found == document->slots.end()) return jsc_value_new_null(context);
-  if (slot == -2) { document->slots.erase(found); return jsc_value_new_null(context); }
+  if (slot == -2) {
+    document->slots.erase(found);
+    if (document->slots.empty()) document->frames.reset();
+    return jsc_value_new_null(context);
+  }
   if (slot == -1) return jsc_value_new_number(context, found->second->bytes);
   if (slot != 0 && slot != 1) return jsc_value_new_null(context);
   const auto& mapping = *found->second;
@@ -35,7 +42,11 @@ JSCValue* copy(const char* token, int slot, double requested, gpointer data) {
   gsize length = 0;
   auto bytes = jsc_value_typed_array_get_data(array, &length);
   if (!bytes || length != count) { g_object_unref(array); jsc_context_throw(context, "Unable to allocate video frame"); return jsc_value_new_null(context); }
-  std::memcpy(bytes, static_cast<unsigned char*>(mapping.data) + slot * mapping.bytes, count);
+  // The typed array remains rooted on this thread. Complete all writes
+  // before returning to JSC and allowing the stream to acknowledge the slot.
+  const auto* source = static_cast<const unsigned char*>(mapping.data) + slot * mapping.bytes;
+  if (!document->frames) document->frames.emplace();
+  document->frames->copy(bytes, source, count);
   auto buffer = jsc_value_typed_array_get_buffer(array); g_object_unref(array); return buffer;
 }
 

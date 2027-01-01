@@ -281,7 +281,7 @@
       padding: 0 18px 10px;
       display: flex;
       flex-wrap: wrap;
-      gap: 18px;
+      gap: 8px 16px;
       font-variant-numeric: tabular-nums;
     }
 
@@ -415,7 +415,8 @@
       visibility: visible;
       pointer-events: none;
     }
-  </style>
+  .native-video #web-presentation { display: none; }
+</style>
 </head>
 <body>
 <!-- HTML / 界面结构 -->
@@ -428,6 +429,7 @@
 <label><input type="checkbox" id="original"><span data-i18n="original">Size window to original video</span></label>
 <div class="menu-group"><label class="setting"><span data-i18n="output">Output</span><select id="resolution"><option value="source" data-i18n="sourceMode" selected>Original resolution</option><option value="fit" data-i18n="fit">Fit viewport</option><option value="custom" data-i18n="custom">Custom resolution</option></select></label>
 <div id="custom" hidden><label><span data-i18n="width">Width</span><input id="width" type="number" min="1" max="8192" value="1920"></label><span>×</span><label><span data-i18n="height">Height</span><input id="height" type="number" min="1" max="8192" value="1080"></label><button id="apply" data-i18n="apply">Apply</button></div></div>
+<div class="menu-group" id="web-presentation"><label class="setting"><span data-i18n="presentation">Web playback</span><select id="presentation"><option value="auto" data-i18n="adaptive">Auto</option><option value="low-latency" data-i18n="lowLatency">Low latency</option><option value="smooth" data-i18n="smooth">Smooth</option></select></label></div>
 <div class="menu-group"><label class="setting"><span data-i18n="theme">Appearance</span><select id="theme"><option value="dark" data-i18n="dark">Dark</option><option value="light" data-i18n="light">Light</option></select></label></div>
 </div></details></div></header>
 <section id="stage"><div id="surface"><canvas width="1" height="1"></canvas></div><button id="exit-fullscreen" data-i18n="exitFullscreen">Exit fullscreen · Esc</button></section>
@@ -483,7 +485,7 @@ export function createCanvasRenderer(canvas) {
     };
   }
 
-  let program, buffer, texture, sizeUniform, rectUniform, width = 0, height = 0, lost = false, restoreError;
+  let program, directProgram, directSampling, buffer, texture, sizeUniform, rectUniform, width = 0, height = 0, lost = false, restoreError;
   const initialize = () => {
     const shader = (type, source) => {
       const value = gl.createShader(type);
@@ -518,19 +520,27 @@ void main(){
   }
   gl_FragColor=vec4(sum/(r.x*r.y),1.);
 }`);
-    program = gl.createProgram(); gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
-    gl.deleteShader(vertex); gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('Video shader linking failed');
-    gl.useProgram(program);
+    // At 1:1 there are no borders or area samples. Keep the large
+    // downscaling loop out of the shader used for full-size RGBA frames.
+    const link = pixel => {
+      const value = gl.createProgram();
+      gl.attachShader(value, vertex); gl.attachShader(value, pixel);
+      gl.bindAttribLocation(value, 0, 'position'); gl.linkProgram(value); gl.deleteShader(pixel);
+      if (!gl.getProgramParameter(value, gl.LINK_STATUS)) throw new Error('Video shader linking failed');
+      gl.useProgram(value); gl.uniform1i(gl.getUniformLocation(value, 'frame'), 0);
+      return value;
+    };
+    directProgram = link(shader(gl.FRAGMENT_SHADER,
+      'precision highp float; varying vec2 uv; uniform sampler2D frame; void main(){gl_FragColor=vec4(texture2D(frame,uv).rgb,1.);}'));
+    program = link(fragment);
+    gl.deleteShader(vertex);
     buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const attribute = gl.getAttribLocation(program, 'position');
     gl.enableVertexAttribArray(attribute); gl.vertexAttribPointer(attribute, 2, gl.FLOAT, false, 0, 0);
     texture = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(gl.getUniformLocation(program, 'frame'), 0);
     sizeUniform = gl.getUniformLocation(program, 'sourceSize'); rectUniform = gl.getUniformLocation(program, 'imageRect');
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    directSampling = undefined;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.disable(gl.DITHER); gl.clearColor(0, 0, 0, 1);
@@ -545,13 +555,25 @@ void main(){
   const maximumOutput = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
   const paint = () => {
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.uniform2f(sizeUniform, sourceWidth, sourceHeight); gl.uniform4f(rectUniform, ...imageRect());
+    const direct = canvas.width === sourceWidth && canvas.height === sourceHeight;
+    if (directSampling !== direct) {
+      // One texel per pixel. Restore linear filtering for every scaled view.
+      const filter = direct ? gl.NEAREST : gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      directSampling = direct;
+    }
+    gl.useProgram(direct ? directProgram : program);
+    if (!direct) {
+      gl.uniform2f(sizeUniform, sourceWidth, sourceHeight);
+      gl.uniform4f(rectUniform, ...imageRect());
+    }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); return true;
   };
   return {
     kind: 'webgl', configure,
     present(w, h, aspect = false) { if (setDisplay(w, h, aspect, maximumOutput) && hasFrame && !lost) paint(); },
-    draw(frame) {
+    draw(frame, flush = false) {
       if (restoreError) throw restoreError;
       if (lost) return false;
       sourceWidth = frame.width || sourceWidth; sourceHeight = frame.height || sourceHeight;
@@ -567,12 +589,15 @@ void main(){
         }
       }
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, frame.bytes);
-      hasFrame = true; return paint();
+      hasFrame = true;
+      paint();
+      if (flush) gl.flush();
+      return true;
     },
     clear() { hasFrame = false; if (!lost) gl.clear(gl.COLOR_BUFFER_BIT); },
     dispose() {
       canvas.removeEventListener('webglcontextlost', onLost); canvas.removeEventListener('webglcontextrestored', onRestored);
-      gl.deleteTexture(texture); gl.deleteBuffer(buffer); gl.deleteProgram(program);
+      gl.deleteTexture(texture); gl.deleteBuffer(buffer); gl.deleteProgram(program); gl.deleteProgram(directProgram);
     }
   };
 }
@@ -580,37 +605,69 @@ void main(){
 
 // BEGIN frame-renderer
 // === JS / 帧队列与调度 ===
-export function createFrameRenderer(draw, release = () => {}) {
-  let queue = [], request = 0, started = false, firstArrival = 0, lastTimestamp, lastArrival = 0, dropped = 0;
-  const reset = () => { for (const frame of queue) release(frame); queue = []; started = false; firstArrival = 0; lastTimestamp = undefined; lastArrival = 0; };
-  const tick = now => {
-    request = requestAnimationFrame(tick);
-    if (!started && queue.length && (queue.length >= 2 || now - firstArrival >= 16)) started = true;
-    if (started && queue.length) {
-      const frame = queue.shift();
-      try { draw(frame); } finally { release(frame); }
+export function createFrameRenderer(draw, release = () => {}, presentation = 'smooth', invalidate = () => {}, directRGBA = false) {
+  let queue = [], request = 0, started = false, lastTimestamp, lastArrival = 0, dropped = 0, timeline;
+  const discard = () => { release(queue.shift().frame); ++dropped; };
+  const reset = () => {
+    for (const entry of queue) release(entry.frame);
+    queue = []; started = false; lastTimestamp = timeline = undefined; lastArrival = 0;
+    invalidate();
+  };
+  const trim = now => {
+    if (presentation === 'low-latency') {
+      while (queue.length > 1) discard();
+    } else if (presentation === 'auto') {
+      // Tolerate short bursts. Under sustained load keep at most two recent
+      // frames and skip stale work before uploading it to the GPU.
+      while (queue.length > 1 && now - queue[0].arrival > (queue.length > 2 ? 50 : 80)) discard();
     }
+  };
+  const schedule = () => { if (!request && queue.length) request = requestAnimationFrame(tick); };
+  const tick = (now, flush = false) => {
+    request = 0;
+    if (!queue.length) return;
+    trim(now);
+    if (presentation === 'smooth' && !started && queue.length === 1 && now - queue[0].arrival < 16) {
+      schedule(); return;
+    }
+    started = true;
+    const { frame } = queue.shift();
+    try { draw(frame, flush); } finally { release(frame); schedule(); }
   };
   return {
     get dropped() { return dropped; },
+    setPresentation(mode) {
+      if (!['auto', 'smooth', 'low-latency'].includes(mode)) throw new RangeError('Invalid video presentation mode');
+      presentation = mode;
+      trim(performance.now());
+    },
     push(frame) {
       const timestamp = frame.timestamp;
       const arrival = performance.now();
-      if (frame.discontinuity || (Number.isFinite(timestamp) && Number.isFinite(lastTimestamp) &&
-          (timestamp < lastTimestamp || timestamp - lastTimestamp - (arrival - lastArrival) / 1000 > 0.15))) reset();
-      if (!queue.length && !started) firstArrival = arrival;
+      const seek = timeline !== undefined && frame.timelineId !== undefined && timeline !== frame.timelineId;
+      if (seek || frame.discontinuity || (Number.isFinite(timestamp) && Number.isFinite(lastTimestamp) &&
+          (timestamp < lastTimestamp || timestamp - lastTimestamp - (arrival - lastArrival) / 1000 > 0.15))) {
+        reset();
+        started = true;
+      }
+      timeline = frame.timelineId;
       if (timestamp !== lastTimestamp) lastArrival = arrival;
       lastTimestamp = timestamp;
-      queue.push(frame);
+      queue.push({ frame, arrival });
       const capacity = Math.max(2, Math.min(6, Math.floor(128 * 1024 * 1024 / Math.max(1, frame.bytes.byteLength))));
-      while (queue.length > capacity) { release(queue.shift()); ++dropped; }
-      if (!request) request = requestAnimationFrame(tick);
+      while (queue.length > capacity) discard();
+      trim(arrival);
+      // Large Linux RGBA uploads can miss the next WebKit refresh. Only
+      // the explicit low-latency mode submits on arrival, after seek and
+      // queue handling. Leave auto and smooth tied to the display clock.
+      if (directRGBA && presentation === 'low-latency' && frame.bytes.byteLength >= 16 * 1024 * 1024) {
+        if (request) cancelAnimationFrame(request);
+        tick(arrival, true);
+      } else schedule();
     },
     clear() {
       if (request) cancelAnimationFrame(request);
-      request = 0;
-      dropped = 0;
-      reset();
+      request = 0; dropped = 0; reset();
     }
   };
 }
@@ -739,7 +796,9 @@ void main(){
     const w = keepAspect ? sourceWidth * scale : cw, h = keepAspect ? sourceHeight * scale : ch;
     gl.viewport(0, 0, cw, ch);
     gl.uniform4f(rectUniform, (cw - w) / 2, (ch - h) / 2, w, h);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.flush(); return true;
+    // Rendering occurs in the animation callback. The compositor submits
+    // the work on return, and explicit pixel readback synchronizes itself.
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); return true;
   };
   let coefficients = [14686, -1747, -4366, 17305];
   let sse = false;
@@ -845,11 +904,12 @@ export function connectVideoStream({ port, descriptor, buffer }, { resize, push,
         if (shared && (slot > 1 || leased.has(slot))) throw new Error('Invalid video slot ownership');
         const sequence = view.getBigUint64(8, true), timestamp = view.getFloat64(16, true), producerDropped = view.getBigUint64(24, true);
         if (!Number.isFinite(timestamp)) throw new Error('Invalid video timestamp');
+        const timelineId = view.getUint16(6, true) || undefined;
         const discontinuity = !!(view.getUint8(5) & 1), bytes = shared ? slots[slot].subarray(0, size) : new Uint8Array(data, header);
         let released = false;
         if (shared) leased.add(slot);
-        port.postMessage({ type: 'frame', frame: { sequence, timestamp, producerDropped, discontinuity, width: w, height: h, stride: pitch } });
-        push({ sequence, timestamp, producerDropped, discontinuity, width: w, height: h, stride: pitch, bytes, release() {
+        port.postMessage({ type: 'frame', frame: { sequence, timestamp, producerDropped, discontinuity, timelineId, width: w, height: h, stride: pitch } });
+        push({ sequence, timestamp, producerDropped, discontinuity, timelineId, width: w, height: h, stride: pitch, bytes, release() {
           if (released) return;
           released = true; leased.delete(slot);
           if (!stopped && socket.readyState === WebSocket.OPEN) socket.send(new Uint8Array([1]));
@@ -876,9 +936,9 @@ function videoWorkerMain() {
       } else if (data.type === 'init') {
         canvas = data.canvas;
         painter = data.format === 'i420' ? createI420Renderer(canvas, { matchWindowsPreview: data.matchWindowsPreview }) : createCanvasRenderer(canvas);
-        renderer = createFrameRenderer(frame => {
-          if (painter.draw(frame)) self.postMessage({ type: 'draw', generation, sequence: frame.sequence, dropped: renderer.dropped });
-        }, frame => frame.release?.());
+        renderer = createFrameRenderer((frame, flush) => {
+          if (painter.draw(frame, flush)) self.postMessage({ type: 'draw', generation, sequence: frame.sequence, dropped: renderer.dropped });
+        }, frame => frame.release?.(), data.presentation, undefined, data.linuxRGBA && painter.kind === 'webgl');
         self.postMessage({ type: 'ready', kind: painter.kind });
       } else if (data.type === 'reaweb-video') {
         connectVideoStream(data, {
@@ -890,6 +950,8 @@ function videoWorkerMain() {
         renderer.clear();
         painter.configure?.({ ...data.info, width: data.width, height: data.height });
         canvas.width = data.width; canvas.height = data.height;
+      } else if (data.type === 'presentation') {
+        renderer.setPresentation(data.mode);
       } else if (data.type === 'present') {
         painter.present?.(data.width, data.height, data.preserveAspect);
       } else if (data.type === 'clear') {
@@ -916,15 +978,16 @@ function createVideoWorkerURL() {
 
 // BEGIN video-renderer
 // === JS / 渲染器选择与回退 ===
-export async function createVideoRenderer(canvas, { platform, format = 'rgba8', onDraw = () => {}, onError = () => {} } = {}) {
+export async function createVideoRenderer(canvas, { platform, format = 'rgba8', presentation = 'smooth', onDraw = () => {}, onError = () => {} } = {}) {
   if (format === 'i420' && platform !== 'windows') {
     const painter = createI420Renderer(canvas);
     const renderer = createFrameRenderer(frame => {
       try { if (painter.draw(frame)) onDraw(frame.sequence); } catch (error) { onError(error); }
-    });
+    }, undefined, presentation);
     return {
       kind: painter.kind,
       get dropped() { return renderer.dropped; },
+      setPresentation: renderer.setPresentation,
       push: frame => renderer.push(frame),
       resize(width, height, info) { renderer.clear(); painter.configure({ ...info, width, height }); canvas.width = width; canvas.height = height; },
       present: (width, height, preserveAspect) => painter.present(width, height, preserveAspect),
@@ -948,12 +1011,13 @@ export async function createVideoRenderer(canvas, { platform, format = 'rgba8', 
         if (canvas.height !== height) canvas.height = height;
         bitmap.transferFromImageBitmap(image); lastSequence = frame.sequence; onDraw(frame.sequence);
       } catch (error) { if (generation === epoch) onError(error); }
-      finally { --pending; }
-    });
-    const clear = () => { ++epoch; lastSequence = undefined; dropped = 0; renderer.clear(); bitmap.transferFromImageBitmap(null); };
+      finally { if (generation === epoch) --pending; }
+    }, undefined, presentation, () => { ++epoch; pending = 0; lastSequence = undefined; });
+    const clear = () => { dropped = 0; renderer.clear(); bitmap.transferFromImageBitmap(null); };
     return {
       kind: 'bitmaprenderer',
       get dropped() { return dropped + renderer.dropped; },
+      setPresentation: renderer.setPresentation,
       push: frame => renderer.push(frame),
       resize(width, height) { clear(); canvas.width = width; canvas.height = height; },
       clear,
@@ -978,12 +1042,13 @@ export async function createVideoRenderer(canvas, { platform, format = 'rgba8', 
   }
   if (!worker) {
     const painter = format === 'i420' ? createI420Renderer(canvas, { matchWindowsPreview: platform === 'windows' }) : createCanvasRenderer(canvas);
-    const renderer = createFrameRenderer(frame => {
-      try { if (painter.draw(frame)) onDraw(frame.sequence); } catch (error) { onError(error); }
-    });
+    const renderer = createFrameRenderer((frame, flush) => {
+      try { if (painter.draw(frame, flush)) onDraw(frame.sequence); } catch (error) { onError(error); }
+    }, undefined, presentation, undefined, platform === 'linux' && painter.kind === 'webgl');
     return {
       kind: painter.kind,
       get dropped() { return renderer.dropped; },
+      setPresentation: renderer.setPresentation,
       push: frame => renderer.push(frame),
       resize(width, height, info) { renderer.clear(); painter.configure?.({ ...info, width, height }); canvas.width = width; canvas.height = height; },
       present: painter.present ? (width, height, preserveAspect) => painter.present(width, height, preserveAspect) : undefined,
@@ -1000,7 +1065,7 @@ export async function createVideoRenderer(canvas, { platform, format = 'rgba8', 
     };
     worker.onerror = event => { clearTimeout(timeout); reject(new Error(event.message || 'Video worker initialization failed')); };
     const offscreen = canvas.transferControlToOffscreen();
-    worker.postMessage({ type: 'init', canvas: offscreen, format, matchWindowsPreview: platform === 'windows' && format === 'i420' }, [offscreen]);
+    worker.postMessage({ type: 'init', canvas: offscreen, format, presentation, linuxRGBA: platform === 'linux' && format === 'rgba8', matchWindowsPreview: platform === 'windows' && format === 'i420' }, [offscreen]);
   }).catch(error => { worker.terminate(); throw error; });
   worker.onerror = event => { if (!disposed) onError(new Error(event.message || 'Video worker failed')); };
   worker.onmessage = ({ data }) => {
@@ -1015,6 +1080,7 @@ export async function createVideoRenderer(canvas, { platform, format = 'rgba8', 
     openStream: platform === 'windows' && globalThis.reaper?.video.openWorkerStream
       ? options => reaper.video.openWorkerStream(worker, options) : undefined,
     get dropped() { return dropped + workerDropped; },
+    setPresentation(mode) { if (!disposed) worker.postMessage({ type: 'presentation', mode }); },
     push(frame) {
       if (!frame.bytes) return;
       if (disposed || !frame.bytes.byteLength) return;
@@ -1022,7 +1088,7 @@ export async function createVideoRenderer(canvas, { platform, format = 'rgba8', 
       ++pending;
       // The demo gives ownership to its renderer after reading frame metadata.
       worker.postMessage({ type: 'frame', frame: { bytes: frame.bytes, timestamp: frame.timestamp,
-        sequence: frame.sequence, discontinuity: frame.discontinuity, width: frame.width, height: frame.height, stride: frame.stride } }, [frame.bytes.buffer]);
+        sequence: frame.sequence, discontinuity: frame.discontinuity, timelineId: frame.timelineId, width: frame.width, height: frame.height, stride: frame.stride } }, [frame.bytes.buffer]);
     },
     resize(width, height, info) { worker.postMessage({ type: 'resize', width, height, info }); },
     present: (width, height, preserveAspect) => {
@@ -1079,6 +1145,13 @@ export function nativePresentationRate(diagnostics, previousFrames, seconds) {
     return Math.max(0, diagnostics.presentedFrames - previousFrames) / seconds;
   return Number.isFinite(diagnostics.presentationFPS) ? diagnostics.presentationFPS : null;
 }
+export function nativeSubmissionRate(current, previous, seconds) {
+  if (current?.presentationCounter !== 'dxgi-observed' || previous?.presentationCounter !== current.presentationCounter ||
+      !Number.isSafeInteger(current.submittedFrames) || !Number.isSafeInteger(previous.submittedFrames) ||
+      previous.submittedFrames < 0 || current.submittedFrames < previous.submittedFrames ||
+      !Number.isFinite(seconds) || seconds <= 0) return null;
+  return (current.submittedFrames - previous.submittedFrames) / seconds;
+}
 // END native-surface
 
 // BEGIN app
@@ -1089,11 +1162,21 @@ const messages = {
     projectMonitor: 'PROJECT MONITOR', title: 'Video preview', options: 'Options', display: 'Display', theme: 'Appearance', dark: 'Dark', light: 'Light',
     fullscreen: 'Fullscreen', doubleClick: 'Double-click video', aspect: 'Keep video aspect ratio', original: 'Size window to original video',
     exitFullscreen: 'Exit fullscreen · Esc',
+    presentation: 'WEB PLAYBACK', adaptive: 'Auto', lowLatency: 'Low latency', smooth: 'Smooth',
     output: 'OUTPUT', fit: 'Fit viewport', sourceMode: 'Original resolution', custom: 'Custom resolution', width: 'WIDTH', height: 'HEIGHT', apply: 'Apply',
     hint: 'Auto frame rate · Final project output', details: 'Technical details', connecting: 'Connecting…',
     waiting: 'Waiting for REAPER to decode the final frame…', noVideo: 'No project video available', connected: 'Connected · waiting for the final project frame',
     ready: 'Preparing preview…', live: 'Live · double-click the video for fullscreen',
     originalStatus: 'Original pixels · scroll when the image exceeds the viewport', source: 'SOURCE', stream: 'STREAM', canvas: 'CANVAS BOX',
+    projectFPS: 'PROJECT FPS', dropTimecode: 'DF · Drop-frame timecode', nonDropTimecode: 'NDF · Non-drop-frame timecode',
+    dxgiDrops: 'DROPS · SOURCE QUEUE / TOTAL', dxgiDropsHint: 'Frames the shared source queue could not accept, then total drops including this viewport. The total already includes the source count. Unobserved DXGI submissions are tracked separately.',
+    dxgiRates: 'FPS · TARGET / CAPTURE / SUBMIT / OBSERVED', dxgiRatesHint: 'Successful submissions and DXGI observations over the same sample interval. A submission may still be queued. Refresh interval estimates describe DXGI timing only.',
+    flipTiming: 'REFRESH INTERVAL / SKIPPED IDS', flipTimingHint: 'Estimated DXGI refresh period, its equivalent in Hz and the subset of unobserved IDs between consecutive refreshes. Excludes gaps across several refreshes. Do not add this count to drops.',
+    queueInfo: 'FLIP LIMIT / OLDEST PENDING', queueHint: 'Configured swapchain limit in frames and age of the oldest submission awaiting DXGI confirmation.',
+    observedArea: 'EXPOSED SAMPLES / PENDING', coverageHint: 'Nine viewport hit tests. Overlays can intercept input. Pending submissions have no DXGI confirmation yet.',
+    cacheMode: 'FX MODE / PLAYBACK CACHE', otherTab: 'OTHER PROJECT', dxgiStats: 'RETRIES / UNOBSERVED PRESENTS',
+    timing: 'VIDEO DELAY / CACHE OFFSET', timingHint: 'REAPER delay setting and selected minus requested frame time. Excludes display latency.',
+    drawHint: 'Draw counts canvas submissions. The compositor may combine several updates into one refresh.',
     fps: 'FPS · TARGET / CAPTURE / RECEIVE / DRAW', nativeFps: 'FPS · TARGET / CAPTURE / PRESENT', nativeObservedFps: 'FPS · TARGET / CAPTURE / OBSERVED PRESENT', nativeObservedHint: 'DXGI observations are a lower bound and may omit frames that were displayed.', nativeBox: 'DISPLAY AREA', pending: 'Waiting', stage: 'Video preview. Double-click to toggle fullscreen.',
     fullscreenUnavailable: 'Fullscreen is unavailable in this WebView. Use a floating preview window or a supported host.',
     originalUnavailable: 'Original size requires a valid frame within the output pixel budget.', install: 'The video backend is unavailable for this REAPER installation. Use a ReaWebAPI build compatible with its video module and architecture.'
@@ -1102,11 +1185,21 @@ const messages = {
     projectMonitor: '工程视频', title: '视频预览', options: '选项', display: '显示', theme: '外观', dark: '深色', light: '浅色',
     fullscreen: '全屏', doubleClick: '双击视频切换', aspect: '保持视频宽高比', original: '将窗口调整到原始视频大小',
     exitFullscreen: '退出全屏 · Esc',
+    presentation: '网页播放', adaptive: '自动', lowLatency: '低延迟', smooth: '平滑',
     output: '输出', fit: '适应显示区域', sourceMode: '原始分辨率', custom: '自定义分辨率', width: '宽度', height: '高度', apply: '应用',
     hint: '自动跟随帧率 · 工程最终输出', details: '技术详情', connecting: '正在连接…',
     waiting: '正在等待 REAPER 解码最终画面…', noVideo: '当前工程没有可预览的视频', connected: '已连接，正在等待工程画面',
     ready: '正在准备预览…', live: '预览中，双击视频可切换全屏',
     originalStatus: '原始像素显示，画面超出显示区域时可滚动查看', source: '源画面', stream: '视频流', canvas: '画布区域',
+    projectFPS: '工程帧率', dropTimecode: 'DF · 丢帧时间码', nonDropTimecode: 'NDF · 非丢帧时间码',
+    dxgiDrops: '丢帧 · 源队列 / 表面合计', dxgiDropsHint: '左侧是共享源队列未能接收的帧数。右侧合计已包含左侧及当前视口丢帧。未观察到的 DXGI 提交单独统计。',
+    dxgiRates: '帧率 · 目标 / 捕获 / 提交 / 观察呈现', dxgiRatesHint: '同一采样时段内的成功提交率和 DXGI 观察率。提交后可能仍在排队。刷新周期仅反映 DXGI 时序。',
+    flipTiming: '刷新周期 / 相邻刷新间跳号', flipTimingHint: 'DXGI 估算的刷新周期及其对应的频率，不代表视频帧率。右侧为相邻两次刷新之间未观察到的提交 ID 数。后者已包含在未观察提交内，排除跨多个刷新周期的跳号，不计入应用丢帧。',
+    queueInfo: '交换链帧数上限 / 最久待确认', queueHint: '交换链允许排队的帧数，以及最早一笔待确认提交已等待的时间。',
+    observedArea: '视口命中点 / 待确认提交', coverageHint: '视口九点命中测试可能受透明覆盖层影响。待确认表示 DXGI 尚未报告对应提交。',
+    cacheMode: 'FX 模式 / 播放缓存', otherTab: '其他工程', dxgiStats: '重试 / 未观测到的提交',
+    timing: '视频延迟设置 / 缓存偏差', timingHint: 'REAPER 视频延迟设置与选中帧相对请求帧的时间差，不含显示延迟。',
+    drawHint: '绘制统计画布提交次数，合成器可能在一次刷新中合并多次更新。',
     fps: '帧率 · 目标 / 捕获 / 接收 / 绘制', nativeFps: '帧率 · 目标 / 捕获 / 呈现', nativeObservedFps: '帧率 · 目标 / 捕获 / 观察呈现', nativeObservedHint: 'DXGI 观察计数为下限，可能漏计已显示的帧。', nativeBox: '显示区域', pending: '等待画面', stage: '视频预览，双击切换全屏。',
     fullscreenUnavailable: '当前 WebView 无法全屏，请使用浮动预览窗口或支持全屏的宿主。',
     originalUnavailable: '原始大小需要有效的视频画面，且尺寸不能超出输出像素预算。', install: '当前 REAPER 安装无法启用视频后端。请使用与其视频模块和架构兼容的 ReaWebAPI 版本。'
@@ -1128,6 +1221,8 @@ try { $('theme').value = localStorage.getItem('video-preview-theme') === 'light'
 document.documentElement.dataset.theme = $('theme').value;
 $('theme').onchange = () => { document.documentElement.dataset.theme = $('theme').value; try { localStorage.setItem('video-preview-theme', $('theme').value); } catch {} };
 try {
+  const mode = localStorage.getItem('video-preview-presentation');
+  if (['auto', 'low-latency', 'smooth'].includes(mode)) $('presentation').value = mode;
   const savedResolution = localStorage.getItem('video-preview-resolution');
   if (['source', 'fit', 'custom'].includes(savedResolution)) $('resolution').value = savedResolution;
   const savedWidth = Number(localStorage.getItem('video-preview-width')), savedHeight = Number(localStorage.getItem('video-preview-height'));
@@ -1157,6 +1252,12 @@ function discardRetainedFrame() {
   retainedFrame.canvas.remove();
   retainedFrame.renderer.dispose();
   retainedFrame = null;
+}
+function resetMetrics() {
+  metricData = null;
+  source = { width: 0, height: 0 };
+  $('metrics').replaceChildren();
+  $('diagnostics').textContent = '';
 }
 function clear(keepRetained = false) {
   if (!keepRetained) discardRetainedFrame();
@@ -1202,14 +1303,25 @@ function sameOutput(next) {
   if (next.resolution === 'source') return stream.info.width === source.width && stream.info.height === source.height;
   let w = next.width, h = next.height;
   if (next.resolution === 'fit' && source.width && source.height) {
-    if (next.preserveAspect) { const scale = Math.min(1, w / source.width, h / source.height); w = Math.max(1, Math.floor(source.width * scale)); h = Math.max(1, Math.floor(source.height * scale)); }
-    else { w = Math.min(w, source.width); h = Math.min(h, source.height); }
+    w = Math.min(w, source.width); h = Math.min(h, source.height);
+    if (next.preserveAspect) {
+      // Match the backend's integer fit without rounding down the limiting edge.
+      if (w * source.height <= h * source.width) h = Math.max(1, Math.floor(source.height * w / source.width));
+      else w = Math.max(1, Math.floor(source.width * h / source.height));
+    }
   }
   return stream.info.width === w && stream.info.height === h;
+}
+function canRequestI420(info, native) {
+  return info.available && (info.hostFormat === undefined || info.hostFormat === 'YV12') &&
+    info.nativeFormat === 'i420' && info.colorMatrix === 'bt709' && info.colorRange === 'limited' &&
+    ['reaper-neon', 'reaper-sse'].includes(info.colorConversion) &&
+    info.width > 0 && info.width % (native ? 2 : 16) === 0 && info.height > 0 && info.height % 2 === 0;
 }
 async function detach(retainFrame = false) {
   nativeLayout?.dispose(); nativeLayout = null; nativeMetrics = null;
   const old = stream; stream = null; profileKey = '';
+  if (old && !retainFrame) resetMetrics();
   if (retainFrame && renderer && stage.classList.contains('ready')) {
     discardRetainedFrame();
     const replacement = canvas.cloneNode(false);
@@ -1232,7 +1344,7 @@ async function selectRenderer(format) {
   rendererFormat = format;
   try {
     const target = canvas;
-    renderer = await createVideoRenderer(target, { platform: capabilities.platform, format, onDraw: () => {
+    renderer = await createVideoRenderer(target, { platform: capabilities.platform, format, presentation: $('presentation').value || 'auto', onDraw: () => {
       if (canvas !== target) return;
       ++painted;
       if (retainedFrame) {
@@ -1258,15 +1370,14 @@ async function reconcile() {
     const previous = stream && JSON.parse(profileKey);
     await detach(!preferNative() && nextOptions.resolution === 'fit' && previous?.resolution === 'fit' &&
       nextOptions.preserveAspect === previous.preserveAspect);
+    const native = preferNative();
     let format = 'rgba8';
-    if (capabilities.formats?.includes('i420') && nextOptions.resolution === 'source' && !i420Unavailable) {
+    if (capabilities.formats?.includes('i420') && nextOptions.resolution === 'source' && (native || !i420Unavailable)) {
       const info = await reaper.video.getSourceInfo();
       if (!info.available && info.error === 'VIDEO_FRAME_PENDING')
         throw Object.assign(new Error('Waiting for the final project frame'), { code: info.error });
-      if (info.nativeFormat === 'i420' && info.colorMatrix === 'bt709' && info.colorRange === 'limited' &&
-          ['reaper-neon', 'reaper-sse'].includes(info.colorConversion)) format = 'i420';
+      if (canRequestI420(info, native)) format = 'i420';
     }
-    const native = preferNative();
     if (!native) await selectRenderer(format);
     if ((native ? format : rendererFormat) === 'i420') nextOptions.format = 'i420';
     const connect = async () => {
@@ -1279,8 +1390,11 @@ async function reconcile() {
           return connection;
         } catch (error) {
           if (connection) await connection.close().catch(() => {});
-          if (native && nextOptions.format === 'i420' && error.code === 'VIDEO_FORMAT_UNSUPPORTED') {
-            delete nextOptions.format; i420Unavailable = true;
+          if (native && nextOptions.resolution === 'source' && nextOptions.format !== 'rgba8' &&
+              ['VIDEO_FORMAT_UNSUPPORTED', 'VIDEO_FORMAT_CHANGED', 'VIDEO_PROFILE_CONFLICT'].includes(error.code)) {
+            // An omitted format can auto-select the Windows HD display conversion.
+            // Request RGBA explicitly for this connection only.
+            nextOptions.format = 'rgba8';
             continue;
           }
           if (error.code !== 'VIDEO_FRAME_PENDING' || performance.now() >= deadline || closing || !wanted || document.hidden) throw error;
@@ -1312,7 +1426,7 @@ async function reconcile() {
       if (nextOptions.resolution === 'source') source = { width: next.info.width, height: next.info.height };
       document.documentElement.classList.add('native-video');
       nativeLayout = createSurfaceLayout(next, canvas, stage, error => { if (stream === next) report(error); });
-      previousPresented = 0;
+      previousPresented = 0; nativeMetrics = null;
     }
     outputWidth = next.info.width; outputHeight = next.info.height; layout();
     sequenceGaps = 0; lastSequence = undefined; received = painted = previousCaptured = 0; sampledAt = performance.now();
@@ -1335,7 +1449,7 @@ async function reconcile() {
     next.on('error', error => { if (stream === next) { if (native && error.code === 'VIDEO_RENDERER_UNAVAILABLE') nativeUnavailable = true; clear(); report(error); } });
     next.on('close', () => { if (stream === next) {
       nativeLayout?.dispose(); nativeLayout = null; nativeMetrics = null;
-      stream = null; document.documentElement.classList.remove('native-video'); clear();
+      stream = null; document.documentElement.classList.remove('native-video'); clear(); resetMetrics();
     } });
     const latest = next.latest?.();
     if (latest && (!retainedFrame || !latest.discontinuity)) renderer.push(latest);
@@ -1362,6 +1476,11 @@ $('exit-fullscreen').onclick = toggleFullscreen;
 stage.ondblclick = event => { if (event.target.closest('button')) return; toggleFullscreen(); };
 document.addEventListener('fullscreenchange', () => { $('fullscreen').checked = !!document.fullscreenElement; layout(); schedule(); });
 $('aspect').onchange = () => { layout(); schedule(); };
+$('presentation').onchange = () => {
+  const mode = $('presentation').value;
+  try { localStorage.setItem('video-preview-presentation', mode); } catch {}
+  renderer?.setPresentation(mode);
+};
 $('resolution').onchange = () => { try { localStorage.setItem('video-preview-resolution', $('resolution').value); } catch {} layout(); schedule(); };
 $('apply').onclick = () => { try { localStorage.setItem('video-preview-width', $('width').value); localStorage.setItem('video-preview-height', $('height').value); } catch {} schedule(); };
 $('original').onchange = async () => {
@@ -1406,8 +1525,48 @@ function renderMetrics() {
   const data = metricData, rect = canvas.getBoundingClientRect();
   const native = stream?.readablePixels === false;
   const observed = native && (stream.info?.renderer === 'native-d3d11' || nativeMetrics?.presentationCounter === 'dxgi-observed');
-  const rates = `${data.targetUpdateRate.toFixed(2)} / ${data.actualFPS.toFixed(1)}`;
-  const values = [[t('source'), source.width ? `${source.width} × ${source.height}` : t('pending')], [t('stream'), `${data.width} × ${data.height}`], [t(native ? 'nativeBox' : 'canvas'), `${Math.round(rect.width * devicePixelRatio)} × ${Math.round(rect.height * devicePixelRatio)} px`], [t(observed ? 'nativeObservedFps' : native ? 'nativeFps' : 'fps'), native ? `${rates} / ${Number.isFinite(drawRate) ? drawRate.toFixed(1) : '—'}` : `${rates} / ${receiveRate.toFixed(1)} / ${drawRate.toFixed(1)}`, observed ? t('nativeObservedHint') : '']];
+  const label = (key, format, matrix) => [t(key), format?.toUpperCase(), matrix?.replace(/^bt/, 'BT.')].filter(Boolean).join(' · ');
+  const fps = rate => rate.toFixed(3).replace(/0$/, '');
+  const rates = `${fps(data.targetUpdateRate)} / ${data.actualFPS.toFixed(1)}`;
+  const values = [
+    [[label('source', source.hostFormat, source.colorMatrix), data.frameSelection?.timelineId === data.timelineId &&
+      data.frameSelection?.alternateProject && t('otherTab')].filter(Boolean).join(' · '), source.width ? `${source.width} × ${source.height}` : t('pending')],
+    [label('stream', data.format, data.colorMatrix), `${data.width} × ${data.height}`],
+    [t(native ? 'nativeBox' : 'canvas'), `${Math.round(rect.width * devicePixelRatio)} × ${Math.round(rect.height * devicePixelRatio)} px`]
+  ];
+  const projectRate = source.projectFrameRate === undefined ? data.sourceFrameRate : source.projectFrameRate;
+  if (Number.isFinite(projectRate) && projectRate > 0) {
+    const timecode = typeof source.dropFrame === 'boolean' ? (source.dropFrame ? 'DF' : 'NDF') : '';
+    values.push([t('projectFPS'), [fps(projectRate), timecode].filter(Boolean).join(' · '),
+      timecode && t(source.dropFrame ? 'dropTimecode' : 'nonDropTimecode')]);
+  }
+  const submissions = observed && Number.isSafeInteger(nativeMetrics?.submittedFrames);
+  const rateText = rate => Number.isFinite(rate) ? rate.toFixed(1) : '—';
+  const transfer = submissions ? rateText(nativeMetrics.submittedFPS) : native ? null : rateText(receiveRate);
+  values.push([t(submissions ? 'dxgiRates' : observed ? 'nativeObservedFps' : native ? 'nativeFps' : 'fps'),
+    [rates, transfer, rateText(drawRate)].filter(Boolean).join(' / '),
+    submissions ? t('dxgiRatesHint') : observed ? t('nativeObservedHint') : native ? '' : t('drawHint')]);
+  const selection = data.frameSelection, delay = data.hostConfig?.video_delayms;
+  if (Number.isFinite(delay)) {
+    const offset = selection?.timelineId === data.timelineId ? selection?.cacheOffsetMs : null;
+    values.push([t('timing'), `${delay} / ${Number.isFinite(offset) ? offset.toFixed(1) : '—'} ms`, t('timingHint')]);
+  }
+  if (selection?.timelineId === data.timelineId && Number.isFinite(selection?.fxMode) && Number.isFinite(selection?.playbackCacheSeconds))
+    values.push([t('cacheMode'), `${selection.fxMode} / ${selection.playbackCacheSeconds} s`]);
+  if (observed && Number.isSafeInteger(nativeMetrics?.sourceDroppedFrames) && nativeMetrics.sourceDroppedFrames >= 0 &&
+      Number.isSafeInteger(nativeMetrics.droppedFrames) && nativeMetrics.droppedFrames >= nativeMetrics.sourceDroppedFrames)
+    values.push([t('dxgiDrops'), `${nativeMetrics.sourceDroppedFrames} / ${nativeMetrics.droppedFrames}`, t('dxgiDropsHint')]);
+  if (observed && Number.isFinite(nativeMetrics?.presentationRetries) && Number.isFinite(nativeMetrics?.unobservedPresents))
+    values.push([t('dxgiStats'), `${nativeMetrics.presentationRetries} / ${nativeMetrics.unobservedPresents}`, t('nativeObservedHint')]);
+  if (observed && Number.isFinite(nativeMetrics?.exposedSamplePoints) && Number.isFinite(nativeMetrics?.pendingPresents))
+    values.push([t('observedArea'), `${nativeMetrics.exposedSamplePoints}/9 · ${nativeMetrics.pendingPresents}`, t('coverageHint')]);
+  if (observed && Number.isFinite(nativeMetrics?.singleRefreshSkips)) {
+    const ms = nativeMetrics.refreshPeriodMs;
+    const period = Number.isFinite(ms) && ms > 0 ? `${ms.toFixed(2)} ms · ${(1000 / ms).toFixed(2)} Hz` : '—';
+    values.push([t('flipTiming'), `${period} / ${nativeMetrics.singleRefreshSkips}`, t('flipTimingHint')]);
+  }
+  if (observed && Number.isFinite(nativeMetrics?.maximumFrameLatency) && Number.isFinite(nativeMetrics?.oldestPendingPresentMs))
+    values.push([t('queueInfo'), `${nativeMetrics.maximumFrameLatency} / ${nativeMetrics.oldestPendingPresentMs.toFixed(1)} ms`, t('queueHint')]);
   $('metrics').replaceChildren(...values.map(([label, value, hint]) => { const span = document.createElement('span'), small = document.createElement('small'); small.textContent = label; if (hint) span.title = hint; span.append(small, document.createTextNode(value)); return span; }));
 }
 translate();
@@ -1423,17 +1582,20 @@ translate();
   poll = setInterval(async () => {
     if (polling || closing || document.hidden || !wanted) return;
     polling = true;
+    const current = stream;
     try {
-      if (!stream) { await reconcile(); return; }
-      const current = stream, native = current.readablePixels === false;
-      const data = await reaper.video.getDiagnostics();
-      const surface = native ? await current.getDiagnostics() : null;
-      if (stream !== current || current.closed || data.status === 'closed' || surface?.closed) {
-        if (stream === current) await detach();
+      if (!current) { await reconcile(); return; }
+      const native = current.readablePixels === false;
+      const [info, data, surface] = await Promise.all([
+        reaper.video.getSourceInfo(), reaper.video.getDiagnostics(), native ? current.getDiagnostics() : null
+      ]);
+      if (stream !== current || closing || document.hidden) return;
+      if (current.closed || data.status === 'closed' || surface?.closed) {
+        await detach();
         if (!stream && wanted && !closing && !document.hidden) await reconcile();
         return;
       }
-      source = { width: data.sourceWidth, height: data.sourceHeight };
+      source = info;
       if (native && (outputWidth !== data.width || outputHeight !== data.height)) {
         outputWidth = data.width; outputHeight = data.height; layout();
       }
@@ -1446,14 +1608,20 @@ translate();
       previousCaptured = data.capturedFrames;
       receiveRate = received / seconds;
       drawRate = native ? nativePresentationRate(surface, previousPresented, seconds) : painted / seconds;
-      if (native) { previousPresented = surface.presentedFrames; nativeMetrics = surface; }
+      if (native) {
+        previousPresented = surface.presentedFrames;
+        nativeMetrics = surface.presentationCounter === 'dxgi-observed'
+          ? { ...surface, submittedFPS: nativeSubmissionRate(surface, nativeMetrics, seconds) } : surface;
+      }
       received = painted = 0; sampledAt = performance.now();
       metricData = data; renderMetrics();
-      $('diagnostics').textContent = JSON.stringify(native ? { ...data, ...nativeMetrics, presentationFPS: drawRate, readablePixels: false, devicePixelRatio } :
-        { ...data, receivedFPS: receiveRate, canvasDrawFPS: drawRate, transportSequenceGaps: sequenceGaps, rendererDropped: renderer.dropped, renderer: renderer.kind, devicePixelRatio }, null, 2);
+      const presentation = native
+        ? { renderer: surface.renderer, surface, submittedFPS: nativeMetrics.submittedFPS, presentationFPS: drawRate, readablePixels: false }
+        : { renderer: renderer.kind, receivedFPS: receiveRate, canvasDrawFPS: drawRate, transportSequenceGaps: sequenceGaps, rendererDropped: renderer.dropped };
+      $('diagnostics').textContent = JSON.stringify({ sourceInfo: source, ...data, ...presentation, devicePixelRatio }, null, 2);
       if (data.error) report({ code: data.error, message: data.error });
       else status($('original').checked ? 'originalStatus' : 'live');
-    } catch (error) { report(error); }
+    } catch (error) { if (stream === current && !closing && !document.hidden) report(error); }
     finally { polling = false; }
   }, 1000);
   wanted = true;

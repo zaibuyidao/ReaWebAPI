@@ -1,6 +1,7 @@
 #include "runtime/video.hpp"
 #include "video/pixels.hpp"
 #include "video/position_clock.hpp"
+#include "video/selection.hpp"
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -12,23 +13,43 @@ namespace {
 struct Scene {
   int first = 0, second = 0, changes = 0, play = 0, native_window = 0;
   uint64_t generation = 1;
+  bool drop_frame = false;
+  int delay = 0, setting_size = 4;
   void* project = &first;
   double cursor = 1.25, playback = 9.5, speed = 1, fps = 24;
 };
 Scene* scene;
-int play_state() { return scene->play; }
+int play_state(void* project) { return project == &scene->second ? 1 : scene->play; }
 int window_state(int command) { CHECK(command == 50125); return scene->native_window; }
-double cursor_position() { return scene->cursor; }
-double play_position() { return scene->playback; }
+double cursor_position(void*) { return scene->cursor; }
+double play_position(void* project) { return project == &scene->second ? 3.5 : scene->playback; }
+double write_position(void*) { return scene->playback + 0.025; }
+double latency() { return 0.025; }
+void* config(const char* key, int* size) {
+  CHECK(std::strncmp(key, "proj", 4) != 0);
+  if (!std::strcmp(key, "video_delayms")) { *size = scene->setting_size; return &scene->delay; }
+  return nullptr;
+}
+int project_offset(const char* key, int* size) {
+  if (std::strcmp(key, "projvidh")) return -1;
+  *size = scene->setting_size;
+  return 9;
+}
+void* project_addr(void* project, int index) {
+  CHECK((project == scene->project || project == &scene->second) && index == 9);
+  return project;
+}
 double play_rate(void*) { return scene->speed; }
-double frame_rate(void*, bool*) { return scene->fps; }
+double frame_rate(void*, bool* drop) { if (drop) *drop = scene->drop_frame; return scene->fps; }
 void* lookup(const char* name) {
   CHECK(std::strncmp(name, "TrackFX_", 8) != 0);
   CHECK(std::strcmp(name, "EnumInstalledFX") != 0);
   CHECK(std::strcmp(name, "Main_OnCommand") != 0);
 #define API(n, f) if (!std::strcmp(name, n)) return reinterpret_cast<void*>(f)
-  API("GetPlayState", play_state); API("GetToggleCommandState", window_state);
-  API("GetCursorPosition", cursor_position); API("GetPlayPosition", play_position);
+  API("GetPlayStateEx", play_state); API("GetToggleCommandState", window_state);
+  API("GetCursorPositionEx", cursor_position); API("GetPlayPositionEx", play_position);
+  API("GetPlayPosition2Ex", write_position); API("GetOutputLatency", latency); API("get_config_var", config);
+  API("projectconfig_var_getoffs", project_offset); API("projectconfig_var_addr", project_addr);
   API("Master_GetPlayRate", play_rate); API("TimeMap_curFrameRate", frame_rate);
 #undef API
   return nullptr;
@@ -36,41 +57,52 @@ void* lookup(const char* name) {
 struct BackendState {
   bool supported = true, active = false, malformed = false, throws = false;
   bool i420 = false;
+  VideoHostFormat host_format = VideoHostFormat::rgba;
   bool directdraw_hd = false;
   int native_reads = 0;
   int matrix = 1;
   VideoColorConversion conversion = VideoColorConversion::reaper_neon;
   int support_checks = 0, reads = 0, stops = 0, width = 2, height = 1;
   VideoRead next = VideoRead::ready;
+  VideoSelection selection;
+  bool alternate = false;
+  int fx_mode = 1;
+  double cache = 0.5;
   std::vector<bool> discontinuities;
 };
 struct Backend final : VideoBackend {
   std::shared_ptr<BackendState> state;
   explicit Backend(std::shared_ptr<BackendState> s) : state(std::move(s)) {}
   bool supported() override { ++state->support_checks; return state->supported; }
+  VideoContext context() override {
+    return {state->alternate ? &scene->second : scene->project, scene->project,
+            state->alternate ? 50 : scene->fps, 0, state->fx_mode, state->cache};
+  }
   bool supports_i420() const override { return state->i420; }
-  VideoRead read(bool changed, const Capture& capture) override {
+  VideoRead read(const VideoContext& ctx, bool changed, const Capture& capture) override {
     ++state->reads; state->active = true; state->discontinuities.push_back(changed);
     if (state->throws) throw std::runtime_error("Decoder failure");
     if (state->next == VideoRead::ready) {
       std::vector<unsigned char> bgra(size_t(state->width) * state->height * 4, 80);
       capture({bgra.data(), state->width, state->height, state->malformed ? 1 : state->width * 4,
-        VideoPixelFormat::bgra8, state->i420, state->i420 ? state->matrix : -1, state->conversion, state->directdraw_hd});
+        VideoPixelFormat::bgra8, {state->i420 ? VideoHostFormat::yv12 : state->host_format,
+                                  state->matrix, state->conversion, state->directdraw_hd}, state->selection});
     }
     return state->next;
   }
-  VideoRead read_i420(bool changed, const Capture& capture) override {
+  VideoRead read_i420(const VideoContext& ctx, bool changed, const Capture& capture) override {
     ++state->reads; state->active = true; state->discontinuities.push_back(changed);
     if (!state->i420 || state->malformed || state->matrix != 1) return VideoRead::format_unsupported;
     if (state->next == VideoRead::ready) {
       const int stride = (state->width + 3) & ~1;
       std::vector<unsigned char> planes(size_t(stride) * state->height * 3 / 2, 128);
-      capture({planes.data(), state->width, state->height, stride, VideoPixelFormat::i420, true, state->matrix, state->conversion});
+      capture({planes.data(), state->width, state->height, stride, VideoPixelFormat::i420,
+               {VideoHostFormat::yv12, state->matrix, state->conversion, state->directdraw_hd}});
     }
     return state->next;
   }
-  VideoRead read_native_i420(bool changed, const Capture& capture) override {
-    ++state->native_reads; return read_i420(changed, capture);
+  VideoRead read_native_i420(const VideoContext& ctx, bool changed, const Capture& capture) override {
+    ++state->native_reads; return read_i420(ctx, changed, capture);
   }
   void stop() override { ++state->stops; state->active = false; }
 };
@@ -102,7 +134,7 @@ struct Fixture {
     host.native_function = lookup;
     host.current_project = [&] { return state.project; };
     host.project_generation = [&] { return state.generation; };
-    host.change_count = [&](void* p) { CHECK(p == state.project); return state.changes; };
+    host.change_count = [&](void* p) { CHECK(p == state.project || p == &state.second); return state.changes; };
     video = std::make_unique<VideoManager>(host, streams, std::make_unique<Backend>(backend),
       scheduled ? std::make_unique<Scheduler>(scheduler) : nullptr);
   }
@@ -129,7 +161,7 @@ void missing_native_prerequisites() {
   auto backend = make_video_backend(host);
   CHECK(!backend->supported());
   bool captured = false;
-  CHECK(backend->read(false, [&](const VideoImage&) { captured = true; }) == VideoRead::unsupported);
+  CHECK(backend->read(backend->context(), false, [&](const VideoImage&) { captured = true; }) == VideoRead::unsupported);
   CHECK(!captured);
   backend->stop();
 }
@@ -167,6 +199,19 @@ void scheduler_lifetime() {
   f.video->shutdown(); CHECK(f.scheduler->stops == 4);
 }
 void pixel_conversion() {
+  for (const int width : {16, 48, 1920, 3840}) {
+    // Include a full-size frame for Linux streaming stores, with an
+    // unaligned input and padding on each of the three source planes.
+    const int stride = width + 6, height = width == 3840 ? 2160 : 18;
+    std::vector<unsigned char> input(stride * height * 3 / 2 + 1), ref(width * height * 4), actual(ref.size());
+    uint32_t random = 37;
+    for (auto& b : input) { random = random * 1664525u + 1013904223u; b = static_cast<unsigned char>(random >> 24); }
+    VideoImage image{input.data() + 1, width, height, stride, VideoPixelFormat::i420,
+                     {VideoHostFormat::yv12, 1, VideoColorConversion::reaper_sse}};
+    for (int y = 0; y < height; ++y) detail::i420_row_to_rgba(image, y, ref.data() + y * width * 4);
+    copy_video_pixels(image, width, height, actual);
+    CHECK(actual == ref);
+  }
   // Padded rows and nonopaque input must produce packed, opaque RGBA.
   const unsigned char bgra[] = {1, 2, 3, 0, 4, 5, 6, 17, 99, 99, 99, 99,
                                 7, 8, 9, 48, 10, 11, 12, 255, 99, 99, 99, 99};
@@ -250,13 +295,41 @@ void downscale_filter() {
   for (auto conversion : {VideoColorConversion::reaper_sse, VideoColorConversion::reaper_neon}) {
     std::vector<unsigned char> planes(16 * 8 * 3 / 2), bgra(16 * 8 * 4), expected(5 * 3 * 4);
     for (size_t i = 0; i < planes.size(); ++i) planes[i] = static_cast<unsigned char>(i * 37);
-    const VideoImage image{planes.data(), 16, 8, 16, VideoPixelFormat::i420, true, 1, conversion};
+    const VideoImage image{planes.data(), 16, 8, 16, VideoPixelFormat::i420, {VideoHostFormat::yv12, 1, conversion}};
     for (int y = 0; y < 8; ++y) detail::i420_row_to_bgra(image, y, bgra.data() + y * 16 * 4);
     actual.resize(expected.size());
     copy_video_pixels(image, 5, 3, actual, false);
     copy_video_pixels({bgra.data(), 16, 8, 64}, 5, 3, expected, false);
     CHECK(actual == expected);
   }
+}
+void source_metadata() {
+  Fixture f;
+  f.state.fps = 30000.0 / 1001; f.state.drop_frame = true;
+  auto info = f.video->source_info();
+  CHECK(info["hostFormat"] == "RGBA" && info["nativeFormat"].is_null() && info["colorMatrix"].is_null());
+  CHECK(info["projectFrameRate"] == f.state.fps && info["dropFrame"] == true);
+  f.backend->host_format = VideoHostFormat::yuy2;
+  f.backend->matrix = 2;
+  info = f.video->source_info();
+  CHECK(info["hostFormat"] == "YUY2" && info["nativeFormat"].is_null() && info["colorMatrix"] == "bt2020");
+  CHECK(info["colorConversion"].is_null() && info["colorRange"].is_null());
+  f.state.fps = 120; f.state.drop_frame = false;
+  f.backend->width = 1920; f.backend->height = 1080;
+  auto name = f.video->open({{"resolution", "fit"}, {"width", 1280}, {"height", 624}}, 1);
+  auto ticket = f.attach(name);
+  CHECK(ticket["width"] == 1109 && ticket["height"] == 624);
+  f.video->tick(); info = f.video->source_info();
+  CHECK(info["hostFormat"] == "YUY2" && info["projectFrameRate"] == 120 && info["dropFrame"] == false);
+  CHECK(f.video->state()["targetUpdateRate"] == 75 && f.video->state()["height"] == 624);
+  f.backend->i420 = true; f.backend->width = 1280; f.backend->matrix = 0; f.step();
+  info = f.video->source_info();
+  CHECK(info["hostFormat"] == "YV12" && info["nativeFormat"] == "i420" && info["colorMatrix"] == "bt601");
+  CHECK(f.video->state()["width"] == 739 && f.video->state()["height"] == 624);
+  f.backend->next = VideoRead::empty; f.state.fps = 0; f.step();
+  info = f.video->source_info();
+  CHECK(info["hostFormat"].is_null() && info["colorMatrix"].is_null() && info["nativeFormat"].is_null());
+  CHECK(info["projectFrameRate"].is_null() && info["dropFrame"].is_null());
 }
 void resolution_profiles() {
   Fixture f;
@@ -520,11 +593,64 @@ void dynamic_resolution() {
     CHECK(f.video->state()["width"] == size.first && f.video->state()["height"] == size.second && f.cleared() == clears);
   }
 }
+void cache_and_sync() {
+  VideoCacheWindow window;
+  CHECK(!window.allow(1, 10, 1, false));
+  CHECK(window.allow(1, 11, 1.2, false));
+  CHECK(!window.allow(2, 11, 1.75, false));
+  CHECK(!window.allow(0, 12, 2, true));
+  CHECK(window.allow(0, 13, 2, false) && window.allow(3, 13, 2, false));
+  CHECK(!window.allow(4, 13, 2, false));
+  CHECK(!window.allow(0, 13, 2, false, 1) && !window.allow(0, 13, 2, false, 3));
+  CHECK(window.allow(0, 13, 2, false, 2) && window.allow(3, 13, 2, false, 1));
+  CHECK(!window.allow(2, 14, 2.01, false) && window.allow(2, 15, 2.02, false));
+  CHECK(!window.allow(2, 16, 2.03, true) && !window.allow(2, 16, 2.04, false));
+  CHECK(!video_cache_candidate_ok(0, 30, 42, 40, true, 41));
+  CHECK(video_cache_candidate_ok(0, 30, 42, 40, false, 41));
+  CHECK(video_cache_candidate_ok(0, 30, 42, 42, true, 43));
+  CHECK(video_cache_distance_ok(0, 30, 0, 90));
+  CHECK(!video_cache_distance_ok(0, 30, 0, 91));
+  CHECK(video_cache_distance_ok(0, 5, 0, 91));
+  CHECK(!video_cache_distance_ok(0, 60, INT64_MIN, INT64_MAX));
+  int calls = 0, exact = 1, near = 2; int64_t matched = 0;
+  const auto lookup = [&](int64_t* scratch) {
+    ++calls;
+    if (scratch) *scratch = 41;
+    return exact ? &exact : scratch ? &near : nullptr;
+  };
+  CHECK(video_cache_lookup(lookup, 42, true, matched) == &exact && calls == 1 && matched == 42);
+  exact = 0;
+  CHECK(!video_cache_lookup(lookup, 42, false, matched) && calls == 2);
+  CHECK(video_cache_lookup(lookup, 42, true, matched) == &near && calls == 4 && matched == 41);
+  Fixture f;
+  f.state.play = 1; f.state.fps = 25; f.state.delay = -80;
+  f.backend->selection = {0, 240, 239, "displayed"};
+  f.open(); f.ready();
+  auto d = f.video->diagnostics();
+  CHECK(d["hostConfig"]["projvidh"] == f.state.first);
+  CHECK(d["hostConfig"]["video_delayms"] == -80 && d["hostConfig"]["projvidw"].is_null());
+  CHECK(d["position"] == f.state.playback && d["frameSelection"]["writePosition"] == f.state.playback + 0.025);
+  CHECK(d["frameSelection"]["outputLatencyMs"] == 25 && d["frameSelection"]["cacheOffsetMs"] == -40);
+  CHECK(d["fallbackFrames"] == 1 && d["frameSelection"]["timelineId"] == d["timelineId"]);
+  f.state.delay = 100; f.video->tick();
+  CHECK(f.backend->discontinuities.back() && d["timelineId"] != f.video->diagnostics()["timelineId"]);
+  f.state.setting_size = 1;
+  CHECK(f.video->diagnostics()["hostConfig"]["video_delayms"].is_null());
+  CHECK(f.video->diagnostics()["hostConfig"]["projvidh"].is_null());
+  f.state.play = 0; f.backend->next = VideoRead::seeking; f.step();
+  d = f.video->diagnostics();
+  CHECK(d["frameSelection"]["timelineId"] != d["timelineId"] && d["position"] == f.state.playback);
+  CHECK(d["clearedFrames"] == 1);
+  f.backend->next = VideoRead::empty; f.step();
+  CHECK(f.video->diagnostics()["frameSelection"].is_null());
+}
 void dynamic_pending_seek() {
   Fixture f;
   const auto name = f.video->open({{"resolution", "source"}, {"updateRate", 60}}, 1);
   f.attach(name); f.ready(); const auto clears = f.cleared();
+  const auto before = f.video->diagnostics()["timelineId"];
   f.state.cursor = 7; f.backend->next = VideoRead::pending; f.step();
+  CHECK(f.video->diagnostics()["timelineId"] != before && f.video->diagnostics()["pendingReads"] == 1);
   CHECK(f.video->state()["status"] == "ready" && f.video->state()["position"] == 1.25 && f.cleared() == clears);
   std::this_thread::sleep_for(std::chrono::milliseconds(120)); f.video->tick();
   CHECK(f.video->state()["status"] == "ready" && f.cleared() == clears);
@@ -567,7 +693,11 @@ void automatic_frame_clock() {
   f.backend->next = VideoRead::ready; f.state.playback += 1.0 / 60; f.video->tick();
   CHECK(f.video->diagnostics()["capturedFrames"] == captured + 1);
   f.state.speed = 2; const auto throttled = f.backend->reads; f.video->tick();
-  CHECK(f.backend->reads == throttled);
+  CHECK(f.backend->reads == throttled + 1 && f.backend->discontinuities.back());
+  f.video->tick(); CHECK(f.backend->reads == throttled + 1);
+  f.state.fps = 24; f.video->tick(); f.video->tick();
+  CHECK(f.backend->reads == throttled + 3);
+  CHECK(f.video->diagnostics()["unchangedReads"] == 1);
 }
 void nonaligned_native_i420() {
   const Json options{{"resolution", "source"}, {"format", "i420"}, {"updateRate", 60}};
@@ -669,6 +799,12 @@ void native_i420_profiles() {
     CHECK(buffer.publish(planes.data(), 4, 1, 0) == REAWEB_INVALID_ARGUMENT);
     CHECK(buffer.publish(planes.data(), uint32_t(planes.size()), 2, 0) == REAWEB_OK);
     CHECK(buffer.consume(packet) && packet.sequence == 2 && packet.data == planes);
+    buffer.video_timeline = 5;
+    CHECK(buffer.publish(planes.data(), 6, 3, 0) == REAWEB_OK);
+    buffer.video_timeline = 6;
+    CHECK(buffer.publish(planes.data(), 6, 4, 0) == REAWEB_OK);
+    CHECK(buffer.consume(packet) && packet.sequence == 4 && packet.layout.timeline == 6 && !packet.discontinuity);
+    CHECK(!buffer.consume(packet));
   }
   {
     Fixture f; f.backend->i420 = f.backend->directdraw_hd = true;
@@ -713,7 +849,44 @@ int main() {
     CHECK(!clock.update(11, 2, 2, 1, 0));
     CHECK(clock.update(11.01, 2.01, 2, 1, 0));
     CHECK(clock.update(11.01, 2.02, 2, 1, 1));
-    pixel_conversion(); downscale_filter(); native_i420_profiles(); nonaligned_native_i420();
+    CHECK(clock.update(10, 3, 1, 1, 1));
+    CHECK(clock.update(9.99, 3.01, 1, 1, 1));
+    // Half an hour of stepped audio at each fractional frame rate and speed.
+    for (double speed : {0.25, 1., 2., 4.}) for (double fps : {24000./1001, 30000./1001, 60000./1001}) {
+      VideoPositionClock playback;
+      for (int i = 0; i < 1800 * fps; ++i) {
+        const double t = i / fps, head = std::floor(t * 48000 / 512) * 512 / 48000;
+        CHECK(playback.update(head * speed, t, 1, speed, 0, .025) == (i == 0));
+      }
+      CHECK(playback.update(1800 * speed, 1800, 1, speed, 0, .05));
+      CHECK(playback.update(1800 * speed, 1800.01, 1, speed * 2, 0, .05));
+    }
+    CHECK(clock.update(10.1, 3.02, 1, 1, 1));
+    {
+      Fixture f;
+      f.backend->selection = {0, 10, 10, "exact"};
+      f.open(); f.ready();
+      auto d = f.video->diagnostics();
+      CHECK(d["frameSelection"]["alternateProject"] == false);
+      auto timeline = d["timelineId"];
+      f.backend->alternate = true;
+      f.video->tick();
+      d = f.video->diagnostics();
+      CHECK(d["frameSelection"]["alternateProject"] == true && d["position"] == 3.5);
+      CHECK(d["sourceFrameRate"] == 50 && d["timelineId"] != timeline);
+      timeline = d["timelineId"];
+      f.backend->fx_mode = 2; f.video->tick();
+      d = f.video->diagnostics();
+      CHECK(d["timelineId"] != timeline && d["frameSelection"]["fxMode"] == 2);
+      timeline = d["timelineId"];
+      f.backend->cache = 1.5; f.video->tick();
+      d = f.video->diagnostics();
+      CHECK(d["timelineId"] != timeline && d["frameSelection"]["playbackCacheSeconds"] == 1.5);
+      f.backend->alternate = false; f.video->tick();
+      CHECK(f.video->state()["position"] == f.state.cursor);
+    }
+    cache_and_sync();
+    pixel_conversion(); downscale_filter(); native_i420_profiles(); nonaligned_native_i420(); source_metadata();
     resolution_profiles(); dynamic_resolution(); dynamic_pending_seek(); scheduler_lifetime(); missing_native_prerequisites(); unused_and_rejection(); sharing_and_lifetime(); clocks_and_invalidations(); source_and_host_changes(); automatic_rate(); fixed_fractional_rates(); automatic_frame_clock();
     std::cout << "Video host rejection, consumer ownership, invalidation, clocks and cleanup passed\n";
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

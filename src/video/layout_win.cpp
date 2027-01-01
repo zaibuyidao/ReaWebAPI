@@ -125,6 +125,18 @@ bool detect(const Image& image, Addresses& found) {
       for (size_t j = rule.first_mask; j < rule.first_mask + rule.mask_count; ++j)
         std::fill_n(code.begin() + masks[j].offset, masks[j].bytes, 0);
       if (JsfxTransfer::sha256(code) != rule.digest) continue;
+      // Several preference handlers have identical code after relocation
+      // masking. Bind a setter only when its read-only key also matches.
+      if (rule.role == Role::fx_setter || rule.role == Role::cache_setter) {
+        const bool fx = rule.role == Role::fx_setter;
+        const auto operand = start + (fx ? 75 : 87);
+        const auto key = int64_t(operand) + 4 + read_value<int32_t>(image.base + operand);
+        const char* name = fx ? "fx_mode" : "playback_cache";
+        const auto length = std::strlen(name) + 1;
+        if (key <= 0 || !image.readable(size_t(key), length) ||
+            (image.permissions(size_t(key), length) & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) ||
+            std::memcmp(image.base + key, name, length)) continue;
+      }
       if (hit) return false;
       hit = start;
     }
@@ -155,7 +167,7 @@ bool validate(const Image& image, const Addresses& found) {
 
   constexpr struct { Role role; size_t width; } globals[] = {
     {Role::visible, 1}, {Role::window, 8}, {Role::frame, 8}, {Role::processed, 8},
-    {Role::monitor_hash, 8}, {Role::frame_index, 8}, {Role::converter, 4},
+    {Role::monitor_hash, 8}, {Role::frame_index, 8}, {Role::misc_flags, 4}, {Role::fx_mode, 4}, {Role::playback_cache, 8}, {Role::converter, 4},
     {Role::codec_version, 1}, {Role::renderer, 8}, {Role::video_colorspace, 8}
   };
   for (const auto& field : globals) {
@@ -201,6 +213,11 @@ bool resolve_video_layout(const unsigned char* base, const std::filesystem::path
   candidate.source_hash = address(found, Role::source_hash);
   candidate.cached = address(found, Role::cached);
   candidate.destroy_sources = address(found, Role::destroy_sources);
+  candidate.active_project = address(found, Role::active_project);
+  candidate.output_rate = address(found, Role::output_rate);
+  candidate.fx_mode = address(found, Role::fx_mode);
+  candidate.playback_cache = address(found, Role::playback_cache);
+  candidate.misc_flags = address(found, Role::misc_flags);
   candidate.frame_index = address(found, Role::frame_index);
   candidate.is_visible = address(found, Role::is_visible);
   candidate.transform = address(found, Role::transform);

@@ -165,7 +165,9 @@ Json Runtime::host_call(int id, const std::string& method, const Json& args) {
       throw Error("VIDEO_PRESENTATION_UNAVAILABLE", "Native video presentation is unavailable in this window");
     if (!s.window->visible()) throw Error("VIDEO_PAGE_HIDDEN", "Show the window before opening project video");
     bool created = false;
-    const auto name = video_.open(args[0], id, &created, std::string_view(s.window->video_presenter_backend()) == "d3d11");
+    // Both Metal and D3D11 consume even-sized planes directly. Only the
+    // Windows backend can advertise the DirectDraw display override.
+    const auto name = video_.open(args[0], id, &created, true);
     try {
       return streams_.attach_video_presenter(name, id, s.generation, s.app->origin,
         [&s](const Json& descriptor) { return s.window->video_presenter(descriptor); });

@@ -1,5 +1,6 @@
-"""Opt-in Windows REAPER acceptance for mixed-resolution video without reopening streams."""
+"""Opt-in REAPER acceptance for mixed-resolution video without reopening streams."""
 import argparse
+import configparser
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
-from video_preview_fixture import stage_video_preview_renderers
+from video_preview_fixture import stage_linux_video_runtime, stage_video_preview_renderers
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZES = [(1280, 720), (1920, 1080), (3840, 2160), (720, 1280)]
@@ -29,7 +30,10 @@ try {
  await reaper.lifecycle.ready;await reaper.window.show();await reaper.window.focus();
  await wait(()=>!document.hidden,'visible page');
  await reaper.window.setSize(680,540);
+ if(__EXPOSED__)await reaper.window.setPosition(Math.max(0,screen.availWidth-685),Math.max(0,screen.availHeight-545));
  result.capabilities=await reaper.video.getCapabilities();
+ result.hostVersion=await sdk('GetAppVersion');
+ result.extensionVersion=(await reaper.debug.getDiagnostics()).version;
  for(const mode of modes){
   document.querySelector('#label').textContent=mode;
   await sdk('SetExtState','VideoDynamic','progress',mode,false);
@@ -43,9 +47,20 @@ try {
   const canvas=document.createElement('canvas');document.querySelector('#stage').replaceChildren(canvas);canvas.hidden=native;
   let lastArrival=0,lastSequence=-1n,observing=true,seek=null;
   const queuedFrames=new Map();
-  const matches=frame=>seek&&(!seek.verifySource||(seek.minimumSequence!==undefined&&frame.sequence>=seek.minimumSequence))&&Math.abs(frame.timestamp-seek.position)<0.045&&frame.width===seek.width&&frame.height===seek.height;
-  const drawn=frame=>{++phase.drawn;if(matches(frame)&&seek.drawMs===undefined)seek.drawMs=performance.now()-seek.started;};
-  if(workerMode){worker=await createVideoRenderer(canvas,{platform:'windows',format,onDraw:sequence=>{const f=queuedFrames.get(sequence);if(f)drawn(f);for(const id of queuedFrames.keys())if(id<=sequence)queuedFrames.delete(id);},onError:e=>phase.errors.push(String(e))});check(worker.openStream,'Worker stream unavailable');}
+  const matches=frame=>seek&&Math.abs(frame.timestamp-seek.position)<0.045&&frame.width===seek.width&&frame.height===seek.height;
+  // A stopped frame may arrive and draw before the diagnostic RPC completes.
+  // Keep just its metadata and validate it against the confirmed sequence.
+  let candidate;
+  const confirm=()=>{
+   if(!seek||!candidate||candidate.start!==seek.started||seek.drawMs!==undefined)return;
+   if(seek.verifySource&&(seek.minimumSequence===undefined||candidate.sequence<seek.minimumSequence))return;
+   seek.receivedTimeline=candidate.timelineId;seek.arrivalMs=candidate.arrivalMs;seek.drawMs=candidate.drawMs;
+  };
+  const drawn=frame=>{
+   ++phase.drawn;
+   if(matches(frame)&&frame.start===seek.started){candidate={...frame,drawMs:performance.now()-seek.started};confirm();}
+  };
+  if(workerMode){worker=await createVideoRenderer(canvas,{platform:'windows',format,presentation:'auto',onDraw:sequence=>{const f=queuedFrames.get(sequence);if(f)drawn(f);for(const id of queuedFrames.keys())if(id<=sequence)queuedFrames.delete(id);},onError:e=>phase.errors.push(String(e))});check(worker.openStream,'Worker stream unavailable');}
   else if(!native)painter=createCanvasRenderer(canvas);
   const end=performance.now()+12000;
   for(;;){try{consumer=native?await reaper.video.openSurface(options):workerMode?await worker.openStream(options):await reaper.video.openStream(options);break;}catch(e){if(i420&&e.code==='VIDEO_FORMAT_UNSUPPORTED'){phase.skipped=e.code;phase.sourceInfo=await reaper.video.getSourceInfo();break;}if(!['VIDEO_FRAME_PENDING','VIDEO_SOURCE_UNAVAILABLE'].includes(e.code)||performance.now()>=end)throw e;await sleep(80);}}
@@ -54,6 +69,20 @@ try {
   check(!!phase.name,'Missing stream identity');
   if(native)await consumer.setLayout({rect:{x:0,y:0,width:640,height:480},clip:{x:0,y:0,width:640,height:480},preserveAspect:true});
   else if(!workerMode){canvas.width=consumer.info.width;canvas.height=consumer.info.height;}
+  if(native&&__EXPOSED__&&result.capabilities.platform==='windows'){
+   // A topology switch may have moved another window onto this display.
+   // Keep startup occlusion out of the playback window, then check every sample.
+   await reaper.window.focus();
+   await wait(async()=>{
+    phase.preflight=await consumer.getDiagnostics();
+    return phase.preflight.exposedSamplePoints===9;
+   },'unobstructed DXGI viewport',6000);
+  }
+  if(native&&i420){
+   await wait(async()=>{phase.activeSource=await reaper.video.getSourceInfo();return phase.activeSource.available;},'active surface source');
+   for(const key of ['hostFormat','nativeFormat','colorMatrix','colorConversion','colorRange','projectFrameRate','dropFrame'])
+    check(phase.activeSource[key]===result.initialSource[key],'Native presentation changed source metadata: '+key);
+  }
   consumer.on('close',e=>{if(observing)phase.closed.push(e.code);});consumer.on('error',e=>{if(observing)phase.errors.push(e.code||String(e));});
   if(!native)consumer.on('data',frame=>{
    try{
@@ -62,8 +91,10 @@ try {
     check(frame.sequence>lastSequence,'Non-monotonic frame sequence');lastSequence=frame.sequence;
     if(frame.bytes)check(frame.bytes.byteLength===stride*height*(i420?1.5:1),'Frame byte count does not match dimensions');
     if(frame.discontinuity){if(seek)++seek.clearPackets;return;}
-    const metadata={width,height,timestamp:frame.timestamp,sequence:frame.sequence};
-    if(seek){if(matches(metadata)&&seek.arrivalMs===undefined)seek.arrivalMs=performance.now()-seek.started;else if(!matches(metadata))++seek.stalePackets;}
+    check(Number.isInteger(frame.timelineId)&&frame.timelineId>0,'Missing video timeline');
+    const metadata={width,height,timestamp:frame.timestamp,sequence:frame.sequence,timelineId:frame.timelineId};
+    if(matches(metadata)){metadata.start=seek.started;metadata.arrivalMs=performance.now()-seek.started;}
+    else if(seek)++seek.stalePackets;
     if(workerMode){queuedFrames.set(frame.sequence,metadata);if(queuedFrames.size>100)queuedFrames.delete(queuedFrames.keys().next().value);}
     const key=width+'x'+height;if(phase.dimensions.at(-1)!==key)phase.dimensions.push(key);
     const now=performance.now();if(lastArrival)phase.maxGapMs=Math.max(phase.maxGapMs,now-lastArrival);lastArrival=now;++phase.frames;
@@ -79,7 +110,7 @@ try {
    check(state.stream===phase.name,'Stream identity changed during playback');check(!consumer.closed,'Consumer closed during playback');
    const position=await sdk('GetPlayPosition');
    if(state.sourceWidth>0)sourceSizes.add(state.sourceWidth+'x'+state.sourceHeight);
-   const sample={position,width:state.width,height:state.height,sourceWidth:state.sourceWidth,sourceHeight:state.sourceHeight,captured:state.capturedFrames,produced:state.producedFrames,format:state.format,colorConversion:state.colorConversion};
+   const sample={position,elapsedMs:performance.now()-begin,wallMs:Date.now(),width:state.width,height:state.height,sourceWidth:state.sourceWidth,sourceHeight:state.sourceHeight,captured:state.capturedFrames,produced:state.producedFrames,format:state.format,colorConversion:state.colorConversion};
    if(native){
     const d=await consumer.getDiagnostics();sample.native=d;
     if(d.hasFrame){const key=d.sourceWidth+'x'+d.sourceHeight;if(phase.dimensions.at(-1)!==key)phase.dimensions.push(key);}
@@ -97,6 +128,50 @@ try {
   check(expected.every(size=>phase.dimensions.includes(size)),'Missing output dimensions: '+expected+' observed '+phase.dimensions);
   check(custom?phase.dimensions.length===1:phase.dimensions.length>=3,'Insufficient output transitions');
   check(phase.frames>20&&phase.drawn>20,'Insufficient frames after size changes');
+  if(native&&result.capabilities.platform==='windows'){
+   // DXGI may still be starting on the first poll. Use the same valid
+   // endpoints for both rates and report any excluded polls.
+   const valid=phase.samples.filter(s=>s.native.presentationAvailable&&Number.isSafeInteger(s.native.presentedFrames));
+   const first=valid[0],last=valid.at(-1);
+   if(first&&last&&last.elapsedMs>first.elapsedMs){
+    const delta=key=>last.native[key]-first.native[key];
+    const seconds=(last.elapsedMs-first.elapsedMs)/1000;
+    phase.observation={seconds,observedFPS:delta('presentedFrames')/seconds,submittedFPS:delta('submittedFrames')/seconds,
+     unobserved:delta('unobservedPresents'),drops:delta('droppedFrames'),samples:phase.samples.length,
+     firstSample:phase.samples.indexOf(first),lastSample:phase.samples.indexOf(last),unavailable:phase.samples.length-valid.length};
+    // A short cluster of missing IDs can disappear in the overall rate.
+    // For each endpoint use the shortest measured interval covering 5 s.
+    let start=0,worst=Infinity;
+    for(let end=0;end<phase.samples.length;++end){
+     const sample=phase.samples[end],count=sample.native.presentedFrames;
+     if(!sample.native.presentationAvailable||!Number.isSafeInteger(count)){start=end+1;continue;}
+     while(start<end&&sample.elapsedMs-phase.samples[start+1].elapsedMs>=5000)++start;
+     const base=phase.samples[start],ms=sample.elapsedMs-base.elapsedMs;
+     if(ms>=5000&&count>=base.native.presentedFrames)
+      worst=Math.min(worst,1000*(count-base.native.presentedFrames)/ms);
+    }
+    phase.observation.minFiveSecondsFPS=Number.isFinite(worst)?worst:null;
+   }
+   for(const {native:d} of phase.samples){
+    check(d.presentationCounter==='dxgi-observed','Missing DXGI observations');
+    check(d.presentationAvailable ? d.presentedFrames<=d.submittedFrames : d.presentedFrames===null&&d.presentationFPS===null,'Invalid DXGI count');
+    check([1,2].includes(d.maximumFrameLatency),'Invalid DXGI maximum frame latency');
+    if('singleRefreshSkips' in d){
+     check(Number.isSafeInteger(d.singleRefreshSkips)&&d.singleRefreshSkips>=0&&d.singleRefreshSkips<=d.unobservedPresents,'Invalid DXGI refresh skips');
+     check(d.refreshPeriodMs===null||Number.isFinite(d.refreshPeriodMs)&&d.refreshPeriodMs>0,'Invalid DXGI refresh interval');
+    }
+    if(__EXPOSED__)check(d.exposedSamplePoints===9,'Viewport may be covered during the DXGI test');
+    check(d.exposedSamplePoints===null||Number.isInteger(d.exposedSamplePoints)&&d.exposedSamplePoints>=0&&d.exposedSamplePoints<=9,'Invalid viewport hit sample');
+    for(const key of ['pendingPresents','oldestPendingPresentMs','unobservedPresents','statisticsFailures','maxObservationGapMs','presentationRetries'])
+     check(Number.isFinite(d[key])&&d[key]>=0,'Invalid DXGI diagnostic '+key);
+   }
+  }
+  if(native&&result.capabilities.platform==='macos'){
+   check(phase.info.renderer==='native-metal'&&phase.info.format===format,'Unexpected Metal surface format');
+   if(i420)check(phase.info.colorConversion==='reaper-neon','Unexpected native I420 conversion');
+   const first=phase.samples[0].native,last=phase.samples.at(-1).native;
+   check(last.presentedFrames-first.presentedFrames>20,'Metal presentation callbacks did not advance');
+  }
   phase.seeks=[];
   const targetDimensions=index=>{
    const [w,h]=sizes[index];if(custom)return[640,360];if(mode!=='fit')return[w,h];
@@ -112,7 +187,7 @@ try {
      const stateStart=performance.now(),state=await reaper.video.getDiagnostics();seek.stateRpcMs.push(performance.now()-stateStart);check(state.stream===phase.name,'Stream identity changed while seeking');
      seek.captureSamples.push({atMs:performance.now()-seek.started,position:state.position,status:state.status,width:state.width,height:state.height,captured:state.capturedFrames,produced:state.producedFrames,captureMs:state.captureMs,transportLatencyMs:state.transportLatencyMs});
      if(Math.abs(state.position-seek.position)<0.045&&state.width===seek.width&&state.height===seek.height&&state.sourceWidth===seek.sourceWidth&&state.sourceHeight===seek.sourceHeight&&state.status==='ready'){
-      if(targetSequence===undefined){targetSequence=state.producedFrames+state.droppedFrames;seek.minimumSequence=BigInt(targetSequence);if(native)seek.arrivalMs=performance.now()-seek.started;}
+      if(targetSequence===undefined){targetSequence=state.producedFrames+state.droppedFrames;seek.minimumSequence=BigInt(targetSequence);if(native)seek.arrivalMs=performance.now()-seek.started;else confirm();}
       if(native){
        const nativeStart=performance.now(),d=await consumer.getDiagnostics();seek.nativeRpcMs.push(performance.now()-nativeStart);
        seek.nativeAfter=d;
@@ -127,6 +202,10 @@ try {
    seek.elapsedMs=performance.now()-seek.started;delete seek.started;delete seek.minimumSequence;
    const state=await reaper.video.getDiagnostics();seek.backendClears=state.clearedFrames-seek.clearsBefore;delete seek.clearsBefore;seek.captureAfter={captureMs:state.captureMs,produced:state.producedFrames,dropped:state.droppedFrames,transportLatencyMs:state.transportLatencyMs};
    check(state.stream===phase.name,'Stream identity changed while seeking');
+   seek.selection=state.frameSelection;
+   check(seek.selection?.timelineId===state.timelineId&&seek.selection?.cacheOffsetMs===0,'Seek did not settle on the exact host index');
+   check(native||seek.receivedTimeline===state.timelineId,'Stale timeline after seek');
+   check(!phase.seeks.length||phase.seeks.at(-1).selection.timelineId!==state.timelineId,'Timeline unchanged after seek');
    phase.seeks.push(seek);seek=null;
   };
   const seekOrder=[0,2,1,3,2,0,3,1,2,3,0,1,3,2,0,2,1,3,0,3,1,2,3,0];
@@ -183,7 +262,11 @@ local function main()
   local progress=r.GetExtState('VideoDynamic','progress')
   if progress~=lastProgress then lastProgress=progress;write('progress.txt',progress)end
   local result=r.ReaWeb_Receive(id)
-  if result~=''then write('result.json',result);write('diagnostics.json',r.ReaWeb_GetDiagnostics(id));r.ReaWeb_Close(id);r.OnStopButton();return end
+  if result~=''then
+   -- The driver stops the disposable host as soon as result.json appears.
+   write('result.tmp',result)
+   assert(os.rename(root..'/result.tmp',root..'/result.json'))
+   write('diagnostics.json',r.ReaWeb_GetDiagnostics(id));r.ReaWeb_Close(id);r.OnStopButton();return end
   if r.time_precise()-begin>__TIMEOUT__ then write('error.txt','Page timeout\n'..r.ReaWeb_GetDiagnostics(id));return end
   r.defer(poll)
  end
@@ -198,49 +281,85 @@ def main():
     parser.add_argument('--profile', type=Path, required=True, help='New disposable profile directory')
     parser.add_argument('--reaper', type=Path, required=True)
     parser.add_argument('--extension', type=Path, required=True)
+    parser.add_argument('--resource-source', type=Path, help='Location of REAPER resources for the disposable profile')
     parser.add_argument('--seconds', type=float, default=1.5, help='Duration of each timeline item')
-    parser.add_argument('--modes', nargs='+', choices=MODES, default=list(MODES))
+    parser.add_argument('--cycles', type=int, choices=range(1, 5), default=1,
+                        help='Repeat the six-item playback timeline before the seek checks')
+    parser.add_argument('--fps', type=int, choices=(30, 60), default=30, help='Project and generated media frame rate')
+    parser.add_argument('--exposed', action='store_true', help='Move preview to lower right and require nine unobstructed hit samples on Windows')
+    parser.add_argument('--modes', nargs='+', choices=MODES)
+    parser.add_argument('--unaligned-source', action='store_true', help='Open native video at an even width not divisible by 16')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--intra-only', action='store_true', help='Use all-keyframe media to separate decoder seek cost')
     args = parser.parse_args()
-    if sys.platform != 'win32':
-        parser.error('This acceptance harness requires Windows')
+    if sys.platform not in ('win32', 'darwin', 'linux'):
+        parser.error('This acceptance harness requires Windows, macOS or Linux')
+    available = [mode for mode in MODES if (sys.platform == 'win32' or not mode.startswith('worker-'))
+                 and (sys.platform != 'linux' or not mode.startswith('native-'))]
+    if args.modes and any(mode not in available for mode in args.modes):
+        parser.error('Workers require Windows and native surfaces require Windows or macOS')
+    args.modes = args.modes or available
+    order = ORDER * args.cycles
     if not 1 <= args.seconds <= 10:
         parser.error('--seconds must be between 1 and 10')
     root = args.profile.resolve()
     root.mkdir(parents=True, exist_ok=False)
     for name in ('UserPlugins', 'EmptyPlugins', 'Plugins', 'app', 'media'):
         (root / name).mkdir()
-    source = args.reaper.resolve().parent
-    shutil.copy2(args.reaper, root / 'reaper.exe')
-    shutil.copy2(args.extension, root / 'UserPlugins' / args.extension.name)
-    for name in ('reaper_video.dll', 'reaper_wave.dll', 'FFmpeg.dll'):
-        shutil.copy2(source / 'Plugins' / name, root / 'Plugins' / name)
+    executable = args.reaper.resolve()
+    extension = root / 'UserPlugins' / args.extension.name
+    shutil.copy2(args.extension, extension)
+    config = ('[reaper]\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nerrnowarn=5\n'
+              'hasrecentlyopened=1\nnewprojdo=0\nvstfullstate=58181\nvstpath64=\nvstpath=\n'
+              f'projfrbase={args.fps}\nprojfrdrop=0\n')
+    if sys.platform == 'darwin':
+        source = Path.home() / 'Library/Application Support/REAPER'
+        previous = configparser.RawConfigParser(strict=False)
+        previous.read(source / 'reaper.ini')
+        if previous.has_section('reaper'):
+            config += ''.join(f'{k}={v}\n' for k,v in previous['reaper'].items() if k.startswith('coreaudio'))
+        subprocess.run(['codesign', '--force', '--sign', '-', str(extension)], check=True)
+    elif sys.platform == 'linux':
+        source = executable.parent
+        config += 'linux_audio_mode=2\nlinux_audio_srate=48000\nlinux_audio_bsize=256\nlinux_audio_nch_out=2\n'
+        stage_linux_video_runtime(args.extension.resolve(), root / 'UserPlugins')
+    else:
+        source = executable.parent
+        executable = root / 'reaper.exe'
+        shutil.copy2(args.reaper, executable)
+        for name in ('reaper_video.dll', 'reaper_wave.dll', 'FFmpeg.dll'):
+            shutil.copy2(source / 'Plugins' / name, root / 'Plugins' / name)
+        config += ('clap_path_win64=' + str(root / 'EmptyPlugins') + '\n'
+                   '[audioconfig]\nmode=4\ndummy_srate=48000\ndummy_blocksize=256\n'
+                   'waveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\n'
+                   'waveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_out=2\n')
+    if args.resource_source:
+        source = args.resource_source.resolve()
     for name in ('reaper-license.rk', 'reaper-install-rev.txt'):
         if (source / name).exists():
             shutil.copy2(source / name, root / name)
-    config = ('[reaper]\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nerrnowarn=5\n'
-              'hasrecentlyopened=1\nnewprojdo=0\nvstfullstate=58181\nvstpath64=\nvstpath=\n'
-              'projfrbase=30\nprojfrdrop=0\nclap_path_win64=' + str(root / 'EmptyPlugins') + '\n'
-              '[audioconfig]\nmode=4\ndummy_srate=48000\ndummy_blocksize=256\n'
-              'waveout_devicein=-1\nwaveout_deviceout=0\nwaveout_srate=48000\nwaveout_bps=16\n'
-              'waveout_bs=256\nwaveout_numblocks=4\nwaveout_nch_out=2\n[reaper_video]\nvisible=0\n')
+    config += '[reaper_video]\nvisible=0\n'
     (root / 'reaper.ini').write_text(config, encoding='utf-8')
-    import imageio_ffmpeg
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    for index, (width, height) in enumerate(SIZES):
+    if sys.platform in ('darwin', 'linux') and shutil.which('ffmpeg'):
+        ffmpeg = shutil.which('ffmpeg')
+    else:
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    sizes = [(1288, 720), *SIZES[1:]] if args.unaligned_source else SIZES
+    for index, (width, height) in enumerate(sizes):
         subprocess.run([ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
-                        f'testsrc2=size={width}x{height}:rate=30', '-t', str(args.seconds),
+                        f'testsrc2=size={width}x{height}:rate={args.fps}', '-t', str(args.seconds),
                         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
                         '-g', '1' if args.intra_only else '250',
                         '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
                         '-movflags', '+faststart', str(root / 'media' / f'{index}.mp4')], check=True)
     stage_video_preview_renderers(root / 'app')
-    page = PAGE.replace('__MODES__', json.dumps(args.modes)).replace('__SIZES__', json.dumps(SIZES))
-    page = page.replace('__ORDER__', json.dumps(ORDER)).replace('__SECONDS__', str(args.seconds))
+    page = PAGE.replace('__MODES__', json.dumps(args.modes)).replace('__SIZES__', json.dumps(sizes))
+    page = page.replace('__EXPOSED__', json.dumps(args.exposed))
+    page = page.replace('__ORDER__', json.dumps(order)).replace('__SECONDS__', str(args.seconds))
     (root / 'app/index.html').write_text(page, encoding='utf-8')
-    timeout = int(90 + (len(ORDER) * args.seconds + 20) * len(args.modes))
-    runner = RUNNER.replace('__ORDER__', ','.join(map(str, ORDER))).replace('__SECONDS__', str(args.seconds))
+    timeout = int(90 + (len(order) * args.seconds + 20) * len(args.modes))
+    runner = RUNNER.replace('__ORDER__', ','.join(map(str, order))).replace('__SECONDS__', str(args.seconds))
     (root / 'runner.lua').write_text(runner.replace('__TIMEOUT__', str(timeout - 5)), encoding='utf-8')
     if args.prepare_only:
         print(root)
@@ -248,7 +367,7 @@ def main():
     env = os.environ.copy()
     env['CLAP_PATH'] = str(root / 'EmptyPlugins')
     with (root / 'process.log').open('w') as log:
-        process = subprocess.Popen([str(root / 'reaper.exe'), '-newinst', '-cfgfile', str(root / 'reaper.ini'),
+        process = subprocess.Popen([str(executable), '-newinst', '-cfgfile', str(root / 'reaper.ini'),
                                     '-new', '-ignoreerrors', '-nosplash', str(root / 'runner.lua')],
                                    cwd=root, env=env, stdout=log, stderr=log)
         try:
@@ -272,7 +391,7 @@ def main():
     result = json.loads((root / 'result.json').read_text(encoding='utf-8'))
     summary = {'ok': result['ok'], 'error': result.get('error'), 'phases': [
         {key: phase.get(key) for key in ('mode', 'ok', 'skipped', 'frames', 'drawn', 'dimensions', 'sourceSizes',
-                                        'connectionsBefore', 'connectionsAfter', 'maxGapMs', 'seekSummary', 'latencyScope', 'errors', 'closed')}
+                                        'connectionsBefore', 'connectionsAfter', 'maxGapMs', 'observation', 'seekSummary', 'latencyScope', 'errors', 'closed')}
         for phase in result['phases']]}
     print(json.dumps(summary, indent=2))
     raise SystemExit(0 if result['ok'] else 1)

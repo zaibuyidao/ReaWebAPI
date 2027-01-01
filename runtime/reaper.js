@@ -720,12 +720,16 @@
             const packet = Object.freeze({ sequence, frameId: sequence, timestamp, producerDropped: dropped, data, bytes,
               ...(timing ? { timing } : {}),
               ...(descriptor.kind === 'frame' ? { width, height, stride } : {}),
+              ...(descriptor.kind === 'frame' && view.getUint16(6, true) ? { timelineId: view.getUint16(6, true) } : {}),
               ...(descriptor.kind === 'frame' && (view.getUint8(5) & 1) ? { discontinuity: true } : {}) });
             last = packet;
             if (diagnosticEnabled) ++health.streamPackets;
             if (ordered) { if (queue.length < descriptor.capacity) queue.push(packet); else ++consumerDrops; }
+            // WebKit now owns an independent copy. Release the shared slot
+            // before a synchronous renderer starts its texture upload.
+            if (descriptor.videoNativeCopy) socket.send(new Uint8Array([1]));
             announce('data', packet);
-            socket.send(new Uint8Array([1]));
+            if (!descriptor.videoNativeCopy) socket.send(new Uint8Array([1]));
           } catch (error) { packetError(error); }
         };
         socket.onmessage = event => {
@@ -745,7 +749,7 @@
   const videoWorkers = new WeakSet();
   const openVideoSurface = async (options = {}) => {
     if (globalThis.document?.hidden) throw failure('VIDEO_PAGE_HIDDEN', 'Show the page before opening project video');
-    let descriptor, active = true, status = null, closing, released = false;
+    let descriptor, active = true, status = null, closing, released = false, resumeOpen;
     const listeners = new Map();
     const announce = (event, value) => { for (const callback of listeners.get(event) || []) notify(callback, value); };
     const release = () => {
@@ -756,6 +760,7 @@
     const stop = (error = failure('STREAM_CLOSED', 'Video surface detached')) => {
       if (active) {
         active = false; status = error;
+        resumeOpen?.();
         streamConsumers.delete(surface); videoConsumers.delete(surface);
         if (error.code !== 'STREAM_CLOSED') announce('error', error);
         announce('close', error); listeners.clear();
@@ -797,6 +802,23 @@
         throw failure('VIDEO_RENDER_UNSUPPORTED', 'Invalid native video surface descriptor');
       if (!active) { closing = release(); await closing; throw status; }
       if (closed || globalThis.document?.hidden) await stop();
+      if (descriptor.renderer === 'native-d3d11' && descriptor.initializing === true) {
+        // Device creation can outlast the first three source frames. Let
+        // callers that await openSurface start playback after the worker
+        // is ready. A slow driver must not prevent layout indefinitely.
+        const deadline = performance.now() + 200;
+        const { initializing, ...info } = descriptor;
+        descriptor = info;
+        for (let poll = 0; active && poll < 10 && performance.now() < deadline; ++poll) {
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, 16);
+            resumeOpen = () => { clearTimeout(timer); resolve(); };
+          });
+          resumeOpen = undefined;
+          if (!active || !(await surface.getDiagnostics()).initializing) break;
+        }
+        if (!active) throw status;
+      }
       return surface;
     } catch (error) {
       await stop(error).catch(() => {});
@@ -903,6 +925,7 @@
           }
           announce('data', Object.freeze({ sequence: frame.sequence, frameId: frame.sequence, timestamp: frame.timestamp,
             producerDropped: frame.producerDropped, discontinuity: !!frame.discontinuity,
+            ...(Number.isInteger(frame.timelineId) && frame.timelineId > 0 && frame.timelineId <= 65535 ? { timelineId: frame.timelineId } : {}),
             width: frame.width ?? descriptor.width, height: frame.height ?? descriptor.height, stride: frame.stride ?? descriptor.stride }));
         }
       };

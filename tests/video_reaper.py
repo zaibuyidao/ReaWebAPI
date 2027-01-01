@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import zlib
+from video_preview_fixture import stage_linux_video_runtime
 
 PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><canvas></canvas><script>
 (async () => {
@@ -237,13 +238,34 @@ PAGE = r'''<!doctype html><meta charset="utf-8"><title>Video acceptance</title><
     check(true,'project switch closes previous source');
     a=await reaper.video.openStream({width:320,height:180});
     await new Promise(r=>setTimeout(r,300));
-    await wait(async()=>['waiting','unavailable'].includes((await reaper.video.getState()).status),'empty project availability');
-    check(true,'empty project is not reported as a valid video source');
-    await wait(()=>a.latest() && pixel(a.latest()).join(',')==='0,0,0','new empty project clears page pixels');
-    check(true,'project switch cannot expose old source pixels');
+    if (__FOLLOW_VIDEO_TAB__) {
+      const selected=async alternate=>{
+        const d=await reaper.video.getDiagnostics();
+        return d.frameSelection?.alternateProject===alternate && d.frameSelection.timelineId===d.timelineId;
+      };
+      await wait(async()=>await selected(true)&&pixel(a.latest()).join(',')==='210,30,60','official video source on other tab');
+      check(true,'empty foreground tab follows the project with video');
+      const before=await reaper.video.getDiagnostics();
+      await sdk('InsertMedia',(await sdk('GetResourcePath'))+'/blue.png',1);
+      await sdk('SetEditCurPos',0.25,false,true);
+      await wait(async()=>await selected(false)&&pixel(a.latest()).join(',')==='30,80,220','foreground video takes precedence');
+      const after=await reaper.video.getDiagnostics();
+      check(before.stream===after.stream&&before.timelineId!==after.timelineId,'changed video source invalidates frame cache without reopening');
+    } else {
+      await wait(async()=>['waiting','unavailable'].includes((await reaper.video.getState()).status),'empty project availability');
+      check(true,'empty project is not reported as a valid video source');
+      await wait(()=>a.latest() && pixel(a.latest()).join(',')==='0,0,0','new empty project clears page pixels');
+      check(true,'project switch cannot expose old source pixels');
+    }
     await a.close();a=null;
     await sdk('CountTracks',0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
-    await switchProject(40860);
+    if (__FOLLOW_VIDEO_TAB__) {
+      // Leave the edited fixture open to avoid a save prompt on tab close.
+      const original=(await sdk('EnumProjects',0,null,0)).returnValue;
+      await sdk('SelectProjectInstance',original).catch(error=>{
+        if(!['NATIVE_CANCELLED','PROJECT_CHANGED'].includes(error.code))throw error;
+      });
+    } else await switchProject(40860);
     await sdk('CountTracks',0).catch(e=>{if(e.code!=='PROJECT_CHANGED')throw e;});
     a=await reaper.video.openStream({width:320,height:180});await wait(()=>ready(a),'before reload');
     result.previousStream=a.info.name;a=null;
@@ -309,6 +331,7 @@ def main():
     parser.add_argument('--media',type=Path)
     parser.add_argument('--duration',type=int,default=60)
     parser.add_argument('--project-fps',type=float)
+    parser.add_argument('--follow-video-tab',action='store_true',help='Exercise REAPER multi-project video selection')
     parser.add_argument('--expect-unsupported',action='store_true', help='Expect a module fingerprint mismatch or missing backend prerequisites, not an unlisted REAPER version')
     parser.add_argument('--resource-source',type=Path)
     args=parser.parse_args()
@@ -319,6 +342,7 @@ def main():
     resource_source=args.resource_source.resolve() if args.resource_source else source
     executable=args.reaper.resolve()
     config='[reaper]\nloadlastproj=0\nshowlastproj=0\nsplash=0\nverchk=0\nerrnowarn=5\nhasrecentlyopened=1\nnewprojdo=0\nvstfullstate=58181\nvstpath64=\nvstpath=\n'
+    if args.follow_video_tab:config+='multiprojopt=16384\n'
     if args.project_fps is not None:config+=f'projfrbase={round(args.project_fps)}\nprojfrdrop={int(args.project_fps != round(args.project_fps))}\n'
     if sys.platform=='win32':
         executable=root/'reaper.exe';shutil.copy2(args.reaper,executable)
@@ -334,8 +358,7 @@ def main():
         for path in (root/'UserPlugins').iterdir():subprocess.run(['codesign','--force','--sign','-',str(path)],check=True)
     else:
         config+='linux_audio_mode=3\nlinux_audio_srate=48000\nlinux_audio_bsize=512\nlinux_audio_nch_out=2\n'
-        helper=args.extension.parent/args.extension.name.replace('reaper_reawebapi-','reawebapi-webview-').removesuffix('.so')
-        shutil.copy2(helper,root/'UserPlugins'/helper.name)
+        stage_linux_video_runtime(args.extension,root/'UserPlugins')
     for name in ('reaper-license.rk','reaper-install-rev.txt'):
         if (resource_source/name).exists():shutil.copy2(resource_source/name,root/name)
     png(root/'red.png',(210,30,60));png(root/'blue.png',(30,80,220))
@@ -343,7 +366,7 @@ def main():
     config+='[reaper_video]\nvisible=0\n'
     (root/'reaper.ini').write_text(config)
     (root/'ReaWebAPI.ini').write_text('[Diagnostics]\nRuntimeDebug=1\nAppDebug=1\n')
-    (root/'app/index.html').write_text(PAGE,encoding='utf-8')
+    (root/'app/index.html').write_text(PAGE.replace('__FOLLOW_VIDEO_TAB__',json.dumps(args.follow_video_tab)),encoding='utf-8')
     timeout=180+(args.duration if args.media else 0)
     (root/'runner.lua').write_text(RUNNER.replace('__DURATION__',str(args.duration)).replace('__TIMEOUT__',str(timeout-10)).replace('__EXPECT_UNSUPPORTED__','1' if args.expect_unsupported else '0').replace('__PROJECT_FPS__',str(args.project_fps or 0)))
     env=os.environ.copy();env['CLAP_PATH']=str(root/'EmptyPlugins')

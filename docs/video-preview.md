@@ -1,12 +1,12 @@
 # Project video preview
 
-`reaper.video` provides the current project's final video through Native Frame Streams or native presentation surfaces on Windows/macOS. The preview includes the project's video processing effects.
+`reaper.video` provides the final video of the project selected by REAPER's video window through Native Frame Streams or native presentation surfaces on Windows/macOS. The preview includes the project's video processing effects.
 
 Run [reawebapi-video-preview.lua](../examples/integrations/video-preview/reawebapi-video-preview.lua) in `examples/integrations/video-preview` for the video demo. The video demo is not included in ReaPack.
 
 ## Host compatibility
 
-REAPER 7.80, 7.81, 7.82, 7.83, 7.84, 7.85 and 7.86 were each tested on Windows x64, macOS arm64 and Linux x86_64. All three platforms were checked for RGBA playback and I420 pixel accuracy. Windows and macOS were also checked for native D3D11 and Metal presentation, respectively.
+Earlier compatibility runs covered REAPER 7.80, 7.81, 7.82, 7.83, 7.84, 7.85 and 7.86 on Windows x64, macOS arm64 and Linux x86_64. All three platforms were checked for RGBA playback and I420 pixel accuracy. Windows and macOS were also checked for native D3D11 and Metal presentation, respectively. The repository records the v0.3.10.26 test results in `docs/video-parity.zh-CN.md`.
 
 The bundled Video Preview launcher requires ReaWebAPI v0.3.10.19 or later. Startup layout detection was introduced in v0.3.9.54. The backend locates the functions and data slots it needs in the loaded REAPER video module and validates their relationships before reading frames. If REAPER loads the video module later, detection runs when video is first requested. The result is cached for that module.
 
@@ -47,7 +47,16 @@ stream.on('close', clear);
 await reaper.lifecycle.on('cleanup', () => stream.close());
 ```
 
-`getSourceInfo()` returns the actual final frame's `width`, `height`, `available`, `originalSupported` and `error`, plus nullable `nativeFormat`, `colorMatrix`, `colorRange` and `colorConversion`. It does not infer dimensions from the media filename or the project frame rate. Pending or absent frames report zero dimensions. Without a stream, pending discovery retains the video backend for at most five seconds to allow asynchronous decoding, then releases it.
+`getSourceInfo()` returns the final frame's `width`, `height`, `available`, `originalSupported` and `error`. Pending or absent frames report zero dimensions and null format and color fields. Without a stream, pending discovery retains the video backend for up to five seconds to allow asynchronous decoding.
+
+Since v0.3.10.26 these fields are available before opening a stream and during capture.
+
+| Field | Meaning |
+| --- | --- |
+| `hostFormat` | FourCC of the final host frame before conversion. A Video Processor can change it. Values are `RGBA`, `YV12`, `YUY2` or `null`. |
+| `nativeFormat` | Existing planar format indicator. YV12 reports `i420`, other inputs report `null`. I420 stream eligibility also depends on dimensions, converter and matrix. |
+| `colorMatrix`, `colorRange`, `colorConversion` | Project matrix for YUV, plus the recognized I420 range and converter. Unknown values are `null`. Windows display overrides appear in `surface.info` and leave these project values intact. |
+| `projectFrameRate`, `dropFrame` | Project FPS and drop-frame timecode flag from `TimeMap_curFrameRate`. Both are `null` when the rate is unavailable. A project can have a frame rate even without video. The 75 FPS preview cap does not apply here. Drop-frame timecode describes frame numbering, independent of transport losses. |
 
 `resolution` selects how output dimensions are resolved:
 
@@ -57,7 +66,7 @@ await reaper.lifecycle.on('cleanup', () => stream.close());
 | `source` | Uses the final frame's exact dimensions. Do not supply `width` or `height`. Unsupported sizes fail explicitly. |
 | `custom` | Uses the supplied dimensions. Existing calls remain compatible, including the legacy 1280×720 defaults when omitted. |
 
-`preserveAspect` defaults to `true`. Custom output uses opaque black letterboxing. Setting it to `false` allows stretching to the output box. The same-size conversion preserves RGB pixel values, while downscaled output uses area-weighted filtering and enlargement uses bilinear filtering. Original resolution does not imply HDR, higher bit depth or matching display color management: the existing output remains RGBA8.
+`preserveAspect` defaults to `true`. Custom output uses opaque black letterboxing. Setting it to `false` allows stretching to the output box. The same-size conversion preserves RGB pixel values, while downscaled output uses area-weighted filtering and enlargement uses bilinear filtering. Original resolution does not imply HDR, higher bit depth or matching display color management. Pixel streams default to RGBA8 and can use I420 on supported frames.
 
 `fit` and `source` require a valid decoded frame. Retry `VIDEO_FRAME_PENDING` after a short delay instead of substituting a guessed source size. Source-size changes update fit/source dimensions within the existing stream. Fit mode recalculates output inside the originally requested viewport bounds without upscaling. Changing the requested viewport or resolution mode still requires reopening. Custom streams retain their specified dimensions. Consumers share the resolution mode, requested viewport or custom dimensions, aspect policy and update rate. A conflicting request leaves other consumers intact.
 
@@ -65,7 +74,9 @@ Fit/source descriptors expose `dynamicResolution: true` and `layoutVersion: 3`. 
 
 The returned object is an ordinary Native Stream consumer, including `latest()`, `on('data' | 'error' | 'close')` and `close()`. Media-frame timestamps are REAPER project seconds. A WebGL renderer can upload `frame.bytes` as an RGBA8 texture. Coalesce Canvas/WebGL updates through `requestAnimationFrame`.
 
-The demo's web renderer uses a continuous `requestAnimationFrame` loop and an ordered queue of at most six packets and 128 MiB, drawing one per refresh and discarding the oldest packet on overflow. Startup waits for a second packet or about 16 ms, nominally one frame at 60 FPS, so a solitary stopped frame also appears. Project video invalidation packets carry `discontinuity: true` to discard queued pre-change frames, including at the same position. Backward timestamps or forward jumps exceeding elapsed time since the last distinct host position by over 150 ms reset the queue. Repeated positions followed by normal clock catch-up do not imply a seek. Closing or errors cancel queued drawing. Buffering smooths arrival timing but adds latency, and the browser/display refresh rate still limits presentation.
+On Linux, the verified SSE path converts BT.709 I420 directly to RGBA8. WebKit keeps pixel copies in JavaScript-managed typed arrays.
+
+The demo’s **Web playback** menu applies to canvas and worker renderers. **Auto** draws on the next refresh. When the oldest packet has waited over 50 ms in a queue of at least three packets, or over 80 ms in a pair, it discards stale work. **Low latency** keeps only the newest packet. For RGBA8 frames of at least 16 MiB, the Linux WebGL renderer in this mode submits the upload and draw on arrival and flushes the commands. The compositor can combine multiple draws in a refresh. **Smooth** retains ordered delivery and waits for a second packet or about 16 ms at startup. The exported helper defaults to smooth for existing callers. All modes keep at most six packets within 128 MiB, release obsolete packets on a seek or invalidation, and stop scheduling animation callbacks when empty. A timeline change also invalidates unfinished macOS bitmap conversions. Native surfaces use their platform scheduler.
 
 Project video retains up to three captured frames in order. Raw socket consumers can have three frames in flight, while shared-memory consumers use two. Both paths allow two frames waiting for transmission. A full waiting queue drops its oldest frame, so a slow consumer cannot accumulate unlimited latency or stall other consumers. Project video exchanges owned capture buffers and reuses outgoing payload storage within a 240 MiB capacity budget. Partial socket frames retain a publication reserve for the active profile, so slow socket consumers cannot exhaust storage needed by native-memory consumers. Switching to larger frames can wait for older in-flight frames to release their capacity. Under pressure, replaceable queued snapshots are discarded before admitting a new frame. Buffers still referenced by a consumer are never overwritten. Other Native Stream buffering policies are unchanged.
 
@@ -73,9 +84,29 @@ On supported Windows WebView2 runtimes, project video uses two read-only shared-
 
 `getState()` exposes source dimensions, the latest captured project position, frame age, subscribers and availability. `getDiagnostics()` adds captured/produced frames, `clearedFrames`, capture failures, dropped frames, average capture FPS and `captureMs`, the most recent successful frame capture time. Empty polling does not overwrite that timing. `actualFPS` counts successful captures, not distinct visual content or displayed frames. Static images and lower-frame-rate media can still produce visually identical captures. Clear packets are excluded from `capturedFrames` and included in `producedFrames` when publication succeeds. `transportLatencyMs` measures the latest frame's send-to-ACK round trip from any consumer, including page callback handling but excluding Canvas/GPU presentation. It is `null` until an ACK arrives. Additional transport diagnostics remain in `reaper.stream.getDiagnostics()`.
 
+### Reading frame selection and timing
+
+In v0.3.10.26, `getDiagnostics().hostConfig` reports the video source project's fields `projvidw`, `projvidh`, `projvidflags`, `projfrbase`, `projfrdrop` and host fields `video_colorspace`, `video_delayms`, `video_defimglen`, `video_decprio`. Unknown values are `null`. These read-only settings describe the host configuration. Use `getSourceInfo()` for the effective source. Its `directDrawHD` is `active` for an observed Windows HD DirectDraw renderer, `configured` for a settings-based inference when the renderer is absent, or `null` otherwise.
+
+`frameSelection` describes the last valid capture. Its `match` identifies an exact cache hit, a nearest fallback, a verified displayed or historical index, or a monitor-only frame. `cacheOffsetMs` is (selectedIndex − requestedIndex) × 1000 / project FPS. Negative values mean an earlier cached frame. `writePosition` is the sampled playback write head in seconds. REAPER's query already accounts for the instantaneous play rate, output latency and signed video delay. Applying the delay again will shift the preview twice. The packet timestamp remains the transport position. These measurements exclude compositor and physical display latency.
+
+`frameSelection.miscFlags` records the running video module’s flags at capture time. Bit 0 disables approximate and historical matches in playback state 0. `unchangedReads` counts skipped duplicate captures, including stopped frames. `pendingReads` counts pending polls, `pendingMs` measures the current wait and `fallbackFrames` counts captures at a different index. A changed `timelineId` supersedes queued frames. Compare it with `frameSelection.timelineId` to detect a retained picture from before a seek. IDs wrap and are local to the stream. When consuming packets, compare successive IDs for inequality and release old queued buffers. Already transmitted packets can still arrive.
+
+With cross-project video enabled in REAPER, a foreground tab without video can show another project's output. The stream belongs to the tab that opened it. Switching tabs closes that stream. A video source change within a tab keeps the stream, advances its timeline and follows the new project's frame rate, position, write clock and play rate.
+
+The following read-only capture fields may be absent on older builds. Only display them when `frameSelection.timelineId` matches `timelineId`.
+
+| Field | Meaning |
+| --- | --- |
+| `frameSelection.alternateProject` | The captured video comes from a different project tab |
+| `frameSelection.fxMode` | Live integer `fx_mode` controlling FX placement relative to the cache |
+| `frameSelection.playbackCacheSeconds` | Live `playback_cache` duration in seconds, independent of queue depth and nearby-frame tolerance |
+
+Changing the cache settings in REAPER invalidates previously eligible fallback frames on the next poll. The extension leaves host preferences unchanged.
+
 ## Invalidation and state
 
-A new stream first publishes an opaque black clear packet at the configured dimensions. Dynamic previews retain the last valid image during pending decode for up to 500 ms after the latest seek, then replace it when a new frame arrives. Custom previews keep immediate invalidation on project edits, seeks and playback-state changes, with ordinary decode waits limited to 500 ms during playback or 100 ms while stopped. Missing input and REAPER rendering still clear the image. A clear packet removes retained content and does not indicate an available video source.
+A new stream first publishes an opaque black clear packet at the configured dimensions. When a seek has a source but its target frame is still decoding, all profiles can hold the earlier picture for up to 500 ms from the first pending read. The old picture keeps its original position. Ordinary decode waits in custom mode remain limited to 500 ms during playback or 100 ms while stopped. Missing input and REAPER rendering still clear the image. A clear packet removes retained content and does not indicate an available video source.
 
 `status === 'ready'` identifies a valid source frame, including one retained during transient pending decode. Once cleared, `sourceWidth` and `sourceHeight` are `0` and `position` is `null`. Do not infer availability from packet arrival or black pixels alone. Clear the Canvas when the stream closes or reports an error.
 
@@ -119,6 +150,20 @@ The demo retries native RGBA when the source does not support native I420. The D
 
 When a viewport-fit Canvas preview reconnects after resizing, the Demo keeps the last drawn frame visible until the replacement draws its first frame.
 
+The Windows native Demo shows target, capture, submission and DXGI observation rates together. It divides the change in `submittedFrames` by the elapsed seconds between polls. The first sample and a reset counter show a dash. Only the Demo adds `submittedFPS` to the top level of its diagnostics JSON. Submissions can remain queued across polling intervals. Check each active output when comparing displays. The DXGI estimate for this surface cannot identify other monitors' refresh rates.
+
+The Windows Demo shows `sourceDroppedFrames` next to the surface's `droppedFrames`. The first counts incoming frames that found no free CPU slot. The second includes that shared count plus frames lost at this viewport. Count shared drops only once across multiple viewports. Unobserved DXGI submissions are tracked separately.
+
+Windows surface diagnostics also include `presentationRetries` (new source frames that needed at least one retry on a busy swapchain), `unobservedPresents` (submission IDs skipped by statistics or evicted from the tracking queue), `statisticsFailures` (polls that could not obtain statistics) and `maxObservationGapMs` (longest sampling interval with a pending submission). Submission IDs include redraws. Keep unobserved submissions separate from both observed frames and drops.
+
+On Windows, `refreshPeriodMs` estimates the refresh interval from DXGI synchronization samples and is `null` until enough samples arrive. The Demo also converts the unrounded interval into Hz. A 120 Hz refresh estimate still corresponds to a 60 fps target for a project playing at 60 fps with automatic updates. `singleRefreshSkips` counts unobserved submission IDs between two reports whose `PresentRefreshCount` advanced by exactly one. The queue must cover the entire ID range on that swapchain. This is a subset of `unobservedPresents`. Never add it to the drop count. A gap spanning multiple refreshes could also be a missed statistics sample.
+
+On Windows, `initializing` indicates whether the D3D11 worker is still starting. When opening a cold surface, the bridge polls asynchronously for up to ten rounds within a 200 ms scheduling budget. An outstanding RPC or a suspended page can extend the elapsed time. The first frame can arrive later. Closing the page cancels the wait.
+
+On Windows, `maximumFrameLatency` reports the configured swapchain limit in frames (1 or 2). `pendingPresents` counts submission IDs awaiting statistics, including redraws. `oldestPendingPresentMs` is the age of the oldest such ID, or zero for an empty queue. The pending count can exceed the swapchain limit.
+
+`exposedSamplePoints` counts how many points in a 3 × 3 viewport grid hit the preview's top-level window or its children. It is `null` when unavailable. An overlay can intercept input while leaving video visible. This diagnostic never changes frame selection or rendering.
+
 ## Dedicated video worker on Windows
 
 `openWorkerStream(worker, options?)` moves the WebView2 video mapping directly to a dedicated `Worker`. The worker receives and uploads pixels without a full-frame copy on the page thread. The returned connection exposes `info`, `closed`, `error`, `on('data'|'error'|'close', callback)` and `close()`. Data events contain frame metadata, without `bytes`, `data`, `latest()` or `read()`. The existing `openStream()` continues to return immutable owned packets, with RGBA as the default.
@@ -131,22 +176,24 @@ Await `connection.close()` before terminating or reusing the worker. A failed wo
 
 - `updateRate: 'auto'` follows the current project frame rate, including fractional rates such as 23.976 and 29.97, and updates while the stream remains open. The target is limited to 1–75 FPS, with a 30 FPS fallback when the project rate is unavailable. Numeric values retain the fixed 1–75 FPS mode, including fractional rates. Omitting the option selects `auto`, as does the Demo.
 - State and diagnostics expose the requested `updateRate` and current `targetUpdateRate`. `stream.info.updateRate` is the numeric target at stream creation. Actual delivery depends on source decoding, host load and rendering. Displayed FPS is also limited by the display refresh rate. Auto and fixed modes are different shared profiles even when their current target rates match.
-- One shared profile per current project. The first consumer selects width, height and update rate. Subsequent consumers must use the same values, otherwise `VIDEO_PROFILE_CONFLICT` is returned. Legacy custom defaults remain 1280×720. Each dimension is limited to 8192 and the RGBA payload to 40 MiB (10,485,760 pixels), covering UHD and DCI 4K. These are resource bounds, not resolution presets. Each of the three dynamic capture slots counts as 40 MiB against the existing 256 MiB shared producer-storage budget. The frame-rate range remains 1–75 FPS.
+- One shared profile per current project. The first consumer selects format, I420 conversion, resolution mode, dimensions, fit bounds, aspect policy and update rate. Subsequent consumers must use the same values, otherwise `VIDEO_PROFILE_CONFLICT` is returned. Legacy custom defaults remain 1280×720. Each dimension is limited to 8192 and the RGBA payload to 40 MiB (10,485,760 pixels), covering UHD and DCI 4K. These are resource bounds, not resolution presets. Each of the three dynamic capture slots counts as 40 MiB against the existing 256 MiB shared producer-storage budget. The frame-rate range remains 1–75 FPS.
 - Fit/source profiles adapt to final frame dimensions without reconnecting. Custom profiles keep their dimensions and optionally preserve aspect ratio with opaque black letterboxing. A dedicated video scheduler wakes the REAPER main thread independently of the extension timer. Internal video calls, pixel scaling/copying and publication remain on that thread. Frame transport uses the existing bounded binary stream.
 - On Windows, an active project video stream enables high-resolution waits in the transport worker to reduce polling and ACK delays, with ordinary waits as a fallback. This leaves system timer resolution and the ACK protocol unchanged.
-- During continuous playback, an unseen selected host frame is read before advancing video. It may lag the current query by at most one frame and must still match the project source, cached frame and monitor processing. Unchanged selected frames are identified by query index, source and monitor hashes, and frame timestamps, avoiding repeated conversion and copying. During normal or slower playback, auto reads distinct host frames directly when the project rate is at most 75 FPS. Fixed rates, faster playback and higher project rates retain deadline throttling. Unchanged or pending frames are retried at the next eligible scheduler wake without consuming another target interval. Stopped previews continue to refresh, and invalidation forces a fresh capture. This does not guarantee delivery of every source frame.
-- REAPER converts native frames to its RGBA format, which uses BGRA byte order. The extension copies and scales those pixels into web RGBA8. This preserves host YUV conversion without selecting a separate color matrix or decoding media again. Source frame references remain local to capture and are released after copying. Only owned pixel bytes enter the stream.
+- During continuous playback, the backend reads an unseen selected host frame before advancing video. It checks the host display index on a cache mismatch and can search eight earlier indices during ordinary playback. It validates the project source, cached frame and monitor processing. The frame index or identity, source and monitor hashes, timestamps and format determine whether a frame needs another conversion. Auto follows distinct frames when project FPS × playback speed is at most 75. Above that threshold it limits capture to 75 FPS. The reported target remains the project-rate target. Numeric update rates retain their fixed deadlines. Unchanged or pending frames are retried at the next eligible scheduler wake. A stopped or paused frame with the same identity, dimensions, timestamps, indices and processing state is copied again after about 200 ms to catch in-place edits. Invalidation forces a fresh capture. This does not guarantee delivery of every source frame.
+- For RGBA8 output, REAPER normally converts the frame to native RGBA in BGRA byte order. The extension copies, scales and reorders the channels. Verified I420 frames can also be converted directly using the host formulas. The extension does not decode media again. Source frame references remain local to capture. Only owned pixel bytes enter the stream.
 - Video processing is activated on demand. The last consumer detaching releases the backend's scheduling state. An unclaimed stream expires after ten seconds. Closing, reloading and unloading use the existing stream cleanup.
 - Hiding the App/page closes its video consumers, including a Dock transition that hides the page. Reopen when visible again. Opening from a hidden page rejects with `VIDEO_PAGE_HIDDEN`.
 - Project changes close the old stream and increment its source epoch. Reopen after the project change. Consult state before presenting retained frames as current.
 
-The backend depends on private REAPER functions and state. Compatibility across versions still requires host-level testing. RGBA and YV12 input paths are validated. YUY2 is delegated to the same host conversion path and has not had separate fixture acceptance. Native output scaling, display color management and GPU presentation can differ from the captured source pixels.
+The backend depends on private REAPER functions and state. Compatibility across versions still requires host-level testing. RGBA, YV12 and YUY2 final frames were checked on Windows, macOS and Linux with REAPER 7.86. A YUY2 AVI was also tested on Windows with FFmpeg 62. Native output scaling, display color management and GPU presentation can differ from the captured source pixels.
 
 Run `tests/video_reaper.py` against a new disposable profile for host acceptance. Compile/unit tests alone do not establish host-level video compatibility.
 
 ## Demo display and fullscreen
 
-The Demo automatically opens a fit-mode preview. Its Options menu combines display, output resolution and appearance controls. The default theme is dark, with a persistent light/dark choice. The native title-bar icon is hidden. Its video area reaches both page edges, while controls retain their own padding. The native fit preview retains source-resolution textures and updates only its display layout. Custom mode still selects capture dimensions. Web-rendered fit previews debounce resize and DPI changes and reopen only when resolved dimensions change. Source-size changes update the active stream without reconnecting. Display controls toggle fullscreen, aspect preservation and original pixel size. Double-clicking the video also toggles fullscreen. Escape and the overlay button exit it.
+The Demo starts at original resolution and remembers the last output mode. Its Options menu combines display, output resolution and appearance controls. The default theme is dark, with a persistent light/dark choice. The native title-bar icon is hidden. Its video area reaches both page edges, while controls retain their own padding. The native fit preview retains source-resolution textures and updates only its display layout. Custom mode still selects capture dimensions. Web-rendered fit previews debounce resize and DPI changes and reopen when the requested physical viewport bounds change. Source-size changes update the active stream without reconnecting. Display controls toggle fullscreen, aspect preservation and original pixel size. Double-clicking the video also toggles fullscreen. Escape and the overlay button exit it.
+
+With v0.3.10.26 the Demo shows the host format and project matrix separately from the stream format and output matrix. Project FPS is uncapped. DF and NDF describe timecode numbering. Hover over the project rate for the timecode description. Technical details include `sourceInfo`, capture `droppedFrames` and, on native surfaces, `surface.droppedFrames`. Older extensions can omit host format and timecode metadata.
 
 Original pixel size selects source output and maps one video pixel to one display pixel. Floating windows resize within the current display work area and restore their previous size when disabled. Docked windows keep Docker geometry. Oversized images remain scrollable instead of placing controls off-screen.
 

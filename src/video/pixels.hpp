@@ -3,12 +3,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 #endif
 
 namespace reaweb {
 namespace detail {
+// Exact aspect fit. Multiplying a rounded double scale back by the limiting
+// dimension can lose one pixel, even at common video resolutions.
+inline std::pair<int, int> fit_video(int w, int h, int width, int height) {
+  if (int64_t(width) * h <= int64_t(height) * w)
+    return {width, std::max(1, int(int64_t(h) * width / w))};
+  return {std::max(1, int(int64_t(w) * height / h)), height};
+}
 inline void fill_opaque_black(unsigned char* dst, size_t pixels) {
 #if defined(__SSE2__) || defined(_M_X64)
   const auto black = _mm_set1_epi32(-16777216);
@@ -25,7 +36,7 @@ inline void i420_row_to_bgra(const VideoImage& image, int y, unsigned char* out)
   const auto* y_row = image.pixels + size_t(y) * stride;
   const auto* u_row = image.pixels + size_t(h) * stride + size_t(y / 2) * cstride;
   const auto* v_row = image.pixels + size_t(h) * stride + size_t(h / 2 + y / 2) * cstride;
-  const bool sse = image.color_conversion == VideoColorConversion::reaper_sse;
+  const bool sse = image.source.conversion == VideoColorConversion::reaper_sse;
   int x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
   if (sse) {
@@ -92,12 +103,62 @@ inline void i420_row_to_bgra(const VideoImage& image, int y, unsigned char* out)
   }
 }
 
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+// Full-size, verified BT.709 only. Share the chroma products across both
+// luma rows. Separate high multiplies preserve REAPER's rounding per term.
+template<bool Streaming>
+__attribute__((target("avx2")))
+inline void i420_to_rgba_avx2(const VideoImage& image, unsigned char* pixels) {
+  const int w = image.width, h = image.height, stride = image.stride;
+  const auto* u = image.pixels + size_t(stride) * h;
+  const auto* v = u + size_t(stride / 2) * (h / 2);
+  const auto center = _mm256_set1_epi16(128), black = _mm256_set1_epi16(16);
+  const auto alpha = _mm256_set1_epi16(255);
+  for (int y = 0; y < h; y += 2, u += stride / 2, v += stride / 2) {
+    for (int x = 0; x < w; x += 16) {
+      const auto u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(u + x / 2));
+      const auto v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v + x / 2));
+      const auto uu = _mm256_slli_epi16(_mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_unpacklo_epi8(u8, u8)), center), 3);
+      const auto vv = _mm256_slli_epi16(_mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_unpacklo_epi8(v8, v8)), center), 3);
+      const auto red = _mm256_mulhi_epi16(vv, _mm256_set1_epi16(14686));
+      const auto green = _mm256_add_epi16(_mm256_mulhi_epi16(uu, _mm256_set1_epi16(-1747)),
+                                          _mm256_mulhi_epi16(vv, _mm256_set1_epi16(-4366)));
+      const auto blue = _mm256_mulhi_epi16(uu, _mm256_set1_epi16(17305));
+      for (int row = y; row < y + 2; ++row) {
+        const auto* src = image.pixels + size_t(row) * stride + x;
+        const auto raw = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+        const auto luma = _mm256_mulhi_epi16(_mm256_slli_epi16(_mm256_sub_epi16(raw, black), 3), _mm256_set1_epi16(9539));
+        const auto rg = _mm256_packus_epi16(_mm256_add_epi16(luma, red), _mm256_add_epi16(luma, green));
+        const auto ba = _mm256_packus_epi16(_mm256_add_epi16(luma, blue), alpha);
+        const auto pairs = _mm256_unpacklo_epi8(rg, _mm256_srli_si256(rg, 8));
+        const auto opaque = _mm256_unpacklo_epi8(ba, _mm256_srli_si256(ba, 8));
+        const auto lo = _mm256_unpacklo_epi16(pairs, opaque), hi = _mm256_unpackhi_epi16(pairs, opaque);
+        auto* out = pixels + (size_t(row) * w + x) * 4;
+        if constexpr (Streaming) {
+          // Large frames pass directly to another thread. Avoid fetching
+          // each destination cache line before overwriting all its bytes.
+          auto* dst = reinterpret_cast<__m128i*>(out);
+          _mm_stream_si128(dst, _mm256_castsi256_si128(lo));
+          _mm_stream_si128(dst + 1, _mm256_castsi256_si128(hi));
+          _mm_stream_si128(dst + 2, _mm256_extracti128_si256(lo, 1));
+          _mm_stream_si128(dst + 3, _mm256_extracti128_si256(hi, 1));
+        } else {
+          _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_permute2x128_si256(lo, hi, 0x20));
+          _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 32), _mm256_permute2x128_si256(lo, hi, 0x31));
+        }
+      }
+    }
+  }
+  if constexpr (Streaming) _mm_sfence(); // Complete all stores before publication.
+}
+#endif
+
 inline void i420_row_to_rgba(const VideoImage& image, int y, unsigned char* out) {
   const int w = image.width, h = image.height, stride = image.stride, cstride = stride / 2;
   const auto* y_row = image.pixels + size_t(y) * stride;
   const auto* u_row = image.pixels + size_t(h) * stride + size_t(y / 2) * cstride;
   const auto* v_row = image.pixels + size_t(h) * stride + size_t(h / 2 + y / 2) * cstride;
-  const bool sse = image.color_conversion == VideoColorConversion::reaper_sse;
+  const bool sse = image.source.conversion == VideoColorConversion::reaper_sse;
   int x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
   if (sse) {
@@ -171,6 +232,16 @@ inline void copy_video_pixels(const VideoImage& image, int width, int height, st
   const bool i420 = image.format == VideoPixelFormat::i420;
   if (w == width && h == height) {
     if (i420) {
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+      if (image.source.conversion == VideoColorConversion::reaper_sse && !(w & 15) && !(h & 1) &&
+          __builtin_cpu_supports("avx2")) {
+        if (size_t(w) * h >= 4u * 1024 * 1024 && !(reinterpret_cast<uintptr_t>(pixels.data()) & 15))
+          detail::i420_to_rgba_avx2<true>(image, pixels.data());
+        else
+          detail::i420_to_rgba_avx2<false>(image, pixels.data());
+        return;
+      }
+#endif
       for (int y = 0; y < h; ++y) detail::i420_row_to_rgba(image, y, pixels.data() + size_t(y) * width * 4);
       return;
     }
@@ -195,9 +266,8 @@ inline void copy_video_pixels(const VideoImage& image, int width, int height, st
     }
     return;
   }
-  const double scale = std::min(double(width) / w, double(height) / h);
-  const int dw = preserve_aspect ? std::max(1, int(w * scale)) : width;
-  const int dh = preserve_aspect ? std::max(1, int(h * scale)) : height;
+  const auto size = preserve_aspect ? detail::fit_video(w, h, width, height) : std::pair{width, height};
+  const int dw = size.first, dh = size.second;
   const int left = (width - dw) / 2, top = (height - dh) / 2;
   if (top > 0) detail::fill_opaque_black(pixels.data(), size_t(top) * width);
   if (top + dh < height) detail::fill_opaque_black(pixels.data() + size_t(top + dh) * width * 4, size_t(height - top - dh) * width);

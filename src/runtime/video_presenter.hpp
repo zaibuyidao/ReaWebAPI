@@ -5,6 +5,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <vector>
 #include <limits>
 
 namespace reaweb {
@@ -15,13 +16,17 @@ struct VideoPresentationFrame {
   double timestamp = 0;
   bool discontinuity = false;
   uint32_t width = 0, height = 0, stride = 0;
+  uint16_t timeline = 0;
+  // Optional immutable storage, aliased to a bounded transport message.
+  // Without it, data is valid only for the duration of submit().
+  std::shared_ptr<const std::vector<unsigned char>> storage{};
 };
 
 class VideoPresentationSource {
 public:
   virtual ~VideoPresentationSource() = default;
-  // Called once per source frame by the transport thread. Data is borrowed for
-  // this call. Copy into bounded storage without waiting for GPU presentation.
+  // The transport thread calls once per source frame. Retain storage or
+  // copy borrowed data into bounded slots without waiting for presentation.
   virtual void submit(const VideoPresentationFrame&) = 0;
 };
 

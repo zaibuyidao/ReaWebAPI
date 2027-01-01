@@ -9,6 +9,11 @@ interface ReaWebVideoOptions {
 }
 interface ReaWebVideoSourceInfo {
   available: boolean; width: number; height: number; originalSupported: boolean; error: string | null;
+  /** The selected host frame before conversion. This is independent of the stream pixel format. */
+  hostFormat: 'RGBA' | 'YV12' | 'YUY2' | null;
+  directDrawHD: 'active' | 'configured' | null;
+  /** TimeMap_curFrameRate values, before the preview rate limit. */
+  projectFrameRate: number | null; dropFrame: boolean | null;
   nativeFormat: 'i420' | null; colorMatrix: 'bt601' | 'bt709' | 'bt2020' | null; colorRange: 'limited' | null;
   colorConversion: 'reaper-neon' | 'reaper-sse' | 'reaper-directdraw' | null;
 }
@@ -34,6 +39,18 @@ interface ReaWebVideoState {
   videoWindowOpen: boolean; subscribers: number; stream: string; error: string | null;
 }
 interface ReaWebVideoDiagnostics extends ReaWebVideoState {
+  timelineId: number | null; pendingReads: number; unchangedReads: number; pendingMs: number; fallbackFrames: number;
+  hostConfig: {
+    projvidw: number | null; projvidh: number | null; projvidflags: number | null;
+    projfrbase: number | null; projfrdrop: number | null; video_colorspace: number | null;
+    video_delayms: number | null; video_defimglen: number | null; video_decprio: string | null;
+  };
+  frameSelection: {
+    timelineId: number; queryState: number; miscFlags: number; match: 'exact' | 'nearest' | 'displayed' | 'history' | 'monitor';
+    alternateProject?: boolean; fxMode?: number; playbackCacheSeconds?: number;
+    requestedIndex: number; selectedIndex: number; cacheOffsetMs: number;
+    playRate: number; writePosition: number | null; outputLatencyMs: number | null; videoDelayMs: number | null;
+  } | null;
   producedFrames: number; capturedFrames: number; clearedFrames: number; droppedFrames: number; captureFailures: number;
   actualFPS: number; captureMs: number; transportLatencyMs: number | null; transportDiagnostics: string;
 }
@@ -58,6 +75,8 @@ interface ReaWebStreamPacket {
   width?: number; height?: number; stride?: number;
   /** Project video invalidation clears frames queued before this packet. */
   discontinuity?: boolean;
+  /** A changed project video timeline ID supersedes queued frames without clearing the display. */
+  timelineId?: number;
   timing?: Readonly<{ clockEpoch: bigint; firstSample: bigint; sourceDropped: bigint;
     position: number; playState: number; discontinuity: boolean }>;
 }
@@ -100,6 +119,12 @@ interface ReaWebVideoSurfaceDiagnostics {
   /** Shared source counters, repeated for surfaces using the same video profile. */
   sourceUploadedFrames?: number; sourceConvertedFrames?: number; sourceDroppedFrames?: number;
   sourceWidth?: number; sourceHeight?: number; sequence?: number;
+  /** Windows viewport hit samples, from 0 to 9. Overlays can intercept input without hiding video. */
+  exposedSamplePoints?: number | null;
+  initializing?: boolean; maximumFrameLatency?: number; pendingPresents?: number; oldestPendingPresentMs?: number;
+  /** Windows DXGI refresh interval and unobserved IDs between consecutive refreshes. */
+  refreshPeriodMs?: number | null; singleRefreshSkips?: number;
+  presentationRetries?: number; unobservedPresents?: number; statisticsFailures?: number; maxObservationGapMs?: number;
   presentationFPS?: number | null; presentationCounter?: 'dxgi-observed'; presentationAvailable?: boolean;
   maxDrawableAcquireMs?: number; errorCode?: string; error?: string;
 }

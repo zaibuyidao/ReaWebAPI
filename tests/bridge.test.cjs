@@ -842,7 +842,9 @@ test('Native streams cache binary frames, ACK delivery and detach only one consu
   const invalidation = streamPacket(101); new DataView(invalidation.data).setUint8(5, 1);
   socket.onmessage(invalidation);
   assert.equal(stream.latest().discontinuity, true);
-  socket.onmessage(streamPacket(102));
+  const seek = streamPacket(102); new DataView(seek.data).setUint16(6, 513, true);
+  socket.onmessage(seek);
+  assert.equal(stream.latest().timelineId, 513);
   assert.equal(stream.latest().discontinuity, undefined, 'Normal frames must not retain an invalidation flag');
   const closing = stream.close(); await flush();
   assert.equal(t.messages.at(-1).method, 'ReaWeb_StreamDetach');
@@ -1064,7 +1066,8 @@ test('Native video copies remain immutable and release mappings on invalid frame
     const timer = [...t.timers.keys()].at(-1), wake = t.timers.get(timer);
     t.timers.delete(timer); wake(); await flush();
     const socket = sockets[0]; socket.onopen(); const stream = await pending, frames = [];
-    stream.on('data', frame => frames.push(frame));
+    const acknowledgements = [];
+    stream.on('data', frame => { acknowledgements.push(socket.sent.length); frames.push(frame); });
     assert.equal(stream.info.videoNativeCopy, undefined);
     for (let i = 0; i < 5; ++i) {
       slots.fill(i);
@@ -1077,6 +1080,7 @@ test('Native video copies remain immutable and release mappings on invalid frame
       assert.equal(frames.length, 0); assert.ok(releases.length);
     } else {
       assert.equal(socket.sent.length, 5);
+      assert.deepEqual(acknowledgements, [1, 2, 3, 4, 5]);
       frames.forEach((frame, i) => assert.deepEqual([...frame.bytes], Array(bytes).fill(i)));
       const closing = stream.close(); await flush(); t.reply(t.messages.length - 1, { result: true }); await closing;
       assert.ok(releases.length); assert.equal(stream.closed, true);
@@ -1463,10 +1467,11 @@ test('Realtime rejects invalid options before allocation and cleans up failed at
 
 test('Video source metadata preserves final dimensions and unavailable states', async () => {
   const t = await connected();
-  for (const value of [{available:true,width:2560,height:1440,originalSupported:true,error:null},
-      {available:false,width:0,height:0,originalSupported:false,error:'VIDEO_FRAME_PENDING'}]) {
+  for (const value of [{available:true,width:2560,height:1440,originalSupported:true,error:null,hostFormat:'YUY2',projectFrameRate:30000/1001,dropFrame:true},
+      {available:false,width:0,height:0,originalSupported:false,error:'VIDEO_FRAME_PENDING',hostFormat:null,projectFrameRate:24,dropFrame:false}]) {
     const result = await answer(t, 'ReaWeb_VideoSourceInfo', [], value, t.window.reaper.video.getSourceInfo());
     assert.equal(result.width, value.width); assert.equal(result.available, value.available); assert.equal(result.error, value.error);
+    assert.equal(result.hostFormat, value.hostFormat); assert.equal(result.projectFrameRate, value.projectFrameRate); assert.equal(result.dropFrame, value.dropFrame);
   }
 });
 
@@ -1502,6 +1507,28 @@ for (const renderer of ['native-metal', 'native-d3d11']) test(`${renderer} surfa
   const count = t.messages.length; await surface.close(); assert.equal(t.messages.length, count);
   assert.equal(closed, 1); assert.equal(surface.closed, true);
   await assert.rejects(surface.setLayout(layout), { code: 'STREAM_CLOSED' });
+});
+test('D3D11 opening waits for a cold device without waiting for the first frame', async () => {
+  const t = await surfaceFixture(), opening = t.window.reaper.video.openSurface();
+  await answer(t, 'ReaWeb_VideoSurfaceOpen', [{}], { ...surfaceDescriptor('native-d3d11'), initializing: true });
+  for (const initializing of [true, false]) {
+    await flush();
+    assert.equal(t.timers.size, 1);
+    const [id, tick] = [...t.timers][0]; t.timers.delete(id); tick();
+    await answer(t, 'ReaWeb_VideoSurfaceDiagnostics', ['ticket'], { initializing, hasFrame: false });
+  }
+  const surface = await opening;
+  assert.equal(surface.info.initializing, undefined);
+  await answer(t, 'ReaWeb_VideoSurfaceClose', ['ticket'], true, surface.close());
+});
+test('Hiding a page cancels D3D11 startup and releases the pending surface once', async () => {
+  const t = await surfaceFixture(), opening = t.window.reaper.video.openSurface();
+  const rejected = assert.rejects(opening, { code: 'STREAM_CLOSED' });
+  await answer(t, 'ReaWeb_VideoSurfaceOpen', [{}], { ...surfaceDescriptor('native-d3d11'), initializing: true });
+  await flush(); t.document.hidden = true; t.documentEvents.visibilitychange();
+  await answer(t, 'ReaWeb_VideoSurfaceClose', ['ticket'], true, rejected);
+  assert.equal(t.timers.size, 0);
+  assert.equal(t.messages.filter(m => m.method === 'ReaWeb_VideoSurfaceClose').length, 1);
 });
 test('Native surface diagnostics close remote-ended subscriptions without a fake data event', async () => {
   const t = await surfaceFixture(), surface = await openSurfaceFixture(t), events = [];

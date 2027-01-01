@@ -13,7 +13,8 @@ enum class Role {
   converter_version_second, renderer_colorspace, directdraw_table_second, current_frame_state,
   clear_sources, clear_sources_tail, source_hash_body, source_hash_tail,
   set_effect_parameter, effect_factory,
-  count
+  active_project, output_rate, fx_setter, cache_setter, fx_mode, playback_cache,
+  misc_flags, count
 };
 
 struct Mask { uint16_t offset; uint8_t bytes; };
@@ -150,6 +151,21 @@ constexpr Mask masks[] = {
   {63, 4}, {85, 4}, {121, 2},
   // effect_factory
   {46, 4}, {51, 4}, {78, 4},
+  // active_project
+  {29, 4}, {42, 4}, {79, 4}, {102, 4}, {114, 4}, {124, 4}, {140, 4}, {146, 4},
+  {153, 4}, {160, 4}, {167, 4}, {174, 4}, {182, 4}, {188, 4}, {195, 4}, {202, 4},
+  {207, 4}, {214, 4}, {220, 4}, {243, 4}, {255, 4}, {261, 4}, {288, 4}, {298, 4},
+  {304, 4}, {350, 4}, {356, 4}, {389, 4}, {396, 4}, {402, 4}, {413, 4}, {444, 4},
+  {461, 4}, {469, 4}, {488, 4}, {500, 4}, {527, 4}, {537, 4}, {548, 4}, {553, 4},
+  {560, 4}, {572, 4}, {578, 4}, {586, 4},
+  // output_rate
+  {10, 4}, {25, 4}, {53, 4},
+  // fx_setter
+  {13, 4}, {33, 4}, {40, 4}, {50, 4}, {56, 4}, {68, 4}, {75, 4}, {83, 4},
+  {96, 4},
+  // cache_setter
+  {32, 4}, {52, 4}, {62, 4}, {68, 4}, {80, 4}, {87, 4}, {95, 4}, {104, 4},
+  {117, 4},
 };
 
 constexpr Reference references[] = {
@@ -164,6 +180,7 @@ constexpr Reference references[] = {
   {206, 4, Role::query},
   {702, 4, Role::source_hash},
   {739, 4, Role::cached},
+  {830, 4, Role::misc_flags},
   {881, 4, Role::source_hash},
   {891, 4, Role::processed},
   {903, 4, Role::frame},
@@ -201,6 +218,8 @@ constexpr Reference references[] = {
   {3165, 4, Role::monitor_hash},
   {3213, 4, Role::processed},
   {3234, 4, Role::processed},
+  {3245, 4, Role::misc_flags},
+  {96, 4, Role::active_project}, {107, 4, Role::output_rate},
   // query
   {71, 4, Role::clear_sources},
   {84, 4, Role::clear_sources},
@@ -209,6 +228,7 @@ constexpr Reference references[] = {
   // destroy_sources
   {23, 4, Role::clear_sources},
   // window_frame_state
+  {41, 4, Role::output_rate},
   {292, 4, Role::renderer},
   {318, 4, Role::frame},
   {325, 8, Role::renderer},
@@ -249,6 +269,8 @@ constexpr Reference references[] = {
   {36, 4, Role::processed},
   {47, 4, Role::frame},
   {270, 4, Role::frame_index},
+  {40, 4, Role::fx_mode},
+  {104, 4, Role::playback_cache},
 };
 
 constexpr Rule rules[] = {
@@ -256,24 +278,28 @@ constexpr Rule rules[] = {
   {Role::source_hash, 187, "3d6c8faf455ad1ba89ad687dc34a84c60b35b0acc4c2b951987ec53dad5b374b", 42, 8, 2, 1},
   {Role::transform, 236, "70ddfac97bb470cff2b0e0943701368029b93e308b074799ef4c7d30e02e4531", 50, 6, 3, 1},
   {Role::yuv_gamut, 36, "c20ef4a593fea70703ba5c93850def676d1913044590fcfaec6798ec536c1568", 56, 1, 4, 0},
-  {Role::display, 3476, "1abe4c2b808608205e5a2302c440a302292b83938aa2c139a09163cc06cf268c", 57, 205, 4, 40},
-  {Role::query, 2192, "1c9e3a5e35edc6fe2dbdf75108a298fb530945fe6bcf6ef1da09216992283f00", 262, 64, 44, 4},
-  {Role::destroy_sources, 46, "fd8c7a741ff66876a6ea3963e35137565f81f40f100fc363a76e1b1a044f1aaf", 326, 2, 48, 1},
-  {Role::cached, 294, "1edfcdca837d41503f4fc3a923adb116862426658760f520b28fe56422269fbf", 328, 11, 49, 0},
-  {Role::window_frame_state, 6449, "7fb6512b152d2e754f0e64a05094ce9a897c15216f96741dbd877a626b998eaa", 339, 399, 49, 15},
-  {Role::converter_version_first, 148, "e89a10a0a9c94859b1099c4aadc4eff344d7c388e0bdf4f12967b54f461395d2", 738, 12, 64, 2},
-  {Role::directdraw_table_first, 182, "689cefa7509f57136ed9431637a00e86845bd93168c058a26d5a8b19cb9cfea3", 750, 3, 66, 1},
-  {Role::window_visibility, 196, "6ea28a44399cc00083e9eb47860582c5015a435f6fc05cfb150f5c084dbabc1c", 753, 12, 67, 5},
-  {Role::converter_version_second, 158, "8e59010885a7e4544ac548930ed849f6ac3ff274045aa8e935663bf580e790d7", 765, 10, 72, 3},
-  {Role::renderer_colorspace, 204, "2b5f2432674d685b315979a16e9439b12b8e1284ab3ed9db71f45a4572586b7d", 775, 3, 75, 3},
-  {Role::directdraw_table_second, 213, "9b20f89d124103de79071e21650ebaad0c82ea6d46deb72388dad160e079a884", 778, 3, 78, 1},
-  {Role::current_frame_state, 344, "fe74cd40203374e6c14970748faa702e7c615ef2cff738ecf4ec0308c7b7cd0c", 781, 14, 79, 3},
-  {Role::clear_sources, 148, "3046a4362bb89931680a809a91c8740a3ae60624dd5787b680dd4442e5a824ad", 795, 1, 82, 0},
-  {Role::clear_sources_tail, 162, "dc64d3c33d2dfc4a0ab8f4eefb3d4a2d9b01523d2a8f625e49ea40266878eba4", 796, 3, 82, 0},
-  {Role::source_hash_body, 377, "6fa84e6dada885409c9d8bab8202d5c70a8eed6c23b24303bffc30606bd1e4f9", 799, 8, 82, 0},
-  {Role::source_hash_tail, 38, "d160ad3ef50e1bee01c381cc9603459369bc1e6181e3161c8aa0849dac26fa52", 807, 1, 82, 0},
-  {Role::set_effect_parameter, 146, "fb18d80a82566084d56655c3458987f49b59a9e0c1d64f2f38e857c66a9d535d", 808, 3, 82, 0},
-  {Role::effect_factory, 148, "bb3a4e3fe4b57377c546c599e8dd4b10830aaddd31c2934aea8fee17b80d7b4f", 811, 3, 82, 0},
+  {Role::display, 3476, "1abe4c2b808608205e5a2302c440a302292b83938aa2c139a09163cc06cf268c", 57, 205, 4, 44},
+  {Role::query, 2192, "1c9e3a5e35edc6fe2dbdf75108a298fb530945fe6bcf6ef1da09216992283f00", 262, 64, 48, 4},
+  {Role::destroy_sources, 46, "fd8c7a741ff66876a6ea3963e35137565f81f40f100fc363a76e1b1a044f1aaf", 326, 2, 52, 1},
+  {Role::cached, 294, "1edfcdca837d41503f4fc3a923adb116862426658760f520b28fe56422269fbf", 328, 11, 53, 1},
+  {Role::window_frame_state, 6449, "7fb6512b152d2e754f0e64a05094ce9a897c15216f96741dbd877a626b998eaa", 339, 399, 54, 15},
+  {Role::converter_version_first, 148, "e89a10a0a9c94859b1099c4aadc4eff344d7c388e0bdf4f12967b54f461395d2", 738, 12, 69, 2},
+  {Role::directdraw_table_first, 182, "689cefa7509f57136ed9431637a00e86845bd93168c058a26d5a8b19cb9cfea3", 750, 3, 71, 1},
+  {Role::window_visibility, 196, "6ea28a44399cc00083e9eb47860582c5015a435f6fc05cfb150f5c084dbabc1c", 753, 12, 72, 5},
+  {Role::converter_version_second, 158, "8e59010885a7e4544ac548930ed849f6ac3ff274045aa8e935663bf580e790d7", 765, 10, 77, 3},
+  {Role::renderer_colorspace, 204, "2b5f2432674d685b315979a16e9439b12b8e1284ab3ed9db71f45a4572586b7d", 775, 3, 80, 3},
+  {Role::directdraw_table_second, 213, "9b20f89d124103de79071e21650ebaad0c82ea6d46deb72388dad160e079a884", 778, 3, 83, 1},
+  {Role::current_frame_state, 344, "fe74cd40203374e6c14970748faa702e7c615ef2cff738ecf4ec0308c7b7cd0c", 781, 14, 84, 3},
+  {Role::clear_sources, 148, "3046a4362bb89931680a809a91c8740a3ae60624dd5787b680dd4442e5a824ad", 795, 1, 87, 0},
+  {Role::clear_sources_tail, 162, "dc64d3c33d2dfc4a0ab8f4eefb3d4a2d9b01523d2a8f625e49ea40266878eba4", 796, 3, 87, 0},
+  {Role::source_hash_body, 377, "6fa84e6dada885409c9d8bab8202d5c70a8eed6c23b24303bffc30606bd1e4f9", 799, 8, 87, 0},
+  {Role::source_hash_tail, 38, "d160ad3ef50e1bee01c381cc9603459369bc1e6181e3161c8aa0849dac26fa52", 807, 1, 87, 0},
+  {Role::set_effect_parameter, 146, "fb18d80a82566084d56655c3458987f49b59a9e0c1d64f2f38e857c66a9d535d", 808, 3, 87, 0},
+  {Role::effect_factory, 148, "bb3a4e3fe4b57377c546c599e8dd4b10830aaddd31c2934aea8fee17b80d7b4f", 811, 3, 87, 0},
+  {Role::active_project, 594, "55c560ca68d6f24bca5f92af8801deec14e4ef82e94d8d7eb55515989643e9aa", 814, 44, 87, 0},
+  {Role::output_rate, 64, "45e291ef6959786895cf24fce2ad62790540d90833519c884b9b7845dd745233", 858, 3, 87, 0},
+  {Role::fx_setter, 108, "aecf34d3cfd550cbd9fea4c5bd45a06a067548bef4823ff8ca2f3e4f1fea17a4", 861, 9, 87, 1},
+  {Role::cache_setter, 138, "c79009b235ae03bf9f3db4d43586bed041a0b8e841d9f4f802f0149f09946fb3", 870, 9, 88, 1},
 };
 
 struct Adjacent { Role before; uint16_t size; Role after; };

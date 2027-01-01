@@ -2,6 +2,29 @@
 #include <iostream>
 #include <thread>
 using namespace reaweb;
+
+// The 4K test connects both Web clients before publishing. A native view
+// sharing that stream must receive each packet without pinning its wire buffer.
+struct MixedVideoProbe final : VideoPresenter {
+  struct Input final : VideoPresentationSource {
+    std::atomic<uint64_t> received{0};
+    std::atomic<bool> invalid{false};
+    void submit(const VideoPresentationFrame& frame) override {
+      if (frame.storage || frame.sequence != received + 1 || !frame.data || frame.bytes != 3840 * 2160 * 4 ||
+          frame.data[0] != frame.sequence || frame.data[frame.bytes - 1] != frame.sequence)
+        invalid = true;
+      ++received;
+    }
+  };
+  std::shared_ptr<Input> input = std::make_shared<Input>();
+  std::atomic<bool> stopped{false};
+  std::shared_ptr<VideoPresentationSource> source() const override { return input; }
+  void layout(const Json&) override {}
+  Json diagnostics() const override { return Json::object(); }
+  bool closed() const override { return stopped; }
+  void invalidate() noexcept override { stopped = true; }
+};
+
 int main(int argc,char** argv) {
   const bool timing_packets=argc>1 && std::string(argv[1])=="timing";
   const bool audio_burst = argc > 1 && std::string(argv[1]) == "audio-burst";
@@ -41,6 +64,11 @@ int main(int argc,char** argv) {
   const VideoMemoryFactory memory = shared_video || pressure ? VideoMemoryFactory([](const std::string&, uint32_t bytes) { return std::make_shared<Memory>(bytes); }) : VideoMemoryFactory{};
   auto tickets = Json::array({hub.attach(name, 1, 0, "http://127.0.0.1:9000", memory), hub.attach(name, timing_packets?1:2, 0, "http://127.0.0.1:9000")});
   if(pressure) for(int window=3;window<=8;++window) tickets.push_back(hub.attach(name,window,0,"http://127.0.0.1:9000"));
+  std::shared_ptr<MixedVideoProbe> probe;
+  if (video_4k && jitter) {
+    probe = std::make_shared<MixedVideoProbe>();
+    hub.attach_video_presenter(name, 3, 0, "http://127.0.0.1:9000", [&](const Json&) { return probe; });
+  }
   std::cout << tickets.dump() << std::endl;
   if (max_frame || video_4k || audio_burst) {
     std::string command;
@@ -48,6 +76,7 @@ int main(int argc,char** argv) {
   }
   std::vector<unsigned char> pixels(desc.max_bytes);
   auto begin = std::chrono::steady_clock::now();
+  unsigned published = 0;
   auto publish = [&](unsigned sequence) {
     const VideoFrameLayout layouts[] = {{4,4,16},{16,8,64},{8,16,32},{2,2,8}};
     const auto layout = layouts[sequence % 4];
@@ -60,6 +89,7 @@ int main(int argc,char** argv) {
       std::cerr << "Frame " << sequence << " publication failed: " << status << std::endl;
       return false;
     }
+    if (status == REAWEB_OK) ++published;
     return true;
   };
   if (audio_burst) {
@@ -80,6 +110,10 @@ int main(int argc,char** argv) {
   } else for (unsigned sequence = 1; sequence <= 120; ++sequence) {
     if (!publish(sequence)) return 2;
     std::this_thread::sleep_until(begin + std::chrono::microseconds(sequence * 16667));
+  }
+  if (probe && (probe->input->invalid || probe->input->received != published)) {
+    std::cerr << "Unexpected native delivery during mixed 4K transport" << std::endl;
+    return 4;
   }
   const double latency = hub.frame_ack_ms(handle);
   hub.close(handle);

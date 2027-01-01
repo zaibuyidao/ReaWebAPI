@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
+#include <tuple>
 
 namespace reaweb {
 namespace {
@@ -26,6 +28,56 @@ Json color_conversion(VideoColorConversion value) {
 Json color_matrix(int matrix) {
   return matrix == 0 ? Json("bt601") : matrix == 1 ? Json("bt709") : matrix == 2 ? Json("bt2020") : Json();
 }
+Json host_format(VideoHostFormat format) {
+  switch (format) {
+    case VideoHostFormat::rgba: return "RGBA";
+    case VideoHostFormat::yv12: return "YV12";
+    case VideoHostFormat::yuy2: return "YUY2";
+    default: return nullptr;
+  }
+}
+std::optional<int32_t> video_setting(const Host& host, const char* key, void* project = nullptr) {
+  int size = 0;
+  const void* ptr = nullptr;
+  if (project) {
+    // REAPER warns when get_config_var is used for project-local settings.
+    const auto offset = function<int(*)(const char*, int*)>(host, "projectconfig_var_getoffs");
+    const auto addr = function<void*(*)(void*, int)>(host, "projectconfig_var_addr");
+    const int index = offset ? offset(key, &size) : -1;
+    if (!addr || index < 0 || size != sizeof(int32_t)) return {};
+    ptr = addr(project, index);
+  } else {
+    const auto get = function<void*(*)(const char*, int*)>(host, "get_config_var");
+    if (get) ptr = get(key, &size);
+  }
+  if (!ptr || size != sizeof(int32_t)) return {};
+  int32_t value;
+  std::memcpy(&value, ptr, sizeof(value));
+  return value;
+}
+Json video_settings(const Host& host, void* project) {
+  Json settings = Json::object();
+  for (const auto key : {"projvidw", "projvidh", "projvidflags", "projfrbase", "projfrdrop",
+                         "video_colorspace", "video_delayms", "video_defimglen"}) {
+    const bool local = key[0] == 'p';
+    const auto value = local && !project ? std::nullopt : video_setting(host, key, local ? project : nullptr);
+    settings[key] = value ? Json(*value) : Json();
+  }
+  settings["video_decprio"] = nullptr;
+  const auto get = function<void*(*)(const char*, int*)>(host, "get_config_var");
+  int size = 0;
+  const auto text = get ? static_cast<const char*>(get("video_decprio", &size)) : nullptr;
+  if (text && size == 256) {
+    const auto end = std::find(text, text + size, '\0');
+    if (end != text + size && std::all_of(text, end, [](unsigned char c) { return c >= 32 && c < 127; }))
+      settings["video_decprio"] = std::string(text, end);
+  }
+  return settings;
+}
+std::pair<int, int> fit_source(int w, int h, int viewport_w, int viewport_h, bool preserve_aspect) {
+  const int width = std::min(w, viewport_w), height = std::min(h, viewport_h);
+  return preserve_aspect ? detail::fit_video(w, h, width, height) : std::pair{width, height};
+}
 }
 struct VideoManager::Impl {
   const Host& host;
@@ -35,13 +87,29 @@ struct VideoManager::Impl {
   std::function<void()> wake;
   bool stopped = false, had_consumers = false, valid = false, discontinuity = true;
   void* project = nullptr;
+  // Compare identities only. Never dereference a project from a previous tick.
+  uintptr_t video_project = 0;
+  int misc_flags = 0, fx_mode = 0;
+  double playback_cache = 0;
+  int captured_fx_mode = 0;
+  double captured_cache = 0;
+  bool captured_alternate = false;
   uint64_t generation = 0, epoch = 1, serial = 0, handle = 0, sequence = 0;
   uint64_t produced = 0, dropped = 0, failed = 0, captured = 0, cleared = 0;
   std::string name, error, resolution = "custom";
   std::string format = "rgba8";
-  bool native_i420 = false, gpu_i420 = false;
-  bool directdraw_hd = false;
-  int matrix = -1;
+  VideoSource captured_source;
+  VideoSelection selection;
+  uint16_t timeline = 1, captured_timeline = 0;
+  uint64_t pending_reads = 0, fallback_frames = 0, unchanged_reads = 0;
+  std::optional<int32_t> delay, captured_delay;
+  std::optional<double> write_head, output_latency;
+  double captured_rate = 1;
+  void advance_timeline() {
+    if (!++timeline) ++timeline;
+    streams.set_video_timeline(handle, timeline);
+  }
+  bool gpu_i420 = false;
   VideoColorConversion conversion = VideoColorConversion::unknown;
   bool preserve_aspect = true, probing = false;
   double probe_started = 0;
@@ -56,9 +124,11 @@ struct VideoManager::Impl {
     : host(h), streams(s), backend(b ? std::move(b) : make_video_backend(h)) {}
 
   Json requested_rate() const { return rate ? Json(rate) : Json("auto"); }
-  double project_frame_rate() const {
+  double project_frame_rate(bool* drop_frame = nullptr) const {
     const auto fps = function<double(*)(void*, bool*)>(host, "TimeMap_curFrameRate");
-    const double value = fps ? fps(project, nullptr) : 0;
+    const auto ctx = backend->context();
+    const double nominal = fps ? fps(ctx.project ? ctx.project : project, drop_frame) : 0;
+    const double value = ctx.fps > 0 ? ctx.fps : nominal;
     return std::isfinite(value) && value > 0 ? value : 0;
   }
   double resolve_rate(double fps) const { return rate ? rate : fps > 0 ? std::clamp(fps, 1.0, 75.0) : 30.0; }
@@ -93,7 +163,7 @@ struct VideoManager::Impl {
     backend->stop();
     if (handle) streams.close(handle);
     handle = 0; name.clear(); std::vector<unsigned char>().swap(pixels);
-    project = nullptr; valid = false; source_width = source_height = 0; last_capture = pending_since = 0;
+    project = nullptr; video_project = 0; valid = false; source_width = source_height = 0; last_capture = pending_since = 0;
   }
   bool capture(const VideoImage& image, double time, double fps) {
     const double capture_started = seconds();
@@ -101,7 +171,7 @@ struct VideoManager::Impl {
     if (!image.pixels || w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
     size_pixels(width, height);
     if (format == "i420") {
-      if (image.format != VideoPixelFormat::i420 || image.color_matrix != 1 || image.color_conversion != conversion || w != width || h != height ||
+      if (image.format != VideoPixelFormat::i420 || w != width || h != height ||
           (w & 1) || (h & 1) || (image.stride & 1) || image.stride < w || image.stride > 262144) return false;
       if (image.stride == w) std::memcpy(pixels.data(), image.pixels, pixels.size());
       else {
@@ -114,7 +184,7 @@ struct VideoManager::Impl {
       }
     } else {
       if (image.format == VideoPixelFormat::i420) {
-        if (image.color_matrix != 1 || image.color_conversion == VideoColorConversion::unknown ||
+        if (image.source.matrix != 1 || image.source.conversion == VideoColorConversion::unknown ||
             (w & 15) || (h & 1) || (image.stride & 1) || image.stride < w || image.stride > 262144) return false;
       } else if (image.format != VideoPixelFormat::bgra8 || image.stride < int64_t(w) * 4) return false;
       copy_video_pixels(image, width, height, pixels, resolution == "custom" && preserve_aspect);
@@ -122,7 +192,8 @@ struct VideoManager::Impl {
     publish(time); ++captured;
     if (!first_capture) first_capture = seconds();
     source_width = w; source_height = h; position = time; source_rate = fps;
-    native_i420 = image.native_i420; directdraw_hd = image.directdraw_hd; matrix = image.color_matrix; conversion = image.color_conversion;
+    captured_source = image.source; selection = image.selection; captured_timeline = timeline;
+    if (selection.match && selection.selected != selection.requested) ++fallback_frames;
     last_capture = seconds(); capture_ms = (last_capture - capture_started) * 1000; valid = true; error.clear(); return true;
   }
 };
@@ -156,24 +227,17 @@ Json VideoManager::capabilities() const {
 Json VideoManager::source_info(bool native_display) {
   auto& s = *impl_;
   int width = 0, height = 0;
-  bool native_i420 = false;
-  bool directdraw_hd = false;
-  int matrix = -1;
-  auto conversion = VideoColorConversion::unknown;
+  VideoSource source;
   std::string error;
   if (s.handle) {
     tick();
-    if (s.valid) { width = s.source_width; height = s.source_height; native_i420 = s.native_i420; directdraw_hd = s.directdraw_hd; matrix = s.matrix; conversion = s.conversion; }
+    if (s.valid) { width = s.source_width; height = s.source_height; source = s.captured_source; }
     else error = s.error.empty() ? "VIDEO_FRAME_PENDING" : s.error;
   } else if (s.stopped || !s.backend->supported()) error = "VIDEO_HOST_UNSUPPORTED";
   else {
     try {
-      const auto result = s.backend->read(true, [&](const VideoImage& image) {
-        if (image.pixels && image.width > 0 && image.height > 0 &&
-            image.stride >= (image.format == VideoPixelFormat::i420 ? int64_t(image.width) : int64_t(image.width) * 4)) {
-          width = image.width; height = image.height;
-          native_i420 = image.native_i420; directdraw_hd = image.directdraw_hd; matrix = image.color_matrix; conversion = image.color_conversion;
-        }
+      const auto result = s.backend->probe([&](int w, int h, const VideoSource& info) {
+        width = w; height = h; source = info;
       });
       if (!width) error = result == VideoRead::rendering ? "VIDEO_RENDER_BUSY" :
         result == VideoRead::empty ? "VIDEO_SOURCE_UNAVAILABLE" : "VIDEO_FRAME_PENDING";
@@ -188,15 +252,22 @@ Json VideoManager::source_info(bool native_display) {
       s.probing = false; s.backend->stop();
     }
   }
-  if (native_display && directdraw_hd && !(width & 1) && !(height & 1)) {
-    matrix = 1;
-    conversion = VideoColorConversion::reaper_directdraw;
+  if (native_display && source.directdraw_hd && !(width & 1) && !(height & 1)) {
+    source.matrix = 1;
+    source.conversion = VideoColorConversion::reaper_directdraw;
   }
+  const bool native_i420 = source.format == VideoHostFormat::yv12;
+  const bool yuv = native_i420 || source.format == VideoHostFormat::yuy2;
+  bool drop_frame = false;
+  const double fps = s.stopped ? 0 : s.project_frame_rate(&drop_frame);
   const bool supported = width > 0 && width <= 8192 && height <= 8192 && uint64_t(width) * height * 4 <= video_max_frame_bytes;
   return {{"available", width > 0}, {"width", width}, {"height", height}, {"originalSupported", supported},
-    {"nativeFormat", native_i420 ? Json("i420") : Json()}, {"colorMatrix", native_i420 ? color_matrix(matrix) : Json()},
-    {"colorRange", native_i420 && matrix >= 0 && matrix <= 2 ? Json("limited") : Json()},
-    {"colorConversion", native_i420 ? color_conversion(conversion) : Json()},
+    {"projectFrameRate", fps > 0 ? Json(fps) : Json()}, {"dropFrame", fps > 0 ? Json(drop_frame) : Json()},
+    {"hostFormat", host_format(source.format)}, {"nativeFormat", native_i420 ? Json("i420") : Json()},
+    {"directDrawHD", source.directdraw_hd ? Json(source.directdraw_inferred ? "configured" : "active") : Json()},
+    {"colorMatrix", yuv ? color_matrix(source.matrix) : Json()},
+    {"colorRange", native_i420 && source.matrix >= 0 && source.matrix <= 2 ? Json("limited") : Json()},
+    {"colorConversion", native_i420 ? color_conversion(source.conversion) : Json()},
     {"error", error.empty() ? Json(nullptr) : Json(error)}};
 }
 std::string VideoManager::open(const Json& options, int window, bool* created, bool native_display) {
@@ -231,7 +302,6 @@ std::string VideoManager::open(const Json& options, int window, bool* created, b
   if (format == "i420" && !s.backend->supports_i420()) throw Error("VIDEO_FORMAT_UNSUPPORTED", "Native I420 video is unavailable on this host");
   if (s.handle && s.had_consumers && !s.streams.consumers(s.handle)) s.close();
   int source_w = 0, source_h = 0;
-  int matrix = -1;
   auto conversion = VideoColorConversion::unknown;
   if (mode != "custom") {
     const auto source = source_info(native_display && mode == "source" && (!options.contains("format") || format == "i420"));
@@ -244,15 +314,11 @@ std::string VideoManager::open(const Json& options, int window, bool* created, b
       if (source["nativeFormat"] != "i420" || source["colorMatrix"] != "bt709" || source["colorRange"] != "limited" ||
           (!directdraw && source["colorConversion"] != "reaper-neon" && source["colorConversion"] != "reaper-sse") ||
           (source_w & (native_display ? 1 : 15)) || (source_h & 1)) throw Error("VIDEO_FORMAT_UNSUPPORTED", "The final video frame has no verified native I420 conversion");
-      matrix = 1;
       conversion = directdraw ? VideoColorConversion::reaper_directdraw :
         source["colorConversion"] == "reaper-neon" ? VideoColorConversion::reaper_neon : VideoColorConversion::reaper_sse;
     }
     if (mode == "source") { w = source_w; h = source_h; }
-    else if (aspect.get<bool>()) {
-      const double scale = std::min({1.0, double(w) / source_w, double(h) / source_h});
-      w = std::max(1, int(std::floor(source_w * scale))); h = std::max(1, int(std::floor(source_h * scale)));
-    } else { w = std::min(w, source_w); h = std::min(h, source_h); }
+    else std::tie(w, h) = fit_source(source_w, source_h, viewport_w, viewport_h, aspect.get<bool>());
   }
   if (w > 8192 || h > 8192 || uint64_t(w) * h * 4 > video_max_frame_bytes)
     throw Error("VIDEO_RESOLUTION_LIMIT", "Video output exceeds the frame pixel budget", {{"width", w}, {"height", h}, {"maxFrameBytes", video_max_frame_bytes}});
@@ -262,7 +328,7 @@ std::string VideoManager::open(const Json& options, int window, bool* created, b
   }
   s.probing = false;
   s.width = w; s.height = h; s.rate = rate; s.resolution = mode.get<std::string>(); s.preserve_aspect = aspect.get<bool>();
-  s.format = format.get<std::string>(); s.matrix = matrix; s.conversion = conversion; s.native_i420 = format == "i420";
+  s.format = format.get<std::string>(); s.conversion = conversion;
   s.gpu_i420 = native_display && format == "i420";
   s.viewport_width = viewport_w; s.viewport_height = viewport_h;
   s.project = s.host.current_project ? s.host.current_project() : nullptr;
@@ -282,6 +348,8 @@ std::string VideoManager::open(const Json& options, int window, bool* created, b
     if (result) throw Error(StreamHub::code(result), "Cannot create project video stream");
     s.next_capture = s.first_capture = s.last_capture = 0;
     s.position_clock = {};
+    s.timeline = 1; s.captured_timeline = 0; s.streams.set_video_timeline(s.handle, s.timeline);
+    s.pending_reads = s.fallback_frames = s.unchanged_reads = 0; s.delay.reset();
     s.produced = s.dropped = s.failed = s.captured = s.sequence = s.cleared = 0;
     s.source_rate = s.capture_ms = 0;
     s.valid = false; s.discontinuity = true; s.idle_at = seconds(); s.had_consumers = false;
@@ -303,48 +371,71 @@ void VideoManager::tick() {
     }
     return;
   }
-  const auto project = s.host.current_project ? s.host.current_project() : nullptr;
+  const auto tab = s.host.current_project ? s.host.current_project() : nullptr;
   const auto generation = s.host.project_generation ? s.host.project_generation() : 0;
-  if (project != s.project || generation != s.generation) { ++s.epoch; s.error = "VIDEO_PROJECT_CHANGED"; s.close(); return; }
+  if (tab != s.project || generation != s.generation) { ++s.epoch; s.error = "VIDEO_PROJECT_CHANGED"; s.close(); return; }
   if (!s.streams.consumers(s.handle)) {
     s.backend->stop();
     if (s.had_consumers || seconds() - s.idle_at > 10) s.close();
     return;
   }
   const double now = seconds(); s.idle_at = now; s.had_consumers = true;
-  const auto play = function<int(*)()>(s.host, "GetPlayState");
-  const int playing = play ? play() : 0;
-  const auto clock = function<double(*)()>(s.host, (playing & 3) ? "GetPlayPosition" : "GetCursorPosition");
-  const double position = clock ? clock() : 0;
+  const auto ctx = s.backend->context();
+  auto project = ctx.project ? ctx.project : tab;
+  const auto play = function<int(*)(void*)>(s.host, "GetPlayStateEx");
+  const int playing = play ? play(project) : 0;
+  const auto clock = function<double(*)(void*)>(s.host, (playing & 3) ? "GetPlayPositionEx" : "GetCursorPositionEx");
+  const double position = clock ? clock(project) : 0;
+  // Track the same write clock as the host while leaving the public packet
+  // timestamp on its original transport clock.
+  const auto head = function<double(*)(void*)>(s.host, "GetPlayPosition2Ex");
+  const auto rate_at = function<double(*)(double, void*)>(s.host, "Master_GetPlayRateAtTime");
   const auto rate = function<double(*)(void*)>(s.host, "Master_GetPlayRate");
-  const double play_rate = rate ? rate(project) : 1;
+  const bool running = (playing & 1) != 0;
+  const double write_position = running && head ? head(project) : position;
+  const double reference = std::isfinite(write_position) ? write_position : position;
+  const double play_rate = running && rate_at ? rate_at(reference, project) : rate ? rate(project) : 1;
+  const auto delay = video_setting(s.host, "video_delayms");
   const int changes = s.host.change_count ? s.host.change_count(project) : 0;
-  if (s.position_clock.update(position, now, playing, play_rate, changes)) {
-    s.discontinuity = true; s.next_capture = now;
-    if (s.resolution != "custom") s.pending_since = 0;
-  }
-  const double source_rate = s.project_frame_rate();
+  const auto latency = function<double(*)()>(s.host, "GetOutputLatency");
+  const double output_seconds = latency ? latency() : 0;
+  const bool have_latency = latency && std::isfinite(output_seconds) && output_seconds >= 0;
+  const bool changed = s.position_clock.update(reference, now, playing, play_rate, changes,
+                                                have_latency ? output_seconds : 0);
+  const auto id = reinterpret_cast<uintptr_t>(project);
+  const bool context_changed = id != s.video_project || s.misc_flags != ctx.misc_flags ||
+    s.fx_mode != ctx.fx_mode || s.playback_cache != ctx.playback_cache;
+  s.video_project = id; s.misc_flags = ctx.misc_flags;
+  s.fx_mode = ctx.fx_mode; s.playback_cache = ctx.playback_cache;
+  const double source_rate = std::isfinite(ctx.fps) && ctx.fps > 0 ? ctx.fps : 0;
   const double target_rate = s.resolve_rate(source_rate);
-  if (target_rate != s.target_rate) { s.target_rate = target_rate; s.next_capture = now; s.discontinuity = true; }
+  if (changed || context_changed || (running && s.delay != delay) || target_rate != s.target_rate ||
+      (s.valid && source_rate != s.source_rate)) {
+    if (s.valid && !s.discontinuity) s.advance_timeline();
+    s.discontinuity = true; s.next_capture = now;
+  }
+  s.delay = delay; s.target_rate = target_rate;
   // Auto follows distinct host frames instead of a second, unsynchronised clock.
-  const bool follow_frames = !s.rate && (playing & 1) && source_rate > 0 && source_rate <= 75 &&
-    std::isfinite(play_rate) && play_rate > 0 && play_rate <= 1;
-  if (!follow_frames && !s.discontinuity && now + 0.5 / s.target_rate < s.next_capture) return;
+  const double cadence = running && source_rate > 0 && std::isfinite(play_rate) && play_rate > 0
+    ? source_rate * play_rate : 0;
+  const bool follow_frames = !s.rate && cadence > 0 && cadence <= 75;
+  const double interval = 1.0 / (!s.rate && cadence > 75 ? 75 : s.target_rate);
+  if (!follow_frames && !s.discontinuity && now + 0.5 * interval < s.next_capture) return;
   bool copied = false, resolution_limited = false, format_changed = false;
   try {
     const auto capture = [&](const VideoImage& image) {
-      if (s.format == "i420" && (image.format != VideoPixelFormat::i420 || image.color_matrix != s.matrix || image.color_conversion != s.conversion ||
-          (image.width & (s.gpu_i420 ? 1 : 15)) || (image.height & 1))) {
-        format_changed = true; return;
+      if (s.format == "i420") {
+        const bool compatible = s.conversion == VideoColorConversion::reaper_directdraw
+          ? image.source.directdraw_hd : image.source.matrix == 1 && image.source.conversion == s.conversion;
+        if (!compatible || image.format != VideoPixelFormat::i420 || image.source.format != VideoHostFormat::yv12 ||
+            (image.width & (s.gpu_i420 ? 1 : 15)) || (image.height & 1)) {
+          format_changed = true; return;
+        }
       }
       if (s.resolution != "custom" && image.width > 0 && image.height > 0) {
         int width = image.width, height = image.height;
-        if (s.resolution == "fit") {
-          if (s.preserve_aspect) {
-            const double scale = std::min({1.0, double(s.viewport_width) / width, double(s.viewport_height) / height});
-            width = std::max(1, int(std::floor(width * scale))); height = std::max(1, int(std::floor(height * scale)));
-          } else { width = std::min(width, s.viewport_width); height = std::min(height, s.viewport_height); }
-        }
+        if (s.resolution == "fit")
+          std::tie(width, height) = fit_source(width, height, s.viewport_width, s.viewport_height, s.preserve_aspect);
         if (width > 8192 || height > 8192 || uint64_t(width) * height * 4 > video_max_frame_bytes) {
           resolution_limited = true; return;
         }
@@ -354,27 +445,39 @@ void VideoManager::tick() {
         }
       }
       if (std::isfinite(position)) copied = s.capture(image, position, source_rate);
+      if (copied) {
+        s.captured_fx_mode = ctx.fx_mode; s.captured_cache = ctx.playback_cache;
+        s.captured_alternate = ctx.project && ctx.project != ctx.current;
+        s.captured_delay = delay; s.captured_rate = play_rate;
+        s.write_head = running && head && std::isfinite(write_position) ? std::optional<double>(write_position) : std::nullopt;
+        s.output_latency = have_latency ? std::optional<double>(output_seconds * 1000) : std::nullopt;
+      }
     };
     const auto result = s.conversion == VideoColorConversion::reaper_directdraw
-      ? s.backend->read_display_i420(s.discontinuity, capture)
-      : s.gpu_i420 ? s.backend->read_native_i420(s.discontinuity, capture)
-      : s.format == "i420" ? s.backend->read_i420(s.discontinuity, capture) : s.backend->read(s.discontinuity, capture);
+      ? s.backend->read_display_i420(ctx, s.discontinuity, capture)
+      : s.gpu_i420 ? s.backend->read_native_i420(ctx, s.discontinuity, capture)
+      : s.format == "i420" ? s.backend->read_i420(ctx, s.discontinuity, capture) : s.backend->read(ctx, s.discontinuity, capture);
     if (format_changed || result == VideoRead::format_unsupported) { s.error = "VIDEO_FORMAT_CHANGED"; s.close(); return; }
     if (resolution_limited) { s.clear(position, "VIDEO_RESOLUTION_LIMIT"); return; }
-    if (result != VideoRead::pending) { s.discontinuity = false; s.pending_since = 0; }
+    const bool pending = result == VideoRead::pending || result == VideoRead::seeking;
+    if (!pending) { s.discontinuity = false; s.pending_since = 0; }
     if (result == VideoRead::unsupported) { s.error = "VIDEO_HOST_UNSUPPORTED"; s.close(); return; }
-    if (result == VideoRead::unchanged || result == VideoRead::pending) {
-      if (result == VideoRead::unchanged && !(playing & 1)) s.next_capture = now + 1.0 / s.target_rate;
-      if (result == VideoRead::pending) {
+    if (result == VideoRead::unchanged || pending) {
+      if (result == VideoRead::unchanged) {
+        ++s.unchanged_reads;
+        if (!running) s.next_capture = now + interval;
+      }
+      if (pending) {
+        ++s.pending_reads;
         if (!s.pending_since) s.pending_since = now;
-        const bool dynamic = s.resolution != "custom";
-        if (!s.valid || (s.discontinuity && !dynamic) || now - s.pending_since > ((playing & 1) || dynamic ? 0.5 : 0.1)) {
+        const bool hold = s.resolution != "custom" || result == VideoRead::seeking;
+        if (!s.valid || (s.discontinuity && !hold) || now - s.pending_since > (running || hold ? 0.5 : 0.1)) {
           s.clear(position, "VIDEO_FRAME_PENDING"); if (!(playing & 1)) s.discontinuity = true;
         }
       }
       return;
     }
-    s.next_capture = follow_frames ? now + 1.0 / s.target_rate : std::max(s.next_capture + 1.0 / s.target_rate, now);
+    s.next_capture = follow_frames ? now + interval : std::max(s.next_capture + interval, now);
     if (!copied) {
       s.discontinuity = true;
       if (result == VideoRead::ready) ++s.failed;
@@ -391,7 +494,7 @@ Json VideoManager::state() const {
   return {{"source", "project"}, {"backend", "reaper-internal"},
     {"status", !s.handle ? "closed" : !s.had_consumers ? "idle" : s.valid ? "ready" : "waiting"}, {"epoch", s.epoch},
     {"width", s.width}, {"height", s.height}, {"resolution", s.resolution}, {"preserveAspect", s.preserve_aspect}, {"sourceWidth", s.source_width}, {"sourceHeight", s.source_height},
-    {"format", s.format}, {"colorMatrix", s.format == "i420" ? color_matrix(s.matrix) : Json()},
+    {"format", s.format}, {"colorMatrix", s.format == "i420" ? Json("bt709") : Json()},
     {"colorRange", s.format == "i420" ? Json("limited") : Json()},
     {"colorConversion", s.format == "i420" ? color_conversion(s.conversion) : Json()},
     {"updateRate", s.requested_rate()}, {"targetUpdateRate", s.target_rate},
@@ -404,6 +507,26 @@ Json VideoManager::diagnostics() const {
   auto result = state(); const auto& s = *impl_;
   const double elapsed = s.first_capture ? seconds() - s.first_capture : 0;
   const double latency = s.streams.frame_ack_ms(s.handle);
+  auto project = s.stopped ? nullptr : s.backend->context().project;
+  if (!project && s.host.current_project) project = s.host.current_project();
+  result["hostConfig"] = video_settings(s.host, project);
+  result["timelineId"] = s.handle ? Json(s.timeline) : Json();
+  result["unchangedReads"] = s.unchanged_reads;
+  result["pendingReads"] = s.pending_reads;
+  result["pendingMs"] = s.pending_since ? (seconds() - s.pending_since) * 1000 : 0;
+  result["fallbackFrames"] = s.fallback_frames;
+  result["frameSelection"] = nullptr;
+  if (s.valid && s.selection.match && s.source_rate > 0) {
+    const auto& selected = s.selection;
+    result["frameSelection"] = {
+      {"timelineId", s.captured_timeline}, {"queryState", selected.state}, {"miscFlags", selected.misc_flags}, {"match", selected.match},
+      {"alternateProject", s.captured_alternate}, {"fxMode", s.captured_fx_mode}, {"playbackCacheSeconds", s.captured_cache},
+      {"requestedIndex", selected.requested}, {"selectedIndex", selected.selected},
+      {"cacheOffsetMs", (double(selected.selected) - double(selected.requested)) * 1000 / s.source_rate},
+      {"playRate", s.captured_rate}, {"writePosition", s.write_head ? Json(*s.write_head) : Json()},
+      {"outputLatencyMs", s.output_latency ? Json(*s.output_latency) : Json()},
+      {"videoDelayMs", s.captured_delay ? Json(*s.captured_delay) : Json()}};
+  }
   result.update({{"producedFrames", s.produced}, {"capturedFrames", s.captured}, {"clearedFrames", s.cleared},
     {"droppedFrames", s.dropped}, {"captureFailures", s.failed},
     {"actualFPS", elapsed > 0 && s.captured ? (s.captured - 1) / elapsed : 0}, {"captureMs", s.capture_ms},

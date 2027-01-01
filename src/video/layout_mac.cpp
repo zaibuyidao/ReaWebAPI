@@ -24,7 +24,8 @@ struct Symbol {
   Range range{};
 };
 enum Entry { Display, Query, Hash, Cached, Destroy, Transform, Gamut, SourcesAt, Clear, Hook,
-             Visible, Window, Frame, Processed, MonitorHash, FrameIndex, IsVisible, Count };
+             Visible, Window, Frame, Processed, MonitorHash, FrameIndex, MiscFlags, IsVisible,
+             ActiveProject, OutputRate, CacheMode, FxMode, PlaybackCache, Count };
 using Symbols = std::array<Symbol, Count>;
 
 bool locate(const unsigned char* base, Symbols& symbols) {
@@ -33,7 +34,7 @@ bool locate(const unsigned char* base, Symbols& symbols) {
       header->filetype != MH_DYLIB) return false;
   const segment_command_64* link = nullptr;
   const symtab_command* table = nullptr;
-  Range text{}, globals{};
+  Range text{}, globals{}, initialized{};
   auto* cursor = base + sizeof(*header);
   size_t remaining = header->sizeofcmds;
   for (uint32_t i = 0; i < header->ncmds; ++i) {
@@ -60,6 +61,7 @@ bool locate(const unsigned char* base, Symbols& symbols) {
         const auto& s = sections[j];
         if (!Range{seg->vmaddr, seg->vmsize}.contains(s.addr, s.size)) return false;
         if (code && !std::strncmp(s.sectname, "__text", 16)) text = {s.addr, s.size};
+        if (data && !std::strncmp(s.sectname, "__data", 16)) initialized = {s.addr, s.size};
         if (data && !std::strncmp(s.sectname, "__common", 16)) globals = {s.addr, s.size};
       }
     }
@@ -81,7 +83,8 @@ bool locate(const unsigned char* base, Symbols& symbols) {
     for (auto& wanted : symbols) {
       if (std::strcmp(strings + index, wanted.name)) continue;
       const size_t width = wanted.width ? wanted.width : sizeof(uint32_t);
-      const auto region = wanted.width ? globals : text;
+      const bool config = wanted.field == &VideoBuild::fx_mode || wanted.field == &VideoBuild::playback_cache;
+      const auto region = config ? initialized : wanted.width ? globals : text;
       if (wanted.range.size || sym.n_value % width || !region.contains(sym.n_value, width)) return false;
       wanted.range = {sym.n_value, wanted.width ? width : text.size - (sym.n_value - text.start)};
     }
@@ -129,7 +132,8 @@ public:
     for (size_t i = 0; i + 8 <= range_.size; i += 4) {
       const auto pc = range_.start + i;
       const auto w = word(i), next = word(i + 4);
-      if (access == 0xf9400000 && (w & 0xff000000) == 0x58000000 &&
+      if (((access == 0xf9400000 && (w & 0xff000000) == 0x58000000) ||
+           (access == 0xb9400000 && (w & 0xff000000) == 0x18000000)) &&
           pc + 4 * signed_field((w >> 5) & 0x7ffff, 19) == data.range.start &&
           (!indirect_call || next == (0xd63f0000u | ((w & 31) << 5)))) return true;
       if (indirect_call || (w & 0x9f000000) != 0x90000000 || (next & 0xffc00000) != access ||
@@ -160,7 +164,13 @@ bool resolve_video_layout(const unsigned char* base, const std::filesystem::path
     {"_g_displaying_frame2", &VideoBuild::processed, 8},
     {"_g_displaying_frame2_hash", &VideoBuild::monitor_hash, 8},
     {"_g_displaying_frame_fridx", &VideoBuild::frame_index, 8},
+    {"_g_config_misc_flags", &VideoBuild::misc_flags, 4},
     {"_IsWindowVisible", &VideoBuild::is_visible, 8},
+    {"__ZL29get_active_project_mainthreadPP10ReaProject", &VideoBuild::active_project, 0},
+    {"__Z18getOutputFramerateP10ReaProject", &VideoBuild::output_rate, 0},
+    {"__ZL14get_cache_modev", nullptr, 0},
+    {"_g_config_monitorfx_postcache", &VideoBuild::fx_mode, 4},
+    {"_g_config_rendercachesize_playback", &VideoBuild::playback_cache, 8},
   }};
   if (!locate(base, s)) return false;
   // The display cache is four consecutive 64-bit slots. The window handle
@@ -177,11 +187,16 @@ bool resolve_video_layout(const unsigned char* base, const std::filesystem::path
   }
   const Routine display(base, s[Display]), hook(base, s[Hook]), query(base, s[Query]),
       destroy(base, s[Destroy]), clear(base, s[Clear]), transform(base, s[Transform]), gamut(base, s[Gamut]);
+  if (!display.calls(s[ActiveProject]) || !display.calls(s[OutputRate]) ||
+      !Routine(base, s[Cached]).calls(s[OutputRate]) ||
+      !Routine(base, s[CacheMode]).references(s[FxMode], 0xb9400000) ||
+      s[PlaybackCache].range.start + 8 != s[FxMode].range.start) return false;
   if (!display.calls(s[Query]) || !display.calls(s[Hash]) || !display.calls(s[Cached]) ||
       !display.calls(s[Transform]) || !query.calls(s[SourcesAt]) || !query.calls(s[Clear]) ||
       !destroy.calls(s[Clear]) || !transform.calls(s[Gamut])) return false;
   if (!display.references(s[Frame], 0xf9400000) || !display.references(s[Processed], 0xf9400000) ||
       !display.references(s[MonitorHash], 0xf9000000) || !display.references(s[FrameIndex], 0xf9000000) ||
+      !display.references(s[MiscFlags], 0xb9400000) ||
       !hook.references(s[Window], 0xf9400000) || !hook.references(s[Visible], 0x39400000) ||
       !hook.references(s[IsVisible], 0xf9400000, true)) return false;
   // Source ownership flags at +0x18/+0x19 and used byte count at +0xc.

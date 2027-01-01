@@ -284,8 +284,8 @@ Project video through Native Frame Streams or native presentation surfaces. [Eng
 | API | Result | Purpose |
 | --- | --- | --- |
 | `reaper.video.getCapabilities()` | `Promise<ReaWebVideoCapabilities>` | Backend compatibility, platform and profile limits |
-| `reaper.video.getSourceInfo()` | `Promise<ReaWebVideoSourceInfo>` | Final project frame dimensions and original-output budget availability |
-| `reaper.video.openStream(options?)` | `Promise<ReaWebStream>` | Shared current-project RGBA8 video |
+| `reaper.video.getSourceInfo()` | `Promise<ReaWebVideoSourceInfo>` | Final frame dimensions, host format, project FPS, drop-frame timecode flag, color metadata and original-output budget |
+| `reaper.video.openStream(options?)` | `Promise<ReaWebStream>` | Shared current-project RGBA8 or verified source-resolution I420 video |
 | `reaper.video.openWorkerStream(worker, options?)` | `Promise<ReaWebWorkerVideoStream>` | WebView2 video with pixel ownership in a dedicated rendering worker |
 | `reaper.video.openSurface(options?)` | `Promise<ReaWebVideoSurface>` | Shared D3D11 presentation on Windows and Metal presentation on macOS, without JavaScript pixel delivery |
 | `reaper.video.getState()` | `Promise<ReaWebVideoState>` | Source, position, resolution and availability |

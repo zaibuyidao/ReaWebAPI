@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(ReaWebAPI VERSION 0.3.10.25 LANGUAGES C CXX)
+project(ReaWebAPI VERSION 0.3.10.26 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -237,6 +237,43 @@ if(REAWEB_EXTERNAL_CLIENTS)
   target_link_libraries(reaweb_runtime PUBLIC reaweb_external_clients)
 endif()
 
+if(WIN32 AND (REAWEB_BUILD_EXTENSION OR BUILD_TESTING))
+  # Keep cold shader compilation off the first playback burst. A minimal
+  # Windows SDK can still use D3DCompile when its offline compiler is absent.
+  set(video_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/video.hlsl")
+  set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/video_shaders")
+  file(MAKE_DIRECTORY "${shader_dir}")
+  add_library(reaweb_video_shaders INTERFACE)
+  target_include_directories(reaweb_video_shaders INTERFACE "${shader_dir}")
+  find_program(REAWEB_FXC fxc HINTS
+    "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64")
+  if(REAWEB_FXC)
+    set(shader_headers)
+    foreach(entry videoVertex presentI420 presentRGB)
+      if(entry STREQUAL "videoVertex")
+        set(profile vs_5_0)
+      else()
+        set(profile ps_5_0)
+      endif()
+      set(header "${shader_dir}/${entry}.h")
+      add_custom_command(OUTPUT "${header}" DEPENDS "${video_hlsl}"
+        COMMAND "${REAWEB_FXC}" /nologo /Ges /O1 /T "${profile}" /E "${entry}"
+          /Vn "${entry}" /Fh "${header}" "${video_hlsl}" VERBATIM)
+      list(APPEND shader_headers "${header}")
+    endforeach()
+    add_custom_target(reaweb_video_bytecode DEPENDS ${shader_headers})
+    add_dependencies(reaweb_video_shaders reaweb_video_bytecode)
+    target_compile_definitions(reaweb_video_shaders INTERFACE REAWEB_PRECOMPILED_VIDEO=1)
+  else()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${video_hlsl}")
+    file(READ "${video_hlsl}" video_shader_source)
+    file(GENERATE OUTPUT "${shader_dir}/video_shader_source.h"
+      CONTENT "constexpr char shaders[] = R\"HLSL(${video_shader_source})HLSL\";\n")
+    target_link_libraries(reaweb_video_shaders INTERFACE d3dcompiler)
+  endif()
+endif()
+
 if(REAWEB_BUILD_EXTENSION)
 
   add_library(reawebapi MODULE src/plugin/plugin.cpp src/plugin/preferences.cpp src/platform/shared/jsfx_editor.cpp src/platform/shared/jsfx_enum.cpp)
@@ -261,7 +298,7 @@ if(REAWEB_BUILD_EXTENSION)
     target_include_directories(reawebapi PRIVATE "${webview2_SOURCE_DIR}/build/native/include")
     target_link_libraries(reawebapi PRIVATE
       "${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib"
-      ole32 oleaut32 user32 gdi32 shlwapi shell32 version advapi32 uuid comctl32 d3d11 dxgi dcomp d3dcompiler)
+      ole32 oleaut32 user32 gdi32 shlwapi shell32 version advapi32 uuid comctl32 d3d11 dxgi dcomp reaweb_video_shaders)
     target_compile_definitions(reawebapi PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     set_target_properties(reawebapi PROPERTIES OUTPUT_NAME reaper_reawebapi-x64)
   elseif(APPLE)
@@ -301,7 +338,7 @@ if(REAWEB_BUILD_EXTENSION)
     set_target_properties(reawebapi PROPERTIES OUTPUT_NAME "reaper_reawebapi-${REAWEB_ARCH}")
     set_target_properties(reaweb_webkit PROPERTIES OUTPUT_NAME "reawebapi-webview-${REAWEB_ARCH}")
     add_library(reaweb_video_web_extension MODULE src/platform/linux/video_web_extension.cpp)
-    target_link_libraries(reaweb_video_web_extension PRIVATE PkgConfig::WEBKIT_EXTENSION)
+    target_link_libraries(reaweb_video_web_extension PRIVATE PkgConfig::WEBKIT_EXTENSION Threads::Threads)
     set_target_properties(reaweb_video_web_extension PROPERTIES PREFIX "" OUTPUT_NAME "reawebapi-video-${REAWEB_ARCH}"
       LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/reawebapi-video-${REAWEB_ARCH}")
     add_dependencies(reaweb_webkit reaweb_video_web_extension)

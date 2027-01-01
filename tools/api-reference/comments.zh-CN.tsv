@@ -47,6 +47,8 @@ Frame dimensions and row stride, supplied for video packets.	视频包的帧尺�
 Frames per channel. For readChunks, the total across all blocks.	每声道帧数。使用 readChunks 时为所有分块的总帧数。
 Host monotonic seconds; not directly comparable with performance.now().	宿主单调时钟的秒数，不能与 performance.now() 直接比较。
 I420 is opt-in, source-resolution only, on verified Windows x64, macOS ARM64 and Linux x86_64 converters.	I420 需显式启用，仅支持源分辨率，适用于已验证的 Windows x64、macOS ARM64 和 Linux x86_64 转换器。
+The selected host frame before conversion. This is independent of the stream pixel format.	宿主选中帧在转换前的格式，与流输出像素格式相互独立。
+TimeMap_curFrameRate values, before the preview rate limit.	TimeMap_curFrameRate 返回的工程帧率和丢帧时间码标志，不受预览帧率上限影响。
 Identifies a track within one project epoch. The index is only a lookup hint.	标识特定工程代次中的轨道。索引仅用于辅助查找。
 Initial dimensions. Dynamic video packets carry the dimensions of their own pixels.	初始尺寸。动态视频包携带各自的像素尺寸。
 Interleaved Float32 samples. The caller owns the returned array.	交错排列的 Float32 采样。返回的数组归调用方所有。
@@ -81,6 +83,7 @@ Overrides automatic HTML favicon synchronization for this window session, includ
 Per-channel linear-amplitude minimum and maximum envelopes.	各声道线性幅度的最小值和最大值包络。
 Playback rate multiplier at position.	当前位置的播放速率倍率。
 Project video invalidation clears frames queued before this packet.	工程视频失效时清除该包之前排队的帧。
+A changed project video timeline ID supersedes queued frames without clearing the display.	工程视频时间线标识变化时替换排队的帧，同时保留当前显示的画面。
 Pushed by the extension from the REAPER timer, independent of how often Lua runs. `lua` is the nonempty UTF-8 text Lua last wrote with ReaWeb_SetFrame, unchanged.	扩展通过 REAPER 计时器推送，与 Lua 的执行频率无关。lua 保留 Lua 最近通过 ReaWeb_SetFrame 写入的非空 UTF-8 原文。
 Queue text for Lua ReaWeb_Receive. Other JSON values are serialized. Resolves true on acceptance. Limit 1 MiB UTF-8, no raw NUL. Invalid values and queue overflow reject.	将文本加入 Lua 的 ReaWeb_Receive 队列，其他 JSON 值先序列化。接受后返回 true。UTF-8 上限为 1 MiB，禁止原始 NUL。值无效或队列溢出时拒绝请求。
 ReaWebAPI Runtime contract 2.	ReaWebAPI 运行时契约第 2 版。
@@ -152,3 +155,5 @@ Persist and share content dimensions across instances of this JSFX association.	
 Open streams retain subscriptions across DSP session/transport recovery. Explicit close and editor deactivation are terminal.	DSP 会话或传输恢复时，已打开的数据流保留原有订阅。主动关闭数据流或编辑器失活后订阅终止。
 Optional opaque change tokens for regular files. Missing tokens require a fresh read.	可选的普通文件变更标记，仅用于比较。缺少标记时应重新读取文件。
 Up to 128 direct filenames, 4 MiB total. Returns UTF-8 text or an error code per input, in order.	最多 128 个同一目录下的文件名，合计 4 MiB。按输入顺序逐项返回 UTF-8 文本或错误码。
+Windows DXGI refresh interval and unobserved IDs between consecutive refreshes.	Windows DXGI 刷新周期和相邻刷新之间未观察到的提交 ID 数。
+Windows viewport hit samples, from 0 to 9. Overlays can intercept input without hiding video.	Windows 视口命中采样数，范围 0 到 9。覆盖层可能接收输入而不遮挡视频。

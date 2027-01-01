@@ -32,7 +32,13 @@ int main() {
     large->video.swap(packet); CHECK(capacity_pool.capacity() == 64);
     CHECK(!capacity_pool.acquire(48));
     CHECK(large->video.size() == 16 && large->video.front() == 91);
+    // A D3D11 slot aliases the payload until upload or seek eviction.
+    std::shared_ptr<const std::vector<unsigned char>> upload(large, &large->video);
     large.reset();
+    capacity_pool.release_unused();
+    CHECK(capacity_pool.capacity() == 64 && !capacity_pool.acquire(48));
+    CHECK(upload->size() == 16 && upload->front() == 91);
+    upload.reset();
     auto resized = capacity_pool.acquire(48); CHECK(resized);
     CHECK(resized->video.capacity() == 0);
     std::vector<unsigned char> replacement(48, 72);

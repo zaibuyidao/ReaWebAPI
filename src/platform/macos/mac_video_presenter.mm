@@ -98,6 +98,7 @@ class MetalSource final : public VideoPresentationSource, public std::enable_sha
     id<MTLTexture> input=nil,rgb=nil;
     std::atomic<unsigned> leases{0};
     uint64_t sequence=0,generation=0;
+    uint16_t timeline=0;
     bool clear=false;
   };
   id<MTLDevice> device_;
@@ -108,6 +109,7 @@ class MetalSource final : public VideoPresentationSource, public std::enable_sha
   std::array<Slot,3> slots_;
   Slot* current_=nullptr;
   std::atomic<uint64_t> generation_{1},dropped_{0},uploaded_{0},converted_{0};
+  std::atomic<uint16_t> timeline_{0};
   std::atomic<bool> redraw_pending_{false};
   std::mutex surfaces_mutex_;
   std::vector<std::weak_ptr<SurfaceState>> surfaces_;
@@ -149,7 +151,7 @@ class MetalSource final : public VideoPresentationSource, public std::enable_sha
     }
   }
   void encode(Slot* slot,bool upload) {
-    if(slot->generation!=generation_) {--slot->leases;return;}
+    if(slot->generation!=generation_||slot->timeline!=timeline_) {--slot->leases;return;}
     const auto width=slot->width,height=slot->height;
     if(upload&&(slot->rgb.width!=width||slot->rgb.height!=height)) {
       // Zero leases before submission guarantees that old textures are no longer in use.
@@ -202,7 +204,7 @@ class MetalSource final : public VideoPresentationSource, public std::enable_sha
           const double fw=fit*width/state->content_width,fh=fit*height/state->content_height;
           uv={float((uv[0]-(1-fw)/2)/fw),float((uv[1]-(1-fh)/2)/fh),float(uv[2]/fw),float(uv[3]/fh)};
         }
-        obsolete=state->invalidated||state->failed||slot->generation!=generation_||state->generation!=slot->generation||state->layer_revision!=layer_revision;
+        obsolete=state->invalidated||state->failed||slot->generation!=generation_||slot->timeline!=timeline_||state->generation!=slot->generation||state->layer_revision!=layer_revision;
       }
       if(obsolete){lease->release();continue;}
       if(!drawable){lease->release();if(upload)++state->dropped;state->redraw=true;continue;}
@@ -300,7 +302,8 @@ public:
       else slot->bytes.resize(frame.bytes);
     }
     catch(const std::exception& error){--slot->leases;fail(error.what());return;}
-    slot->width=width;slot->height=height;
+    slot->width=width;slot->height=height;slot->timeline=frame.timeline;
+    timeline_=frame.timeline;
     std::memcpy(slot->bytes.data(),frame.data,frame.bytes);slot->sequence=frame.sequence;slot->generation=generation;slot->clear=frame.discontinuity;
     const auto self=shared_from_this();
     dispatch_async(work_,^{@autoreleasepool{self->encode(slot,true);}});
